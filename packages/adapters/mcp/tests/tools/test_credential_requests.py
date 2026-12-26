@@ -64,7 +64,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -632,6 +632,25 @@ async def test_request_mcp_oauth_refuses_the_reserved_daimon_mcp_entry() -> None
             url="https://mcp.notion.com/mcp",
             channel_id="222",
         )
+
+
+@pytest.mark.parametrize("path", ["/mcp-identity/ledger", "/mcp/connectors/crm", "/github/mcp"])
+async def test_request_mcp_token_refuses_a_server_daimon_signs_in_to(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession, path: str
+) -> None:
+    """The web app's rule for who may save a shared token (`shared_token_refusal`)."""
+    runtime = _runtime(committing_sessionmaker)
+    runtime.settings.mcp.public_url = HttpUrl("https://daimon.example.com/mcp")
+    with pytest.raises(ToolError, match="Daimon signs in to this server itself"):
+        await _request_mcp_token_impl(
+            runtime,
+            _auth_identity(),
+            agent_name="daimon",
+            server_name="ledger",
+            url="https://daimon.example.com" + path,
+            channel_id="222",
+        )
+    assert await _row_count(db_session) == 0
 
 
 async def test_request_mcp_token_refuses_the_reserved_daimon_mcp_entry(

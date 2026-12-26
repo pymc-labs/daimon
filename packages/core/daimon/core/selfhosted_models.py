@@ -40,7 +40,7 @@ from mux.contracts.ids import Provider
 from mux.contracts.profile import Effort
 from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
-from mux.errors import ProviderError
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import selectable_models, valid_model_id
 from mux.profiles.selfhosted import LOOP
 from pydantic import ValidationError
@@ -200,6 +200,14 @@ async def harness_transport(
         raise CatalogRefreshFailed("harness_auth_refused") from None
 
 
+def harness_failed(error: ProviderError) -> CatalogRefreshFailed:
+    """The refusal naming why the harness did not answer."""
+    certificate = error.native_code == CERTIFICATE_UNVERIFIED
+    return CatalogRefreshFailed(
+        CERTIFICATE_UNVERIFIED if certificate else f"harness_{error.category}"
+    )
+
+
 async def read_health(transport: DirectTransport) -> HealthResponse:
     """The harness's health answer; `CatalogRefreshFailed` when it is not a harness we can use."""
     try:
@@ -207,7 +215,7 @@ async def read_health(transport: DirectTransport) -> HealthResponse:
             await transport.request_sessionless("GET", "/v0/healthz")
         )
     except ProviderError as error:
-        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+        raise harness_failed(error) from error
     except ValidationError:
         raise CatalogRefreshFailed("health_malformed") from None
 
@@ -219,7 +227,7 @@ async def read_models(transport: DirectTransport) -> ModelsResponse:
             await transport.request_sessionless("GET", "/v0/models")
         )
     except ProviderError as error:
-        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+        raise harness_failed(error) from error
     except ValidationError:
         raise CatalogRefreshFailed("models_malformed") from None
     if listed.stale:
@@ -230,8 +238,10 @@ async def read_models(transport: DirectTransport) -> ModelsResponse:
 def catalog_rows(
     listed: ModelsResponse, *, tenant_id: uuid.UUID, environment_id: str, now: datetime
 ) -> dict[str, SelfHostedModelRow]:
-    """The rows to store for a model list, by id; an entry that cannot be offered is logged."""
+    """The rows to store for a model list, by id; the entries that cannot be offered are
+    logged once, as a count by reason."""
     rows: dict[str, SelfHostedModelRow] = {}
+    skipped: dict[str, int] = {}
     for entry in listed.models:
         try:
             if entry.id in rows:
@@ -239,13 +249,17 @@ def catalog_rows(
             rows[entry.id] = catalog_row(
                 entry, tenant_id=tenant_id, environment_id=environment_id, now=now
             )
-        except ValueError as skipped:
-            log.info(
+        except ValueError as skipped_for:
+            reason = str(skipped_for)
+            skipped[reason] = skipped.get(reason, 0) + 1
+            log.debug(
                 "selfhosted.catalog_item_skipped",
                 tenant_id=str(tenant_id),
                 model_id=entry.id[:200],
-                reason=str(skipped),
+                reason=reason,
             )
+    if skipped:
+        log.info("selfhosted.catalog_items_skipped", tenant_id=str(tenant_id), reasons=skipped)
     return rows
 
 
@@ -330,7 +344,7 @@ class OfferedModel:
 class SelfhostedOffer:
     setup: SelfHostedSetupRow
     models: tuple[OfferedModel, ...]
-    """In allowlist order, then by name."""
+    """The team's default model first, then in allowlist order, then by name."""
 
     def get(self, model_id: str) -> OfferedModel | None:
         return next((model for model in self.models if model.id == model_id), None)
@@ -434,7 +448,12 @@ async def load_model_offer(
     )
     kept = sorted(
         (row for row in rows if offered(row, patterns, now)),
-        key=lambda row: (_match(patterns, row.model_id), row.name.casefold(), row.model_id),
+        key=lambda row: (
+            row.model_id != setup.default_model,
+            _match(patterns, row.model_id),
+            row.name.casefold(),
+            row.model_id,
+        ),
     )
     return ModelOffer(
         policy=policy,
@@ -481,7 +500,9 @@ async def load_turn_setup(
     """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not."""
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
     if setup is None or not harness_on(settings):
-        raise AdmissionDenied(reason="backend_unsupported", cause="provider_not_configured")
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="provider_not_configured", provider=_SELFHOSTED
+        )
     policy = await load_backend_policy(session, tenant_id=tenant_id)
     rows = await selfhosted_catalog.load_models(
         session, tenant_id=tenant_id, environment_id=setup.environment_id

@@ -17,8 +17,8 @@ import httpx
 from pydantic import JsonValue, TypeAdapter
 
 from mux.contracts.errors import ProviderErrorCategory
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
-from mux.errors import ProviderError
+from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, POOL_FULL
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError, certificate_unverified
 
 _JSON = TypeAdapter[JsonValue](JsonValue)
 TokenProvider = Callable[[], Awaitable[str]]
@@ -94,17 +94,20 @@ def checked(response: httpx.Response) -> None:
         422: "invalid_request",
         429: "rate_limited",
     }
+    detail = error_detail(response)
     raise ProviderError(
-        categories.get(response.status_code, "upstream"),
+        # Every container of the pool is mid-reply: the harness is busy, not broken.
+        "rate_limited" if detail == POOL_FULL else categories.get(response.status_code, "upstream"),
         retryable=response.status_code in (429, 502, 503, 504),
         native_code=str(response.status_code),
-        native_error_code=error_detail(response),
+        native_error_code=detail,
     )
 
 
 def error_detail(response: httpx.Response) -> str | None:
-    """A short string `detail`, or a harness error's `kind`: it tells a missing route from a
-    missing resource, and a refused input from an unreachable harness."""
+    """A short string `detail`, a harness error's `kind`, or the first field a malformed request
+    got wrong, by name: it tells a missing route from a missing resource, and a refused input
+    from an unreachable harness, and says why in Daimon's log."""
     try:
         body = _JSON.validate_python(response.json())
     except ValueError:
@@ -112,7 +115,11 @@ def error_detail(response: httpx.Response) -> str | None:
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, dict):
         detail = detail.get("kind")
-    return detail if isinstance(detail, str) and len(detail) <= 64 else None
+    elif isinstance(detail, list) and detail and isinstance(first := detail[0], dict):
+        where = first.get("loc")
+        named = ".".join(map(str, where[:2])) if isinstance(where, list) else ""
+        detail = f"{named}: {first.get('type')}"
+    return detail if isinstance(detail, str) and len(detail) <= 100 else None
 
 
 def retry_delay(response: httpx.Response, attempt: int) -> float:
@@ -220,7 +227,11 @@ class DirectTransport:
                     continue
                 checked(response)
                 return _JSON.validate_json(response.content)
-            except (httpx.HTTPError, TimeoutError):
+            except (httpx.HTTPError, TimeoutError) as error:
+                if certificate_unverified(error):
+                    raise ProviderError(
+                        "upstream", retryable=False, native_code=CERTIFICATE_UNVERIFIED
+                    ) from None
                 if replay and attempt < 5:
                     delay = random.uniform(0.1, min(2.0, 0.1 * 2**attempt))
                     remaining = (

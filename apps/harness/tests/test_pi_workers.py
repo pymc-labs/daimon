@@ -213,6 +213,18 @@ async def test_a_failed_worker_never_reads_as_success_and_shares_the_tool_budget
     assert_one_usage_outcome_each(events)
 
 
+async def test_a_worker_cut_at_the_output_limit_says_so(tmp_path, monkeypatch):
+    """Half an answer never reads as a whole one to the turn that asked for it."""
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("one"), say("two"), say("Done")])
+        worker = [{"expect": "prompt"}, REQUEST, *reply("half", stop="length"), SETTLED]
+        fake.script({"main": MAIN, "worker": worker})
+        events = stream_events(await client.post("/v0/turns", json=workers_turn()))
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]
+    (result,) = thread(events, None, "tool_result")
+    assert str(result["output"]).count("half\n[cut off at the output limit]") == 2
+
+
 async def test_real_pi_runs_a_worker_and_reads_its_answer(tmp_path, monkeypatch):
     binary = real_binary()
     async with pi_loop(tmp_path, monkeypatch, binary=binary) as (client, server, _):

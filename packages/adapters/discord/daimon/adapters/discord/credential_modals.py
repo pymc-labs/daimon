@@ -123,6 +123,7 @@ from daimon.core.credential_flow import (
     submit_env,
     submit_env_file,
     submit_mcp,
+    token_form_refusal,
 )
 from daimon.core.credential_requests import (
     CredentialRequestOutcome,
@@ -158,7 +159,6 @@ from daimon.core.mcp_attach import (
     McpConnectDecision,
     decide_mcp_connect,
 )
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_token_connect import (
     connect_mcp_server_with_token,
 )
@@ -644,10 +644,8 @@ class McpCredentialModal(discord.ui.Modal):
         agent = await resolve_credential_target(interaction, runtime=self._runtime, row=self._row)
         if agent is None:
             return
-        if self._row.target in self._runtime.settings.mcp_identity.door_names:
-            await interaction.followup.send(
-                view=notice_card(DOOR_CONNECTION_REFUSAL), ephemeral=True
-            )
+        if refusal := token_form_refusal(self._row, self._runtime.settings):
+            await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
             return
         connect, now = await prepare_mcp_submit(
             decide=lambda: _decide_mcp_connect_at_submit(

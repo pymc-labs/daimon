@@ -1,0 +1,9 @@
+{
+  "a page of 101 answers": 400,
+  "an archived session is listed": {
+    "by default": false,
+    "with include_archived": true
+  },
+  "deleting an archived session answers": "session_deleted",
+  "reading a deleted session answers": 404
+}

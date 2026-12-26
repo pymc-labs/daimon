@@ -22,7 +22,7 @@ import json
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import cast
 
@@ -44,6 +44,7 @@ from daimon.core.caller import (
     Refused,
     Revoked,
     SessionTurn,
+    Verified,
     WatchPoll,
     WorkflowStep,
     plain_claims,
@@ -61,7 +62,7 @@ from daimon.core.config import (
 )
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
+from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -86,8 +87,8 @@ from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outside_place import identity_server_closure
 from daimon.core.place_decision import Operation
+from daimon.core.signed_server_access import list_refusal
 from daimon.core.stores import watches
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import (
     ChatPlatform,
     TurnOriginRow,
@@ -329,24 +330,17 @@ def _is_poll_message(message: object, tool: str) -> bool:
     )
 
 
-async def _listed_as_builtin(
+async def _is_seeded(
     anthropic: AsyncAnthropic | None,
     sessionmaker: async_sessionmaker[AsyncSession],
-    server: SignedIdentityServer,
     binding: RelayBinding,
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
 ) -> bool:
-    """Whether the seeded agent signs one built-in name and the allowlist the other.
-
-    Its rename changes the name a credential carries; a workspace's own agent
-    of either name never passes this way.
-    """
-    if normalize_agent_name(binding.agent_name) not in BUILTIN_AGENT_NAMES or not any(
-        normalize_agent_name(name) in BUILTIN_AGENT_NAMES for name in server.agents
-    ):
-        return False
+    """Whether the calling agent is the one Daimon seeded, so that a list naming it by its
+    other built-in name still counts (`signed_server_access.list_refusal`); a workspace's
+    own agent of either name never passes this way."""
     try:
         agent = await find_agent_or_builtin(
             anthropic,
@@ -445,11 +439,12 @@ async def _credential_room(
             if conversation is not None
             else ""
         )
-    if binding.session_key is None:
-        return source.held_channel()
+    # A provider's turn has no session row: its own record, found here, says where it is.
     origin = turn_of(who)
     if origin is not None:
         return origin.parent_channel_id if origin_place(origin) == "channel" else None
+    if binding.session_key is None:
+        return source.held_channel()
     row = await get_thread_session_by_id(session, id=binding.session_key)
     if row is not None:
         if (row.tenant_id, row.account_id, row.platform) != (
@@ -690,28 +685,398 @@ def known_servers(identity: McpIdentitySettings) -> dict[str, SignedIdentityServ
     return {server.name: server for server in (*identity.ordinary_servers, *identity.doors)}
 
 
+@dataclass(frozen=True)
+class SignedCaller:
+    """Who asks a signed server, read from a credential one of the two relays verified."""
+
+    source: AuthenticatedSource
+    #: The credential's own hold claim, as signed.
+    hold: object | None = None
+    #: The turn a provider's credential was found to hold; None for a Claude session, whose
+    #: turn is read through its binding. Such a caller must be proven, and named by the server.
+    provider_turn: SessionTurn | None = None
+
+
+@dataclass(frozen=True)
+class SignedRequest:
+    """One HTTP request for a signed server."""
+
+    method: str
+    headers: Mapping[str, str]
+    read_body: Callable[[], Awaitable[bytes | None]]
+
+
+@dataclass(frozen=True)
+class NotSent:
+    """The server got nothing: `reason` for a log line, `response` for the caller."""
+
+    reason: str
+    response: Response
+
+
+@dataclass(frozen=True)
+class Allowed:
+    """A request `SignedServers.decide` let through, with the caller it proved. Only this can
+    be signed (`SignedServers.send`)."""
+
+    server: SignedIdentityServer
+    caller: SignedCaller
+    who: Attributed
+    method: str
+    headers: Mapping[str, str]
+    body: bytes
+    parsed: object
+
+
+@dataclass(frozen=True)
+class SignedServers:
+    """The deployment's signed servers: the one place that decides who reaches one, and signs.
+
+    Claude sessions come through `build_identity_relay_route`; a turn on another provider
+    through `connector_relay`, inside Daimon. Both get the same `decide` and `send`.
+
+    `tokens` signs for servers whose auth is signed; `bearers` holds the key of each server
+    whose auth is bearer. A server with neither is refused (503). A turn session's handshake
+    and tool listing to a signed server wait up to `turn_wait` for its turn.
+    """
+
+    servers: Mapping[str, SignedIdentityServer]
+    sessionmaker: async_sessionmaker[AsyncSession]
+    tokens: IdentitySigner | None
+    clients: Mapping[str, httpx.AsyncClient]
+    clock: Callable[[], datetime]
+    bearers: Mapping[str, SecretStr] | None = None
+    anthropic: AsyncAnthropic | None = None
+    public_url: str | None = None
+    turn_wait: TurnWait = TURN_WAIT
+
+    def _bearer(self, server: SignedIdentityServer) -> SecretStr | None:
+        return (self.bearers or {}).get(server.name)
+
+    def _not_sent(
+        self, status: int, reason: str, server: SignedIdentityServer, tenant_id: uuid.UUID
+    ) -> NotSent:
+        return NotSent(
+            reason,
+            _refused(
+                status, reason, server=server, tenant_id=tenant_id, sessions=self.sessionmaker
+            ),
+        )
+
+    async def decide(
+        self, server: SignedIdentityServer, caller: SignedCaller, request: SignedRequest
+    ) -> Allowed | NotSent:
+        """Whether this request may reach `server`: the hold, the server's workspaces and
+        agents, who asks (`caller.verify`) and the room rule. Sends nothing."""
+        source, sessionmaker = caller.source, self.sessionmaker
+        binding, tenant_id, platform = source.binding, source.tenant_id, source.platform
+        on_provider = caller.provider_turn is not None
+        if caller.hold is not None and (
+            # No provider's held turn reaches a connector (`mcp_hold.held_connectors`).
+            on_provider
+            or await _held_in_audience_mode_on(
+                sessionmaker, caller.hold, tenant_id=tenant_id, platform=platform
+            )
+        ):
+            # A held session is in a room outsiders may read, or nobody can vouch for: in
+            # `on` it mounts no signed-identity server, so this token is a leftover. Refused.
+            return self._not_sent(403, "held_session", server, tenant_id)
+        unlisted = await list_refusal(
+            server,
+            workspace=f"{platform}:{source.workspace}",
+            agent_name=binding.agent_name,
+            is_seeded=lambda: _is_seeded(
+                self.anthropic,
+                sessionmaker,
+                binding,
+                tenant_id=tenant_id,
+                agent_id=source.agent_id,
+            ),
+            must_be_named=on_provider,
+        )
+        if unlisted is not None:
+            return self._not_sent(403, unlisted, server, tenant_id)
+        if (server.auth == "bearer" and self._bearer(server) is None) or (
+            server.auth == "signed" and self.tokens is None
+        ):
+            log.error(
+                "mcp_identity.relay_unconfigured", server=server.name, tenant_id=str(tenant_id)
+            )
+            _report_relay(
+                sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_unconfigured"
+            )
+            return NotSent("relay_unconfigured", Response(status_code=503))
+        body = await request.read_body()
+        if body is None:
+            return self._not_sent(413, "body_too_large", server, tenant_id)
+        # Parsed once, for the wait, the stamp and the log lines. None: unreadable, or no POST.
+        parsed: object = None
+        unreadable = False
+        post = request.method == "POST"
+        if post:
+            try:
+                parsed = read_request_body(body)
+            except RequesterBodyError:
+                unreadable = True
+        reads = _relay_reads(
+            source, sessionmaker, self.clock, self.turn_wait, server, self.public_url, parsed
+        )
+        if caller.provider_turn is not None:
+            reads = replace(reads, turn=_the_turn(caller.provider_turn))
+        who = await verify(
+            source,
+            reads,
+            # A key server is told nothing of the caller, so `verify` proves none for it. On
+            # a provider the caller must be proven whatever the server is told.
+            server.model_copy(update={"auth": "signed"}) if on_provider else server,
+            public_url=self.public_url,
+            post=post,
+            listing=post and _lists_tools(parsed),
+            unreadable=unreadable,
+        )
+        if isinstance(who, Pending):
+            return NotSent("turn_not_bound", _turn_not_bound(server, tenant_id))
+        if isinstance(who, Refused):
+            return self._not_sent(
+                400 if who.reason == "bad_body" else 403, who.reason, server, tenant_id
+            )
+        if isinstance(who, (MissingStart, Revoked, ReadFailed)):
+            raise AssertionError("execution checks unavailable")
+        if on_provider and not isinstance(who, Verified):
+            # A helper's turn, an outside sender's, a timer's, a routine edited since it
+            # began: nobody Daimon can name asks, so nothing is signed for them.
+            return self._not_sent(403, "caller_not_proven", server, tenant_id)
+        closed = await self._closed(
+            server, source, who, parsed, request.method, on_provider=on_provider
+        )
+        if closed is not None:
+            return closed
+        if request.method in ("GET", "DELETE"):
+            body = b""
+        return Allowed(server, caller, who, request.method, request.headers, body, parsed)
+
+    async def _closed(
+        self,
+        server: SignedIdentityServer,
+        source: AuthenticatedSource,
+        who: Attributed,
+        parsed: object,
+        method: str,
+        *,
+        on_provider: bool,
+    ) -> NotSent | None:
+        """The room rule: a room outsiders may read, nobody can resolve, or a Space closes.
+
+        A Claude session's own handshake passes, so that it keeps its other tools. For a
+        provider's turn Daimon opens the server itself, so there a closed room stops that too.
+        """
+        sessionmaker, tenant_id, platform = self.sessionmaker, source.tenant_id, source.platform
+        handshake = _is_handshake(parsed) and not on_provider
+        if platform != "discord" or handshake or not _might_have_room(source, who):
+            return None
+        tool_list = method == "POST" and _requests_tool_list(parsed)
+        async with sessionmaker() as session:
+            room_pending = False
+
+            async def lookup_room() -> str | None | Pending:
+                room = await _credential_room(session, source, who, now=self.clock())
+                if isinstance(room, Pending):
+                    # The wait never sleeps while holding a database connection.
+                    await session.commit()
+                return room
+
+            async def room_for_rule() -> str | None:
+                nonlocal room_pending
+                if server.auth == "bearer" and tool_list and source.binding.session_key is not None:
+                    room, _ = await _await_lookup(
+                        lookup_room,
+                        self.turn_wait,
+                        pending=lambda value: isinstance(value, Pending),
+                        unavailable=Pending("turn"),
+                    )
+                else:
+                    room = await lookup_room()
+                room_pending = tool_list and isinstance(room, Pending)
+                return "" if isinstance(room, Pending) else room
+
+            close_reason = await identity_server_closure(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                room=room_for_rule,
+            )
+        if room_pending:
+            return NotSent("turn_not_bound", _turn_not_bound(server, tenant_id))
+        if close_reason and on_provider:
+            return self._not_sent(403, close_reason, server, tenant_id)
+        if close_reason and (reply := _closed_reply(method, parsed, server.name)) is not None:
+            log.info(
+                "mcp_identity.room_closed",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                tool=_tool_name(parsed),
+                reason=close_reason,
+            )
+            return NotSent(close_reason, reply)
+        return None
+
+    async def send(self, allowed: Allowed) -> httpx.Response | NotSent:
+        """Sign and forward what `decide` allowed; the caller reads and closes the answer."""
+        server, who, source = allowed.server, allowed.who, allowed.caller.source
+        sessionmaker, tenant_id, binding = self.sessionmaker, source.tenant_id, source.binding
+        parsed, body, method = allowed.parsed, allowed.body, _methods(allowed.parsed)
+        origin, now, held = turn_of(who), who.now, who.held
+        headers = {
+            name: value
+            for name in _REQUEST_HEADERS
+            if (value := allowed.headers.get(name)) is not None
+        }
+        if server.auth == "bearer":
+            bearer = self._bearer(server)
+            assert bearer is not None
+            headers["authorization"] = f"Bearer {bearer.get_secret_value()}"
+        else:
+            assert self.tokens is not None
+            try:
+                signed = self.tokens.token(plain_claims(who, server), now=now)
+            except ReservedAudience:
+                return NotSent(
+                    "receiver_not_ready", _refused(503, "receiver_not_ready", server=server)
+                )
+            headers["authorization"] = f"Bearer {signed}"
+        if server.requester_meta and allowed.method == "POST":
+            stamp = await requester(who, server, sessions=sessionmaker, tool=called_tool(parsed))
+            wake_url: str | None = None
+            if stamp.wake_origin is not None:
+                assert stamp.person is not None
+                wake_url = await _wake_link(
+                    sessionmaker,
+                    stamp.wake_origin,
+                    tenant_id=tenant_id,
+                    account_id=source.account_id,
+                    person=stamp.person,
+                    server=server.name,
+                    now=now,
+                )
+            try:
+                body = stamp_parsed(
+                    parsed,
+                    person=stamp.person,
+                    conversation=stamp.conversation,
+                    kind=stamp.kind,
+                    wake_url=wake_url,
+                )
+            except RequesterBodyError:
+                return self._not_sent(400, "bad_body", server, tenant_id)
+        http = self.clients[server.name]
+        upstream = http.build_request(
+            allowed.method,
+            server.url,
+            headers=headers,
+            content=body,
+            # A GET is the server's standing SSE stream, quiet between events.
+            timeout=(
+                httpx.Timeout(30.0, read=None, pool=POOL_TIMEOUT)
+                if allowed.method == "GET"
+                else httpx.USE_CLIENT_DEFAULT
+            ),
+        )
+        try:
+            response = await http.send(upstream, stream=True)
+        except httpx.PoolTimeout:
+            log.warning(
+                "mcp_identity.relay_busy",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                tool=_tool_name(parsed),
+            )
+            _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_busy")
+            return NotSent("relay_busy", Response(status_code=503, headers={"retry-after": "5"}))
+        except httpx.HTTPError as err:
+            log.warning(
+                "mcp_identity.relay_failed",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                tool=_tool_name(parsed),
+                error_type=type(err).__name__,
+            )
+            _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
+            return NotSent("relay_failed", Response(status_code=502))
+        # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
+        # The parsed body, credential and binding already in hand supply these log fields.
+        held_ms = round(held * 1000)
+        tool = _tool_name(parsed)
+        run_ids = {
+            name: str(value)
+            for name, value in (
+                ("routine_id", binding.routine_id),
+                ("workflow_run_id", binding.workflow_run_id),
+                ("watch_id", binding.watch_id),
+            )
+            if value is not None
+        }
+        if response.status_code >= 500:
+            log.warning(
+                "mcp_identity.relay_failed",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                tool=tool,
+                agent_id=str(source.agent_id),
+                **run_ids,
+                status=response.status_code,
+                person=origin is not None,
+                auth=server.auth,
+                http=allowed.method,
+                method=method,
+                held_ms=held_ms,
+            )
+            _report_relay(
+                sessionmaker, "bridge.relay_failed", server, tenant_id, str(response.status_code)
+            )
+        else:
+            log.info(
+                "mcp_identity.request_relayed",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                tool=tool,
+                agent_id=str(source.agent_id),
+                **run_ids,
+                status=response.status_code,
+                person=origin is not None,
+                auth=server.auth,
+                http=allowed.method,
+                method=method,
+                held_ms=held_ms,
+            )
+        return response
+
+
+def _the_turn(found: SessionTurn) -> Callable[[datetime], Awaitable[SessionTurn]]:
+    async def turn(_now: datetime) -> SessionTurn:
+        return found
+
+    return turn
+
+
+def response_headers(response: httpx.Response) -> dict[str, str]:
+    """The few headers of a signed server's answer that go back to a caller."""
+    return {
+        name: value
+        for name in _RESPONSE_HEADERS
+        if (value := response.headers.get(name)) is not None
+    }
+
+
 def build_identity_relay_route(
-    *,
-    servers: Mapping[str, SignedIdentityServer],
-    auth: TokenVerifier,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    tokens: IdentitySigner | None,
-    clients: Mapping[str, httpx.AsyncClient],
-    clock: Callable[[], datetime],
-    bearers: Mapping[str, SecretStr] | None = None,
-    anthropic: AsyncAnthropic | None = None,
-    world: FakeWorld | None = None,
-    public_url: str | None = None,
-    turn_wait: TurnWait = TURN_WAIT,
+    signed: SignedServers, *, auth: TokenVerifier, world: FakeWorld | None = None
 ) -> Callable[[Request], Awaitable[Response]]:
-    """The relay route. `tokens` signs for servers whose auth is signed; `bearers` holds
-    the key of each server whose auth is bearer. A server with neither is refused (503).
-    A turn session's handshake and tool listing to a signed server wait up to `turn_wait`
-    for its turn. An eval caller is answered by its item's fake world and never relayed."""
-    keys = bearers or {}
+    """The relay route of Claude sessions: it reads a session's own relay credential, and
+    `signed` decides and signs. An eval caller is answered by its item's fake world and never
+    relayed."""
+    sessionmaker = signed.sessionmaker
 
     async def handler(request: Request) -> Response:
-        server = servers.get(request.path_params["name"])
+        server = signed.servers.get(request.path_params["name"])
         if server is None:
             tenant = await _bearer_tenant(auth, request)
             return _refused(404, "unknown_server", tenant_id=tenant, sessions=sessionmaker)
@@ -752,281 +1117,53 @@ def build_identity_relay_route(
             except ValueError:
                 return Response(status_code=400)
             return await answer_relayed(world, claims, server.name, relayed)
-        platform = str(claims.get("platform") or "")
-        if HOLD_CLAIM in claims and await _held_in_audience_mode_on(
-            sessionmaker, claims[HOLD_CLAIM], tenant_id=tenant_id, platform=platform
-        ):
-            # A held session is in a room outsiders may read, or nobody can vouch for: in
-            # `on` it mounts no signed-identity server, so this token is a leftover. Refused.
-            return _refused(
-                403, "held_session", server=server, tenant_id=tenant_id, sessions=sessionmaker
-            )
-        workspace = claims.get("external_id")
-        workspace = workspace if isinstance(workspace, str) else None
-        if server.workspaces is not None and f"{platform}:{workspace}" not in server.workspaces:
-            return _refused(
-                403,
-                "workspace_not_allowed",
-                server=server,
-                tenant_id=tenant_id,
-                sessions=sessionmaker,
-            )
-        # An allowlist names the agents that may use a server (a bearer server always has one).
-        if (
-            server.agents
-            and binding.agent_name not in server.agents
-            and not await _listed_as_builtin(
-                anthropic, sessionmaker, server, binding, tenant_id=tenant_id, agent_id=agent_id
-            )
-        ):
-            return _refused(
-                403, "agent_not_allowed", server=server, tenant_id=tenant_id, sessions=sessionmaker
-            )
-        bearer = keys.get(server.name)
-        if (server.auth == "bearer" and bearer is None) or (
-            server.auth == "signed" and tokens is None
-        ):
-            log.error(
-                "mcp_identity.relay_unconfigured", server=server.name, tenant_id=str(tenant_id)
-            )
-            _report_relay(
-                sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_unconfigured"
-            )
-            return Response(status_code=503)
-        person = claims.get("platform_user_id")
-        body = await read_capped_body(request)
-        if body is None:
-            return _refused(
-                413, "body_too_large", server=server, tenant_id=tenant_id, sessions=sessionmaker
-            )
-        # Parsed once, for the wait, the stamp and the log lines. None: unreadable, or no POST.
-        parsed: object = None
-        unreadable = False
-        if request.method == "POST":
-            try:
-                parsed = read_request_body(body)
-            except RequesterBodyError:
-                unreadable = True
-        listing = request.method == "POST" and _lists_tools(parsed)
-        method = _methods(parsed)
-        source = AuthenticatedSource(
-            tenant_id,
-            account_id,
-            agent_id,
-            binding,
-            platform,
-            workspace,
-            person if isinstance(person, str) else None,
-            FOREIGN_HOME_CLAIM in claims,
-            lambda: (
-                parse_hold_claim(claims[HOLD_CLAIM]).channel_id if HOLD_CLAIM in claims else None
-            ),
-        )
-        tool_list = request.method == "POST" and _requests_tool_list(parsed)
-        reads = _relay_reads(source, sessionmaker, clock, turn_wait, server, public_url, parsed)
-        who = await verify(
-            source,
-            reads,
+        decided = await signed.decide(
             server,
-            public_url=public_url,
-            post=request.method == "POST",
-            listing=listing,
-            unreadable=unreadable,
-        )
-        if isinstance(who, Pending):
-            return _turn_not_bound(server, tenant_id)
-        if isinstance(who, Refused):
-            return _refused(
-                400 if who.reason == "bad_body" else 403,
-                who.reason,
-                server=server,
-                tenant_id=tenant_id,
-                sessions=sessionmaker,
-            )
-        if isinstance(who, (MissingStart, Revoked, ReadFailed)):
-            raise AssertionError("execution checks unavailable")
-        if platform == "discord" and not _is_handshake(parsed) and _might_have_room(source, who):
-            async with sessionmaker() as session:
-                room_pending = False
-
-                async def lookup_room() -> str | None | Pending:
-                    room = await _credential_room(session, source, who, now=clock())
-                    if isinstance(room, Pending):
-                        # The wait never sleeps while holding a database connection.
-                        await session.commit()
-                    return room
-
-                async def room_for_rule() -> str | None:
-                    nonlocal room_pending
-                    if server.auth == "bearer" and tool_list and binding.session_key is not None:
-                        room, _ = await _await_lookup(
-                            lookup_room,
-                            turn_wait,
-                            pending=lambda value: isinstance(value, Pending),
-                            unavailable=Pending("turn"),
-                        )
-                    else:
-                        room = await lookup_room()
-                    room_pending = tool_list and isinstance(room, Pending)
-                    return "" if isinstance(room, Pending) else room
-
-                close_reason = await identity_server_closure(
-                    session,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    room=room_for_rule,
-                )
-            if room_pending:
-                return _turn_not_bound(server, tenant_id)
-            if (
-                close_reason
-                and (reply := _closed_reply(request.method, parsed, server.name)) is not None
-            ):
-                log.info(
-                    "mcp_identity.room_closed",
-                    server=server.name,
-                    tenant_id=str(tenant_id),
-                    tool=_tool_name(parsed),
-                    reason=close_reason,
-                )
-                return reply
-        origin, now, held = turn_of(who), who.now, who.held
-        headers = {
-            name: value
-            for name in _REQUEST_HEADERS
-            if (value := request.headers.get(name)) is not None
-        }
-        if server.auth == "bearer":
-            assert bearer is not None
-            headers["authorization"] = f"Bearer {bearer.get_secret_value()}"
-        else:
-            assert tokens is not None
-            try:
-                signed = tokens.token(plain_claims(who, server), now=now)
-            except ReservedAudience:
-                return _refused(503, "receiver_not_ready", server=server)
-            headers["authorization"] = f"Bearer {signed}"
-        if request.method in ("GET", "DELETE"):
-            body = b""
-        if server.requester_meta and request.method == "POST":
-            stamp = await requester(who, server, sessions=sessionmaker, tool=called_tool(parsed))
-            wake_url: str | None = None
-            if stamp.wake_origin is not None:
-                assert stamp.person is not None
-                wake_url = await _wake_link(
-                    sessionmaker,
-                    stamp.wake_origin,
+            SignedCaller(
+                caller_source(
+                    claims,
                     tenant_id=tenant_id,
                     account_id=account_id,
-                    person=stamp.person,
-                    server=server.name,
-                    now=now,
-                )
-            try:
-                body = stamp_parsed(
-                    parsed,
-                    person=stamp.person,
-                    conversation=stamp.conversation,
-                    kind=stamp.kind,
-                    wake_url=wake_url,
-                )
-            except RequesterBodyError:
-                return _refused(
-                    400,
-                    "bad_body",
-                    server=server,
-                    tenant_id=tenant_id,
-                    sessions=sessionmaker,
-                )
-        http = clients[server.name]
-        upstream = http.build_request(
-            request.method,
-            server.url,
-            headers=headers,
-            content=body,
-            # A GET is the server's standing SSE stream, quiet between events.
-            timeout=(
-                httpx.Timeout(30.0, read=None, pool=POOL_TIMEOUT)
-                if request.method == "GET"
-                else httpx.USE_CLIENT_DEFAULT
+                    agent_id=agent_id,
+                    binding=binding,
+                ),
+                hold=claims.get(HOLD_CLAIM),
             ),
+            SignedRequest(request.method, request.headers, lambda: read_capped_body(request)),
         )
-        try:
-            response = await http.send(upstream, stream=True)
-        except httpx.PoolTimeout:
-            log.warning(
-                "mcp_identity.relay_busy",
-                server=server.name,
-                tenant_id=str(tenant_id),
-                tool=_tool_name(parsed),
-            )
-            _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_busy")
-            return Response(status_code=503, headers={"retry-after": "5"})
-        except httpx.HTTPError as err:
-            log.warning(
-                "mcp_identity.relay_failed",
-                server=server.name,
-                tenant_id=str(tenant_id),
-                tool=_tool_name(parsed),
-                error_type=type(err).__name__,
-            )
-            _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
-            return Response(status_code=502)
-        # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
-        # The parsed body, credential and binding already in hand supply these log fields.
-        held_ms = round(held * 1000)
-        tool = _tool_name(parsed)
-        run_ids = {
-            name: str(value)
-            for name, value in (
-                ("routine_id", binding.routine_id),
-                ("workflow_run_id", binding.workflow_run_id),
-                ("watch_id", binding.watch_id),
-            )
-            if value is not None
-        }
-        if response.status_code >= 500:
-            log.warning(
-                "mcp_identity.relay_failed",
-                server=server.name,
-                tenant_id=str(tenant_id),
-                tool=tool,
-                agent_id=str(agent_id),
-                **run_ids,
-                status=response.status_code,
-                person=origin is not None,
-                auth=server.auth,
-                http=request.method,
-                method=method,
-                held_ms=held_ms,
-            )
-            _report_relay(
-                sessionmaker, "bridge.relay_failed", server, tenant_id, str(response.status_code)
-            )
-        else:
-            log.info(
-                "mcp_identity.request_relayed",
-                server=server.name,
-                tenant_id=str(tenant_id),
-                tool=tool,
-                agent_id=str(agent_id),
-                **run_ids,
-                status=response.status_code,
-                person=origin is not None,
-                auth=server.auth,
-                http=request.method,
-                method=method,
-                held_ms=held_ms,
-            )
+        if isinstance(decided, NotSent):
+            return decided.response
+        response = await signed.send(decided)
+        if isinstance(response, NotSent):
+            return response.response
         return StreamingResponse(
             response.aiter_bytes(),
             status_code=response.status_code,
-            headers={
-                name: value
-                for name in _RESPONSE_HEADERS
-                if (value := response.headers.get(name)) is not None
-            },
+            headers=response_headers(response),
             background=BackgroundTask(response.aclose),
         )
 
     return handler
+
+
+def caller_source(
+    claims: Mapping[str, object],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    binding: RelayBinding,
+) -> AuthenticatedSource:
+    """The caller a verified credential's claims name, bound as `binding` says."""
+    workspace, person = claims.get("external_id"), claims.get("platform_user_id")
+    return AuthenticatedSource(
+        tenant_id,
+        account_id,
+        agent_id,
+        binding,
+        str(claims.get("platform") or ""),
+        workspace if isinstance(workspace, str) else None,
+        person if isinstance(person, str) else None,
+        FOREIGN_HOME_CLAIM in claims,
+        lambda: parse_hold_claim(claims[HOLD_CLAIM]).channel_id if HOLD_CLAIM in claims else None,
+    )

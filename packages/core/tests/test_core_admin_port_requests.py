@@ -143,7 +143,9 @@ async def test_cleanup_without_opt_in_or_sentinel_never_mutates() -> None:
 async def legacy_account_purge(client: AsyncAnthropic) -> ma.SessionDeletionReport:
     targets: set[str] = set()
     for agent in await list_agents_for_privacy_deletion(client, tenant_id=TENANT):
-        async for session in client.beta.sessions.list(agent_id=agent.id):
+        async for session in client.beta.sessions.list(
+            agent_id=agent.id, limit=100, include_archived=True
+        ):
             if session.metadata.get("daimon_account") == str(ACCOUNT):
                 targets.add(session.id)
     deleted = failed = 0

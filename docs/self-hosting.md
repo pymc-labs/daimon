@@ -159,7 +159,9 @@ when you serve Discord. The bot must be able to read members, roles and server
 details.
 
 Keep the scheduler running even when no routine is due. It deletes expired
-lead evidence, compute machines and watch evidence on its own schedule.
+lead evidence, compute machines and watch evidence on its own schedule. It also
+finishes account deletions: only the scheduler deletes a person's conversations
+at Anthropic, and it retries any saved sign-ins and personal memories left there.
 
 ### Upgrade with private routine data
 

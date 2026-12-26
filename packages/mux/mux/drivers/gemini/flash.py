@@ -14,6 +14,7 @@ from mux.contracts.ids import ModelRef
 from mux.contracts.resources import Agent
 from mux.drivers.gemini.mcp_auth import model_request
 from mux.drivers.gemini.transport import (
+    EnvironmentListing,
     EnvironmentTransport,
     Object,
     Transport,
@@ -265,8 +266,11 @@ class FlashTransport:
         except Exception:
             log.warning("gemini_hold_release_failed interaction_id=%s", interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        return await self.source.download_snapshot(environment_id)
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        return await self.source.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self.source.open_file(environment_id, path)
 
     def _environments(self) -> EnvironmentTransport:
         if not isinstance(self.source, EnvironmentTransport):
@@ -282,9 +286,6 @@ class FlashTransport:
         await self._environments().upload_archive(
             environment_id, path, archive, overwrite=overwrite
         )
-
-    async def list_files(self, environment_id: str, path: str) -> dict[str, int]:
-        return await self._environments().list_files(environment_id, path)
 
     async def delete_environment(self, environment_id: str) -> None:
         await self._environments().delete_environment(environment_id)

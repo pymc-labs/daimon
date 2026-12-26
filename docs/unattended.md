@@ -208,8 +208,8 @@ turns apart:
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
 Other turns sign no `routine` or `wake`.
-These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
-or channel. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
+These include a routine with no destination, and a timer in a DM or channel. On OpenAI and
+Gemini they get no call at all, nor does a routine that posts to its owner's DM. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
 signs only the asking person and place, as `sub`, `channel` and `room`.
 [An agent chat](#an-agent-chat) signs its own claims.
 

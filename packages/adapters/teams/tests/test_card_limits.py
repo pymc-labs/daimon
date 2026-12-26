@@ -54,7 +54,6 @@ from daimon.core.confirmation import (
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.github_repo_auth import RepoAccess
 from daimon.core.here_card import assemble_here_card
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.mcp_auth import coding_tool_config
 from daimon.core.message_split import split_fenced
 from daimon.core.models_catalog import ModelChoice
@@ -281,8 +280,9 @@ def _preview() -> PurgePreview:
 
 def _purged() -> AccountPurgeResult:
     counts = dict.fromkeys(PurgeReport.model_fields, 10**6)
-    sessions = SessionDeletionReport(deleted=10**6, failed=10**6, upstream_error=True)
-    return AccountPurgeResult(db=PurgeReport(**counts), sessions=sessions)
+    return AccountPurgeResult(
+        db=PurgeReport(**counts), vaults_left=True, memory_left=True, conversations_left=True
+    )
 
 
 def _billing(*, is_admin: bool) -> AdaptiveCard:

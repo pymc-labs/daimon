@@ -51,8 +51,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
-  OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
-  is off there, as is a web search that must ask first. They lack
+  OpenAI's size limit cannot hold (said once), or whose tool names clash with
+  Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
 - **Without an Anthropic key:** memory, except on self-hosted.
 
@@ -285,8 +285,8 @@ missing resources.
 
 An optional `spend_limit_usd_cents` caps each reply, not the whole session. OpenAI
 refuses a native session spend limit, so the host enforces it: it prices the reply's
-usage while it runs (container time not counted), stops it once the limit is passed
-and tells the agent next time. A reply sums its requests, so it counts at the base
+usage while it runs (container time not counted), stops it past the limit and tells
+the person, then the agent. A reply sums its requests, so it counts at the base
 rates past 272k input tokens; only one request known to pass that takes the model's
 long-context rates. The host refuses `OPENAI_CUSTOM_HEADERS` for configured OpenAI
 runtimes so ambient headers cannot replace the channel's key or project.

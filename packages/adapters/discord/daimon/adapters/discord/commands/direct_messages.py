@@ -111,10 +111,12 @@ from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import get_live_thread_session, record_model_marks
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied
+from daimon.core.turn.notices import ai_service_copy
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.shown_model import shown_model
 from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.workspace_settings import set_dms
+from mux.errors import MuxError
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -140,6 +142,7 @@ _ACCESS_DENIALS: frozenset[AdmissionDenialReason] = frozenset(
 )
 _DM_FAILURES = (
     DaimonError,
+    MuxError,
     MAResolverMissError,
     discord.HTTPException,
     anthropic.APIError,
@@ -201,6 +204,8 @@ def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
         return admission_refusal_message(
             exc.reason, settings, in_dm=True, cause=exc.cause, provider=exc.provider
         )
+    if (service := ai_service_copy(exc)) is not None:
+        return "\n\n".join(service)
     return str(exc) if isinstance(exc, DaimonError) else fallback
 
 

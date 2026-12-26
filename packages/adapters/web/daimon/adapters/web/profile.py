@@ -43,7 +43,7 @@ from daimon.core.stores import platform_names, tenants, web_people, web_sessions
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
 from daimon.core.web_roles_rules import chat_standings, has_left
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Caller = Annotated[WebCaller, Depends(current_caller)]
@@ -132,6 +132,8 @@ class DeleteBody(BaseModel):
 class DeleteReceiptOut(BaseModel):
     ok: Literal[True]
     receiver_cleanup_queued: bool
+    # What Daimon is still deleting from Anthropic, in the words the chat apps use.
+    warnings: list[str] = Field(default_factory=list[str])
 
 
 def _place_name_key(name: str) -> str:
@@ -482,6 +484,10 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         except (ErasureRecordingFailed, AccountPurgeFailed) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         clear_cookie(response, runtime.web, name=session_cookie_name(runtime.web))
-        return DeleteReceiptOut(ok=True, receiver_cleanup_queued=result.receiver_cleanup_queued)
+        return DeleteReceiptOut(
+            ok=True,
+            receiver_cleanup_queued=result.receiver_cleanup_queued,
+            warnings=result.still_deleting("Daimon"),
+        )
 
     return router

@@ -878,6 +878,37 @@ async def test_host_tools_resolver_inlines_skills_and_seals_virtual_mcp_env(rese
             ]
 
 
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [("https://mcp/connectors/notes", True), ("https://other/connectors/notes", False)],
+)
+async def test_a_relayed_connector_shares_the_daimon_servers_credential(url, sent):
+    from types import SimpleNamespace
+
+    from mux.drivers.selfhosted import wire
+    from mux.errors import UnsupportedCapability
+
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    servers = (
+        wire.MCPServer(name="daimon-mcp", url="https://mcp", headers_env=headers),
+        wire.MCPServer(name="notes", url=url, headers_env=headers),
+    )
+
+    async def tools(scope, spec):
+        return SimpleNamespace(mcp_servers=servers, skills=())
+
+    fake = Harness()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake, tools_resolver=tools)
+        if sent:
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+            assert [server["url"] for server in fake.request["mcp_servers"]] == ["https://mcp", url]
+        else:
+            with pytest.raises(UnsupportedCapability, match="reserved_mcp_credential"):
+                await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+            assert fake.executions == 0
+
+
 async def test_accepted_turn_with_lost_ack_replays_without_second_execution_or_changed_intent():
     fake = Harness()
     dropped = False
@@ -1216,6 +1247,29 @@ async def test_tool_policy_and_multiple_pending_approvals(permission):
         assert [action.id for action in snapshot.required_actions] == ["second"]
 
 
+@pytest.mark.parametrize("capabilities", [(), ("deny_message",)])
+async def test_a_denial_says_why_only_to_a_harness_that_takes_it(capabilities):
+    """An older harness refuses the field, so it gets the decision alone. Another replica may
+    word the same denial differently; it is still the same decision."""
+    fake, actions = Harness("approval", capabilities=capabilities), []
+
+    def handle(request):
+        if request.url.path.endswith("/actions"):
+            actions.append(json.loads(request.content))
+            return httpx.Response(503)
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        for key, why in (("first", "Nobody answered."), ("second", "The user denied it.")):
+            denied = UserToolConfirmation(action_id="approval", decision="deny", deny_message=why)
+            await driver.events.send(SCOPE, session.ref, [denied], key=key)
+    assert {action["decision"] for action in actions} == {"deny"}
+    told = [action.get("message") for action in actions]
+    assert set(told) == ({"Nobody answered.", "The user denied it."} if capabilities else {None})
+
+
 @pytest.mark.parametrize(
     "url, allowed",
     [
@@ -1394,6 +1448,28 @@ def test_a_harness_errors_kind_names_its_refusal():
         "503",
         "workspace_setup_failed",
     )
+
+
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        (
+            "Daimon MCP URL does not match harness configuration",
+            "Daimon MCP URL does not match harness configuration",
+        ),
+        (
+            [{"loc": ["body", "limits", "secret-key"], "msg": "quotes sk-1", "type": "missing"}],
+            "body.limits: missing",
+        ),
+        ("x" * 101, None),
+    ],
+)
+def test_a_refused_turns_reason_is_kept_and_never_its_text(detail, reason):
+    from mux.drivers.selfhosted.transport import checked
+
+    with pytest.raises(ProviderError) as refused:
+        checked(httpx.Response(422, json={"detail": detail}))
+    assert (refused.value.category, refused.value.native_error_code) == ("invalid_request", reason)
 
 
 async def test_default_stream_open_before_second_turn_never_replays_first_terminal():

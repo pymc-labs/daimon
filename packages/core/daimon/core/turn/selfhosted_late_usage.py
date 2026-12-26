@@ -9,7 +9,7 @@ person pays for) was seen `TAKE_AFTER` ago, or once a
 reply whose last read or cancel failed marked its session's tail unread, reads the
 session's events past the binding's replay cursor (from the start for a long job, which
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
-A read that succeeds once the reply could have ended (the setup's deadline plus
+A read that succeeds once the reply could have ended (the longest time limit plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
 tail is then read to its end; a request the harness closed with an estimate is read on for
 `CLOSED_WAIT` more, as the harness reports it within seconds or when its container next
@@ -17,8 +17,8 @@ starts. Each read runs in the background. A failed read backs off and
 retries; it gives up a day after the request was seen. Both log once, and a request still
 unknown then bills its estimate (`bill_estimate`): the harness's, else the one it shows. A
 request billed by an estimate that names its generation is read on a little past that day
-(`SETTLE_GRACE`): the harness reports the gateway's record when it appears, which replaces
-it.
+(`SETTLE_GRACE`), but only a few times (`ESTIMATE_DELAYS_S`) and never in a slot a reply
+could need: the harness reports the gateway's record when it appears, which replaces it.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -37,6 +37,7 @@ import httpx
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.stores import selfhosted_usage as contexts
+from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 
 if TYPE_CHECKING:
     from daimon.core.stores.selfhosted_usage import AwaitedUsage
@@ -55,6 +56,14 @@ CLOSED_WAIT = timedelta(minutes=10)
 
 #: The waits between re-reads of one binding, the last repeating.
 DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
+
+#: The waits between re-reads of a request billed by its estimate, then no more: about half
+#: an hour, seven hours and 23 hours after it. Each read starts a container that is gone, which
+#: then asks the gateway at once, so another two minutes later reads what it was told.
+ESTIMATE_DELAYS_S = (120.0, 1800.0, 120.0, 21_600.0, 120.0, 57_600.0, 120.0)
+
+#: The wait after a harness with no free slot refused such a read, which counts as no read.
+FULL_DELAY_S = 600.0
 
 #: A request seen this long ago is given up on: logged once, left pending.
 GIVE_UP_AFTER = timedelta(days=1)
@@ -87,12 +96,12 @@ class SelfhostedRereads:
     ) -> None:
         self._delays, self._take_after = tuple(delays_s), take_after
         self._give_up_after, self._reads = give_up_after, reads
-        #: Keyed by binding and waiting request (None: its unread tail): a newer request on
-        #: a binding starts fresh.
-        self._due: dict[tuple[str, str | None], tuple[int, datetime]] = {}
+        #: Keyed by binding, waiting request (None: its unread tail) and whether an estimate
+        #: billed it: a newer request on a binding starts fresh, and so does one now billed.
+        self._due: dict[tuple[str, str | None, bool], tuple[int, datetime]] = {}
         #: Requests given up on, or that no reply reads: listed still, never read again.
-        self._ended: set[tuple[str, str | None]] = set()
-        self._tasks: dict[tuple[str, str | None], asyncio.Task[None]] = {}
+        self._ended: set[tuple[str, str | None, bool]] = set()
+        self._tasks: dict[tuple[str, str | None, bool], asyncio.Task[None]] = {}
 
     async def run(
         self,
@@ -110,12 +119,12 @@ class SelfhostedRereads:
                 estimated_since=now - self._give_up_after - SETTLE_GRACE,
                 limit=PASS_ROWS,
             )
-        listed = {(each.binding_id, each.request_id) for each in waiting}
+        listed = {(each.binding_id, each.request_id, each.estimated) for each in waiting}
         self._due = {key: due for key, due in self._due.items() if key in listed}
         self._ended &= listed
         started = 0
         for each in waiting:
-            key, seen = (each.binding_id, each.request_id), each.seen_at
+            key, seen = (each.binding_id, each.request_id, each.estimated), each.seen_at
             if key in self._tasks or key in self._ended or now - seen < self._take_after:
                 continue
             if now - seen > self._give_up_after + (SETTLE_GRACE if each.estimated else timedelta()):
@@ -156,7 +165,11 @@ class SelfhostedRereads:
         now: datetime,
         environ: Mapping[str, str],
     ) -> None:
-        key = (each.binding_id, each.request_id)
+        from mux.drivers.selfhosted.wire import POOL_FULL
+        from mux.errors import ProviderError
+
+        key = (each.binding_id, each.request_id, each.estimated)
+        full = False
         try:
             async with (
                 httpx.AsyncClient(timeout=READ_TIMEOUT_S) as client,
@@ -167,6 +180,7 @@ class SelfhostedRereads:
                 ):
                     self._ended.add(key)
         except Exception as error:
+            full = isinstance(error, ProviderError) and error.native_error_code == POOL_FULL
             log.info(
                 "selfhosted_late_usage.retry",
                 causes=backend_refusal_causes(error),
@@ -174,8 +188,14 @@ class SelfhostedRereads:
                 attempt=attempt + 1,
                 error_class=type(error).__name__,
             )
-        delay = self._delays[min(attempt, len(self._delays) - 1)]
-        self._due[key] = (attempt + 1, now + timedelta(seconds=delay))
+        if each.estimated and full:
+            self._due[key] = (attempt, now + timedelta(seconds=FULL_DELAY_S))
+        elif each.estimated and attempt >= len(ESTIMATE_DELAYS_S):
+            self._ended.add(key)
+        else:
+            delays = ESTIMATE_DELAYS_S if each.estimated else self._delays
+            delay = delays[min(attempt, len(delays) - 1)]
+            self._due[key] = (attempt + 1, now + timedelta(seconds=delay))
 
 
 async def bill_estimate(
@@ -294,9 +314,10 @@ async def reread(
     if setup is None:
         raise LookupError("the tenant has no self-hosted setup")
     transport = await harness_transport(sessionmaker, setup, http, environ)
+    room = f"&{wire.IF_ROOM}=true" if waiting.estimated else ""
     raw = await transport.request(
         "GET",
-        f"/v0/sessions/{segment(native.id)}/events?after_seq={after}",
+        f"/v0/sessions/{segment(native.id)}/events?after_seq={after}{room}",
         session_id=native.id,
         after_seq=after,
     )
@@ -331,15 +352,12 @@ async def reread(
         record=record,
     )
     seen = waiting.seen_at
-    if (
-        waiting.request_id in measured
-        or waiting.estimated
-        or now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER
-    ):
+    over_by = seen + timedelta(seconds=LONGEST_TURN_CEILING_S) + TAKE_AFTER
+    if waiting.request_id in measured or waiting.estimated or now <= over_by:
         return True
     if waiting.request_id is not None:
         async with sessionmaker() as db:
-            if now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER + CLOSED_WAIT and (
+            if now <= over_by + CLOSED_WAIT and (
                 await contexts.closed(
                     db, tenant_id=tenant_id, binding_id=binding_id, request_id=waiting.request_id
                 )

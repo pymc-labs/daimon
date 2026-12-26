@@ -323,24 +323,7 @@ def build_post_delete_view(
         rows.append(f"• ✓ {result.db.github_user_links} GitHub account(s) unlinked")
     if result.db.accounts > 0:
         rows.append("• ✓ Account removed")
-    if result.sessions.deleted > 0:
-        rows.append(
-            f"• ✓ {result.sessions.deleted} conversation transcript(s) deleted from Anthropic"
-        )
-    if result.sessions.upstream_error:
-        rows.append("• We could not confirm deletion of all chat transcripts from Anthropic.")
-        rows.append(
-            f"• Ask the person who runs {escape_mrkdwn(display_name)} "
-            "to check and help remove them."
-        )
-    elif result.sessions.failed > 0:
-        count = result.sessions.failed
-        noun = "chat transcript" if count == 1 else "chat transcripts"
-        rows.append(f"• We could not delete {count} {noun} from Anthropic.")
-        rows.append(f"• You do not need to retry while {escape_mrkdwn(display_name)} keeps trying.")
-    memory_warning = result.personal_memory_warning(escape_mrkdwn(display_name))
-    if memory_warning is not None:
-        rows.append(f"• {memory_warning}")
+    rows += [f"• {line}" for line in result.still_deleting(escape_mrkdwn(display_name))]
     if result.receiver_cleanup_queued:
         rows.append(f"• {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown.
@@ -351,24 +334,12 @@ def build_post_delete_view(
         "• The GitHub-side OAuth authorization stays on your GitHub account"
         " — revoke it at github.com/settings/applications.",
     ]
-    incomplete = result.sessions.failed > 0 or result.sessions.upstream_error
-    title = (
-        "⚠ Deletion incomplete"
-        if incomplete or memory_warning is not None
-        else "✅ Account deleted"
+    title = "✅ Account deleted"
+    introduction = (
+        f"*{title}*\n"
+        f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"
+        f"You can start again by using {escape_mrkdwn(display_name)}."
     )
-    if incomplete:
-        introduction = (
-            f"*{title}*\n"
-            f"Your {escape_mrkdwn(display_name)} account was deleted, "
-            "but chat transcript deletion is incomplete."
-        )
-    else:
-        introduction = (
-            f"*{title}*\n"
-            f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"
-            f"You can start again by using {escape_mrkdwn(display_name)}."
-        )
 
     return {
         "type": "modal",

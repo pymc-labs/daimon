@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
@@ -17,20 +18,24 @@ from anthropic.types.beta import (
     BetaManagedAgentsSession,
     BetaManagedAgentsSessionAgent,
 )
+from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands.sessions import (
     sessions_create,
     sessions_get,
     sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY, save_agent_mcp_credential
 from daimon.core.config import (
     AnthropicSettings,
     CLISettings,
+    CryptoSettings,
     DatabaseSettings,
     McpSettings,
     Settings,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
@@ -39,11 +44,13 @@ from daimon.core.stores.github_issued_tokens import (
     mark_headless_app_session_closed,
     register_app_session_vault,
 )
+from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_session_lineage import mark_retired, request_fresh_start
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
+from daimon.testing.mcp_sign_ins import SignInVaults
 from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
@@ -128,6 +135,7 @@ async def _seed_system_defaults(db_session: AsyncSession) -> uuid.UUID:
 def _create_router(
     tenant_id: uuid.UUID,
     session_id: str = "sess_test_01",
+    mcp_servers: Sequence[dict[str, str]] = (),
 ) -> MARouter:
     """Build a MARouter for the sessions-create flow.
 
@@ -147,7 +155,7 @@ def _create_router(
         created_at="2026-04-21T00:00:00Z",  # pyright: ignore[reportArgumentType]
         updated_at="2026-04-21T00:00:00Z",  # pyright: ignore[reportArgumentType]
         version=1,
-        mcp_servers=[],
+        mcp_servers=list(mcp_servers),  # pyright: ignore[reportArgumentType]
         skills=[],
         tools=[],
         system=None,
@@ -520,6 +528,48 @@ async def test_sessions_create_threads_agent_uuid(
     assert "agent_sys" not in created_name, (
         "vault display_name must use the derived UUID, not the raw MA agent id"
     )
+
+
+async def test_sessions_create_copies_stored_tokens_and_clears_the_copy_of_a_removed_one(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The notice after a removal promises this for every session on Claude."""
+    tenant_id = await _seed_system_defaults(db_session)
+    principal = await get_or_create_cli_principal(
+        db_session, tenant_id=tenant_id, os_user="testuser"
+    )
+    await db_session.commit()
+    server = {"type": "url", "name": "docs", "url": "https://docs.example/mcp"}
+    kept = {"type": "url", "name": "wiki", "url": "https://wiki.example/mcp"}
+    vaults = SignInVaults(_create_router(tenant_id, mcp_servers=[server, kept]))
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_sys")
+    copy = vaults.hold(
+        principal.account_id,
+        agent_id,
+        server["url"],
+        kind="static_bearer",
+        metadata={METADATA_VERSION_KEY: "v1"},
+    )
+    key = SecretStr(Fernet.generate_key().decode())
+    settings = _configured_settings().model_copy(update={"crypto": CryptoSettings(keys=[key])})
+    await save_agent_mcp_credential(
+        sessionmaker=db_session_factory,
+        fernet=build_multifernet([key.get_secret_value()]),
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        mcp_server_url=kept["url"],
+        plaintext_token="shared",
+    )
+    rt = build_cli_runtime(db_session_factory, anthropic=vaults.client(), settings=settings)
+
+    await _sessions_create(rt=rt, console=Console(file=StringIO()))
+
+    assert capsys.readouterr().out.strip() == "sess_test_01"
+    assert copy not in vaults.credentials
+    stamped = [c for c in vaults.credentials.values() if METADATA_VERSION_KEY in c["metadata"]]
+    assert [c["auth"]["mcp_server_url"] for c in stamped] == [kept["url"]]
 
 
 async def test_sessions_start_fresh_is_workspace_scoped_and_repeatable(

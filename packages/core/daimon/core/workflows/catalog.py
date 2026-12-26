@@ -309,7 +309,7 @@ async def live_listing(
                 async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
                     listing = await session.list_tools()
             except McpCallError as err:
-                if err.kind == "refused" and err.status in (401, 403):
+                if err.asks_sign_in:
                     sign_in.add(server)
             except (ToolFailed, ValueError):
                 pass  # unreadable now: the call says so at run time

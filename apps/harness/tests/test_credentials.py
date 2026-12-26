@@ -125,6 +125,70 @@ def test_reserved_mcp_credential_is_bound_to_configured_server(
         turn_credentials(TurnRequest.model_validate(body), authorization)
 
 
+@pytest.mark.parametrize("pin", [None, ""])
+@pytest.mark.parametrize(
+    ("server", "url", "accepted"),
+    [
+        ("daimon-mcp", "https://mcp.example/mcp", True),
+        ("daimon-mcp", "http://mcp.example/mcp", False),
+        ("other", "https://mcp.example/mcp", False),
+    ],
+)
+def test_without_a_pin_the_turn_names_daimons_address(
+    monkeypatch: pytest.MonkeyPatch, pin: str | None, server: str, url: str, accepted: bool
+) -> None:
+    """Unset, only HTTPS and the reserved name are checked."""
+    if pin is None:
+        monkeypatch.delenv("HARNESS_DAIMON_MCP_URL", raising=False)
+    else:
+        monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", pin)
+    body = turn()
+    body["mcp_servers"] = [
+        {"name": server, "url": url, "headers_env": {"Authorization": VIRTUAL_ENV}}
+    ]
+    request = TurnRequest.model_validate(body)
+    if accepted:
+        assert turn_credentials(request, "Bearer test") == {VIRTUAL_ENV: "Bearer test"}
+    else:
+        with pytest.raises(ValueError):
+            turn_credentials(request, "Bearer test")
+
+
+@pytest.mark.parametrize("pin", ["", "https://mcp.example/mcp"])
+@pytest.mark.parametrize(
+    ("name", "url", "accepted"),
+    [
+        ("notes", "https://mcp.example/mcp/connectors/notes", True),
+        ("notes", "https://mcp.example/mcp/connectors/other", False),
+        ("notes", "https://evil.example/mcp/connectors/notes", False),
+        ("notes", "https://mcp.example/mcp/notes", False),
+        ("..", "https://mcp.example/mcp/connectors/..", False),
+    ],
+)
+def test_a_relayed_connector_carries_daimons_credential_to_daimon_only(
+    monkeypatch: pytest.MonkeyPatch, pin: str, name: str, url: str, accepted: bool
+) -> None:
+    monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", pin)
+    headers = {"Authorization": VIRTUAL_ENV}
+    body = turn()
+    body["mcp_servers"] = [
+        {"name": "daimon-mcp", "url": "https://mcp.example/mcp", "headers_env": headers},
+        {"name": name, "url": url, "headers_env": headers},
+    ]
+    request = TurnRequest.model_validate(body)
+    _, connector = request.mcp_servers
+    if accepted:
+        credentials = turn_credentials(request, "Bearer test")
+        assert mcp_headers(connector, credentials, servers=request.mcp_servers) == {
+            "Authorization": "Bearer test"
+        }
+        with pytest.raises(ValueError):
+            mcp_headers(connector, credentials)
+    else:
+        with pytest.raises(ValueError):
+            turn_credentials(request, "Bearer test")
+
+
 @pytest.mark.parametrize(
     "reference", ["AZURE_OPENAI_API_KEY", "HARNESS_TOKEN", "PATH", "OTHER_ENV"]
 )
@@ -357,12 +421,13 @@ def test_invalid_operator_binding_configuration_refused(monkeypatch, raw):
 
 async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monkeypatch, caplog):
     import logging
+    import traceback
 
     from daimon_harness import tools
+    from daimon_harness.errors import HarnessError
     from daimon_harness.model_adapter import AzureModelAdapter
     from daimon_harness.runtime import discard_event
-    from mux.drivers.selfhosted.wire import MCPServer
-    from pydantic import ValidationError
+    from mux.drivers.selfhosted.wire import DAIMON_UNREACHABLE, MCPServer
 
     secret = "Bearer synthetic-mcp-initialization-secret"
     monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", "https://mcp.example/mcp")
@@ -392,9 +457,12 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
         return httpx.AsyncClient(transport=httpx.MockTransport(invalid_response), **kwargs)
 
     monkeypatch.setattr(tools, "bound_mcp_http_client", client_factory)
-    with caplog.at_level(logging.WARNING), pytest.raises(ValidationError):
+    with caplog.at_level(logging.WARNING), pytest.raises(HarnessError) as refused:
         await AzureModelAdapter().run(runtime, [])
-    assert caplog.records
+    assert refused.value.kind == DAIMON_UNREACHABLE, "the reply ends, and says why"
+    shown = "".join(traceback.format_exception(refused.value))
+    assert "synthetic-mcp-initialization-secret" not in shown
+    assert "mcp.unavailable server=daimon-mcp error=ValidationError" in caplog.text
     assert "synthetic-mcp-initialization-secret" not in caplog.text
     assert "[redacted]" in caplog.text
 

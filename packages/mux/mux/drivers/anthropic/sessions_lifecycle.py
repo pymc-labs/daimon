@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Annotated, Literal, Protocol, cast, runtime_checkable
 
-from anthropic import AsyncAnthropic
+import httpx
+from anthropic import APIResponseValidationError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.session_create_params import SessionCreateParams
 from anthropic.types.beta.session_list_params import SessionListParams
 from anthropic.types.beta.session_update_params import SessionUpdateParams
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from mux.contracts.actions import UserMessage
 from mux.contracts.config import ConfigRevision
@@ -42,6 +44,48 @@ from mux.drivers.anthropic.resources._errors import provider_call, provider_iter
 from mux.drivers.anthropic.schemas import AgentTool, NativeConfig
 from mux.drivers.anthropic.transport import mutation_client
 from mux.errors import MigrationUnsupported, ProviderError, ScopeViolation, UnsupportedCapability
+
+_SESSIONS_BETA = "managed-agents-2026-04-01"
+
+
+class _VaultSession(BaseModel):
+    """The fields the vault walk needs; the frozen agent and the rest are skipped.
+
+    Every key is required and typed as the SDK types it: a page that lacks one is
+    unreadable, never "no vaults mounted".
+    """
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+    id: str
+    archived_at: datetime | None
+    metadata: dict[str, str]
+    vault_ids: list[str]
+
+
+class _VaultSessionPage(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+    data: list[_VaultSession]
+    next_page: Annotated[str, Field(min_length=1)] | None
+
+
+def _read_vault_page(response: httpx.Response) -> _VaultSessionPage:
+    """Raise the SDK's response-validation error, so hosts that catch `APIError` do.
+
+    The error carries no body, and it is built outside the `except` so the
+    validation detail (which quotes the input) is not chained to it.
+    """
+    try:
+        return _VaultSessionPage.model_validate_json(response.content)
+    except ValidationError:
+        pass
+    raise _unreadable_page(response)
+
+
+def _unreadable_page(response: httpx.Response) -> ProviderError:
+    cause = APIResponseValidationError(response=response, body=None, message="unreadable page")
+    error = ProviderError("upstream", retryable=False)
+    error.__cause__ = cause
+    return error
 
 
 def _native_json(value: object) -> JsonValue:
@@ -512,18 +556,40 @@ class AnthropicSessions:
     async def live_vault_ids(self, scope: Scope) -> AsyncIterator[str]:
         """Vault ids mounted by unarchived sessions, without converting each session.
 
-        A large fleet made the per-session record conversion hold the event loop.
+        A page of 100 sessions is megabytes, nearly all of it each session's frozen
+        agent, and building the SDK's typed objects held the event loop for seconds.
+        This reads the raw page and validates only the three fields it needs. A page
+        that cannot be read raises: callers delete vaults this list does not name.
         """
         authorize(self._authorization, scope, "session")
-        pages = self._client.beta.sessions.list(include_archived=False, limit=100)
-        async for item in provider_iter(pages):
-            if (
-                item.archived_at is None
-                and visible(scope, item.metadata)
-                and visible_grant(self._authorization, scope, "session", item.id)
-            ):
-                for vault_id in item.vault_ids or ():
-                    yield vault_id
+        cursor: str | None = None
+        seen: set[str] = set()
+        while True:
+            query: dict[str, object] = {"include_archived": False, "limit": 100}
+            if cursor:
+                query["page"] = cursor
+            response = await provider_call(
+                self._client.get(
+                    "/v1/sessions?beta=true",
+                    cast_to=httpx.Response,
+                    options={"headers": {"anthropic-beta": _SESSIONS_BETA}, "params": query},
+                )
+            )
+            page = _read_vault_page(response)
+            for item in page.data:
+                if (
+                    item.archived_at is None
+                    and visible(scope, item.metadata)
+                    and visible_grant(self._authorization, scope, "session", item.id)
+                ):
+                    for vault_id in item.vault_ids:
+                        yield vault_id
+            if page.next_page is None:
+                return
+            if page.next_page in seen:
+                raise _unreadable_page(response)
+            seen.add(page.next_page)
+            cursor = page.next_page
 
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._check(scope, ref, "session")

@@ -194,6 +194,10 @@ def hold_key(hold: TurnHold | None) -> str | None:
     )
 
 
+#: The pattern of what `hold_vault_suffix` returns.
+HOLD_VAULT_SUFFIX: Final = r":hold:[a-z]+:[0-9a-f]{20}:(?:client|member)(?::relay)?"
+
+
 def hold_vault_suffix(hold: TurnHold) -> str:
     """The part of a held vault's display name that tells holds apart.
 

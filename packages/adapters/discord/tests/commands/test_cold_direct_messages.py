@@ -38,6 +38,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.contracts.ids import Scope
+from mux.errors import ProviderError
 
 
 def sent_text(call):
@@ -1276,6 +1277,32 @@ async def test_failed_turn_adds_no_second_error_under_an_ended_card(
     msg = message(102)
     await cog.on_message(msg)
     msg.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [
+        (
+            ProviderError("overloaded", retryable=True),
+            "Daimon's AI service is busy.\n\nTry again in a minute.",
+        ),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
+            "Daimon's account with its AI provider is out of credit.\n\nAsk whoever runs Daimon to top it up.",
+        ),
+    ],
+    ids=["busy", "no credit"],
+)
+async def test_a_dm_the_ai_service_refuses_is_told_why(
+    db_session_factory, monkeypatch, error, words
+):
+    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    await cog.on_message(message())
+    reply.side_effect = error
+    msg = message(102)
+    await cog.on_message(msg)
+    msg.channel.send.assert_awaited_once()
+    assert sent_text(msg.channel.send.await_args) == words
 
 
 async def test_dm_turn_files_are_swept_into_the_dm_and_gated_by_dm_access(

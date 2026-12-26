@@ -26,7 +26,6 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from agents.mcp import MCPServerStreamableHttp
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._conversation_calls import journal_calls
@@ -84,7 +83,9 @@ ROOT = Path(__file__).resolve().parents[2]
 FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
 MODEL = "openrouter/m"
 """The model Daimon admits: model `m` of the harness's gateway preset, at the fake gateway."""
-INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
+OTHER_MODEL = "openrouter/m2"
+"""Another model the harness lists, at the same gateway and price."""
+INPUT_USD, CACHED_USD, OUTPUT_USD = Decimal(2), Decimal("0.2"), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
 PLATFORM: Platform = "slack"
@@ -99,6 +100,10 @@ key_env = "E2E_GATEWAY_KEY"
 price = "table"
 [[provider.model]]
 id = "m"
+supports = ["tools"]
+price = {{ input = "2", cache_read = "0.2", output = "10", as_of = "2026-12-01" }}
+[[provider.model]]
+id = "m2"
 supports = ["tools"]
 price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """
@@ -127,6 +132,15 @@ def answer(text: str) -> list[Step]:
         {"emit": {"type": "message_end", "message": {**message, "stopReason": "stop"}}},
         {"write_session": append_message(append_message([header], asked), message)},
     ]
+
+
+def asking(call: Entry) -> Step:
+    """pi's session as it stands when `call` asks: the prompt and the call."""
+    header: JsonValue = {"type": "session", "version": 3, "id": "s1", "cwd": "/work"}
+    asked: Entry = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    part = {"type": "toolCall", **call, "id": call["call_id"]}
+    entries = append_message([header], asked)
+    return {"write_session": append_message(entries, {"role": "assistant", "content": [part]})}
 
 
 def replying(text: str, *, stream: bool = False) -> list[Step]:
@@ -329,9 +343,11 @@ class E2E:
         return -sum((row.delta_usd for row in await self.ledger()), Decimal(0))
 
 
-def cost(input_tokens: int, output_tokens: int) -> Decimal:
-    """What a request costs at the listed price, before the markup."""
-    return (input_tokens * INPUT_USD + output_tokens * OUTPUT_USD) / 1_000_000
+def cost(input_tokens: int, output_tokens: int, cached: int = 0) -> Decimal:
+    """What a request costs at the listed price, `cached` of its input read from the cache,
+    before the markup."""
+    fresh = (input_tokens - cached) * INPUT_USD
+    return (fresh + cached * CACHED_USD + output_tokens * OUTPUT_USD) / 1_000_000
 
 
 @contextmanager
@@ -359,21 +375,7 @@ async def selfhosted_e2e(
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
     set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
     is the member's id on `platform`."""
-    init_mcp = MCPServerStreamableHttp.__init__
-
-    def init_with_test_read_timeout(
-        server: MCPServerStreamableHttp, *args: Any, **kwargs: Any
-    ) -> None:
-        # Discovery still uses the real server. The test controls the turn's own deadline.
-        kwargs.setdefault("client_session_timeout_seconds", 15)
-        init_mcp(server, *args, **kwargs)
-
-    with (
-        monkeypatch.context() as budget,
-        _reserved_port() as mcp_port,
-        _reserved_port() as harness_port,
-    ):
-        budget.setattr(MCPServerStreamableHttp, "__init__", init_with_test_read_timeout)
+    with _reserved_port() as mcp_port, _reserved_port() as harness_port:
         async with _on_ports(
             sm, tmp_path, monkeypatch, platform, workspace_id, person, mcp_port, harness_port
         ) as kit:
@@ -407,7 +409,6 @@ async def _on_ports(
         TOKEN_ENV: HARNESS_TOKEN,
         "HARNESS_TEST_MODE": "1",
         "HARNESS_LOOP": "pi",
-        "HARNESS_DAIMON_MCP_URL": str(mcp.public_url),
         "HARNESS_PROVIDERS_FILE": str(providers),
         "HARNESS_CONFIRM_TOOLS": "",
         "E2E_GATEWAY_KEY": "sk-e2e-gateway-key",

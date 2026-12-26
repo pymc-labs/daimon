@@ -70,6 +70,7 @@ async def test_vault_list_create_archive_preserves_pagination_and_models():
     replies = [
         ("GET", "/v1/vaults", {"data": [VAULT], "next_page": "second"}),
         ("GET", "/v1/vaults", {"data": [VAULT], "next_page": None}),
+        ("GET", "/v1/vaults", {"data": [VAULT], "next_page": None}),
         ("POST", "/v1/vaults", VAULT),
         ("POST", "/v1/vaults/vault/archive", VAULT),
     ]
@@ -78,6 +79,10 @@ async def test_vault_list_create_archive_preserves_pagination_and_models():
         expected = [v.model_dump(mode="json") async for v in before.beta.vaults.list(limit=100)]
         actual = [v.model_dump(mode="json") async for v in compat.list_vaults(after, scope=SCOPE)]
         assert actual == expected
+        every = before.beta.vaults.list(limit=100, include_archived=True)
+        expected = [v.model_dump(mode="json") async for v in every]
+        every = compat.list_vaults(after, scope=SCOPE, include_archived=True)
+        assert [v.model_dump(mode="json") async for v in every] == expected
         expected = await before.beta.vaults.create(display_name="test")
         actual = await compat.create_vault(after, "test", scope=SCOPE)
         assert actual.model_dump(mode="json") == expected.model_dump(mode="json")

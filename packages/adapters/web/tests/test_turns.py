@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -73,6 +73,7 @@ from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
+from mux.errors import ProviderError
 from mux.profiles import backend_selection
 from mux.testing.drivers.anthropic.ma import MARouter, json_body, sse_response
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage, ma_session
@@ -958,6 +959,48 @@ async def test_a_turn_that_ends_in_an_error_is_recorded_as_failed(
     assert await _reasons(db_session_factory, ws.tenant_id) == [TerminationReason.UPSTREAM], (
         "the turn is recorded as an upstream failure, not a quiet success"
     )
+
+
+@pytest.mark.parametrize("answering", [False, True], ids=["before the reply", "during it"])
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [
+        (
+            ProviderError("overloaded", retryable=True),
+            ("Daimon's AI service is busy.", "Try again in a minute."),
+        ),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
+            (
+                "Daimon's account with its AI provider is out of credit.",
+                "Ask whoever runs Daimon to top it up.",
+            ),
+        ),
+    ],
+    ids=["busy", "no credit"],
+)
+async def test_a_turn_the_ai_service_refuses_says_why(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    error: ProviderError,
+    words: tuple[str, str],
+    answering: bool,
+) -> None:
+    ws = await funded_workspace(db_session_factory)
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    ended = SimpleNamespace(
+        state=TurnState(error=TurnError(kind="upstream", cause=error)), ma_session_id="s"
+    )
+    failing = (
+        patch("daimon.adapters.web.turns.run_prepared_turn", AsyncMock(return_value=ended))
+        if answering
+        else patch("daimon.adapters.web.turns.bind_session", AsyncMock(side_effect=error))
+    )
+    with one_session(), failing:
+        _, events = await _run(turns, db_session_factory, ws)
+
+    card = events[-1]["message"]["card"]
+    assert (card["title"], card["help"]) == words
 
 
 async def test_a_turn_shed_by_a_full_queue_is_recorded(

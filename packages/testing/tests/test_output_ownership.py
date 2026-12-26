@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import io
 import json
 import shutil
-import tarfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -225,16 +223,11 @@ async def native_port(
         await ma.events.send(
             SCOPE, created.ref, (UserMessage(content=(TextPart(text="control"),)),), key="send"
         )
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-            member = tarfile.TarInfo("outputs/qa.pdf")
-            member.size = len(body)
-            tar.addfile(member, io.BytesIO(body))
-        transport.snapshots["workspace-control"] = archive.getvalue()
+        transport.leave("workspace-control", {"outputs/qa.pdf": body})
         files = await ma.artifacts.list(SCOPE, created.ref, page=PageRequest())
         item = files.data[0]
         assert item.turn_id is not None
-        yield ma.artifacts, created.ref, item.ref, item.turn_id, transport.snapshot_reads
+        yield ma.artifacts, created.ref, item.ref, item.turn_id, transport.opened
 
 
 def upload_harness() -> tuple[DiscordSurfaceHarness, OutputUploadGateway]:

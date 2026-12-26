@@ -7,6 +7,7 @@ import path.
 from __future__ import annotations
 
 from mux.contracts.errors import (
+    CERTIFICATE_UNVERIFIED,
     PROVIDER_ERROR_CATEGORIES,
     BindingConflict,
     ContinuityLost,
@@ -20,9 +21,11 @@ from mux.contracts.errors import (
     ProviderErrorCategory,
     ScopeViolation,
     UnsupportedCapability,
+    certificate_unverified,
 )
 
 __all__ = [
+    "CERTIFICATE_UNVERIFIED",
     "PROVIDER_ERROR_CATEGORIES",
     "BindingConflict",
     "ContinuityLost",
@@ -36,4 +39,5 @@ __all__ = [
     "ProviderErrorCategory",
     "ScopeViolation",
     "UnsupportedCapability",
+    "certificate_unverified",
 ]

@@ -14,7 +14,7 @@ import pytest
 from daimon.core import output_delivery
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.testing.builders import file_meta
-from mux.contracts.ids import Scope
+from mux.contracts.ids import Page, Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -138,9 +138,7 @@ class _SavedFiles:
             size_bytes=4,
             max_download_bytes=None,
         )
-        return SimpleNamespace(
-            data=[] if self.deleted else [saved], has_more=False, skipped_entries=()
-        )
+        return Page[Any](data=() if self.deleted else (saved,))
 
     async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:
         yield b"text"

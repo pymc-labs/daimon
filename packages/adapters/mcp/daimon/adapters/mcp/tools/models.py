@@ -19,18 +19,34 @@ if TYPE_CHECKING:
     from daimon.core.selfhosted_models import ModelOffer
 
 
-def _list_models_impl(offer: ModelOffer) -> list[JsonValue]:
+#: Rows returned when the caller names no `limit`, and the most it may ask for.
+_DEFAULT_LIMIT = 25
+_MAX_LIMIT = 100
+
+
+def _list_models_impl(
+    offer: ModelOffer, query: str = "", limit: int = _DEFAULT_LIMIT
+) -> dict[str, JsonValue]:
     from daimon.core.models_catalog import list_model_choices
 
-    return [
-        {"name": choice.label, "id": choice.id, "provider": choice.provider, "price": choice.price}
+    needle = query.strip().casefold()
+    found = [
+        choice
         for choice in list_model_choices(offer=offer, default=None)
+        if not needle or needle in f"{choice.label} {choice.id} {choice.provider}".casefold()
     ]
+    shown = found[: max(1, min(limit, _MAX_LIMIT))]
+    rows: list[JsonValue] = [
+        {"name": c.label, "id": c.id, "provider": c.provider, "price": c.price} for c in shown
+    ]
+    return {"models": rows, "more": len(found) - len(shown)}
 
 
 def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
-    async def list_models(ctx: Context) -> list[JsonValue]:  # pyright: ignore[reportUnusedFunction]
+    async def list_models(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, query: str = "", limit: int = _DEFAULT_LIMIT
+    ) -> dict[str, JsonValue]:
         """List the models an agent here can run on: plain name, id, provider and list price.
 
         Use it to answer "what models can I use?" or "what does luna cost?", and
@@ -38,6 +54,9 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Carbon")
         is accepted wherever a model is named. Prices are list prices per million
         tokens, before this server's markup; a model that can search says so.
+        There can be hundreds: `query` keeps those whose name, id or provider contains it,
+        `limit` (at most 100) caps the rows, and `more` counts the matches left out, so
+        narrow with `query` when it is not 0.
         """
         from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 

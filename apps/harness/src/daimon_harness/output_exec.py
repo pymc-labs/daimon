@@ -1,7 +1,7 @@
 """List, read and delete session output files, run only as the tool identity.
 
-Every step opens by descriptor with O_NOFOLLOW from the session home, so a
-symlink, hard link or mount inside `work/outputs` never reaches another file.
+Every step from `work` on opens by descriptor with O_NOFOLLOW, so a symlink, hard link or
+mount inside `work/outputs` never reaches another file.
 """
 
 from __future__ import annotations
@@ -36,22 +36,17 @@ def deliverable(info: os.stat_result, device: int) -> bool:
 
 
 def open_outputs(home: Path) -> int | None:
-    descriptor = os.open(home, DIRECTORY)
     try:
-        for name in ("work", "outputs"):
-            try:
-                child = os.open(name, DIRECTORY, dir_fd=descriptor)
-            except FileNotFoundError:
-                return None
-            except OSError:
-                raise Refused("refused") from None
-            os.close(descriptor)
-            descriptor = child
-        result, descriptor = descriptor, -1
-        return result
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        # By path: the tool identity may enter the service's session home, not list it.
+        work = os.open(home / "work", DIRECTORY)
+        try:
+            return os.open("outputs", DIRECTORY, dir_fd=work)
+        finally:
+            os.close(work)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("refused") from None
 
 
 def walk(root: int, limit: int) -> tuple[list[dict[str, object]], bool]:

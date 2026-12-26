@@ -599,6 +599,41 @@ async def test_an_agent_steps_credential_signs_its_run_and_lane(template):
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_routine_fires_credential_signs_the_fire_and_takes_its_own_tools(
+    template, monkeypatch
+):
+    """The server then knows the run for a routine's, as on Claude, and lists it the tools
+    only a run gets (`own_tools`). They are its own, so the consented catalogue still holds."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.mcp_oauth import discovery
+
+    request, *_ = template
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    listed = discovery.list_mcp_tools
+
+    async def as_a_run(url, token):
+        claims = jwt.decode(token, options={"verify_signature": False})
+        extra = {"read_window"} if "routine_id" in claims else set()
+        return await listed(url, token) | extra
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", as_a_run)
+    fire = (uuid.uuid4(), uuid.uuid4())
+    held = current_intake_execution.set(fire)
+    try:
+        token = await transport.mcp_secrets(
+            request.scope, connection.credential_ref, connection.url
+        )
+    finally:
+        current_intake_execution.reset(held)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire)), claims
+    assert "workflow_run_id" not in claims, claims
+    await runtime.end_of_turn()
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_the_credential_refuses_another_scope_reference_or_destination(template):
     request, *_ = template
     selected, runtime = await _prepared(request)
@@ -613,6 +648,25 @@ async def test_the_credential_refuses_another_scope_reference_or_destination(tem
         await transport.mcp_secrets(
             request.scope, connection.credential_ref, "https://evil.invalid"
         )
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_one_preparation_reads_daimons_tools_once(template, monkeypatch):
+    """Each read is a public round trip, on a conversation's first message twice over."""
+    from daimon.core.mcp_oauth import discovery
+
+    request, *_ = template
+    listed, reads = discovery.list_mcp_tools, list[str]()
+
+    async def counted(url, token):
+        reads.append(url)
+        return await listed(url, token)
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", counted)
+    await _prepared(request)
+    assert len(reads) == 1
+    await _prepared(request)
+    assert len(reads) == 2, "the next preparation reads them afresh"
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -1321,6 +1375,38 @@ async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(templa
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_routine_runs_provider_allowlist_carries_the_window_tool(template, monkeypatch):
+    """`read_window` reaches a Discord routine's run that is not held, and no chat."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.mcp_oauth import discovery
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+    from daimon.core.turn_hold import TurnHold
+
+    request, *_ = template
+    request = replace(request, platform="discord")
+
+    async def listed(_url, _token):
+        return frozenset({"search_tools", "call_tool"})
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+
+    async def allowed(request: Any, *, fire: bool) -> set[str]:
+        held = current_intake_execution.set((uuid.uuid4(), uuid.uuid4()) if fire else None)
+        try:
+            captured = await capture_preparation_source(request, fresh=True)
+        finally:
+            current_intake_execution.reset(held)
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        (connection,) = representation.target.mcp_servers
+        return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
+
+    assert "read_window" in await allowed(request, fire=True), "as on Claude"
+    assert "read_window" not in await allowed(request, fire=False), "never in a chat"
+    kept = replace(request.admission, hold=TurnHold("discord", "room", client=False))
+    assert "read_window" not in await allowed(replace(request, admission=kept), fire=True)
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_a_workflow_step_binds_on_its_own_pin(template: Any):
     from .test_openai_template_mcp import step_binds_on_its_own_pin
 
@@ -1569,6 +1655,7 @@ async def test_the_server_refuses_gated_tools_for_a_provider_turn_credential(
             ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
             chat_execution=True,
             surface=surface,
+            template_turn=credential == "gemini-agent-turn",
         )
     try:
 

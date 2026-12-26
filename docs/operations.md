@@ -328,10 +328,14 @@ These events carry identifiers, counts and durations, never message text:
 ceiling, failed recovery and queue-full shedding. Its `backend` names the
 backend and profile, such as `gemini/gemini.inline_reuse`, or `unknown`
 when it fails before one is known. `provider` is its first part (`gemini`),
-the label for a per-provider count or alert. Lines logged while a chat or
-routine turn's reply runs also carry `backend`, `profile` and `model`. It is
-not logged for completed turns, stops the user asked for, model refusals,
-admission refusals such as an empty balance, or missing setup.
+the label for a per-provider count or alert. It is not logged for completed
+turns, stops the user asked for, model refusals, admission refusals such as
+an empty balance, or missing setup. Its reason is `rate_limited` when the
+provider was rate limited, or overloaded before the reply began. An overload
+during a reply is `upstream`.
+
+Lines logged while a chat or routine turn's reply runs also carry `backend`,
+`profile` and `model`.
 
 An uncaught exception is logged as `process.uncaught_exception` at critical.
 

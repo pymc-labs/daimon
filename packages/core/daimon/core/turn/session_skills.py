@@ -41,7 +41,7 @@ from daimon.core.stores.skill_copies import (
     put_skill_copy,
     put_skill_size,
 )
-from daimon.core.turn.agent_notices import missing_skills_notice
+from daimon.core.turn.agent_notices import connections_over_limit_notice, missing_skills_notice
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.ports import Skills
 from mux.contracts.profile import Profile
@@ -883,9 +883,7 @@ async def tell_skill_notices(
     as `tell_left_out`."""
     from daimon.core.turn.prepare import left_out_notice, loadable_notice
 
-    if not (split.loadable or split.left_out) or not (
-        isinstance(native, dict) and native.get(SESSION_CREATED)
-    ):
+    if not (split.loadable or split.left_out) or not _created(native):
         return
     deps, admission, tenant_id = request.deps, request.admission, request.tenant_id
     texts = [
@@ -896,6 +894,30 @@ async def tell_skill_notices(
         )
         if text is not None
     ]
+    await _record_notices(request, texts)
+
+
+async def tell_connections_over_limit(
+    request: ProviderPreparationRequest, native: JsonValue
+) -> None:
+    """Tell a new conversation, once, which connections the provider had no room for."""
+    from daimon.core.turn.runtime_manifest import represented_source
+
+    represented = (
+        represented_source(request.source, request.target_spec) if request.source else None
+    )
+    if represented is None or not represented.over_limit_connectors or not _created(native):
+        return
+    await _record_notices(
+        request, [connections_over_limit_notice(represented.over_limit_connectors)]
+    )
+
+
+def _created(native: JsonValue) -> bool:
+    return isinstance(native, dict) and bool(native.get(SESSION_CREATED))
+
+
+async def _record_notices(request: ProviderPreparationRequest, texts: Sequence[str]) -> None:
     try:
         async with request.deps.sessionmaker.begin() as db:
             await record_agent_notices(
@@ -903,7 +925,7 @@ async def tell_skill_notices(
                 tenant_id=request.tenant_id,
                 platform=request.platform,
                 thread_id=request.thread_id,
-                agent_id=admission.agent.id,
+                agent_id=request.admission.agent.id,
                 texts=texts,
             )
     except SQLAlchemyError as error:  # the notice is advisory; never block the reply

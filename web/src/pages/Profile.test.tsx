@@ -57,6 +57,7 @@ const sameCounts: DeletePreview = {
 
 const receiverScope = "Connected servers may also have records about your account, such as sign-ins, links and search receipts. Deletion requests to those servers may finish later. Copied messages and files follow their original sources."
 const receiverReceipt = "Requests to delete your account records on connected servers were saved. This receipt confirms local deletion only. You don't need to submit the request again."
+const stillThere = "Daimon is still deleting your conversations from Anthropic. You do not need to do anything."
 const localReceipt = "Your account was deleted from this workspace."
 
 function LocationState() {
@@ -93,7 +94,7 @@ function view({
     if (path === "/api/profile/delete") return await readPreview() as never
     throw new Error(`Unexpected GET ${path}`)
   })
-  vi.mocked(api.post).mockResolvedValue({ ok: true, receiver_cleanup_queued: false } as never)
+  vi.mocked(api.post).mockResolvedValue({ ok: true, receiver_cleanup_queued: false, warnings: [] } as never)
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: false, retry: false } },
   })
@@ -178,7 +179,7 @@ describe("Profile", () => {
     expect(client.getQueryData(["profile"])).toBeDefined()
     expect(location.assign).not.toHaveBeenCalled()
 
-    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false }))
+    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false, warnings: [] }))
     expect(await screen.findByRole("heading", { name: "Signed out" })).toBeVisible()
     expect(screen.getByText(localReceipt)).toBeVisible()
     expect(screen.queryByText(receiverReceipt)).toBeNull()
@@ -192,7 +193,7 @@ describe("Profile", () => {
     const client = view({
       readPreview: () => ({ ...preview, scope: listed ? [...preview.scope, receiverScope] : preview.scope }),
     })
-    vi.mocked(api.post).mockResolvedValueOnce({ ok: true, receiver_cleanup_queued: queued })
+    vi.mocked(api.post).mockResolvedValueOnce({ ok: true, receiver_cleanup_queued: queued, warnings: queued ? [stillThere] : [] })
     await openDelete()
     await userEvent.type(await confirmation(), "user-1")
     expect(screen.queryByText(receiverScope)?.textContent ?? null).toBe(listed ? receiverScope : null)
@@ -200,6 +201,7 @@ describe("Profile", () => {
     const title = await screen.findByRole("heading", { name: "Signed out" })
     const receipt = screen.getByText(localReceipt)
     const signIn = screen.getByRole("link", { name: "Sign in again" })
+    expect(screen.queryByText(stillThere)?.textContent ?? null).toBe(queued ? stillThere : null)
     expect(title.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     if (queued) {
       const connected = screen.getByText(receiverReceipt)
@@ -292,7 +294,7 @@ describe("Profile", () => {
       account_id: A,
     })
     expect(readPreview).toHaveBeenCalledTimes(1)
-    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false }))
+    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false, warnings: [] }))
   })
 
   it("closes a stale confirmation and keeps the person signed in", async () => {

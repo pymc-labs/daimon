@@ -884,76 +884,6 @@ jobs:
           fi
           exit "$(cat "$RUNNER_TEMP/notebook-refresh.rc")"
 
-      # After Daimon's own services have rolled, so a harness failure fails the deploy
-      # without leaving them half-rolled. Before the records: a failed refresh records nothing.
-      - name: Refresh harness VM
-        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
-        run: |
-          # The key registration above waits only for the notebook and workers VMs.
-          for i in $(seq 1 6); do
-            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command true && break
-            if [ "$i" = "6" ]; then
-              echo "harness VM did not accept the SSH key" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command '
-            # Same refresh order and failure rules as the workers refresh above.
-            set -euo pipefail
-            # A first boot or a replaced VM may still be installing Docker and its registry login.
-            for i in $(seq 1 60); do
-              [ "$(systemctl is-active google-startup-scripts || true)" = activating ] || break
-              if [ "$i" = "60" ]; then
-                echo "harness VM startup script still running after 10 minutes" >&2
-                exit 1
-              fi
-              sleep 10
-            done
-            export HARNESS_IMAGE="${{ steps.images.outputs.harness }}"
-            export DOCKER_CONFIG=/root/.docker
-            config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.harness.yml 2>/dev/null | sha256sum || true; }
-            before=$(config)
-            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
-            sudo chmod 755 /usr/local/bin/daimon-refresh-env
-            sudo /usr/local/bin/daimon-refresh-env
-            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.harness.yml /etc/daimon/compose.harness.yml
-            # The compose file reads its secrets from the env file, not from the container env.
-            compose() { sudo -E docker compose --env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml "$@"; }
-            # The first boot starts no harness, so compare with what runs, not with the plan.
-            running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
-            after=$(config)
-            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$after" = "$before" ]; then
-              echo "harness config unchanged: nothing to recreate"
-              exit 0
-            fi
-            compose pull
-            # A changed env or compose file recreates even where compose sees no change.
-            if [ "$after" = "$before" ]; then
-              compose up -d --remove-orphans
-            else
-              compose up -d --remove-orphans --force-recreate
-            fi
-            # Gate: up, never restarted, and ready to start conversations.
-            for i in $(seq 1 20); do
-              sleep 6
-              id=$(compose ps -a -q | head -n 1)
-              running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
-              restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
-              if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
-                && sudo docker exec "$id" python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
-                echo "harness healthy (attempt $i)"
-                break
-              fi
-              if [ "$i" = "20" ]; then
-                echo "harness not healthy after 120s (running=$running restarts=$restarts)" >&2
-                exit 1
-              fi
-            done
-            # Conversation containers keep the image they run on; the rest go.
-            sudo docker image prune -af || true
-          '
-
       - name: Drain legacy MCP turns before first verifier cutover
         if: steps.fresh.outputs.superseded != 'true'
         id: mcp_cutover
@@ -1170,7 +1100,6 @@ jobs:
           DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
           NOTEBOOK_IMAGE: ${{ steps.images.outputs.notebook }}
           REPORT_IMAGE: ${{ steps.images.outputs.report }}
-          HARNESS_IMAGE: ${{ steps.images.outputs.harness }}
           VM_PREFIX: ${{ vars.GCP_AR_REPO }}
         run: |
           set -euo pipefail
@@ -1217,22 +1146,139 @@ jobs:
           record "$VM_PREFIX-workers" daimon-image "$daimon"
           record "$VM_PREFIX-notebook" notebook-image "$notebook"
           record "$VM_PREFIX-notebook" report-image "$report"
-          # Only where the harness was refreshed above.
-          if [ -n "$HARNESS_IMAGE" ]; then
-            harness="$(pinned_reference "$HARNESS_IMAGE")"
-            record "$VM_PREFIX-harness" harness-image "$harness"
-            record "$VM_PREFIX-harness" deployed-sha "${{ inputs.sha }}"
-            echo "harness=$harness" >> "$GITHUB_OUTPUT"
-          fi
           # Last: the next main deploy refreshes what changed since this commit.
           record "$VM_PREFIX-workers" deployed-sha "${{ inputs.sha }}"
           printf '%s\n' "daimon=$daimon" "notebook=$notebook" "report=$report" >> "$GITHUB_OUTPUT"
+
+      # After Daimon's own services have rolled, passed the gates and recorded their
+      # digests, so a harness failure fails the deploy without holding any of that back.
+      # A failed refresh records nothing for the harness VM, so the next deploy retries it.
+      - name: Refresh harness VM
+        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
+        run: |
+          # The key registration above waits only for the notebook and workers VMs.
+          for i in $(seq 1 6); do
+            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command true && break
+            if [ "$i" = "6" ]; then
+              echo "harness VM did not accept the SSH key" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command '
+            # Same refresh order and failure rules as the workers refresh above.
+            set -euo pipefail
+            # A first boot or a replaced VM may still be installing Docker and its registry login.
+            for i in $(seq 1 60); do
+              [ "$(systemctl is-active google-startup-scripts || true)" = activating ] || break
+              if [ "$i" = "60" ]; then
+                echo "harness VM startup script still running after 10 minutes" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+            export HARNESS_IMAGE="${{ steps.images.outputs.harness }}"
+            export DOCKER_CONFIG=/root/.docker
+            config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.harness.yml 2>/dev/null | sha256sum || true; }
+            before=$(config)
+            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
+            sudo chmod 755 /usr/local/bin/daimon-refresh-env
+            sudo /usr/local/bin/daimon-refresh-env
+            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.harness.yml /etc/daimon/compose.harness.yml
+            # The compose file reads its secrets from the env file, not from the container env.
+            compose() { sudo -E docker compose --env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml "$@"; }
+            # The first boot starts no harness, so compare with what runs, not with the plan.
+            running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
+            after=$(config)
+            allowed=0
+            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$after" = "$before" ]; then
+              # Still gated below: an earlier run may have failed after starting this one.
+              echo "harness config unchanged: nothing to recreate"
+              allowed=$(sudo docker inspect --format "{{.RestartCount}}" "$(compose ps -q)")
+            else
+              compose pull
+              # A changed env or compose file recreates even where compose sees no change.
+              if [ "$after" = "$before" ]; then
+                compose up -d --remove-orphans
+              else
+                compose up -d --remove-orphans --force-recreate
+              fi
+            fi
+            # Gate: up, not restarted since, and ready to start conversations.
+            for i in $(seq 1 20); do
+              sleep 6
+              id=$(compose ps -a -q | head -n 1)
+              running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
+              restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
+              if [ "$running" = "true" ] && [ "$restarts" = "$allowed" ] \
+                && sudo docker exec "$id" python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
+                echo "harness healthy (attempt $i)"
+                break
+              fi
+              if [ "$i" = "20" ]; then
+                echo "harness not healthy after 120s (running=$running restarts=$restarts)" >&2
+                exit 1
+              fi
+            done
+            # Conversation containers keep the image they run on; the rest go.
+            sudo docker image prune -af || true
+          '
+
+      # The harness VM's own record, written only once its refresh passed. The commit it
+      # took is what the next deploy's plan compares, so a VM that missed this one is retried.
+      - name: Record deployed harness image for VM boot
+        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
+        id: record_harness
+        env:
+          HARNESS_IMAGE: ${{ steps.images.outputs.harness }}
+          VM_PREFIX: ${{ vars.GCP_AR_REPO }}
+        run: |
+          set -euo pipefail
+          # Full registry/name@sha256:<hex> for an image given as a tag or a digest.
+          pinned_reference() {
+            local image="$1" base digest
+            base="${image%@*}"
+            base="${base%:*}"
+            digest="$(gcloud artifacts docker images describe "$image" \
+              --format='value(image_summary.digest)')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "No image digest for $image" >&2
+              return 1
+            fi
+            printf '%s@%s\n' "$base" "$digest"
+          }
+          recorded_value() {
+            # extract() reads one key's value; no other key is output.
+            gcloud compute instances describe "$1" --zone "$ZONE" \
+              --format="value(metadata.items.extract($2).flatten())"
+          }
+          # add-metadata merges into the existing keys, so the startup script and
+          # the declared secret list are never touched. A concurrent metadata
+          # write makes gcloud fail on a stale fingerprint: retry, then verify.
+          record() {
+            local vm="$1" key="$2" value="$3" attempt
+            for attempt in 1 2 3; do
+              if gcloud compute instances add-metadata "$vm" --zone "$ZONE" \
+                --metadata "$key=$value" \
+                && [ "$(recorded_value "$vm" "$key")" = "$value" ]; then
+                echo "$vm $key=$value"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Could not record $key on $vm" >&2
+            return 1
+          }
+          harness="$(pinned_reference "$HARNESS_IMAGE")"
+          record "$VM_PREFIX-harness" harness-image "$harness"
+          record "$VM_PREFIX-harness" deployed-sha "${{ inputs.sha }}"
+          echo "harness=$harness" >> "$GITHUB_OUTPUT"
 
       - name: Mark tested staging images promotable
         if: (steps.images.outputs.prebuilt == 'true') && steps.fresh.outputs.superseded != 'true'
         env:
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          HARNESS_IMAGE: ${{ steps.record.outputs.harness }}
+          HARNESS_IMAGE: ${{ steps.record_harness.outputs.harness }}
           HARNESS_TAG: ${{ steps.tags.outputs.harness }}
         run: |
           # promote.yml trusts only these full-SHA tags, and nothing else in any

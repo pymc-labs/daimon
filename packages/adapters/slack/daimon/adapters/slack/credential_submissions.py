@@ -59,6 +59,7 @@ from daimon.core.credential_flow import (
     submit_env,
     submit_env_file,
     submit_mcp,
+    token_form_refusal,
 )
 from daimon.core.credential_requests import (
     CredentialRequestKind,
@@ -93,7 +94,6 @@ from daimon.core.mcp_attach import (
     McpConnectDecision,
     decide_mcp_connect,
 )
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_token_connect import (
     connect_mcp_server_with_token,
 )
@@ -686,8 +686,8 @@ async def run_mcp_credential_submission(
         dispatch_continuations=dispatch_continuations,
     )
 
-    if request.target in runtime.settings.mcp_identity.door_names:
-        return await port.reply(DOOR_CONNECTION_REFUSAL)
+    if refusal := token_form_refusal(request, runtime.settings):
+        return await port.reply(refusal)
 
     mcp = runtime.settings.mcp
     if mcp.public_url is None or mcp.jwt_secret is None:

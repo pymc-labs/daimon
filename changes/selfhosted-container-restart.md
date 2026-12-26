@@ -1,0 +1,1 @@
+- **A self-hosted agent answers the next message after its container dies.** When something outside Daimon stops a conversation's container, the next message starts it again and gets its answer. It used to fail for up to half a minute.

@@ -382,6 +382,18 @@ def test_a_selfhosted_request_bills_its_reported_cost(
     assert cost == Decimal(billed) + Decimal("0.01"), f"{source} bills {billed} plus infrastructure"
 
 
+@pytest.mark.parametrize("source", ["reported", "table", "free"])
+def test_a_refused_request_bills_nothing(source: _Source) -> None:
+    """Each refused try has its own record: no request fee and no infrastructure either."""
+    price = _frozen(source, request="0.005")
+    refused = _selfhosted(input_tokens=0, output_tokens=0, reported_cost_usd="0")
+    assert provider_cost_of(refused, price, infrastructure_usd=Decimal("0.001")) == 0
+    unreported = _selfhosted(input_tokens=0, output_tokens=0)
+    assert provider_cost_of(unreported, price, infrastructure_usd=Decimal("0.001")) == Decimal(
+        "0.006"
+    ), "without the provider's word the fees stay"
+
+
 def test_a_request_fee_prices_only_one_model_request() -> None:
     """A turn total holds many requests: its request fees are unknown, so it stays unpriced."""
     price = _frozen("table", request="0.01")

@@ -429,6 +429,8 @@ def provider_cost_of(
     Equal cached/uncached rates permit exact inclusive-input pricing even
     when the split is unreported. No missing native count is filled in.
     A `reported` price bills the provider's reported cost, when there is one.
+    A request the provider refused (nothing used, a reported cost of 0) bills nothing,
+    no request fee or infrastructure either.
     """
     tokens = provider_usage_tokens(usage, price)
     if (
@@ -449,6 +451,9 @@ def provider_cost_of(
         price = _long_context_price(price)
     if not infrastructure_usd.is_finite() or infrastructure_usd < 0:
         raise ValueError("actual infrastructure cost must be finite and nonnegative")
+    counts = (usage.input_tokens, usage.output_tokens, usage.web_searches)
+    if counts == (0, 0, 0) and usage.reported_cost_usd == 0:
+        return Decimal(0)
     searches = web_search_cost(usage, price, paid_web_searches)
     if searches is None or (price.request and usage.grain != "model_request"):
         return None
@@ -605,6 +610,28 @@ def minimum_cost_of(
                 token_cost += Decimal(incoming - cached - written) * min(unknown_stage_rates)
             floors.append((token_cost + Decimal(output) * prices[2]) / Decimal(1_000_000))
         return min(floors)
+
+
+def selfhosted_price_preview(price: ProviderPrice, *, request_usd: Decimal, limit: Decimal) -> str:
+    """A self-hosted model's listed rates, what each request adds (`request_usd`) and the
+    setup's reply limit, which a reply passes by at most the requests then running."""
+    if price.source == "free":
+        quoted = "free model"
+    else:
+        write = price.input if price.cache_write is None else price.cache_write
+        rates = _list_rate_text(replace(price, cache_write=write))
+        quoted = f"list price (USD/1M tokens; checked {price.checked_on}): {rates}"
+        if price.long_context_multipliers is not None:
+            first, second = (f"{rate.normalize():f}" for rate in price.long_context_multipliers)
+            quoted += (
+                f"; prompt > {price.max_priced_input_tokens:,}: input and cache x{first}, "
+                f"output x{second}"
+            )
+    extra = f" Each request adds ${request_usd.normalize():f}." if request_usd else ""
+    return (
+        f"{price.model}: {quoted}.{extra} A reply stops once it has spent ${limit:.2f}, the "
+        "setup's reply limit. Excludes billing markup and external tools."
+    )
 
 
 def list_price_preview(model: str, rates: ModelRates | ProviderPrice | None) -> str:

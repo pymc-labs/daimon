@@ -28,6 +28,7 @@ from daimon.core.agent_fork import fork_agent
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject, Surface
 from daimon.core.channel_rules import set_agent_rule
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid, reconcile_tenant_defaults
 from daimon.core.defaults.report import Action
 from daimon.core.ma_identity import derive_agent_uuid
@@ -230,6 +231,43 @@ async def test_fork_archive_and_purge_without_anthropic(
     )
     assert result.db.accounts == 1, f"the account purge finishes with no Anthropic key: {result}"
     assert calls.requests == [], f"no Anthropic request on a keyless install: {calls.requests}"
+
+
+@pytest.mark.parametrize("only_key", ["openai"], indirect=True)
+async def test_a_fork_of_an_agent_without_tools_has_none(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    only_key: Provider,
+) -> None:
+    """An empty tool list stays empty in the copy; no list would allow every built-in."""
+    client = AnthropicCalls().client()
+    tenant = await make_tenant(db_session)
+    await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(tenant.id))
+    await db_session.commit()
+    scope = resource_scope(tenant_id=str(tenant.id))
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
+    agents = SelfHostedAgents(db_session_factory)
+    default = await agents.resolve(scope, "default")
+    await create_owned_record(
+        db_session_factory,
+        default.spec.model_copy(update={"name": "talker", "tools": ()}),
+        scope=owned_scope(tenant.id, None),
+        tenant_id=tenant.id,
+    )
+
+    await fork_agent(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        source_name="talker",
+        new_name="copy",
+        public_url=None,
+        subject=Subject(is_admin=True),
+        default_agent_name="default",
+    )
+    assert (await agents.resolve(scope, "copy")).spec.tools == ()
 
 
 @pytest.mark.parametrize("only_key", ["openai"], indirect=True)

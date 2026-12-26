@@ -71,6 +71,7 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 _AGENT_ID = "ag_wizard_submit_test"
 _ENV_ID = "env_wizard_submit_test"
@@ -1481,6 +1482,33 @@ async def test_a_submitter_over_balance_is_told_and_no_turn_runs(
         "the row must stay claimed -- the claim commits before admission runs, so a "
         "post-hoc refusal must not lose the submitter's answers"
     )
+
+
+async def test_a_refused_submit_is_logged_as_its_own_reason(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="800005011")
+    await db_session.commit()
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    router = _build_router(str(tenant.id), sent_events=[], stream_hits=[])
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    channel = _make_channel(thread_id=5015, parent_id=4015)
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot, channel=channel, guild_id=123)
+    refused = AdmissionDenied(
+        reason="backend_unsupported", cause="agent_backend", provider="openai"
+    )
+    with (
+        patch("daimon.adapters.discord.wizard_submit.admit", side_effect=refused),
+        capture_logs() as logs,
+    ):
+        item = await WizardSubmitButton.from_custom_id(
+            interaction, MagicMock(), _submit_match(row.id)
+        )
+        await item.callback(interaction)
+        await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+    (skipped,) = [log for log in logs if log["event"].startswith("wizard_submit.skipped.")]
+    assert skipped["event"] == "wizard_submit.skipped.backend_unsupported"
+    assert (skipped["cause"], skipped["provider"]) == ("agent_backend", "openai")
 
 
 async def test_a_demoted_admin_outside_the_allowlist_is_refused_on_submit(

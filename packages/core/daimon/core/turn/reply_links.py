@@ -9,13 +9,15 @@ _FOLDERS = "|".join(
     re.escape(path)
     for path in (CLAUDE.outputs, CLAUDE.work, CLAUDE_UPLOADS, CLAUDE_SCRATCH, WORKSPACE.work)
 )
+#: A self-hosted conversation's own folder, under wherever its harness keeps them.
+_SELFHOSTED_WORK = r"/[\w./-]+/sessions/[0-9a-f]{32}/work"
 _CODE_OR_LINK = re.compile(
     r"^[ \t>]*(?P<fence>`{3,})[^`\n]*(?:\n|\Z).*?(?:^[ \t>]*(?P=fence)`*[ \t]*\r?$|\Z)"
     r"|^[ \t>]*(?P<tilde>~{3,})[^\n]*(?:\n|\Z).*?(?:^[ \t>]*(?P=tilde)~*[ \t]*\r?$|\Z)"
     # Consume runs of non-closing backticks whole, and stop at a blank line.
     r"|(?<!`)(?P<ticks>`{1,2})(?!`)(?:[^`\n]++|\n(?![ \t\r]*\n)|(?!(?P=ticks)(?!`))`++)*+"
     r"(?P=ticks)(?!`)"
-    rf"|!?\[(?P<label>[^\[\]\r\n]*)\]\((?P<angle><)?(?P<path>(?:{_FOLDERS})"
+    rf"|!?\[(?P<label>[^\[\]\r\n]*)\]\((?P<angle><)?(?P<path>(?:{_FOLDERS}|{_SELFHOSTED_WORK})"
     r"(?:/(?(angle)[^<>\r\n]*|[^\s()<>]*))?)(?(angle)>)\)",
     re.MULTILINE | re.DOTALL,
 )

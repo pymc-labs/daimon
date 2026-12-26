@@ -16,13 +16,16 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import (
     HOST_BUILTINS_CLAIM,
+    TEMPLATE_TURN_LABELS,
     authorize_coding_token,
     coding_key_ttl_days,
     coding_token_channel,
@@ -529,6 +532,36 @@ async def test_mint_agent_mcp_token_records_what_the_key_is_for(db_session: Asyn
         await purpose_of(chat_execution=True, ttl_days=600 / 86400, purpose="coding")
 
 
+@pytest.mark.parametrize("label", sorted(TEMPLATE_TURN_LABELS))
+async def test_only_a_templates_own_turn_is_labelled_as_one(
+    db_session: AsyncSession, label: str
+) -> None:
+    """The relay opens a signed server on this label, so no operator's credential has it."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+
+    async def mint(name: str, **kwargs: object) -> str:
+        return await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=uuid.uuid4(),
+            label=name,
+            secret=b"e" * 32,
+            now=dt.datetime(2026, 6, 23, 12, 0, 0, tzinfo=dt.UTC),
+            **kwargs,  # pyright: ignore[reportArgumentType]
+        )
+
+    turn: dict[str, object] = {
+        "chat_execution": True, "surface": "provider_turn", "ttl_days": 600 / 86400
+    }  # fmt: skip
+    assert await mint(label, template_turn=True, **turn)
+    for refused in ({}, {"purpose": "report"}, turn):
+        with pytest.raises(ValueError, match="template"):
+            await mint(label, **refused)
+    with pytest.raises(ValueError, match="template"):
+        await mint("operator-file", template_turn=True, **turn)
+
+
 # ---- mint_operator_mcp_token / mint_cli_mcp_token ----
 
 
@@ -984,6 +1017,51 @@ async def test_a_provider_turn_surface_is_registry_only_and_needs_chat_execution
             now=now,
             surface="provider_turn",
         )
+
+
+async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
+    db_session: AsyncSession,
+) -> None:
+    """Its routine and its execution come together, alone, and never beside a workflow step."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"a" * 32
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    fire = (uuid.uuid4(), uuid.uuid4())
+
+    async def mint(**flags: Any) -> dict[str, Any]:
+        token = await mint_agent_mcp_token(
+            db_session, account_id=account_id, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), label="gemini-agent-turn", secret=secret, now=now,
+            ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True, template_turn=True, **flags,
+        )  # fmt: skip
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    for refused in (
+        {"routine_fire": fire},
+        {
+            "surface": "provider_turn",
+            "routine_fire": fire,
+            "workflow_execution": WorkflowExecution(*fire),
+        },
+    ):
+        with pytest.raises(ValueError):
+            await mint(**refused)
+    claims = await mint(surface="provider_turn", routine_fire=fire)
+    assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire))
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+
+    def admitted(changed: dict[str, Any], *, surface: str = "provider_turn") -> bool:
+        return registered_agent_claims_match(
+            row.model_copy(update={"surface": surface}), changed, now=now, chat_execution=True
+        )
+
+    assert admitted(claims)
+    assert not admitted({k: v for k, v in claims.items() if k != "execution_id"})
+    assert not admitted({k: v for k, v in claims.items() if k != "routine_id"})
+    assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
+    assert not admitted(claims, surface="")
 
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:

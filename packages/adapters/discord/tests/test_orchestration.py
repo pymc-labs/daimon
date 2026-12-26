@@ -49,6 +49,7 @@ from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_channel_budget
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_MODEL_ID, ma_session
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -527,6 +528,27 @@ class TestNewThreadCreation:
             "Daimon isn't set up in this channel yet.\n\nAsk an admin to run `/agent-setup`."
         )
 
+    @pytest.mark.parametrize(
+        ("error", "words"),
+        [
+            (
+                _anthropic.APIConnectionError(request=MagicMock()),
+                "Daimon couldn't reach its AI service.\n\nTry again in a minute.",
+            ),
+            (
+                ProviderError("overloaded", retryable=True),
+                "Daimon's AI service is busy.\n\nTry again in a minute.",
+            ),
+            (
+                ProviderError(
+                    "rate_limited", retryable=True, native_error_code="insufficient_quota"
+                ),
+                "Daimon's account with its AI provider is out of credit.\n\n"
+                "Ask whoever runs Daimon to top it up.",
+            ),
+        ],
+        ids=["unreachable", "busy", "no credit"],
+    )
     @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
     @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
     @patch("daimon.core.turn.run.run_turn", new_callable=AsyncMock)
@@ -543,6 +565,8 @@ class TestNewThreadCreation:
         mock_find_agent: AsyncMock,
         db_session: AsyncSession,
         db_session_factory: async_sessionmaker[AsyncSession],
+        error: Exception,
+        words: str,
     ) -> None:
         """The thread + status card go up before sessions.create, so a session
         creation failure happens after the thread exists. The error replaces the
@@ -552,7 +576,7 @@ class TestNewThreadCreation:
         await _setup_workspace_and_config(db_session, tenant.id)
 
         mock_resolve.return_value = _stub_resolved_config()
-        mock_create_session.side_effect = _anthropic.APIConnectionError(request=MagicMock())
+        mock_create_session.side_effect = error
         mock_find_agent.return_value = "ag_test"
         mock_find_env.return_value = "env_test"
 
@@ -578,9 +602,7 @@ class TestNewThreadCreation:
         card.edit.assert_awaited_once()
         error_text = _card_words(card.edit.call_args.kwargs)
         assert "rid:" not in error_text, "the full trace id stays in logs"
-        assert error_text.startswith(
-            "Daimon couldn't reach its AI service.\n\nTry again in a minute.\n\n-# Ref "
-        ), "the connection failure should have a plain retry instruction and a short ref"
+        assert error_text.startswith(f"{words}\n\n-# Ref "), "plain words and a short ref"
         assert mock_thread.send.await_count == 1, "the error edits the card, it is not a 2nd post"
         retire.assert_awaited_once()
         assert retire.call_args.kwargs["expected_message_id"] == "4242"

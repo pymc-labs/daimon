@@ -482,6 +482,7 @@ class HeadlessLaneTurn:
                     and uses_data_servers(settings, work)
                     else None
                 ),
+                mcp_vault_ids=self.resolver_cache.mcp_vault_ids,
             )
         posted = (
             await posted_places(
