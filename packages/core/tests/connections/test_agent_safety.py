@@ -392,6 +392,7 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
 
 READ = Offered("list_issues", "", {}, "read", "full")
 WRITE = Offered("create_issue", "", {}, "change", "full")
+STEPS = ("live", "test")
 ON = ToolSafetyPolicy(enabled=True)
 PINNED = ToolSafetyPolicy(enabled=True, effects={"tracker": "write"})
 
@@ -480,6 +481,10 @@ async def test_a_write_the_operator_lets_runs_do_runs_alone(
     assert await decide(docs, READ, {}) == "allow", "a read that asks first is no write"
     kept = _tracker(connection(key="docs", kept_to_spaces=True))
     assert await decide(kept, WRITE, {}) == "allow", "a data server's change is a person's"
+    if not attended:
+        steps = {s: inner_verdict(asking.sessions, policy, asking.run(ROOM, step=s)) for s in STEPS}
+        told = {s: await verdict_of(kept, WRITE, {}) for s, verdict_of in steps.items()}
+        assert told == {"live": verdict, "test": "allow"}, "but in a workflow's live step"
     await _keep(asking, "tracker/create_issue", "ask")
     stopped = await decide(docs, WRITE, {})
     assert stopped == ("ask" if attended else "deny"), "the agent's rule still asks"

@@ -645,17 +645,17 @@ async def _ready(
         listed = await _listed(deps, caller, reach, patient=True)
     offered = review.tool_standing(reach, listed, await _tool_rows(deps, reach.connection), tool)
     rule: Rule = "allow"
-    attended, app = True, isinstance(caller, Person)
+    attended, step, app = True, False, isinstance(caller, Person)
     if via == "attached":
         reads = offered is not None and offered.reads
         via, app = ("use_tool" if reads else "make_change"), False
     if placed:
         _check_place(deps, caller, reach.connection, offered)
     if isinstance(caller, ByAgent) and arguments is not None:
-        attended = caller.turn.asks or caller.approved
+        attended, step = caller.turn.asks or caller.approved, caller.turn.where == "step"
         if offered is not None:
             rule = await caller.verdict(reach, offered, arguments)
-    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended)
+    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended, step=step)
     if decision.verdict == "refuse":
         raise Stop(decision.code, decision.text)
     assert offered is not None, "a missing tool was refused above"

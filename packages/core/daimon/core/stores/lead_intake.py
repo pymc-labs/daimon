@@ -1279,6 +1279,19 @@ async def workflow_execution_is_active(
     return row is not None and row.workflow_run_id == run_id and row.expires_at > datetime.now(UTC)
 
 
+async def workflow_execution_expiry(
+    session: AsyncSession, tenant_id: UUID, run_id: UUID, execution_id: UUID
+) -> datetime | None:
+    """When this run's lane grant ends; None when it is gone or another run's."""
+    return await session.scalar(
+        select(LeadIntakeExecution.expires_at).where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.workflow_run_id == run_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+    )
+
+
 async def purge_expired(session: AsyncSession, now: datetime) -> None:
     """Scheduler maintenance uses only ciphertext expiry; no decryption key needed."""
     await _purge(session, now, None)

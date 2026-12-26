@@ -43,6 +43,10 @@ Verdict = Literal["allow", "propose", "refuse"]
 CREATED: Final = "write.created"
 #: Ledger event: a write an untrusted-input waiver let go out with no person reviewing it.
 WAIVED: Final = "write.waived"
+#: Ledger event: a change about to leave for a company data server, saved before it does.
+CHANGE_SENT: Final = "write.sent"
+#: Ledger event: a sent change that certainly changed nothing.
+CHANGE_FAILED: Final = "write.failed"
 #: One plain address: exactly one `@`, and no display name, quotes, comments, `%` or `!` routes.
 _ADDRESS: Final = re.compile(r"[A-Za-z0-9.#$&*+/=?^_{|}~-]+@([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)")
 

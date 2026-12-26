@@ -3,6 +3,8 @@ from local facts only."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from daimon.core.channel_backend import (
@@ -15,12 +17,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.routine_delivery import delivery_target
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores import mux_state
+from daimon.core.stores.turn_origins import read_execution_origin
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
-    from daimon.core.fire.subject import RoutineFacts
+    from daimon.core.fire.subject import RoutineFacts, Subject
+    from daimon.core.mcp_auth import SessionCredential
 
 
 async def place_provider(
@@ -67,6 +71,36 @@ async def place_provider(
             session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
         )
     return provider or DEFAULT_BACKEND
+
+
+async def live_turn_ends(
+    session: AsyncSession, credential: SessionCredential, subject: Subject, *, scope_id: str
+) -> datetime | None:
+    """When the turn on OpenAI or Gemini behind an unattended run's credential ends. None
+    unless it is that run's own live turn, in its own scope (`scope_id`) with read-only
+    memory, and the run still belongs on that provider."""
+    origin = await read_execution_origin(
+        session,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        grant=credential.grant,
+        lock="none",
+    )
+    if (
+        isinstance(origin, str)
+        or origin.attended
+        or origin.helper_of is not None
+        or origin.memory_read_only is not True
+        or origin.thread_id != scope_id
+    ):
+        return None
+    facts = replace(
+        subject, agent_id=origin.responder_ma_agent_id, agent_name=origin.responder_name
+    )
+    provider = await place_provider(
+        session, facts, platform=origin.platform, home=subject.home_channel_id
+    )
+    return origin.expires_at if provider == credential.provider else None
 
 
 def routine_thread_id(row: RoutineFacts, *, platform: str) -> str | None:

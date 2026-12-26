@@ -9,7 +9,7 @@ the same rule functions as the publisher (`service.publish_checks`).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -20,6 +20,7 @@ import structlog
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
+from daimon.core.connections.declared import declared_policy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
@@ -59,11 +60,11 @@ from daimon.core.workflows.spec import (
     node_hash,
     slug,
 )
-from daimon.core.workflows.taint import catalog_of
+from daimon.core.workflows.taint import catalog_of, named_tools
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import PROVIDER_LABELS, backend_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, PROVIDER_LABELS, backend_profile
 from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -286,7 +287,7 @@ async def check(
                 place.version,
                 place.spec,
                 float(default),
-                settings.tool_safety,
+                await declared_policy(session, settings, tenant.id),
                 node_id=node_id,
             )
         ):
@@ -334,6 +335,7 @@ async def provider_refusals(
         )
     home = place.workflow.home_channel_id
     offer: ModelOffer | None = None
+    company: Mapping[str, object] | None = None
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
@@ -344,7 +346,14 @@ async def provider_refusals(
             offer = await load_model_offer(
                 session, place.tenant_id, settings=settings, now=datetime.now(UTC)
             )
-        if (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
+        self_hosted = provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS)
+        named = named_tools(inner) if self_hosted else []
+        if named and company is None:
+            company = (await declared_policy(session, settings, place.tenant_id)).data_tools
+        if any(tool in (company or {}) for tool in named):
+            message = f"Step {node_id} uses company data, which self-hosted agents can't."
+            found.append(Refusal("backend_unsupported", message, node_id))
+        elif (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
             found.append(refused)
     return found
 

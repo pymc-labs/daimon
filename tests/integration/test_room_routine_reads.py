@@ -20,7 +20,6 @@ from daimon.adapters.discord.routines_panel.state import RoutineEntry, RoutinesP
 from daimon.adapters.scheduler.main import _build_fire, _fire_deps
 from daimon.core.audience_refusal import ROOM_ACCESS_STOPPED
 from daimon.core.authz import Subject
-from daimon.core.call_place import of_routine
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
@@ -108,10 +107,14 @@ _ROOM_SPACE = {
 }
 
 
-async def _start(world: World, *, declares: bool = True) -> None:
+async def _start(world: World, *, declares: bool = True, writes: tuple[str, ...] = ()) -> None:
     world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
     await world.start(
-        management=True, dm=True, declared=declares, reads=("read", _PERSONAL, _TEAMS)
+        management=True,
+        dm=True,
+        declared=declares,
+        reads=("read", _PERSONAL, _TEAMS),
+        writes=writes,
     )
     world.deps.settings.anthropic.api_key = SecretStr("sk-test")
     await _set_spaces(world.room, _ROOM_SPACE)
@@ -126,19 +129,23 @@ async def _routine(
     run_by_admin: bool = False,
     held: bool = False,
     saved_name: str = "reader",
+    configure: bool = True,
 ) -> RoutineRow:
     tenant_id = world.room.tenant_id
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
         assert tenant is not None
-        await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
-        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
-        await insert_memory_store(
-            db,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
-            memory_store_id="memstore_shared",
-        )
+        if configure:
+            await make_tenant_config(
+                db, tenant=tenant, agent_name="reader", environment_name="default"
+            )
+            await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
+            await insert_memory_store(
+                db,
+                tenant_id=tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
+                memory_store_id="memstore_shared",
+            )
         if held:
             await mark_channel_shared(
                 db, tenant_id=tenant_id, platform="discord", channel_id=GENERAL, source="client"
@@ -212,7 +219,7 @@ async def _tick(world: World, *, hosted_run=None) -> None:
         deps = replace(
             _fire_deps(**runtime)(),
             admit_provider_routine=AsyncMock(
-                return_value=SimpleNamespace(agent=world.admission.agent)
+                return_value=replace(world.admission, memory_read_only=True)
             ),
             run_provider_routine=hosted_run,
         )
@@ -816,7 +823,6 @@ async def test_workflow_step_does_not_get_the_data_server(world: World) -> None:
             tool_safety=world.deps.tool_safety,
             platform="discord",
             routine_id=routine.id,
-            room_routine=of_routine(routine, platform="discord", owner=None),
             step=step,
         )
     finally:

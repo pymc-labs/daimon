@@ -65,7 +65,8 @@ from mux.profiles.anthropic import ENVIRONMENT_READS_NAMESPACE, RESOURCE_WALK_NA
 from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-DAIMON_ID_PREFIXES = ("sh_agent_", "sh_env_", "dm_agent_", "dm_env_")
+SELF_HOSTED_ID_PREFIXES = ("sh_agent_", "sh_env_")
+DAIMON_ID_PREFIXES = (*SELF_HOSTED_ID_PREFIXES, "dm_agent_", "dm_env_")
 PLACE_FIX = "Switch it to another provider, or clear the Claude pin where it runs."
 
 

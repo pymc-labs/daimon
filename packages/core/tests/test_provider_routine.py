@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.core import provider_routine
@@ -111,13 +112,14 @@ async def test_a_step_saves_its_snapshot_before_the_session_id(
     async def on_outputs(_outputs: object) -> None:
         calls.append("outputs")
 
+    monkeypatch.setattr(provider_routine, "delete_scope_origins", AsyncMock())
     monkeypatch.setattr(provider_routine, "bind_session", bind)
     monkeypatch.setattr(provider_routine, "turn_output_runtime", no_runtime)
     monkeypatch.setattr(provider_routine, "run_prepared_turn", stop)
     admission = cast("Any", SimpleNamespace(account_id=uuid.UUID(int=1), turn_ceiling_s=60))
     with pytest.raises(Stop):
         await run_provider_routine(
-            cast("Any", None),
+            cast("Any", MagicMock()),
             admission,
             routine_id=uuid.UUID(int=2),
             tenant_id=TENANT,

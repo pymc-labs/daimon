@@ -1,4 +1,4 @@
-"""Decide signed reads in a verified private Discord chat."""
+"""Decide signed calls in a verified private Discord chat, or a room where nobody is there."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Final
 from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import Action, Surface, authorize, build_agent_ref
@@ -17,10 +18,16 @@ from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_STEP_ARGUMENTS,
+    REFUSE_STEP_AUTHOR,
+    REFUSE_STEP_GUESTS,
+    REFUSE_STEP_TOOL,
+    REFUSE_STEP_WRITE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_UNVERIFIED_PRIVATE_CHAT,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+    REFUSE_UNVERIFIED_STEP_PLACE,
     REFUSE_WRITE_NEEDS_PERSON,
     CallerProof,
     CallerRefused,
@@ -62,6 +69,7 @@ from daimon.core.door_private import (
 )
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
+    RoomReadScope,
     current_read_policy,
     room_read_document,
     room_read_scope,
@@ -76,10 +84,12 @@ from daimon.core.door_selection import (
     private_write_permitted,
     relays_allow_receivers,
     saved_agent_matches,
+    tool_fit,
 )
 from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.fire.admit import routine_agent_decision
+from daimon.core.fire.subject import RoutineFacts, routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     SessionCredential,
@@ -91,7 +101,9 @@ from daimon.core.membership_subject import live_member_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
+from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
+from daimon.core.routine_provider import live_turn_ends
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
@@ -111,6 +123,14 @@ from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.workflows.connected import data_server_name
+from daimon.core.workflows.runs import StepChange
+from daimon.core.workflows.step_data import (
+    RunningStep,
+    at_live_place,
+    running_step,
+    step_may_write,
+)
 from daimon_door import (
     Document,
     FileGrantWrite,
@@ -121,6 +141,8 @@ from daimon_door import (
     may_run_under_sitting,
 )
 from mux.errors import ProviderError, ScopeViolation
+from mux.profiles import DAIMON_RECORD_PROVIDERS
+from mux.profiles.anthropic import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
 
 EDIT_REFUSED: Final = {
@@ -150,15 +172,23 @@ class PrivateReadDecision:
     asked: tuple[Conversation, datetime] | None = field(default=None, repr=False)
     """Where and when a person asked about a file or their teams, to keep the answer by."""
     signing_at: datetime | None = None
+    change: StepChange | None = None
+    """A workflow step's change, which the relay saves before it sends it."""
 
 
 def _room_routine_release_by(
-    *, sampled_at: float, checked_at: datetime, expires_at: datetime, by: float, current: float
+    *,
+    sampled_at: float,
+    checked_at: datetime,
+    expires_at: datetime,
+    by: float,
+    current: float,
+    refusal: str = REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 ) -> float:
     """Keep the authority's original expiry while awaited release checks run."""
     release_by = min(by, sampled_at + (expires_at - checked_at).total_seconds())
     if current >= release_by:
-        raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+        raise ReadRefused("expired", refusal)
     return release_by
 
 
@@ -279,6 +309,7 @@ async def decide_private_read(
     arguments_json: bytes,
     ready_by: float,
     utc_now: Callable[[], datetime],
+    saved: BetaManagedAgentsAgent | None = None,
 ) -> PrivateReadDecision:
     """Check a live or routine read with the private session's committed execution."""
     tenant_id = credential.tenant_id
@@ -294,21 +325,23 @@ async def decide_private_read(
     unverified = (
         REFUSE_UNVERIFIED_PRIVATE_CHAT if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     )
-    if claim is not None and personal_google:
+    if credential.unattended and personal_google:
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
-    if claim is not None and credential.session_kind == "room":
-        return await _decide_room_routine_read(
+    if credential.workflow_execution is not None or (
+        credential.unattended and credential.session_kind == "room"
+    ):
+        return await _decide_unattended_room(
             sessions,
             settings=settings,
             discord=discord,
             client=client,
             credential=credential,
-            claim=claim,
             registration=registration,
             tool_name=tool_name,
             arguments=arguments,
             arguments_json=arguments_json,
             ready_by=ready_by,
+            saved=saved,
         )
     if kind is None or declaration.door.from_apps.get(tool_name) == "facts":
         raise ReadRefused("access")
@@ -671,7 +704,9 @@ async def decide_private_read(
 
 async def _room_routine(
     db: AsyncSession, credential: SessionCredential, claim: tuple[UUID, UUID]
-) -> RoutineRow:
+) -> tuple[RoutineRow, datetime]:
+    """The routine, and when the fire's own turn on another provider ends. On Claude only the
+    fire's grant ends it."""
     routine = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
     if (
         routine is None
@@ -680,53 +715,99 @@ async def _room_routine(
         != credential.agent_id
     ):
         raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-    return routine
+    if credential.provider == MANAGED_AGENTS.provider:
+        return routine, datetime.max.replace(tzinfo=UTC)
+    ends_at = await live_turn_ends(
+        db, credential, routine_subject(routine), scope_id=routine_scope_thread(routine.id)
+    )
+    if ends_at is None:
+        raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    return routine, ends_at
 
 
-async def _decide_room_routine_read(
+async def _room_step(
+    db: AsyncSession, settings: Settings, credential: SessionCredential
+) -> RunningStep:
+    step = await running_step(db, settings, credential)
+    if step is None:
+        raise ReadRefused("access", REFUSE_UNVERIFIED_STEP_PLACE)
+    return step
+
+
+async def _decide_unattended_room(
     sessions: Sessions,
     *,
     settings: Settings,
     discord: DiscordAdmission,
     client: AsyncAnthropic,
     credential: SessionCredential,
-    claim: tuple[UUID, UUID],
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
     arguments_json: bytes,
     ready_by: float,
+    saved: BetaManagedAgentsAgent | None,
 ) -> PrivateReadDecision:
-    if credential.hold is not None:
-        raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    """A routine's read in the room it reports to, or a workflow step's read or granted write
+    in the room it works in: one set of checks for both, and only a step may write. A step's call
+    comes only through the server's connection, as does a routine's off Claude, where the relay
+    read their agent's record, `saved`."""
+    claim = credential.routine_execution
+    unverified = (
+        REFUSE_UNVERIFIED_STEP_PLACE if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+    )
+    hosted = credential.provider != MANAGED_AGENTS.provider
+    if credential.hold is not None or ((claim is None or hosted) and not credential.connection):
+        raise ReadRefused("access", unverified)
     tenant_id = credential.tenant_id
+    routine: RoutineRow | None = None
+    step: RunningStep | None = None
     async with read_only_snapshot(sessions) as db:
-        routine = await _room_routine(db, credential, claim)
+        if claim is not None:
+            routine, _ = await _room_routine(db, credential, claim)
+        else:
+            step = await _room_step(db, settings, credential)
     declaration = door_declaration(settings, registration)
     if (
         declaration is None
         or declaration.channel_scoped is not False
         or not declaration.workspaces
         or len(declaration.workspaces) != 1
-        or tool_name not in declared_door_choice(registration, declaration).reads
     ):
         raise ReadRefused("access")
+    # A test run's change is refused below, in its own words.
+    if tool_fit(declaration.door, tool_name, "run" if step is None else "step") != "runs":
+        raise ReadRefused("access", None if step is None else REFUSE_STEP_TOOL)
+    write = dict(declaration.door.tools).get(tool_name) != "read"
     (workspace,) = declaration.workspaces
     platform, _, guild_id = workspace.partition(":")
     if platform != "discord" or not guild_id:
         raise ReadRefused("access")
     try:
-        require_anthropic(client)
-        agent = await retrieve_agent(
-            client.with_options(max_retries=0),
-            routine.agent_id,
-            scope=resource_scope(
-                tenant_id=str(tenant_id),
-                account_id=str(credential.account_id),
-                authorization_id="room-routine-read",
-            ),
-            records=None,
-        )
+        exact = prepare_arguments(registration.name, tool_name, arguments_json) if write else None
+    except ValueError:
+        raise ReadRefused("invalid", REFUSE_STEP_ARGUMENTS) from None
+    scope_of = resource_scope(
+        tenant_id=str(tenant_id),
+        account_id=str(credential.account_id),
+        authorization_id="unattended-room",
+    )
+    if hosted and (saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS):
+        raise ReadRefused("access", unverified)
+    try:
+        if hosted:
+            assert saved is not None
+            agent, agent_id = saved, saved.id
+        else:
+            require_anthropic(client)
+            provider = client.with_options(max_retries=0)
+            if routine is not None:
+                agent_id = routine.agent_id
+            else:
+                assert step is not None
+                session = await retrieve_session_record(provider, step.session_id, scope=scope_of)
+                agent_id = session.agent.id
+            agent = await retrieve_agent(provider, agent_id, scope=scope_of, records=None)
     except ScopeViolation:
         raise ReadRefused("access") from None
     except APIStatusError as failure:
@@ -737,41 +818,66 @@ async def _decide_room_routine_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if not saved_agent_matches(
-        agent, tenant_id=tenant_id, ma_agent_id=routine.agent_id, agent_name=agent.name
+    if derive_agent_uuid(
+        tenant_id=tenant_id, ma_agent_id=agent_id
+    ) != credential.agent_id or not saved_agent_matches(
+        agent,
+        tenant_id=tenant_id,
+        ma_agent_id=agent_id,
+        agent_name=agent.name,
+        provider=credential.provider,
     ):
         raise ReadRefused("access")
     if not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers)):
         raise ReadRefused("access")
-    room_id = routine_destination_channel(routine)
-    thread_id = routine.destination_id if routine.destination_kind == "thread" else None
-    if room_id is None:
-        raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-    live = await discord.read_for_room(
-        tenant_id=tenant_id,
-        guild_id=guild_id,
-        parent_id=room_id,
-        thread_id=thread_id,
-        ready_by=ready_by,
-    )
-    if isinstance(live, str):
-        raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
-    operation = Operation(
-        routine.agent_id, registration.name, registration.local_url, tool=tool_name
-    )
+    # The step names the server as its agent does.
+    server = registration.name
+    if step is not None:
+        named = await data_server_name(sessions, step.work.run, agent_id, server)
+        if named is None or not step.lists(named, tool_name):
+            raise ReadRefused("access", REFUSE_STEP_TOOL)
+        server = named
 
-    def require_owner(policy: TenantAccessPolicy, current: RoutineRow, observed: LiveGuild) -> None:
+    async def observe(facts: RoutineFacts) -> tuple[LiveGuild, str, str | None]:
+        room_id = routine_destination_channel(facts)
+        thread_id = facts.destination_id if facts.destination_kind == "thread" else None
+        if room_id is None:
+            raise ReadRefused("access", unverified)
+        live = await discord.read_for_room(
+            tenant_id=tenant_id,
+            guild_id=guild_id,
+            parent_id=room_id,
+            thread_id=thread_id,
+            ready_by=ready_by,
+        )
+        if isinstance(live, str):
+            raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+        return live, room_id, thread_id
+
+    if step is None:
+        assert routine is not None
+        live, room_id, thread_id = await observe(routine)
+    else:
+        live, room_id, thread_id = await observe(step.subject)
+        placed = at_live_place(step.subject, live)
+        if placed != step.subject:
+            live, room_id, thread_id = await observe(placed)
+    operation = Operation(agent_id, registration.name, registration.local_url, tool=tool_name)
+
+    def require_owner(
+        policy: TenantAccessPolicy, current: RoutineFacts, observed: LiveGuild
+    ) -> None:
         owner = live_member_subject(observed.snapshot.members, current.created_by_user_id)
         member = next((m for m in observed.raw.members if m.id == current.created_by_user_id), None)
         if owner is None or member is None:
-            raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+            raise ReadRefused("access", unverified)
         owner = replace(owner, is_admin=certified_platform_admin(member, raw=observed.raw))
         if not authorize(
             policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
         ) or not routine_agent_decision(
             policy,
             owner=owner,
-            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name),
+            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name or agent.name),
             routine=current,
             channel_id=thread_id or room_id,
         ):
@@ -779,36 +885,107 @@ async def _decide_room_routine_read(
 
     async def room_proof(
         db: AsyncSession, now: datetime, observed: LiveGuild
-    ) -> tuple[CallerProof, datetime, RoutineRow]:
-        current = await _room_routine(db, credential, claim)
-        execution = await read_routine_execution(db, tenant_id, *claim)
-        evidence = await gather_routine_evidence(
-            db,
-            credential=credential,
-            routine_execution=claim,
-            routine=current,
-            platform=platform,
-            origin=None,
-            thread_parent=routine_thread_parent(current, observed),
-            execution=execution,
-            now=now,
-        )
+    ) -> tuple[CallerProof, datetime, RoutineFacts]:
+        if claim is not None:
+            assert routine is not None
+            current, ends_at = await _room_routine(db, credential, claim)
+            if current.agent_name != routine.agent_name:
+                raise ReadRefused("changed", unverified)
+            execution = await read_routine_execution(db, tenant_id, *claim)
+            evidence = await gather_routine_evidence(
+                db,
+                credential=credential,
+                routine_execution=claim,
+                routine=current,
+                platform=platform,
+                origin=None,
+                thread_parent=routine_thread_parent(current, observed),
+                execution=execution,
+                now=now,
+            )
+            facts = current
+            expires_at = min(execution.expires_at, ends_at) if execution is not None else now
+        else:
+            assert step is not None and credential.workflow_execution is not None
+            running = await _room_step(db, settings, credential)
+            if running.identity != step.identity:
+                raise ReadRefused("changed", unverified)
+            facts, expires_at = at_live_place(running.subject, observed), running.expires_at
+            owner = await find_platform_principal(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                external_id=facts.created_by_user_id or "",
+            )
+            evidence = RoutineEvidence(
+                routine=facts,
+                execution=credential.workflow_execution,
+                platform=platform,
+                owner=owner.account_id if owner and owner.foreign_home_id is None else None,
+                run_account=credential.account_id,
+                origin=None,
+                execution_active=expires_at > now,
+                # The run's version is still the published one (`bound_step`).
+                unedited=True,
+                thread_parent=routine_thread_parent(facts, observed),
+                held=None,
+                run_id=credential.workflow_execution.run_id,
+            )
         proof = classify_caller(evidence, tool_name=tool_name, now=now)
         if isinstance(proof, CallerRefused):
             raise ReadRefused("access", proof.message)
-        if current.agent_name != routine.agent_name:
-            raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        assert execution is not None
-        return proof, execution.expires_at, current
+        return proof, expires_at, facts
+
+    async def scope_for(db: AsyncSession, proof: CallerProof, observed: LiveGuild) -> RoomReadScope:
+        scope = await room_read_scope(
+            db,
+            proof=proof,
+            room_id=room_id,
+            thread_id=thread_id,
+            operation=operation,
+            live=observed,
+            test_run=step is not None and step.test,
+        )
+        if isinstance(scope, CallerRefused):
+            lost = scope.message == REFUSE_DISCORD_ACCESS_UNAVAILABLE
+            raise ReadRefused("unavailable" if lost else "access", scope.message)
+        return scope
+
+    async def proved_scope(
+        db: AsyncSession, now: datetime, observed: LiveGuild
+    ) -> tuple[CallerProof, RoomReadScope]:
+        proof, _, _ = await room_proof(db, now, observed)
+        scope = await scope_for(db, proof, observed)
+        if step is not None and step.author != credential.account_id:
+            # A step's author reads its output, so they must be allowed what it reads.
+            place = replace(proof.call_place, asker_user_id=step.author_id)
+            try:
+                theirs = await scope_for(db, replace(proof, call_place=place), observed)
+            except ReadRefused as refusal:
+                if refusal.reason == "unavailable":
+                    raise
+                raise ReadRefused("access", REFUSE_STEP_AUTHOR) from None
+            if theirs.space != scope.space:
+                raise ReadRefused("access", REFUSE_STEP_AUTHOR)
+        return proof, scope
 
     async with read_only_snapshot(sessions) as db:
-        proof, _, _ = await room_proof(db, await database_clock(db), live)
-        scope = await room_read_scope(
-            db, proof=proof, room_id=room_id, thread_id=thread_id, operation=operation, live=live
-        )
-    if isinstance(scope, CallerRefused):
-        reason = "unavailable" if scope.message == REFUSE_DISCORD_ACCESS_UNAVAILABLE else "access"
-        raise ReadRefused(reason, scope.message)
+        now = await database_clock(db)
+        proof, scope = await proved_scope(db, now, live)
+    if exact is not None:
+        assert step is not None
+        if not scope.all_readers_internal:
+            raise ReadRefused("access", REFUSE_STEP_GUESTS)
+        if not await step_may_write(
+            sessions,
+            settings,
+            step,
+            server=server,
+            tool=tool_name,
+            arguments=exact.ordered,
+            now=now,
+        ):
+            raise ReadRefused("access", REFUSE_STEP_WRITE)
 
     deadline = min(ready_by, scope.deadline, live.ready_by)
     loop = asyncio.get_running_loop()
@@ -831,9 +1008,9 @@ async def _decide_room_routine_read(
         now = await database_clock(db)
         current_proof, expires_at, current = await room_proof(db, now, live)
         if proof != current_proof:
-            raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+            raise ReadRefused("changed", unverified)
         require_owner(policy, current, live)
-        if not operator_permits_door_read(
+        if exact is None and not operator_permits_door_read(
             settings.tool_safety, server=registration.name, tool=tool_name, arguments=arguments
         ):
             raise ReadRefused("access")
@@ -842,8 +1019,9 @@ async def _decide_room_routine_read(
             sampled_at + (min(expires_at, credential.expires_at) - now).total_seconds(),
         )
         if loop.time() >= deadline:
-            raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        document = room_read_document(scope)
+            raise ReadRefused("expired", unverified)
+        gate = GateOff("routine", exact.op) if exact is not None else Read()
+        document = room_read_document(scope, gate)
 
         async def confirm_release(by: float) -> float:
             release_by = by
@@ -859,23 +1037,13 @@ async def _decide_room_routine_read(
             # Room evidence requires a read-only snapshot. The locked transaction below
             # repeats its proof and confirms that this observation is still current.
             async with read_only_snapshot(sessions) as scope_db:
-                scoped_proof, _, _ = await room_proof(
+                scoped_proof, current_scope = await proved_scope(
                     scope_db, await database_clock(scope_db), fresh_live
                 )
-                if proof != scoped_proof:
-                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-                current_scope = await room_read_scope(
-                    scope_db,
-                    proof=scoped_proof,
-                    room_id=room_id,
-                    thread_id=thread_id,
-                    operation=operation,
-                    live=fresh_live,
-                )
-            if isinstance(current_scope, CallerRefused):
-                raise ReadRefused("access", current_scope.message)
-            if room_read_document(current_scope) != document:
-                raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+            if proof != scoped_proof:
+                raise ReadRefused("changed", unverified)
+            if room_read_document(current_scope, gate) != document:
+                raise ReadRefused("changed", unverified)
             async with sessions.begin() as release_db:
                 token = await read_locked_door_token(release_db, jti=credential.jti)
                 if token is None or not live_session_token_row(
@@ -889,7 +1057,7 @@ async def _decide_room_routine_read(
                 now = await database_clock(release_db)
                 current_proof, expires_at, current = await room_proof(release_db, now, fresh_live)
                 if proof != current_proof:
-                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                    raise ReadRefused("changed", unverified)
                 policy = await current_read_policy(
                     release_db, tenant_id=tenant_id, revision=scope.policy_rev
                 )
@@ -904,6 +1072,7 @@ async def _decide_room_routine_read(
                     expires_at=min(expires_at, credential.expires_at),
                     by=min(release_by, current_scope.deadline),
                     current=loop.time(),
+                    refusal=unverified,
                 )
                 return release_by
 
@@ -914,4 +1083,8 @@ async def _decide_room_routine_read(
             document_text(document).encode("utf-8"),
             deadline,
             confirm_release=confirm_release,
+            signed_arguments=exact.ordered if exact is not None else None,
+            change=step.change(f"{registration.name}/{tool_name}", exact.match_hash)
+            if step is not None and exact is not None
+            else None,
         )

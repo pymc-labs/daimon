@@ -10,6 +10,7 @@ KINDS = {"write", "needs_a_person", "file_edit"}
 WHY = {
     "cli/commands/cutover/swap.py": "rules of the cutover, not kinds of tool",
     "cli/commands/mcp_registration.py": "counts each kind for the operator",
+    "core/connections/declared.py": "an operator's `write` rule",
     "core/door_approval.py": "a card is always asked for `needs_a_person`",
     "core/door_issue.py": "narrows the kind for the type checker",
     "core/door_routine.py": "the Gmail draft is a plain write",

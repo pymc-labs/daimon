@@ -19,6 +19,7 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     canonical_post,
+    edit_outcome,
     parse_door_body,
     public_door_answer,
 )
@@ -37,6 +38,7 @@ from daimon_door import (
     Read,
     Refused,
     Space,
+    UnattendedCaller,
     key_id,
 )
 from starlette.applications import Starlette
@@ -514,6 +516,55 @@ async def test_receiver_transport_refuses_unauthorized_writes(
         signed_arguments=signed,
     )
     assert reply == BufferedDoorReply(status)
+
+
+_RUN = replace(DOCUMENT, caller=UnattendedCaller("run", None))
+
+
+@pytest.mark.parametrize(
+    ("tool", "document", "signed", "status"),
+    [
+        pytest.param("rewrite", _RUN, "{}", 200, id="live run"),
+        pytest.param("rewrite", _RUN, '{"title":"changed"}', 503, id="other arguments"),
+        pytest.param("rewrite", _RUN, None, 403, id="arguments not checked"),
+        pytest.param("pay", _RUN, "{}", 503, id="needs a person"),
+        pytest.param(
+            "rewrite",
+            replace(_RUN, caller=UnattendedCaller("routine", None)),
+            "{}",
+            503,
+            id="routine",
+        ),
+    ],
+)
+async def test_an_unasked_write_is_signed_only_for_a_live_run(tool, document, signed, status):
+    door = REGISTRATION.door.model_copy(
+        update={"tools": (*REGISTRATION.door.tools, ("pay", "needs_a_person"))}
+    )
+    server = REGISTRATION.model_copy(update={"door": door})
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({server.name}), doors=(server,)
+    )
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx.Response(200, content=RESULT, headers={"content-type": "application/json"})
+
+    body = json.loads(CALL)
+    body["params"] = {"name": tool, "arguments": {}}
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        server,
+        signer,
+        "discord:19",
+        NOW,
+        replace(document, operation=GateOff("routine", _sha256(f"records\n{tool}\n{{}}"))),
+        transport=httpx.MockTransport(answer),
+        signed_arguments=signed,
+    )
+    assert reply.status == status, "only a live run's own write in a room is signed"
+    assert len(sent) == (status == 200), "an unsigned write is never sent"
 
 
 @pytest.mark.parametrize(
@@ -1732,3 +1783,45 @@ def test_receiver_signs_only_card_writes_on_the_approved_write_path() -> None:
     assert token and audience == document_text(document)
     with pytest.raises(ReservedAudience):
         signer.approved_write_token(REGISTRATION, "discord:19", NOW, DOCUMENT)
+
+
+def _tool_error(**meta: str) -> BufferedDoorReply:
+    result = {
+        "content": [{"type": "text", "text": "No"}],
+        "isError": True,
+        "_meta": {f"daimon/{key}": value for key, value in meta.items()},
+    }
+    return BufferedDoorReply(200, {"jsonrpc": "2.0", "id": 9, "result": result})
+
+
+def _rpc_error(code: int) -> BufferedDoorReply:
+    error = {"code": code, "message": "No"}
+    return BufferedDoorReply(200, {"jsonrpc": "2.0", "id": 9, "error": error})
+
+
+@pytest.mark.parametrize(
+    ("reply", "how", "outcome"),
+    [
+        pytest.param(BufferedDoorReply(200, json.loads(RESULT)), {}, "confirmed", id="good answer"),
+        pytest.param(_tool_error(effect="unchanged"), {}, "failed", id="unchanged"),
+        pytest.param(_tool_error(effect="needs_input"), {}, "failed", id="needs input"),
+        pytest.param(_rpc_error(-32602), {}, "failed", id="refused before running"),
+        pytest.param(None, {"sent": False}, "failed", id="not sent"),
+        pytest.param(_tool_error(), {}, "uncertain", id="no mark"),
+        pytest.param(_tool_error(effect="partial"), {}, "uncertain", id="partial"),
+        pytest.param(_tool_error(effect="changed"), {}, "uncertain", id="changed"),
+        pytest.param(_tool_error(outcome="unconfirmed"), {}, "uncertain", id="unconfirmed"),
+        pytest.param(
+            _tool_error(outcome="unconfirmed", effect="unchanged"),
+            {},
+            "uncertain",
+            id="unconfirmed and unchanged",
+        ),
+        pytest.param(_rpc_error(-32000), {}, "uncertain", id="other error"),
+        pytest.param(BufferedDoorReply(502), {}, "uncertain", id="bad status"),
+        pytest.param(None, {}, "uncertain", id="no reply"),
+        pytest.param(_tool_error(), {"marked": False}, "failed", id="no mark, a file edit"),
+    ],
+)
+def test_a_steps_change_failed_only_when_nothing_changed(reply, how, outcome):
+    assert edit_outcome(reply, **{"sent": True, "marked": True} | how) == outcome

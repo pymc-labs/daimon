@@ -99,6 +99,7 @@ from daimon.core.workflows.spec import (
 from daimon.core.workflows.taint import (
     NOT_CONNECTED,
     Catalog,
+    data_tools,
     named_tools,
     node_scopes,
     node_writes,
@@ -314,6 +315,7 @@ def validate_spec(
     _check_spec(spec, report)
     _check_durations(spec, report)
     _check_triggers(spec, catalog, now, run_budget_usd, report)
+    _check_data_tools(spec, catalog, platform, report)
     _check_channels(spec, platform, report)
     _check_platform(spec, platform, report)
     _check_calls(spec, workflows, report)
@@ -770,6 +772,9 @@ def _check_action(
             report.error("unknown_tool", message, node_id)
         elif catalog is not None and agent is not None and agent not in catalog.agents:
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
+    elif node.tool in data_tools(catalog):
+        message = f"Only an agent step can use {tool_label(node.tool)}, which works on company data"
+        report.error("data_tool", message, node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
@@ -1056,6 +1061,10 @@ def _check_poll(
     low, high = _POLL_EVERY
     if business_days(every) is None and not low <= parse_duration(every) <= high:
         report.error("poll_interval", "A poll runs every 1 minute to 1 day", where)
+    if tool in data_tools(catalog):
+        message = f"A poll can't use {tool_label(tool)}, which works on company data"
+        report.error("data_tool", message, where)
+        return
     if is_daimon_server(tool.rpartition("/")[0]) or tool_writes(tool, catalog):
         report.error("poll_tool", "A poll calls another service's read tool", where)
     if catalog is None:
@@ -1096,6 +1105,46 @@ def _check_agent(
         if not offers(catalog.agents[agent], tool):
             report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
     _check_rules(node_id, agent, node, catalog, report)
+
+
+def _check_data_tools(
+    spec: Spec, catalog: Catalog | None, platform: str | None, report: _Report
+) -> None:
+    """A company data tool an agent step names, held to what its runs may do with it: read it
+    in a Discord channel or thread, and change data only as the step's `writes_to` allows. The
+    step lists it, so the publisher says yes to the connection."""
+    known = data_tools(catalog)
+    for node_id, outer in spec.nodes.items():
+        node = outer.do if isinstance(outer, ForEachNode) else outer
+        if not isinstance(node, AgentNode):
+            continue
+        rules = node.writes if isinstance(node.writes, dict) else {}
+        scoped = {s.tool for s in node.writes_to or []}
+        agent = agent_of(spec, node) or ""
+        for tool in named_tools(node):
+            if (use := known.get(tool)) is None:
+                continue
+            label = tool_label(tool)
+            problem = None
+            if platform not in (None, "discord"):
+                problem = f"{label} uses company data, which workflows can't use in this chat app"
+            elif node.at is None:
+                problem = (
+                    f"{label} uses company data, so choose the channel or thread this step works in"
+                )
+            elif not isinstance(node.tools, list):
+                problem = f"{label} uses company data, so list each tool this step may use"
+            elif use == "unusable":
+                problem = f"A workflow can't use {label}: it needs a person or is turned off here"
+            elif use == "write" and tool in rules:
+                problem = f"{label} changes company data, so limit it with a scoped write instead"
+            elif use == "write" and tool not in scoped:
+                problem = f"{label} changes company data, so it needs a scoped write"
+            elif rule := (catalog.rules if catalog else {}).get(agent, {}).get(tool):
+                verb = "is refused" if rule == "deny" else "asks a person first"
+                problem = f"{label} {verb} here, so a workflow can't use it. Ask an admin"
+            if problem is not None:
+                report.error("data_tool", problem, node_id)
 
 
 def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
@@ -1205,14 +1254,15 @@ def _check_rules(
     report: _Report,
     bound: bool | None = None,
 ) -> None:
-    """A tool the step counts on that its agent's own tool rules refuse or ask about. An
+    """A tool the step counts on that its agent's own tool rules refuse or ask about (a company
+    data tool's is `_check_data_tools`'s). An
     agent step may ask, so it only warns. An Action cannot ask: a refused tool never runs
     (even after an approval that binds it), and an ask only an approval that binds it
     answers, so those are errors."""
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
-        if rule is None:
+        if rule is None or tool in data_tools(catalog):
             continue
         verb = "refuse" if rule == "deny" else "ask before"
         message = f"The agent's tool rules {verb} {tool_label(tool)}"

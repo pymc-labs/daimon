@@ -12,10 +12,12 @@ from daimon.core import agent_ownership
 from daimon.core._models import TaskContinuation, Watch, WatchFiring, WebPerson
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import ChannelAudience
+from daimon.core.config import DoorSettings
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.connections.requests import forget_left
+from daimon.core.door_selection import tool_fit
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
     Destination,
@@ -242,6 +244,35 @@ def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
         assert not nobody_there.asks
         with pytest.raises(ValueError, match="own turn"):
             replace(nobody_there, own=True)
+
+
+@pytest.mark.parametrize(
+    ("agent", "kind", "step", "where", "runs"),
+    [
+        ("agent_01Helper", "channel", "live", "step", {"look", "move"}),
+        ("agent_01Helper", "thread", "test", "run", {"look"}),
+        ("agent_01Helper", "dm", "live", "nowhere", set[str]()),
+        ("agent_01Helper", "dm", None, "run", {"look"}),
+        ("dm_agent_helper", "channel", "live", "step", {"look", "move"}),
+        ("dm_agent_helper", "channel", "test", "run", {"look"}),
+        ("dm_agent_helper", "channel", None, "run", {"look"}),
+        ("dm_agent_helper", "dm", None, "nowhere", set[str]()),
+        ("sh_agent_helper", "channel", "live", "nowhere", set[str]()),
+        ("sh_agent_helper", "channel", "test", "nowhere", set[str]()),
+        ("sh_agent_helper", "channel", None, "nowhere", set[str]()),
+    ],
+)
+def test_what_a_run_nobody_attends_may_use_of_a_data_server(
+    agent: str, kind: Any, step: Any, where: str, runs: set[str]
+) -> None:
+    """Only a live workflow step in a Discord room may be let to change anything."""
+    kinds = {"look": "read", "move": "write", "pay": "needs_a_person"}
+    door = DoorSettings.model_validate({"tools": list(kinds.items())})
+    routine = None if step else uuid.uuid4()
+    place = replace(ROOM, entry="routine", kind=kind, attended=False, routine_id=routine)
+    turn = AgentTurn(place, agent, None, step=step)
+    assert turn.where == where
+    assert {tool for tool in kinds if tool_fit(door, tool, turn.where) == "runs"} == runs
 
 
 @dataclass

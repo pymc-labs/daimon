@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
+    "DeclaredPolicy",
     "APPROVAL_SKIPPABLE_TOOLS",
     "APPROVAL_TOOLS",
     "CARDED_TOOLS",
@@ -1108,6 +1109,16 @@ class ToolSafetyPolicy(BaseModel):
 
 
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
+
+
+class DeclaredPolicy(ToolSafetyPolicy):
+    """The operator's policy with each company data server's tools read as declared."""
+
+    #: What a workflow's agent step may do with each `server/tool`: read it, write it under a
+    #: `writes_to` scope, or not use it at all.
+    data_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
+        default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
+    )
 
 
 def is_daimon_server(server_name: str) -> bool:

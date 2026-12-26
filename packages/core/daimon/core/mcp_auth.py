@@ -65,7 +65,10 @@ from daimon.core.stores.domain import (
     McpTokenSurface,
 )
 from daimon.core.turn_hold import TurnHold
-from mux.contracts.ids import Scope
+from mux.contracts.ids import Provider, Scope
+from mux.profiles.anthropic import MANAGED_AGENTS
+from mux.profiles.gemini import INLINE_REUSE
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -378,6 +381,11 @@ OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 #: What only an agent template's own turn is labelled: such a turn may reach a server Daimon
 #: signs for. `mint_agent_mcp_token` gives these to no other credential.
 TEMPLATE_TURN_LABELS: Final = frozenset({NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL})
+#: The provider each of them says the turn runs on.
+TEMPLATE_TURN_PROVIDERS: Final[Mapping[str, Provider]] = {
+    NO_CONFIRMATION_LABEL: INLINE_REUSE.provider,
+    OPENAI_TEMPLATE_MCP_LABEL: PERSISTENT_WORKSPACE.provider,
+}
 
 #: The same for an operator's own pinned deployment, which is no template: it mints one only
 #: where its file can't carry the turn (`template_mcp.needs_turn_credential`).
@@ -433,7 +441,8 @@ class DoorTokenFacts:
 
 @dataclass(frozen=True, slots=True)
 class SessionCredential:
-    """A Managed Agents session's ordinary credential, once the token verifier has admitted it.
+    """A Managed Agents session's ordinary credential, once the token verifier has admitted it,
+    or that of a room routine's or workflow step's turn on another `provider`.
 
     It names a person, an agent and a session's grant. The rest of a `DoorAuthority` (the
     session row, the agent's name and the seals) comes from the running turn, so this
@@ -450,11 +459,18 @@ class SessionCredential:
     asker_user_id: str | None
     session_kind: SessionKind | None = None
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
+    workflow_execution: WorkflowExecution | None = None
+    provider: Provider = MANAGED_AGENTS.provider
     connection: bool = False
     """The call came through the server's connection. The person's reach, the agent's setting and
     the room have let it through, so nothing has to be attached to the session."""
     by_rule: bool = False
     """An admin gave the tool full access, so the change needs no press on a card."""
+
+    @property
+    def unattended(self) -> bool:
+        """A routine or a workflow's agent step made this session, not a person's turn."""
+        return self.routine_execution is not None or self.workflow_execution is not None
 
 
 class _InvalidDoorCredential(ValueError):
@@ -535,6 +551,11 @@ def live_session_token_row(
 ) -> bool:
     return (
         _live_agent_row(row, authority=authority, jti=jti)
+        and (
+            not isinstance(authority, SessionCredential)
+            or TEMPLATE_TURN_PROVIDERS.get(row.label or "", MANAGED_AGENTS.provider)
+            == authority.provider
+        )
         and row.renewal_root is None
         and row.expires_at is not None
         and expires_at <= row.expires_at

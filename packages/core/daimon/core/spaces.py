@@ -154,13 +154,15 @@ PATHS: Final[Mapping[PathKey, PathRow]] = {
     ("routine", "teams", "channel"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", "thread"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", None): PathRow("none", "unknown", "no destination recorded"),
+    ("run", "discord", "channel"): PathRow("room facts", _FACTS, "the room a step works in"),
+    ("run", "discord", "thread"): PathRow("room facts", _FACTS, "the thread a step works in"),
     ("handle", "mcp", "personal"): PathRow(
         "one person's credential", "private", "a personal connection from an AI app"
     ),
     ("handle", "discord", "bound"): PathRow("room facts", _FACTS, "a key bound to a room"),
     ("handle", "slack", "bound"): PathRow("none", "outside", NO_FACTS),
     ("handle", "teams", "bound"): PathRow("none", "outside", NO_FACTS),
-    ("unknown", None, None): PathRow("none", "unknown", "a gone origin, a workflow, a key"),
+    ("unknown", None, None): PathRow("none", "unknown", "a gone origin, a private step, a key"),
 }
 #: A call held to a room is decided as from inside that room.
 HELD_PATH: Final[PathKey] = ("turn", "discord", "channel")

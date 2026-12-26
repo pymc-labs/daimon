@@ -25,7 +25,12 @@ from daimon.adapters.mcp.door_transport import (
     public_door_answer,
     rpc_refusal_message,
 )
-from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE, REFUSE_NO_ELIGIBLE_SPACE
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_STEP_REPEAT,
+    REFUSE_UNVERIFIED_STEP_PLACE,
+)
 from daimon.core.company_data_calls import note, open_call, server_time
 from daimon.core.config import DoorServer, Settings
 from daimon.core.connections.agent_use import OFF, UNCHECKED
@@ -39,6 +44,7 @@ from daimon.core.door_decision import (
     ReadRefused,
     confirm_private_read_release,
     decide_read,
+    read_decision_io,
 )
 from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_hosted import HostedCredential, decide_hosted_read, listed_hosted_reads
@@ -67,6 +73,7 @@ from daimon.core.stores import door_offers
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.file_grants import Conversation, forget_offer, save_offer, settle
 from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
+from daimon.core.workflows.runs import fail_change, send_change
 from daimon_door import FileFacts, FileGrantWrite, JsonValue, Placed, needs_exact_card
 from starlette.responses import JSONResponse, Response
 
@@ -91,6 +98,7 @@ def _called(body: dict[str, JsonValue]) -> JsonValue:
 
 
 _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
+_WRITE_UNCERTAIN = "This change may already have been made. Check before trying again."
 _DRAFT_STOPPED = "This run was stopped before saving your draft."
 _KEEP_TEAMS_S = 5
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
@@ -512,6 +520,9 @@ def build_door_handler(
                         request.body["id"],
                         _CALL_FAILED
                         if not draft_exchange_started
+                        else _WRITE_UNCERTAIN
+                        if isinstance(request.credential, SessionCredential)
+                        and request.credential.unattended
                         else _EDIT_UNCERTAIN
                         if _called(request.body) != PRIVATE_DRAFT
                         else _DRAFT_UNCERTAIN,
@@ -535,9 +546,11 @@ def build_door_handler(
                     params = request.body.get("params")
                     tool = params.get("name") if isinstance(params, dict) else None
                     # A Gmail draft needs no card: the read path decides it for a private chat.
+                    # Nobody can answer a card in an unattended run, so it decides those too.
                     if (
                         isinstance(tool, str)
                         and tool != PRIVATE_DRAFT
+                        and not request.credential.unattended
                         and needs_exact_card(dict(declaration.door.tools).get(tool))
                     ):
                         # The write transport owns the request deadline and classifies
@@ -621,6 +634,7 @@ def build_door_handler(
                             tool_name=tool_name,
                             arguments=arguments,
                             utc_now=utc_now,
+                            saved_agent=request.saved_agent,
                         )
                 except ReadRefused as refusal:
                     return refuse_read(
@@ -636,6 +650,8 @@ def build_door_handler(
                         ),
                     )
                 edits = isinstance(dispatch, PrivateReadDecision) and dispatch.edit is not None
+                change = dispatch.change if isinstance(dispatch, PrivateReadDecision) else None
+                change_saved = False
                 buffered = None
                 correlated = False
                 try:
@@ -651,6 +667,21 @@ def build_door_handler(
                     if isinstance(dispatch, PrivateReadDecision):
                         signed_arguments = dispatch.signed_arguments
                         signing_at = dispatch.signing_at
+                    if change is not None:
+                        # Saved first: an attempt that starts later must know of it.
+                        try:
+                            async with read_decision_io():
+                                stopped = await send_change(sessions, change, now=utc_now())
+                        except ReadRefused as refusal:
+                            return refuse_read(refusal.reason, admitted)
+                        if stopped is not None:
+                            detail = (
+                                REFUSE_STEP_REPEAT
+                                if stopped == "repeat"
+                                else REFUSE_UNVERIFIED_STEP_PLACE
+                            )
+                            return refuse_read("changed", admitted, detail=detail)
+                        change_saved = True
                     with server_time():
                         buffered = await buffer_door_reply(
                             admitted,
@@ -679,10 +710,24 @@ def build_door_handler(
                             # The server's answer still counts. The sweep settles what is left
                             # open as uncertain.
                             log.warning("door.edit_not_settled", error_type=type(error).__name__)
+                    answered = buffered if correlated else None
+                    if (
+                        change is not None
+                        and change_saved
+                        and edit_outcome(answered, sent=draft_exchange_started, marked=True)
+                        == "failed"
+                    ):
+                        try:
+                            await asyncio.shield(fail_change(sessions, change, now=utc_now()))
+                        except Exception as error:
+                            # It stays saved as sent, so nothing sends it again.
+                            log.warning("door.change_not_settled", error_type=type(error).__name__)
                 assert buffered is not None
                 facts = file_facts(buffered)
                 never_ran = edits and edit_never_ran(buffered)
-                unsure = edits and edit_outcome(buffered, sent=True) == "uncertain"
+                unsure = (edits or change is not None) and edit_outcome(
+                    buffered, sent=True, marked=change is not None
+                ) == "uncertain"
                 try:
                     if buffered.status not in (200, 202, 204):
                         if buffered.status == 403:
@@ -722,6 +767,9 @@ def build_door_handler(
                         elif never_ran:
                             response = receiver_tool_error(admitted.body["id"], EDITS_UNAVAILABLE)
                         else:
+                            if change is not None and unsure:
+                                said = cast("dict[str, list[JsonValue]]", answer["result"])
+                                said["content"].append({"type": "text", "text": _WRITE_UNCERTAIN})
                             response = JSONResponse(answer, status_code=buffered.status)
                     except (TypeError, ValueError, RecursionError):
                         return refuse(502, "invalid_response")
@@ -745,7 +793,9 @@ def build_door_handler(
                             refusal.reason,
                             admitted,
                             detail=(
-                                "This run was stopped before I could return the answer."
+                                _WRITE_UNCERTAIN
+                                if change is not None
+                                else "This run was stopped before I could return the answer."
                                 if refusal.reason == "cancelled"
                                 else refusal.message
                             ),

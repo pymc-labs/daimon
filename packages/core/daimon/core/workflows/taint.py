@@ -18,6 +18,7 @@ from daimon.core.lead_intake_execution import OUTSIDE_CONTENT_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
+    DeclaredPolicy,
     ToolSafetyPolicy,
     classify_tool,
 )
@@ -240,11 +241,19 @@ def untrusted_output(node: AnyNode) -> bool:
     return isinstance(inner, WaitNode)
 
 
+def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write", "unusable"]]:
+    """The company data servers' tools by `server/tool`, and what an agent step may do."""
+    policy = catalog.policy if catalog is not None else None
+    return policy.data_tools if isinstance(policy, DeclaredPolicy) else {}
+
+
 def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str]:
     if isinstance(node.tools, list):
         return frozenset(node.tools)
     agent = node.agent or (spec.defaults.agent if spec.defaults else None)
-    return catalog.agents.get(agent or "", frozenset())
+    tools = catalog.agents.get(agent or "", frozenset())
+    # A step gets company data only through the tools it lists.
+    return tools - data_tools(catalog).keys()
 
 
 def _exposed(node: AnyNode, spec: Spec, catalog: Catalog | None) -> bool:

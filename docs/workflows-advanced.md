@@ -146,6 +146,41 @@ A write goes out only when every argument fits. `created_by` allows only ids thi
 made. A write that fits goes out even when outside input steers the step. A scope
 needs `workflow_scoped_writes` and an admin's approval of its grant.
 
+## Company data in a step
+
+An Agent step can use a company data server, a [connection](connections.md), when it works
+in a Discord channel or public thread. List each tool in the step's `tools`, as
+`server/tool`: publishing then gives your yes to use it. Its agent can run on Claude, OpenAI
+or Gemini. Self-hosted agents can't use company data. A step on OpenAI needs its built-in
+tools approved, which gives it a shell, so what it reads can reach whatever that shell can.
+
+The agent must be allowed to use connections, and the
+[room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
+the person the run is for and for whoever published the version. In a test run they hold for
+whoever last edited the draft.
+
+A step's output shows what it read. Everyone who can open the workflow can see it, and
+publish warns when the workflow is shared.
+
+The step changes company data only through `writes_to`, in a live run. A `writes` setting
+is not enough. The scope stands in for the server's card, so a tool admins set to Ask first
+can change data. A read needs Full access. The room must also be one that only the team can
+read. Actions that need a person, file edits and personal Google tools stay closed. A test
+run only reads. Publish again to let a step use tools added to the server since.
+
+Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
+with no place, off Discord or on a self-hosted agent, and one that admins turned off or did
+not review.
+
+In one try, a step cannot send the same change twice, unless the first one certainly
+changed nothing. If the answer is lost or unclear, the step is told the change may have
+been made.
+
+If a step fails after a change that may have been made, Daimon does not retry it by itself.
+Where it would have, the run stops at that step until a person decides, and a For each item
+fails. The same holds when a spending limit stops the step. A loop that returns to the step
+can send the change again.
+
 ## Trust outside input
 
 A spec's `untrusted_waiver: <reason>` lets every step write after reading outside
