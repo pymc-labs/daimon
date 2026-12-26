@@ -350,13 +350,14 @@ class ReviewRunner:
                         await store.charge_reserve(
                             db, ask.id, owner=self.owner, markup=self.settings.billing.markup
                         )
-                        await store.finish(
+                        await store.save_delivery(
                             db,
                             ask.id,
-                            state="failed",
-                            now=self.clock(),
-                            note="provider create may have started before shutdown",
                             owner=self.owner,
+                            kind="notice",
+                            payload={"body": _failed(ask)},
+                            result_state="failed",
+                            now=self.clock(),
                         )
                     else:
                         await store.put_back(db, ask.id, owner=self.owner, keep_run=True)

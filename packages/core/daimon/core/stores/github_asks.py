@@ -263,6 +263,7 @@ async def save_delivery(
     row.delivery_expires_at = now + timedelta(hours=24)
     row.reserved_usd = Decimal(0)
     row.run_context = None
+    row.cleanup_pending = row.environment_id is not None
     row.lease_owner = None
     row.lease_expires_at = None
     if erased or findings is not None:

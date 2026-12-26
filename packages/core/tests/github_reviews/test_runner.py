@@ -1423,11 +1423,14 @@ async def test_shutdown_during_create_charges_and_cleans_without_restarting(worl
     await asyncio.wait_for(creating.wait(), 1)
     await runner.close()
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd, row.cost_estimated) == ("failed", Decimal(5), True)
+    assert (row.state, row.cost_usd, row.cost_estimated) == ("delivering", Decimal(5), True)
     assert row.cleanup_pending and row.environment_id == "environment"
     assert row.reserved_usd == 0
+    assert "Working" in world.github.comments[100]
     after = Model([review_text()])
     await world.drain(world.runner(after))
+    assert (await world.row(ask_id)).state == "failed"
+    assert "review failed on our side" in world.github.comments[100]
     assert not after.orders, "another paid run cannot start for the same ask"
 
 
