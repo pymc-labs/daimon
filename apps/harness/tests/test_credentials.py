@@ -465,7 +465,7 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
     assert "synthetic-mcp-initialization-secret" not in shown
     assert "mcp.unavailable server=daimon-mcp error=ExceptionGroup" in caplog.text
     assert "synthetic-mcp-initialization-secret" not in caplog.text
-    assert "[redacted]" in caplog.text
+    # The log names only the error's class, so no text of the reply reaches it to be redacted.
 
 
 def test_log_redaction_covers_other_turns_and_exception_tracebacks(caplog):
