@@ -80,7 +80,8 @@ from mux.testing.drivers.anthropic.ma import (
     send_events_response,
 )
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from ..harness import auth_identity
 
@@ -469,30 +470,38 @@ async def _settle(runtime: McpRuntime) -> None:
     worker = safety._workers.get((id(runtime), _SESSION))  # pyright: ignore[reportPrivateUsage]
     if worker is None:
         return
-    done, _ = await asyncio.wait({worker.task}, timeout=5)
-    if done:
+    # In short slices, so a loop that did not run shows as a slice that took far longer.
+    loop = asyncio.get_running_loop()
+    slices: list[float] = []
+    while not worker.task.done() and sum(slices) < 5:
+        before = loop.time()
+        await asyncio.wait({worker.task}, timeout=0.5)
+        slices.append(loop.time() - before)
+    if worker.task.done():
         worker.task.result()
         return
-    # Not finished in time: say where it stands, as the database and the pool see it, before
-    # it is stopped. A worker waiting on one answer of the database is told apart from a loop
-    # that was not running (the worker's stack is the same for both; the loop's lag is not).
+    # Say where it stands before it is stopped: what the worker awaits, and what the database
+    # sees, asked on a connection of its own because the pool may be the thing that is stuck.
     stack = "".join(
         line for frame in worker.task.get_stack(limit=3) for line in traceback.format_stack(frame)
     )
     engine = runtime.session_factory.kw["bind"]
-    async with engine.connect() as conn:
+    own = create_async_engine(engine.url, poolclass=NullPool)
+    async with asyncio.timeout(5), own.connect() as conn:
         activity = (
             await conn.execute(
                 text(
                     "SELECT pid, application_name, state, wait_event_type, wait_event, "
                     "now() - state_change AS in_state, left(query, 60) AS query "
-                    "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                    "FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
                 )
             )
         ).all()
     worker.task.cancel()
     raise AssertionError(
         f"the confirmation worker did not finish in 5 s\n{stack}\n"
+        f"0.5 s waits took: {[round(took, 2) for took in slices]}\n"
         f"pool: {engine.pool.status()}\n" + "\n".join(map(str, activity))
     )
 
