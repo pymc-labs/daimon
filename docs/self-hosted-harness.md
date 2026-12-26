@@ -212,7 +212,7 @@ web_search_price = "0.01"
   so commands cannot read it. A server with a
   `credential_ref` is called directly with the operator's credential.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
-  once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
+  once) stay in Daimon's catalog. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
@@ -220,10 +220,10 @@ web_search_price = "0.01"
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which
   keeps up to 20 MiB of working files within one account scope.
-- **Unreadable conversations.** When the harness keeps refusing only one
-  conversation, its thread goes on in a new session with its messages;
-  unreadable working files stay behind.
-- **Files.** Attached files, and those that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
+- **Unreadable conversations.** When the harness can't read just one conversation,
+  a person's message 30 seconds to 10 minutes later moves it to a new session with
+  its messages; unreadable files stay behind.
+- **Files.** Attached files, and those moving with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its
   `outputs` folder are attached to its reply, and again after a change. A file
@@ -241,7 +241,7 @@ The pool adds these limits:
 - **Restarts.** Stopping the manager removes every container and ends running
   replies as `restart`; waiting approvals survive. After a crash it
   keeps containers on its own image. A second manager refuses to start.
-  Timers and watch reports due while it is away or full wait.
+  Timers and watch reports due while it is away or full wait up to a day.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
   sit outside the Postgres backup. Checkpoints restore a conversation only
   when its volume is gone. A waiting approval then ends its reply: the next
@@ -250,8 +250,7 @@ The pool adds these limits:
 ## Upgrade the harness
 
 `docker compose --profile harness up -d --build`, or a new image tag, restarts
-the manager. Running replies are interrupted and conversations resume on the new
-image.
+the manager. Conversations resume on the new image.
 `up -d` afterwards without `--profile harness` leaves the manager running.
 
 An install set up before models came from the harness has three steps:
