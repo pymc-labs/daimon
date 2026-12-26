@@ -37,8 +37,8 @@ _WAITING_WIDTH = 600
 def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = None) -> str:
     """The line, empty where nothing can be used now. `only` is what a workflow step's tool list
     leaves. Past `_NAMES` it counts the rest and says where they are. An agent alone with its
-    person also reads what waits for their yes (`AgentUse.waiting`), so it does not take one they
-    name for one they lack."""
+    person also reads what waits for their yes and what works only elsewhere (`AgentUse.waiting`
+    and `away`), so it does not take one they name for one they lack."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
@@ -53,8 +53,9 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
         have = f"{', '.join(head)} and {last}" if head else last
         how = "use_tool, or make_change for one that asks first" if attended else "use_tool"
         said.append(f"You have {have}: {how}.")
-    if attended and (waiting := use.waiting):
-        said.append(card_words(waiting, limit=_WAITING_WIDTH))
+    if attended:
+        more = filter(None, (use.waiting, use.away))
+        said.extend(card_words(line, limit=_WAITING_WIDTH) for line in more)
     return "<connections>\n{}\n</connections>\n\n".format("\n".join(said)) if said else ""
 
 
