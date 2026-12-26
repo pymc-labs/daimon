@@ -175,7 +175,6 @@ async def test_non_admin_call_admin_tool_blocked(
 RELAXED_TOOL_NAMES = (
     "create_agent",
     "update_agent",
-    "attach_mcp_server",
     "fork_agent",
     "create_environment",
 )
@@ -198,12 +197,11 @@ session whose token carries an agent identity, never to an ordinary
 non-admin chat session's search."""
 
 CHAT_REMOVAL_TOOL_NAMES = (
-    "detach_mcp_server",
     "remove_skill",
     "remove_agent_key",
     "list_agent_keys",
 )
-"""The four chat-reachable removal tools: never admin-tagged, so they are
+"""The three chat-reachable removal tools: never admin-tagged, so they are
 discoverable by a non-admin session's search_tools like RELAXED_TOOL_NAMES,
 but also must never leak into a narrowed agent-chat session's tools/list."""
 

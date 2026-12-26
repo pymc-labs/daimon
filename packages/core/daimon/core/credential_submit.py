@@ -15,10 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import structlog
-from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from cryptography.fernet import MultiFernet
-from daimon.core.agent_pins import FormPinRefused, consume_form_unless_pinned
+from daimon.core.agent_pins import consume_form_unless_pinned
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.credential_requests import CredentialRequestOutcome
@@ -29,11 +27,6 @@ from daimon.core.env_file import (
     env_import_collisions,
     env_related_held,
 )
-from daimon.core.github_credentials import encrypt_token
-from daimon.core.mcp_attach import McpConnectDecision
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_oauth import begin_mcp_oauth_flow
-from daimon.core.mcp_token_connect import McpTokenConnector, connect_mcp_server_with_token
 from daimon.core.posted_controls import CardState
 from daimon.core.stores import credential_requests
 from daimon.core.stores.agent_files import (
@@ -44,10 +37,8 @@ from daimon.core.stores.agent_files import (
 from daimon.core.stores.domain import (
     ChatPlatform,
     CredentialRequestRow,
-    McpOAuthFlowRow,
     RepoAccessProof,
 )
-from daimon.core.stores.watch_credentials import save_watch_credential
 from daimon.core.turn_keys import list_turn_key_names
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -293,108 +284,6 @@ async def settle_credential_submit(
         return await record(session, row, platform=platform, carries_work=carries_work)
 
 
-async def apply_watch_credential_submit(
-    session_factory: async_sessionmaker[AsyncSession],
-    *,
-    row: CredentialRequestRow,
-    fernet: MultiFernet,
-    value: str,
-    now: datetime,
-) -> CredentialRequestRow | None:
-    """Spend the form and store the requester's own watch key in one transaction.
-
-    The key is keyed by the row's tenant, its requester's account and its
-    exact server URL, never by anything the submitter typed. It changes no
-    agent, so no agent pin applies. None when the form is no longer usable.
-    """
-    if row.kind != "watch_credential" or row.mcp_server_url is None:
-        raise ValueError("Not a watch key form")
-    async with session_factory() as session, session.begin():
-        consumed = await credential_requests.consume_credential_request(
-            session, token=row.token, now=now
-        )
-        if consumed is None:
-            return None
-        await save_watch_credential(
-            session,
-            tenant_id=consumed.tenant_id,
-            owner_account_id=consumed.account_id,
-            server_url=str(consumed.mcp_server_url),
-            token_encrypted=encrypt_token(fernet, value),
-            now=now,
-        )
-        await credential_requests.set_credential_request_outcome(
-            session, token=consumed.token, outcome="applied"
-        )
-        return consumed
-
-
-async def begin_oauth_submit(
-    session_factory: async_sessionmaker[AsyncSession],
-    *,
-    row: CredentialRequestRow,
-    agent: BetaManagedAgentsAgent | None,
-    app_root_url: str,
-    now: datetime,
-    door_names: frozenset[str],
-    location_verified: bool = False,
-) -> tuple[CredentialRequestRow | None, McpOAuthFlowRow | None]:
-    """Consume and mint atomically; completion's vault/MCP pin checks stay there."""
-    async with session_factory() as session, session.begin():
-        consumed = await consume_form_unless_pinned(
-            session, row=row, agent=agent, now=now, location_verified=location_verified
-        )
-        if consumed is not None and consumed.target in door_names:
-            raise FormPinRefused(DOOR_CONNECTION_REFUSAL)
-        flow = (
-            await begin_mcp_oauth_flow(
-                session, request=consumed, app_root_url=app_root_url, now=now
-            )
-            if consumed is not None
-            else None
-        )
-        return consumed, flow
-
-
-async def write_mcp_submit(
-    client: AsyncAnthropic,
-    *,
-    session_factory: async_sessionmaker[AsyncSession],
-    row: CredentialRequestRow,
-    door_names: frozenset[str],
-    fernet: MultiFernet | None,
-    value: str,
-    replace_allowed: bool,
-    jwt_secret: bytes,
-    public_url: str,
-    now: datetime,
-    connect: McpTokenConnector = connect_mcp_server_with_token,
-) -> None:
-    """Attach, publish, then vault-write after the adapter's token probe.
-
-    The connector retains its lock and fresh replacement checks; exceptions
-    reach the same platform audit/receipt boundary. The callback retains the
-    adapter's connector port.
-    """
-    assert row.mcp_server_url is not None
-    await connect(
-        client,
-        sessionmaker=session_factory,
-        fernet=fernet,
-        tenant_id=row.tenant_id,
-        agent_id=row.agent_id,
-        account_id=row.account_id,
-        server_name=row.target,
-        door_names=door_names,
-        mcp_server_url=row.mcp_server_url,
-        token=value,
-        replace_allowed=replace_allowed,
-        jwt_secret=jwt_secret,
-        public_url=public_url,
-        now=now,
-    )
-
-
 async def write_repo_submit(
     session: AsyncSession,
     *,
@@ -413,20 +302,6 @@ async def write_skill_repo_submit(
     proof: RepoAccessProof,
 ) -> frozenset[str]:
     raise ValueError("GitHub repository access requires a GitHub App grant.")
-
-
-async def prepare_mcp_submit(
-    *,
-    decide: Callable[[], Awaitable[McpConnectDecision]],
-    clock: Callable[[], datetime],
-) -> tuple[McpConnectDecision, datetime]:
-    """Snapshot the live platform replacement decision before opening the consume.
-
-    Adapters inject their decision helper unchanged. A refused replacement
-    still spends the form and receives the platform's existing receipt.
-    """
-    decision = await decide()
-    return decision, clock()
 
 
 CREDENTIAL_CARD_DEADLINE_SECONDS = 90.0

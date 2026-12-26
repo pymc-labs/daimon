@@ -59,6 +59,7 @@ async def record_continuation(
     source_space_binding: str | None = None,
     available_at: datetime | None = None,
     attended: bool = False,
+    own_turn: bool = False,
     counts_from: datetime | None = None,
 ) -> TaskContinuationRow:
     """Queue a continuation as `pending`. Writing it dispatches nothing.
@@ -91,6 +92,7 @@ async def record_continuation(
         source_space_binding=source_space_binding,
         reason=reason,
         attended=attended,
+        own_turn=own_turn,
         idempotency_key=idempotency_key,
         available_at=available_at,
     )
@@ -261,7 +263,8 @@ async def claim_wake_row(
             )
             .values(
                 status="claimed",
-                claimed_at=now,
+                # The first claim stays: a wake that is put back waits from then.
+                claimed_at=func.coalesce(TaskContinuation.claimed_at, now),
                 lease_owner=owner,
                 lease_expires_at=now + lease,
                 attempts=TaskContinuation.attempts + 1,

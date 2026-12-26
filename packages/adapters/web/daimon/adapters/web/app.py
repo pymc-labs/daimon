@@ -21,6 +21,9 @@ from daimon.adapters.web.avatars import avatars_router
 from daimon.adapters.web.channel_settings import channel_settings_router
 from daimon.adapters.web.channels import channels_router
 from daimon.adapters.web.chat import chat_router
+from daimon.adapters.web.connection_agents import connection_agents_router
+from daimon.adapters.web.connection_messages import connection_messages_router
+from daimon.adapters.web.connections import connections_router
 from daimon.adapters.web.credits import credits_router
 from daimon.adapters.web.evals import evals_router
 from daimon.adapters.web.features import features_router
@@ -166,6 +169,9 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(workflow_hooks_router(runtime))
     app.include_router(credits_router(runtime))
     app.include_router(integrations_router(runtime))
+    app.include_router(connection_messages_router(runtime))
+    app.include_router(connections_router(runtime))
+    app.include_router(connection_agents_router(runtime))
     app.include_router(invites_router(runtime))
     app.include_router(admin_router(runtime))
     app.include_router(artifact_viewing_router(runtime))

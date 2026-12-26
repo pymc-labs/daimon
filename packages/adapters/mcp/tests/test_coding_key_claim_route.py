@@ -71,7 +71,7 @@ def _client(
 ) -> httpx.AsyncClient:
     route = build_coding_key_claim_route(
         deps=AgentEditDeps(
-            door_names=frozenset(),
+            settings=None,
             client=build_fake_anthropic(_ROUTER.dispatch),
             session_factory=sessions,
             public_url="https://daimon.example.com/mcp",

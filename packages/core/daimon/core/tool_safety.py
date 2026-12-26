@@ -218,6 +218,36 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "set_agent_owners": "agent_id",
     "restore_library_skill_version": "skill_id",
     "approve_server_skill_update": "skill_id",
+    "use_my_connections": "origin_context_id",
+    "make_change": "tool",
+    "change_connection": "connection",
+    "remove_connection": "connection",
+    "share_connection": "connection",
+    "review_connection": "connection",
+    "decide_connection_request": "requests",
+    "pick_message_admins": "people",
+    "share_agent": "agent",
+}
+
+#: The carded tools that widen who reaches a connection or what it may do, delete one, or choose
+#: which admins are messaged about them.
+CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "change_connection",
+        "remove_connection",
+        "share_connection",
+        "review_connection",
+        "decide_connection_request",
+        "pick_message_admins",
+        "share_agent",
+    }
+)
+
+#: The carded tools about connections. Their cards name what the database says, so each needs
+#: `daimon.core.connections.agent_safety.connection_card`.
+CONNECTION_CARD_TOOLS: Final[frozenset[str]] = CONNECTION_MANAGE_TOOLS | {
+    "use_my_connections",
+    "make_change",
 }
 
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
@@ -703,8 +733,17 @@ APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
 # These names are protected even on unrecognised hosts or unrelated servers.
 PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "attach_mcp_server",
-        "detach_mcp_server",
+        "share_connection",
+        "change_connection",
+        "review_connection",
+        "add_connection",
+        "set_connection_key",
+        "decide_connection_request",
+        "pick_message_admins",
+        "share_agent",
+        "unshare_agent",
+        "unshare_connection",
+        "remove_connection",
         "update_agent",
         "request_agent_key",
         "remove_agent_key",
@@ -983,7 +1022,8 @@ class ToolSafetyPolicy(BaseModel):
         description=(
             "Apply workspace-admin tool rules for individual agents and MCP tools: third-party "
             "tools, and Daimon's own daimon-mcp/<tool> (ask and deny). "
-            "Off by default; stored rules remain editable but inactive until enabled."
+            "Off by default; stored rules remain editable but inactive until enabled, "
+            "except for a connection's tools, whose ask and deny rules always count."
         ),
     )
     effects: dict[str, ToolEffect] = Field(
@@ -1143,6 +1183,13 @@ def _keyed(keys: dict[str, ToolEffect], *, server_name: str, tool_name: str) -> 
 
 def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
+
+
+def unattended_write_listed(policy: ToolSafetyPolicy, *, server_name: str, tool_name: str) -> bool:
+    """Whether the operator lists the tool, its server or `*` among the writes that may run
+    where nobody watches."""
+    keys = policy.unattended_writes
+    return ANY_KEY in keys or _listed(keys, server_name=server_name, tool_name=tool_name)
 
 
 def operator_denied_key(
@@ -1343,13 +1390,15 @@ def proxy_refusal(name: str) -> str | None:
     The tools that wait for a person's Approve are listed under their own name
     so Managed Agents pauses on the name it sees; through the proxy the pause
     would be on `call_tool`, and a card there would approve nothing. The MCP
-    server refuses them with this text, and so does the driver.
+    server refuses them with this text, and so does the driver. The text is true
+    whether the tool is listed or a feature, a hold or the workspace hid it, so it
+    names none of those and says nothing of the workspace's settings.
     """
     if name not in APPROVAL_TOOLS:
         return None
     return (
-        f"Call {name} directly, not through call_tool: it is listed under its own "
-        "name so the person can approve it. Nothing was done."
+        f"{name} can't run through call_tool. If it is listed under its own name, call it "
+        "directly; if it is not listed, it is not available here. Nothing was done."
     )
 
 
@@ -1645,10 +1694,7 @@ def _decide_tool_call(
         return ToolVerdict(outcome="ask", effect=effect, reason="write_needs_confirmation")
     if not _confirmed_daimon_write(
         call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-    ) and (
-        ANY_KEY in policy.unattended_writes
-        or _listed(policy.unattended_writes, server_name=call.server_name, tool_name=call.tool_name)
-    ):
+    ) and unattended_write_listed(policy, server_name=call.server_name, tool_name=call.tool_name):
         return ToolVerdict(outcome="allow", effect=effect, reason="unattended_write_allowed")
     return ToolVerdict(outcome="deny", effect=effect, reason="unattended_write")
 

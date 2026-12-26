@@ -1,27 +1,18 @@
 # MCP servers
 
-Agent and deployment admins can connect Notion, Linear and other MCP servers and configure
-sign-in where needed.
+People add Notion, Linear and other MCP servers as [connections](connections.md#add-a-connection).
+Connect repos through [GitHub](github.md) instead. Operators set up sign-in and signed servers.
 
-## Connect a server
+## How sign-in works
 
-Ask the agent to connect a server. Only you can open its card. A server admin adds servers to
-shared agents. Anyone can sign in to a server already connected. Connect repos through
-[GitHub](github.md) without a token.
-
-- **Servers that need no sign-in (DeepWiki, Context7).** The address is enough.
-- **Servers that take a bearer token (Linear).** You get a private token form.
-  Daimon checks the token before storing it. Everyone using that agent shares it.
-- **Servers that sign people in through a browser (Notion, Slack, Atlassian).**
-  Follow the sign-in link. Daimon registers an OAuth client or uses yours (see below).
-  Approve in the browser to save the grant. Each person connects their own account.
+Where a server signs people in through a browser, Daimon registers an OAuth client or uses yours
+(see below), and each person connects their own account.
 
 The sign-in routes are `{origin}/oauth/mcp/start` and
 `{origin}/oauth/mcp/callback`. [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)
 must be reachable from a browser, and
 [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys) must be set. If a
-connection fails, the agent still answers and names the server it could not use.
-Ask it to disconnect the server or connect again.
+sign-in fails, the agent still answers and names the server it could not use.
 
 ## Register a client for servers without dynamic registration
 
@@ -97,6 +88,10 @@ message. Daimon signs and keeps the key outside the agent's sandbox.
 
 See [Data servers in rooms](outside-people.md#data-servers-in-rooms).
 
+People reach the server as a [connection](connections.md), never through an agent's own servers.
+The Spaces of the person who asks, the agent's own setting and the room decide who
+uses it. Its entry's `agents` list does not count.
+
 A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
 default to `false`. Enabling `erasure` records applicable deletion requests.
 Neither `personal_claims` nor `private_answers` alone authorizes a read.
@@ -113,17 +108,18 @@ address from agents before deleting its entry.
 Account deletion saves opted-in requests in its own transaction. The scheduler
 authorizes delivery separately.
 
-Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
-a registered agent and a tool declared as `read`. List one workspace as
+Personal reads require `door.personal_claims: true`, `channel_scoped: false`
+and a tool declared as `read`. List one workspace as
 `discord:<workspace_id>`. Use its external Discord ID in decimal digits without
 a leading zero and the receiver's exact name for `server`.
 
 In a coding tool, the agent reads as the requester. They must be signed in to the hub, belong
-to the workspace and belong to a Space that attaches the receiver.
+to the workspace and belong to a Space that lists the receiver.
 
 Doors are hidden from listings and the public settings dump. Keep the original
 configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always
-returns an empty 503. Sessions reach the door on `<root>/mcp/connectors/<name>`.
+returns an empty 503. `<root>/mcp/connectors/<name>` answers only conversations that
+had the server before it was a connection, until their next update.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
@@ -146,6 +142,8 @@ The token carries these claims:
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
 | `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
+
+A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. A call from an agent also signs that agent and its place.
 
 Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
@@ -196,7 +194,7 @@ and Gemini.
 | Step | What to provide or expect |
 | --- | --- |
 | Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. Add `titles` to name a tool on the progress card. |
-| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
+| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer and one workspace on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
 | Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
 | Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
 | Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
@@ -241,7 +239,7 @@ If set, `from_apps` must classify every write.
 
 | `from_apps` value | For | Meaning |
 | --- | --- | --- |
-| `everyday`, `sensitive` | `write`, `needs_a_person` | The person confirms the change in their own app. |
+| `everyday`, `sensitive` | `write`, `needs_a_person` | The person makes the change from their own app, which asks them. |
 | `chat_only` | `write`, `needs_a_person` | The change needs a Daimon chat. |
 | `file` | `file_edit`, `read` | Works on one of the person's files. Required for `file_edit`. Declaring one does not enable it. |
 | `facts` | `read` | Names a file for Daimon. Hidden from agents. |
@@ -275,8 +273,7 @@ Without this read, approval works as usual.
   "name": "records",
   "url": "https://records.example/mcp",
   "issuer": "example-issuer",
-  "workspaces": ["discord:19"],
-  "agents": ["<approved name>"]
+  "workspaces": ["discord:19"]
 }
 ```
 
@@ -307,14 +304,17 @@ Security audit retention covers the database login, local operator label and dat
 
 ### Servers that attribute writes to the requester
 
-A server that trusts one key rather than a signature, and attributes each write
-to the person who asked, is listed with `"auth": "bearer"` and
-`"requester_meta": true`. Its key goes in
+A server that trusts one key, and attributes each write to the person who asked,
+is listed with `"auth": "bearer"` and `"requester_meta": true`. Its key goes in
 [`DAIMON_MCP_IDENTITY__BEARERS`](configuration.md#daimon_mcp_identity__bearers),
-a JSON object by server name, kept apart from the server list so it can be a
-secret. Because the key is shared, a bearer server must also list the
-`workspaces` and the `agents` (by name) allowed to use it; any other agent
-gets a 403. No signing key is needed when every server is bearer.
+by server name. It must list the `workspaces` and the `agents` allowed to use it;
+any other agent gets a 403.
+
+An `agents` entry is a name or an id. The id is the UUID under "id to list" in
+`daimon mcp signed-pairs`, not the `agent_...` id. A name does not follow a
+rename, so `daimon agents rename` refuses while a server lists the agent by name.
+An id changes when the deployment moves to another Anthropic workspace. A door
+takes names only.
 
 ```bash
 DAIMON_MCP_IDENTITY__SERVERS='[{"name": "tools", "url": "https://tools.example.com/mcp",
@@ -324,10 +324,10 @@ DAIMON_MCP_IDENTITY__BEARERS='{"tools": "<key>"}'
 ```
 
 Daimon sends the key in place of the caller's own credential, which never
-reaches the server. On every `tools/call` it first removes any
+reaches the server. On every `tools/call` it removes any
 `params._meta.requester_platform_user_id`, `requester_conversation` and
-`requester_kind` the caller supplied, then sets them from the live run. Those
-keys are removed under `_meta` of every method, not only tool calls.
+`requester_kind` the caller supplied, then sets them from the live run. It removes
+those keys under `_meta` of every method.
 
 - `requester_platform_user_id`: the asker's user id (Discord only). For an
   unattended run, the person it runs for: a routine's owner, or whoever set up
@@ -335,9 +335,8 @@ keys are removed under `_meta` of every method, not only tool calls.
 - `requester_conversation`: `{"place_type": "channel" | "thread" | "dm",
   "channel_id": ..., "parent_channel_id": ...}`. `parent_channel_id` is a
   thread's channel and null otherwise. For a routine, its delivery place. A routine
-  with no place (no destination, or a thread with no parent) is stamped with the
-  asker and kind but no place, so a server that requires a place refuses every read
-  from it (fails closed); writes are unaffected.
+  with no place is stamped with the asker and kind but no place, so a server
+  that requires a place refuses its reads (fails closed); writes are unaffected.
 - `requester_kind`: `"person"` only while a person's own message or click is
   being answered. `"routine"` means any unattended run: a routine, watch,
   timer, continuation wake or DM routine. `"agent_chat"` is a turn a person
@@ -356,7 +355,7 @@ A DM that is not open yet is `{"place_type": "dm", "channel_id": null,
 
 A routine run is stamped only while its routine still exists, belongs to the
 same organisation and agent, and still has the owner signed into its
-credential when it started. A changed owner or agent means no stamp.
+credential when it started.
 `requester_conversation` is left out for a legacy thread with no recorded
 channel, or nowhere. A sender from another organisation, a replaced session and
 two turns at once carry none of the three fields, so a server must not treat a

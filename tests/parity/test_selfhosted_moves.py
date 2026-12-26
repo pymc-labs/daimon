@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,8 +84,6 @@ def _asks(kind: str, policy: str, **named: str) -> dict[str, Any]:
 class ClaudeWire:
     """Claude's API with one agent, whose sessions answer every message and leave a file."""
 
-    tenant_id: uuid.UUID
-    mcp_url: str
     down: bool = False
     sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     events: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -93,19 +91,19 @@ class ClaudeWire:
     uploaded: list[bytes] = field(default_factory=list)
     mounted: list[bytes] = field(default_factory=list)
 
-    def client(self) -> Any:
+    def client(self, tenant_id: uuid.UUID, mcp_url: str) -> Any:
         self.agent = ma_agent(
             id="agent_helper",
-            tenant_id=str(self.tenant_id),
+            tenant_id=str(tenant_id),
             name="Helper",
-            mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": self.mcp_url}],
+            mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": mcp_url}],
             tools=[
                 _asks("mcp_toolset", "always_allow", mcp_server_name="daimon-mcp"),
                 _asks("agent_toolset_20260401", "always_ask"),
             ],
         )
         self.agent.model.id = CLAUDE[1]
-        self.environment = ma_environment(tenant_id=self.tenant_id)
+        self.environment = ma_environment(tenant_id=tenant_id)
         self.environment.metadata["daimon_name"] = "e2e"
         router = MARouter()
         router.add_agent_list(self.agent)
@@ -310,7 +308,8 @@ class Moves:
         if to[0] == "anthropic":
             return any(b"totals" in file for file in self.claude.mounted)
         if to[0] == "openai":
-            return any(call.url.path == "/v1/files" for call in self.openai.requests)
+            uploads = [call for call in self.openai.requests if call.url.path == "/v1/files"]
+            return any(b"totals" in call.content for call in uploads)
         newest = max(self.workspaces(), key=lambda work: work.stat().st_ctime)
         return [path.read_text() for path in newest.rglob("report.txt")] == ["totals"]
 
@@ -334,14 +333,13 @@ async def moves(
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     # A pool gives each session a container of its own; one harness process stands in for it.
     monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
-    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as e2e:
+    claude = ClaudeWire()
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch, claude=claude.client) as e2e:
         monkeypatch.setenv(DEFAULT_KEY_ENV["openai"], "offline")
-        claude = ClaudeWire(e2e.tenant_id, str(e2e.deps.public_url))
         openai = FullWire(str(e2e.tenant_id))
         clients_for(monkeypatch, openai.handle)
         monkeypatch.setattr(openai_deployment, "_deployment_id", AsyncMock(return_value=DEPLOYMENT))
         monkeypatch.setattr(openai_deployment, "_environments", lambda *_: _Environments())
-        e2e.deps = replace(e2e.deps, anthropic=claude.client())
         async with sm.begin() as db:
             await scoped_config_write.set_fields(
                 db,
@@ -385,8 +383,7 @@ async def test_a_conversation_and_its_files_move_with_the_model(
             assert {name: (work / name).read_text() for name in FILES} == FILES
             history = moves.e2e.pi.records("start")[-1]["session"]
         else:
-            # OpenAI's deployment authorizes no upload: only the conversation reaches it.
-            assert moves.files_arrived(new) == (new != OPENAI)
+            assert moves.files_arrived(new)
             history = moves.prompt(new)
         for sent in range(1, moves.sent):
             assert f"Message {sent}" in history, "the conversation's earlier messages"

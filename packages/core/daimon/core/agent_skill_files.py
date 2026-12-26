@@ -108,6 +108,20 @@ async def _attached_skill(
     raise AgentEditError("This skill is not on the agent.", kind="not_found")
 
 
+async def _base_files(
+    deps: AgentEditDeps,
+    *,
+    actor: AgentActor,
+    agent: BetaManagedAgentsAgent,
+    skill_id: str,
+    version: str | None,
+) -> dict[str, bytes]:
+    """The files of the version an edit starts from: the one named, else the one pinned."""
+    pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
+    base = await concrete_version(deps, actor=actor, skill_id=skill_id, version=version or pinned)
+    return await download_files(deps, actor=actor, skill_id=skill_id, version=base)
+
+
 def version_order(version: str) -> tuple[int, str]:
     """Versions are increasing numbers in a string; anything else sorts before them."""
     return (int(version), version) if version.isdigit() else (-1, version)
@@ -220,21 +234,36 @@ async def save_skill_files(
             f"{too_big[0]} is over {MAX_EDIT_BYTES} bytes, the most the editor saves.",
             kind="invalid",
         )
+    original: dict[str, bytes] | None = None
     if kept:
         if skill_id is None:
             raise AgentEditError("A new skill has no files to keep.", kind="invalid")
-        pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
-        base = await concrete_version(
-            deps, actor=actor, skill_id=skill_id, version=version or pinned
+        original = await _base_files(
+            deps, actor=actor, agent=agent, skill_id=skill_id, version=version
         )
-        original = await download_files(deps, actor=actor, skill_id=skill_id, version=base)
         if not kept <= original.keys():
             raise AgentEditError("A kept file is not in the skill.", kind="invalid")
         bodies |= {path: original[path] for path in kept}
     try:
         bundle = bundle_from_files(bodies)
     except SkillIngestError as exc:
-        raise _refused(exc) from exc
+        # A skill already named so keeps its name; only a new name follows the rule.
+        if skill_id is None:
+            raise _refused(exc) from exc
+        try:
+            edited = bundle_from_files(bodies, stored=True)
+            old = bundle_from_files(
+                original
+                or await _base_files(
+                    deps, actor=actor, agent=agent, skill_id=skill_id, version=version
+                ),
+                stored=True,
+            )
+        except SkillIngestError:
+            raise _refused(exc) from exc
+        if edited.preview.name != old.preview.name:
+            raise _refused(exc) from exc
+        bundle = edited
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
 
     async def recheck(fresh: BetaManagedAgentsAgent) -> None:

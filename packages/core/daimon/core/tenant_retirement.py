@@ -399,7 +399,10 @@ def deleters(
         # Listed once per pass: every owner's vaults come from the same listing.
         nonlocal listed
         if listed is None:
-            listed = [(v.id, v.display_name) async for v in list_vaults(client, scope=vault_scope)]
+            listed = [
+                (v.id, v.display_name)
+                async for v in list_vaults(client, scope=vault_scope, include_archived=True)
+            ]
         for vault_id, name in listed:
             if names_owner(name, owner):
                 await delete_vault(client, vault_id, scope=vault_scope)

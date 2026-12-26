@@ -68,7 +68,6 @@ async def change_rule(
         actor = await get_or_create_platform_principal(
             session, platform="slack", external_id=user_id, tenant_id=tenant_id
         )
-    public_url = runtime.settings.mcp.public_url
     try:
         change = await set_channel_rule(
             runtime.anthropic,
@@ -89,7 +88,7 @@ async def change_rule(
             actor_account_id=actor.account_id,
             copy=copy,
             channel_label=await _channel_name(client, channel) if copy else None,
-            public_url=str(public_url) if public_url is not None else None,
+            settings=runtime.settings,
             release_agents=release,
         )
     except ChannelRuleRefused as exc:

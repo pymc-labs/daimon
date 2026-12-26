@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import anthropic
 import httpx
@@ -20,10 +21,10 @@ from daimon.core._models import WebPerson
 from daimon.core.config import Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.registry import BACKEND_NAMES
-from daimon.core.mcp_oauth.connector_tokens import connector_access_token
 from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
+    connector_tokens,
     erasure_capture,
     erasure_work,
     mcp_tokens,
@@ -35,10 +36,11 @@ from daimon.core.stores import (
     web_sessions,
     workspace_members,
 )
-from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
+from daimon.core.stores import connections as connections_store
+from daimon.core.stores.domain import CHAT_PLATFORMS, FeatureTarget, Platform, WebPersonRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
-from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     enable_all_providers,
     make_account,
@@ -46,7 +48,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
-from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults, record_sign_in, store_token
+from daimon.testing.mcp_sign_ins import SignInVaults
 from daimon.testing.turn_router import build_turn_router
 from mux.profiles import (
     INLINE_REUSE,
@@ -90,7 +92,12 @@ class Rig:
 
     @asynccontextmanager
     async def open(
-        self, *, delete_enabled: bool = True, visitor: bool = False, enrolled: bool = False
+        self,
+        *,
+        delete_enabled: bool = True,
+        visitor: bool = False,
+        enrolled: bool = False,
+        anthropic: anthropic.AsyncAnthropic | None = None,
     ) -> AsyncIterator[tuple[httpx.AsyncClient, Workspace]]:
         ws = await funded_workspace(self.factory)
         if visitor:
@@ -111,7 +118,9 @@ class Rig:
             "workspaces": [self.workspace],
             "door": {"tools": [], "erasure": True},
         }
-        async with self.client_for(enrolled=enrolled, delete_enabled=delete_enabled) as client:
+        async with self.client_for(
+            enrolled=enrolled, delete_enabled=delete_enabled, anthropic=anthropic
+        ) as client:
             yield client, ws
 
     @asynccontextmanager
@@ -194,6 +203,45 @@ async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> 
     assert body["memory"] == [] and body["connections"] == [], f"nothing else is held: {body}"
 
 
+async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:
+    """Only the person's own sign-in lists, under the connection's name, and only it ends:
+    also where Connections is off, as here."""
+    async with rig.open() as (client, ws):
+        other = await funded_workspace(rig.factory)
+        async with rig.factory.begin() as db:
+            await set_feature_value(
+                db, tenant_id=ws.tenant_id, target=FeatureTarget("workspace"), key="connections",
+                value="off", set_by=None, surface="web",
+            )  # fmt: skip
+            mine = await connections_store.create_connection(
+                db, tenant_id=ws.tenant_id, key="docs", name="Docs", url="https://docs.example.com/mcp",
+                sign_in="person", signed_server=None, added_by=None,
+            )  # fmt: skip
+            await connections_store.create_connection(
+                db, tenant_id=ws.tenant_id, key="open", name="Open", url="https://open.example.com/mcp",
+                sign_in="none", signed_server=None, added_by=None,
+            )  # fmt: skip
+            for account in (ws.person.account_id, other.person.account_id):
+                await connector_tokens.upsert_connector_token(
+                    db, tenant_id=ws.tenant_id, account_id=account, agent_id=mine.id,
+                    server_url=mine.url, access_token_encrypted=b"t", refresh_token_encrypted=None,
+                    token_endpoint="https://auth.example.com/token", client_id="c",
+                    client_secret_encrypted=None, token_endpoint_auth_method="none", scope=None,
+                    resource=None, expires_at=None, refresh_owner="daimon", now=datetime.now(UTC),
+                )  # fmt: skip
+        body = (await client.get("/api/profile")).json()
+        ended = await client.delete(f"/api/integrations/connections/{mine.id}/sign-in")
+        after = (await client.get("/api/profile")).json()
+        async with rig.factory() as db:
+            others = await connector_tokens.has_token(
+                db, agent_id=mine.id, account_id=other.person.account_id
+            )
+    assert body["connections"] == [{"kind": "connection", "label": "Docs", "key": str(mine.id)}], (
+        body
+    )
+    assert (ended.status_code, after["connections"], others) == (204, [], True), ended.text
+
+
 async def test_a_person_revokes_their_own_key_and_never_anothers(rig: Rig) -> None:
     async with rig.open() as (client, ws):
         mine = await _key(rig.factory, ws.person)
@@ -232,47 +280,6 @@ async def test_the_last_sign_in_stays_and_a_spare_can_go(rig: Rig) -> None:
         )
         assert (await client.delete(f"/api/profile/sign-ins/{spare}")).status_code == 200
         assert len((await client.get("/api/profile")).json()["sign_ins"]) == 1
-
-
-async def test_disconnecting_a_tool_server_leaves_no_key_and_never_claims_success_early(
-    rig: Rig,
-) -> None:
-    async with rig.open() as (client, ws):
-        fernet, agent_id = make_fernet(), uuid.uuid4()
-        owner = {
-            "tenant_id": ws.tenant_id,
-            "account_id": ws.person.account_id,
-            "agent_id": agent_id,
-        }
-        async with rig.factory.begin() as db:
-            await record_sign_in(db, **owner)
-            await store_token(db, fernet, **owner)
-        rig.vaults.hold(ws.person.account_id, agent_id)
-        listed = (await client.get("/api/profile")).json()["connections"]
-        assert [(c["kind"], c["key"]) for c in listed] == [("mcp", SIGN_IN_URL)], listed
-        body = {"kind": "mcp", "agent_id": str(agent_id), "key": SIGN_IN_URL}
-
-        rig.vaults.refusing = True
-        with pytest.raises(anthropic.PermissionDeniedError):  # a 500 page: a copy is left
-            await client.post("/api/profile/connections/disconnect", json=body)
-        rig.vaults.refusing = False
-        done = await client.post("/api/profile/connections/disconnect", json=body)
-        assert (done.status_code, done.json()) == (200, {"ok": True}), done.text
-
-        assert (await client.get("/api/profile")).json()["connections"] == []
-        assert rig.vaults.credentials == {}, "the vault copy went"
-        key = await connector_access_token(
-            rig.factory,
-            tenant_id=ws.tenant_id,
-            agent_id=agent_id,
-            server_url=SIGN_IN_URL,
-            requester_account_id=ws.person.account_id,
-            hide_personal=False,
-            fernet=fernet,
-        )
-        assert key is None, "the relay has no key for them"
-        again = await client.post("/api/profile/connections/disconnect", json=body)
-        assert again.status_code == 404, "there is nothing left to disconnect"
 
 
 def _assert_preview_identity(
@@ -1094,15 +1101,20 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
     paused = asyncio.Event()
     release = asyncio.Event()
 
-    async def hold_provider(_sessions):
+    async def hold_vaults(*_args, **_kwargs):
         paused.set()
         await release.wait()
+        return True
 
-    async def real_purge(**kwargs):
-        return await purge_module.purge_account(**kwargs, delete_provider=hold_provider)
-
-    monkeypatch.setattr(profile_module, "purge_account", real_purge)
-    async with committed_rig.open(enrolled=True) as (client, ws):
+    # The step after the commit that this test holds: the vaults at Anthropic.
+    monkeypatch.setattr(purge_module, "anthropic_configured", lambda _: True)
+    monkeypatch.setattr(purge_module, "_delete_owed_vaults", hold_vaults)
+    monkeypatch.setattr(
+        purge_module, "delete_personal_memory_stores_for_account", AsyncMock(return_value=True)
+    )
+    async with committed_rig.open(
+        enrolled=True, anthropic=anthropic.AsyncAnthropic(api_key="synthetic")
+    ) as (client, ws):
         preview = (await client.get("/api/profile/delete")).json()
         deletion = asyncio.create_task(
             client.post(
@@ -1142,7 +1154,14 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
             result = await deletion
 
         assert result.status_code == 200
-        assert result.json() == {"ok": True, "receiver_cleanup_queued": True, "warnings": []}
+        assert result.json() == {
+            "ok": True,
+            "receiver_cleanup_queued": True,
+            "warnings": [
+                "Daimon is still deleting your conversations from Anthropic. "
+                "You do not need to do anything."
+            ],
+        }
         async with sm() as db:
             assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
 

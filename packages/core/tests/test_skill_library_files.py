@@ -134,7 +134,7 @@ async def _setup(
         },
     )
     deps = AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=build_fake_anthropic(library.router().dispatch),
         session_factory=factory,
         public_url=None,
@@ -223,6 +223,26 @@ async def test_a_save_keeps_unchanged_files_from_the_loaded_version(
 
     assert (saved.name, saved.version) == ("notes", "3")
     assert library.versions["3"]["ref.md"] == b"reference", "ref.md is read from v2"
+
+
+async def test_a_skill_with_an_underscore_in_its_name_can_be_saved(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Daimon's own `marimo_notebooks` predates the rule a new name follows."""
+    library, deps, actor = await _setup(db_session, db_session_factory)
+    marimo = _SKILL_MD.replace("name: notes", "name: marimo_notebooks")
+    library.title = tenant_scoped_display_title(tenant_id=actor.tenant_id, name="marimo_notebooks")
+    library.versions = {"1": {"SKILL.md": marimo.encode()}}
+
+    saved = await skill_library_files.save_library_files(
+        deps,
+        actor=actor,
+        skill_id="sk_1",
+        files={"SKILL.md": marimo + "More.\n"},
+        expected_version="1",
+    )
+
+    assert (saved.name, saved.version) == ("marimo_notebooks", "2")
 
 
 async def test_a_save_may_not_rename_the_skill(

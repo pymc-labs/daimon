@@ -78,7 +78,7 @@
   "server_name": "acme-records",
   "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiLWRFbWRPWnNnN05vSWpTSUlZdG1hdXYtZW1GbkJGR0ZHelpydVFSNmhUVSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA4NSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.dACi_p6aWAu6v5J0UNkeXh-UEMVWuBMlkSW2-YSY1ilX6Jq3zdEH2r4GidkIcVj4LiO4LW3ccCMVqa4LLLDYDg",
   "verify_at": 1797206401,
-  "why": "a change a person approved in their own client, on a server that lets them make this one",
+  "why": "a change a person's own client sent, on a server that lets them make this one",
   "workspace": "chat:workspace-1",
   "writes": [
     "records_add",

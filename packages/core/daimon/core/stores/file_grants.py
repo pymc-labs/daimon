@@ -71,13 +71,14 @@ type End = Literal[
 @dataclass(frozen=True, slots=True)
 class Conversation:
     """Who, where, and through which agent and server. `id` is a chat's thread, or the
-    conversation of the agent the person's own app talks to; never an argument of a call."""
+    conversation of the agent the person's own app talks to; never an argument of a call. An app
+    that uses a file itself has neither conversation nor agent."""
 
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     platform_user_id: str
-    id: str
-    agent_id: uuid.UUID
+    id: str | None
+    agent_id: uuid.UUID | None
     server: str
     origin: Origin
 
@@ -151,8 +152,8 @@ def _here(where: Conversation) -> ColumnElement[bool]:
     return and_(
         FileGrant.tenant_id == where.tenant_id,
         FileGrant.account_id == where.account_id,
-        FileGrant.conversation == where.id,
-        FileGrant.agent_id == where.agent_id,
+        FileGrant.conversation.is_not_distinct_from(where.id),
+        FileGrant.agent_id.is_not_distinct_from(where.agent_id),
         FileGrant.server == where.server,
         FileGrant.platform_user_id == where.platform_user_id,
         FileGrant.origin == where.origin,
@@ -167,6 +168,7 @@ def _covers(tool: str) -> ColumnElement[bool]:
 
 
 def _offer(where: Conversation, file: str) -> OfferKey:
+    assert where.id is not None and where.agent_id is not None, "only a chat keeps what it read"
     return OfferKey(
         tenant_id=where.tenant_id,
         account_id=where.account_id,

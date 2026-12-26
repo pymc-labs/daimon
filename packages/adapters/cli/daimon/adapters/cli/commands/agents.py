@@ -49,7 +49,9 @@ from daimon.core.agent_lifecycle import (
     archive_agent_and_cleanup,
 )
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
+from daimon.core.agent_servers import server_url
 from daimon.core.authz import Subject
+from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
@@ -63,15 +65,18 @@ from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
-from daimon.core.specs import load_agent_spec
+from daimon.core.specs import (
+    IGNORED_ALWAYS_ASK_NOTICE,
+    AgentSpec,
+    ignored_always_ask,
+    load_agent_spec,
+)
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
 from daimon.core.stores.identity import get_or_create_cli_principal
@@ -139,10 +144,15 @@ async def _tool_rule_target(
         server, sep, tool = tool_key.partition("/")
         if not sep or not server or not tool or "/" in tool:
             raise StoreError("tool_key must be exactly server/tool")
-        url = next((s.url for s in agent.mcp_servers if s.name == server), None)
+        async with rt.sessionmaker() as session:
+            url = await server_url(session, tenant_id=tenant_id, agent=agent, name=server)
         if url is None:
-            raise StoreError(f"agent has no MCP server named {server!r}")
+            raise StoreError(f"no connection here is named {server!r}")
     return tenant_id, agent, url, str(principal.id)
+
+
+def _rules_on(rt: CliRuntime) -> bool:
+    return rt.settings.tool_safety.enabled and rt.settings.tool_safety.agent_rules
 
 
 @tool_rules_app.command("list")
@@ -162,13 +172,19 @@ def tool_rules_list_command(
                 rows = await tool_rules_store.list_rules(
                     session, tenant_id=tenant_id, agent_id=agent.id, channel_id=channel
                 )
+                urls = await connection_urls(session, tenant_id=tenant_id)
+            idle = [
+                row
+                for row in rows
+                if not rule_counts(urls, row.server_url, tool_safety=_rules_on(rt))
+            ]
             emit_rows(
                 console,
                 rows,
                 columns=("tool_key", "channel_id", "rule", "scope", "server_url", "revision"),
                 as_json=as_json,
             )
-            if not rt.settings.tool_safety.agent_rules:
+            if idle:
                 console.print(
                     "Agent tool rules are inactive until "
                     "DAIMON_TOOL_SAFETY__AGENT_RULES is enabled."
@@ -209,11 +225,16 @@ def tool_rules_set_command(
                     set_by=actor,
                     actor=Subject(is_admin=True, operator=True),
                 )
+                counts = rule_counts(
+                    await connection_urls(session, tenant_id=tenant_id),
+                    url,
+                    tool_safety=_rules_on(rt),
+                )
             console.print(
                 f"{agent_name} {tool_key} channel={channel or 'all'}: "
                 f"{row.rule} ({row.scope}), revision {row.revision}"
             )
-            if not rt.settings.tool_safety.agent_rules:
+            if not counts:
                 console.print("Inactive until DAIMON_TOOL_SAFETY__AGENT_RULES is enabled.")
 
     run_cli(_run(), console=console)
@@ -669,6 +690,12 @@ def agents_create_command(
     run_cli(_with_defaults(), console=console)
 
 
+def _tell_ignored_always_ask(console: Console, spec: AgentSpec) -> None:
+    """Say so when the file asks for approval at a toolset: Daimon does not use that setting."""
+    if toolsets := ignored_always_ask(spec):
+        console.print(IGNORED_ALWAYS_ASK_NOTICE.format(toolsets=", ".join(toolsets)))
+
+
 async def agents_create(
     *,
     rt: CliRuntime,
@@ -679,6 +706,7 @@ async def agents_create(
     yes: bool = False,
 ) -> None:
     spec = load_agent_spec(path)
+    _tell_ignored_always_ask(console, spec)
     if model is not None and model.provider == DEFAULT_BACKEND:
         spec.model = resolve_model(model.id)
     async with rt.sessionmaker() as session, session.begin():
@@ -711,13 +739,6 @@ async def agents_create(
         public_url = (
             str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
         )
-        door_names = rt.settings.mcp_identity.door_names
-        if adds_or_repoints_door(
-            (),
-            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-            door_names,
-        ):
-            raise SpecError(DOOR_CONNECTION_REFUSAL)
         # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
         # merged into the payload, credential guidance is applied, and spec_hash is
         # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
@@ -730,7 +751,7 @@ async def agents_create(
                 dry_run=False,
                 account_id=account_id,
                 public_url=public_url,
-                door_names=door_names,
+                settings=rt.settings,
                 managed=False,
                 sessions=records,
                 create_only=True,
@@ -811,6 +832,7 @@ async def agents_update(
     yes: bool = False,
 ) -> None:
     spec = load_agent_spec(path)
+    _tell_ignored_always_ask(console, spec)
     if spec.name != name:
         raise SpecError(
             f"cannot rename {name!r} -> {spec.name!r} via update; agent names are identity. "
@@ -836,15 +858,6 @@ async def agents_update(
         # reconciling under the old name would create a second agent beside it.
         raise StoreError(f"agent {name!r} is now named {found_name!r}; update it under that name.")
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    door_names = rt.settings.mcp_identity.door_names
-    if door_names:
-        merged_servers = merge_mcp_servers_with_ma(spec.mcp_servers, agent)
-        if adds_or_repoints_door(
-            ((server.name, server.url) for server in agent.mcp_servers),
-            ((str(server["name"]), str(server["url"])) for server in merged_servers or ()),
-            door_names,
-        ):
-            raise SpecError(DOOR_CONNECTION_REFUSAL)
     # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
     # re-merged into the payload. MA's update is a per-field partial merge: a raw
     # `tools` array would drop the inherited mcp_toolset while preserving the
@@ -860,7 +873,7 @@ async def agents_update(
         dry_run=False,
         account_id=derive_guild_account_uuid(tenant_id),
         public_url=public_url,
-        door_names=door_names,
+        settings=rt.settings,
         managed=False,
         references=rt.sessionmaker,
         sessions=rt.sessionmaker,
@@ -953,6 +966,17 @@ def _print_rename_plan(console: Console, plan: AgentRenamePlan, *, tenant_label:
         out(f"  {label}: {count}")
     if plan.policy_keys:
         out(f"Access policy keys to move: {', '.join(plan.policy_keys)}")
+    if plan.relay_servers_configured == 0:
+        out(
+            "No signed-identity server is configured in this process, so no server agent list "
+            "was checked. Run this where DAIMON_MCP_IDENTITY__SERVERS is set."
+        )
+    else:
+        out(
+            f"Checked the agent lists of {plan.relay_lists_checked} of "
+            f"{plan.relay_servers_configured} configured servers (the others list no agents or "
+            "serve other workspaces)."
+        )
 
 
 async def agents_rename(
@@ -978,6 +1002,7 @@ async def agents_rename(
         old=old,
         new=new,
         replace_seeded=replace_seeded,
+        relay_servers=rt.settings.mcp_identity.ordinary_servers,
         dry_run=True,
     )
     _print_rename_plan(console, preview.plan, tenant_label=tenant_label)
@@ -992,6 +1017,7 @@ async def agents_rename(
         old=old,
         new=new,
         replace_seeded=replace_seeded,
+        relay_servers=rt.settings.mcp_identity.ordinary_servers,
     )
     console.print(f"[green]✓ renamed agent {old!r} -> {new!r}[/green]")
     if result.unarchived:
@@ -1545,16 +1571,13 @@ async def agents_fork(
         )
         if source is None:
             raise StoreError(f"no agent named {src!r} in your account or system defaults.")
-        public_url = (
-            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-        )
         copy = await copy_agent(
             rt.anthropic,
             records,
             tenant_id=tenant_id,
             source=source,
             new_name=dst,
-            public_url=public_url,
+            settings=rt.settings,
             # The CLI is the deployment operator.
             subject=Subject(is_admin=True, operator=True),
             default_agent_name=rt.deployment_default.agent_name,
@@ -1769,6 +1792,7 @@ async def agents_owner(
         agent_owner,
         assign_agent_owner,
         clear_agent_owner,
+        owner_is_gone,
         remove_agent_co_owner,
     )
 
@@ -1799,7 +1823,13 @@ async def agents_owner(
         for co_owner in co_owners:
             console.print(f"{name}: co-owner {co_owner}", markup=False)
         if current is None and not co_owners:
-            console.print(f"{name}: no owner (admins only)", markup=False)
+            gone = await owner_is_gone(rt.sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+            console.print(
+                f"{name}: its owner's account is gone. Set a new owner."
+                if gone
+                else f"{name}: no owner (admins only)",
+                markup=False,
+            )
         return
     if change == "clear":
         confirm_or_abort(console, f"Clear {name}'s primary owner? Co-owners stay owners.", yes=yes)

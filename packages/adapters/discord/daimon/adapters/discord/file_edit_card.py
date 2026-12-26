@@ -190,9 +190,10 @@ class FileEditCards:
         self, question: FileQuestion, stopped: asyncio.Event
     ) -> Permission | NotAsked | End:
         """Post one card and wait, or join the card that already asks about this file."""
-        asking = question.asking
+        asking, place = question.asking, question.where.id
+        assert place is not None, "only a chat shows this card"
         # The first caller must be on the list before a second one reads the row.
-        async with self._asking.setdefault(question.where.id, asyncio.Lock()):
+        async with self._asking.setdefault(place, asyncio.Lock()):
             async with self._sessions.begin() as db:
                 found = await grants.ask_once(
                     db,

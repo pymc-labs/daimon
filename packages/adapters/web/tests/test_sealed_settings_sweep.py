@@ -70,8 +70,6 @@ SWEPT: dict[str, object] = {
     "DELETE /api/agents/{agent_id}/draft": None,
     "POST /api/agents/{agent_id}/apply": {},
     "POST /api/agents/{agent_id}/skills": {"files": {"SKILL.md": "x"}},
-    "PUT /api/agents/{agent_id}/mcp/{key}/token": {"token": "secret"},
-    "DELETE /api/agents/{agent_id}/mcp/{key}/token": None,
     "POST /api/agents/{agent_id}/revert": {"version": 1},
     "PATCH /api/admin/agent-access/{agent_id}": {"web": False},
     "PUT /api/channels/{channel_id}/default-agent": {"agent": None, "expected": None},
@@ -109,8 +107,12 @@ SWEPT: dict[str, object] = {
     "POST /api/channels/{channel_id}/threads/clear": {"thread_id": "t1", "kind": "progress_plans"},
     # Archiving clears every channel's pick of the environment; `SHARED_ENV` is picked by SEAL and OPEN.
     "DELETE /api/agents/environments/{environment_id}": None,
+    # Sharing an agent changes the agent's settings.
+    "POST /api/agents/{agent_id}/shares": {"audience": "everyone"},
+    "DELETE /api/agents/{agent_id}/shares/{share_id}": None,
 }
 
+_CONNECTION = "workspace level: no channel and no agent (connections)"
 _MANAGED = (
     "a seeded agent's managed refusal comes before the seal; the same handler reaches the seal "
     "for the custom agent in the same sweep"
@@ -127,16 +129,12 @@ OTHER_REFUSAL: dict[tuple[str, bool | None], tuple[int, str, str]] = {
         "the agent's own refusal: it is kept to its channel and cannot take web access from outside",
     ),
     ("DELETE /api/agents/{agent_id}/draft", True): (403, "is managed by defaults", _MANAGED),
-    ("DELETE /api/agents/{agent_id}/mcp/{key}/token", True): (
-        403,
-        "is managed by defaults",
-        _MANAGED,
-    ),
     ("PATCH /api/agents/{agent_id}/draft", True): (403, "is managed by defaults", _MANAGED),
     ("POST /api/agents/{agent_id}/apply", True): (403, "is managed by defaults", _MANAGED),
     ("POST /api/agents/{agent_id}/revert", True): (403, "is managed by defaults", _MANAGED),
     ("POST /api/agents/{agent_id}/skills", True): (403, "is managed by defaults", _MANAGED),
-    ("PUT /api/agents/{agent_id}/mcp/{key}/token", True): (
+    ("POST /api/agents/{agent_id}/shares", True): (403, "is managed by defaults", _MANAGED),
+    ("DELETE /api/agents/{agent_id}/shares/{share_id}", True): (
         403,
         "is managed by defaults",
         _MANAGED,
@@ -162,6 +160,12 @@ _HOOK = (
 _PAGE = "an artifact page, not a channel or an agent's settings"
 EXEMPT: dict[str, str] = {
     "POST /auth/logout": ("signs the caller out"),
+    "POST /api/routines/{routine_id}/uses/{connection_id}/stop": (
+        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
+    ),
+    "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": (
+        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
+    ),
     "POST /auth/{provider_id}/connect": ("links the caller's own sign-in"),
     "DELETE /api/me/accounts/{key}": ("a person's own data, not a channel or an agent's settings"),
     "POST /api/workspaces/switch": ("switches the caller's own workspace"),
@@ -306,6 +310,31 @@ EXEMPT: dict[str, str] = {
     "DELETE /api/integrations/tokens/{jti}": (
         "workspace level: no channel and no agent (API tokens; MANAGE_INTEGRATIONS)"
     ),
+    "POST /api/integrations/connections": _CONNECTION,
+    "POST /api/integrations/connections/asked/{request_id}": (
+        "the reader's own request, whose agent and channel the chat fixed when it asked"
+    ),
+    "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
+    "PUT /api/integrations/connections/messages/{kind}": (
+        "the reader's own choice of the private messages they get"
+    ),
+    "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
+    "DELETE /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
+    "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/key": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/pause": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/resume": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/shares": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/outside": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": (
+        "the reader's own yes to one agent, taken back"
+    ),
+    "PUT /api/integrations/connections/{connection_id}/tools": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": _CONNECTION,
     "POST /api/invites/{token}/accept": ("a person accepts their own invite"),
     "PATCH /api/admin/people/{person_id}": ("workspace level: no channel and no agent (people)"),
     "POST /api/admin/people/{person_id}/link": (
@@ -387,6 +416,8 @@ FILL = {
     "key_id": str(uuid.uuid4()),
     "skill_id": SKILL,
     "environment_id": "env_shared",
+    "connection_id": str(uuid.uuid4()),
+    "share_id": str(uuid.uuid4()),
 }
 SHARED_ENV = "Shared"
 OPEN_ENV = "OpenOnly"
@@ -429,6 +460,7 @@ async def _sealed(
         mcp=_MCP,  # pyright: ignore[reportArgumentType]
         turn=TurnSettings(channel_backends=True),
         tool_safety={"enabled": True, "agent_rules": True},  # pyright: ignore[reportArgumentType]
+        features={"connections": "on"},  # pyright: ignore[reportArgumentType]
     )
     # An environment SEAL and OPEN both pick (so the isolation view shows it), and one only OPEN picks.
     shared = ma_environment(id="env_shared", name=SHARED_ENV, tenant_id=owner.tenant_id)

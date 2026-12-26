@@ -45,16 +45,17 @@ class TestSlackRuntime:
             "resolver_cache",
             "turn_deps",
             "deployment_default",
-            "mcp_token_probe",
             "slack_http",
             "group_members",
             "dm_bursts",
             "notice_keys",
             "noticed_files",
+            "connections",
+            "confirmations",
         }, (
             "expected exactly settings/anthropic/sessionmaker/billing_config/http_client/"
-            "resolver_cache/turn_deps/deployment_default/mcp_token_probe/"
-            f"slack_http/group_members/dm_bursts/notice_keys/noticed_files fields, "
+            "resolver_cache/turn_deps/deployment_default/"
+            f"slack_http/group_members/dm_bursts/notice_keys/noticed_files/connections/confirmations fields, "
             f"got {fields}"
         )
 

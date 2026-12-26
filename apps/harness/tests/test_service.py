@@ -323,9 +323,9 @@ async def test_a_lookup_cut_by_a_stop_is_taken_up_again_at_start(tmp_path: Path)
         journal2 = Journal(tmp_path)
         usage = [e for e in journal2.events("session-1") if e.type == "usage"]
         journal2.close()
-        # A lookup still running holds the worker busy (no eviction) and a stop cancels it.
+        # A lookup still running never holds the worker busy, and a stop cancels it.
         lookups["slow"] = pending = asyncio.create_task(asyncio.Event().wait())
-        assert app.state.supervisor.busy()
+        assert not app.state.supervisor.busy()
     assert pending.cancelled()
     lookups.pop("slow", None)
     # No provider serves the model any more, so the recorded estimate is what is reported.

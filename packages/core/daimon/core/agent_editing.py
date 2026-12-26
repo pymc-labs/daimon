@@ -38,6 +38,7 @@ from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Action, AgentReach, Subject, Surface, authorize, build_agent_ref
 from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule
+from daimon.core.config import Settings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
@@ -53,20 +54,22 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
-from daimon.core.errors import AgentNameReserved, DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError, SpecError
 from daimon.core.features.model_input import (
+    MEMORY_KEYS,
     TOOLSET_TYPE,
     agent_builtins,
     builtin_enabled,
     guidance_applies,
+    memory_applies,
     with_builtin,
 )
 from daimon.core.features.snapshot import resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
-from daimon.core.mcp_attach import replaced_server_url
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_connection_names import definition_refusal, server_pairs
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -86,6 +89,7 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy, lock_access_policy
 from daimon.core.stores.channel_changes import write_channel_default
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -142,7 +146,7 @@ class AgentEditDeps:
     session_factory: async_sessionmaker[AsyncSession]
     # The deployment's own MCP URL: the reserved server must keep pointing at it.
     public_url: str | None
-    door_names: frozenset[str]
+    settings: Settings | None
     # `tool_safety.denied`: `builtin/<name>` entries forbid a built-in on every agent.
     denied_tools: Collection[str] = ()
     # This process's resolver cache. Other processes see an edit when their
@@ -157,8 +161,7 @@ def check_connection_limit(merged_mcp_count: int, label: str) -> None:
         raise AgentEditError(
             f"Cannot attach connections: the merged set ({merged_mcp_count}) "
             f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
-            f"Nothing was changed on '{label}'. Attach fewer, or use "
-            "detach_mcp_server before adding more.",
+            f"Nothing was changed on '{label}'. Attach fewer.",
             kind="invalid",
         )
 
@@ -434,7 +437,6 @@ async def write_agent_patch(
     agent: BetaManagedAgentsAgent,
     patch: AgentPatch,
     label: str,
-    mcp_replace_allowed: bool,
     expected_version: int | None = None,
 ) -> BetaManagedAgentsAgent:
     """Write ``patch`` to ``agent`` under one version retry. The caller has authorized it.
@@ -444,6 +446,10 @@ async def write_agent_patch(
     stale merge. With ``expected_version``, a fresh agent at any other version is
     refused as stale rather than overwritten.
     """
+    async with deps.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=actor.tenant_id, agent_id=agent.id, by=actor.account_id
+        )
     denied = denied_builtins(deps.denied_tools)
     scalar_patch: dict[str, Any] = {
         key: value
@@ -469,7 +475,7 @@ async def write_agent_patch(
             None,
             tenant_id=actor.tenant_id,
             agent_id=agent.id,
-            keys=("guidance",),
+            keys=("guidance", *MEMORY_KEYS),
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
         body["system"] = apply_credential_guidance(
@@ -477,6 +483,7 @@ async def write_agent_patch(
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
             new_tools=after,
+            memory=memory_applies(features),
         )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
@@ -502,34 +509,34 @@ async def write_agent_patch(
         if patch.mcp_servers is not None:
             # Every edit path writes here: a connection the agent already has under a name
             # reserved since stays, and a new one may not take that name.
-            current = {str(server.name) for server in fresh.mcp_servers or []}
+            current = {str(server.name): server.url for server in fresh.mcp_servers or []}
             for entry in patch.mcp_servers:
                 name = str(entry.get("name") or "")
                 if name not in current and (rejection := get_mcp_server_name_rejection(name)):
                     raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
-            if not mcp_replace_allowed and any(
-                replaced_server_url(
-                    fresh, server_name=str(entry.get("name")), url=str(entry.get("url"))
-                )
-                for entry in patch.mcp_servers
-            ):
-                # Attached under this name at another URL since the caller checked.
-                raise AgentEditError(
-                    f"'{label}' now has one of these server names at another URL; repointing "
-                    "it needs an admin. Nothing was changed.",
-                    kind="forbidden",
-                )
+                held = current.get(name)
+                if (
+                    not replace
+                    and held is not None
+                    and not same_mcp_url(held, str(entry.get("url")))
+                ):
+                    # Adding is no way to move a server everyone here uses to another address.
+                    raise AgentEditError(
+                        f"'{label}' already has '{name}' at another address. Nothing was changed.",
+                        kind="forbidden",
+                    )
             body["mcp_servers"] = (
                 list(patch.mcp_servers)
                 if replace
                 else merge_mcp_servers_with_ma(patch.mcp_servers, fresh)
             )
-            if adds_or_repoints_door(
+            refusal = definition_refusal(
                 ((server.name, server.url) for server in fresh.mcp_servers or []),
-                ((str(server["name"]), str(server["url"])) for server in body["mcp_servers"] or ()),
-                deps.door_names,
-            ):
-                raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
+                server_pairs(patch.mcp_servers),
+                deps.settings,
+            )
+            if refusal is not None:
+                raise AgentEditError(refusal, kind="invalid")
             merged_mcp_count = len(body["mcp_servers"] or [])
             check_connection_limit(merged_mcp_count, label)
         if patch.tools is not None:
@@ -604,6 +611,10 @@ async def write_builtin_tool(
 ) -> BetaManagedAgentsAgent:
     """Turn one built-in on or off (None: drop its own entry), keeping the rest of the
     toolset. The caller authorized it."""
+    async with deps.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=actor.tenant_id, agent_id=ma_agent_id, by=actor.account_id
+        )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         tools = with_builtin([ma_tool_to_param(t) for t in fresh.tools], tool, enabled)
@@ -753,14 +764,12 @@ async def update_agent(
         if rejection is not None:
             raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     agent = await load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
-    # The owner or an admin passed above, which is who may repoint a server.
     return await write_agent_patch(
         deps,
         actor=actor,
         agent=agent,
         patch=patch,
         label=agent.name,
-        mcp_replace_allowed=True,
         expected_version=expected_version,
     )
 
@@ -973,12 +982,6 @@ async def create_agent(
             )
         except AgentNameReserved as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc
-        if adds_or_repoints_door(
-            (),
-            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-            deps.door_names,
-        ):
-            raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
         try:
             outcome = await reconcile_agent(
                 deps.client,
@@ -991,13 +994,15 @@ async def create_agent(
                 # it is not in the seeded spec list.
                 managed=False,
                 sessions=records,
-                door_names=deps.door_names,
+                settings=deps.settings,
                 # Never update an agent that took the name since the check above.
                 create_only=True,
                 on_provider_create=creation.remember,
             )
         except AgentNameTaken as exc:
             raise AgentNameTakenError(spec.name) from exc
+        except SpecError as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
         if outcome.anthropic_id is None:
             raise AgentEditError(
                 "create_agent: reconcile returned no agent id — report this as a bug",

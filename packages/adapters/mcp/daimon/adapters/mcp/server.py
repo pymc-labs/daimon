@@ -95,6 +95,10 @@ from daimon.adapters.mcp.tools.channel_rules import register_channel_rule_tools
 from daimon.adapters.mcp.tools.channel_skills import register_channel_skill_tools
 from daimon.adapters.mcp.tools.channels import register_channel_tools
 from daimon.adapters.mcp.tools.cli_token import register_cli_token_tool
+from daimon.adapters.mcp.tools.connection_forms import register_connection_form_tools
+from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
+from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.adapters.mcp.tools.connections import register_connection_chat_tools
 from daimon.adapters.mcp.tools.credential_requests import register_credential_request_tools
 from daimon.adapters.mcp.tools.credit_reports import register_credit_report_tools
 from daimon.adapters.mcp.tools.github_app import register_github_app_tools
@@ -158,6 +162,9 @@ from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.company_data_calls import CallLog
 from daimon.core.config import Settings, load_settings
+from daimon.core.connections import declared
+from daimon.core.connections.deps import build as build_connection_deps
+from daimon.core.connections.move_sweep import open_data_servers
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, build_writer_engine
 from daimon.core.defaults.loader import parse_deployment_default
@@ -523,6 +530,9 @@ def create_mcp_app(
                 if engine is not None
                 else nullcontext()
             ):
+                await declared.refresh(effective_sessionmaker, effective_settings.mcp_identity)
+                if runtime.connections is not None:
+                    await open_data_servers(runtime.connections)
                 yield
         finally:
             mark_shutting_down()
@@ -618,6 +628,11 @@ def create_mcp_app(
                        eval_settings.simulator_effort, effective_settings.billing.markup),
         git_root=Path(tempfile.gettempdir()) / "daimon-eval-git", objects=artifact_store,
     )  # fmt: skip
+    sender = None
+    if signer is not None and effective_settings.mcp_identity.doors:
+        from daimon.adapters.mcp.door_sender import DoorSender
+
+        sender = DoorSender(effective_settings, signer, calls)
     runtime = McpRuntime(
         session_factory=effective_sessionmaker,
         client=effective_anthropic,
@@ -633,9 +648,18 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_signer=signer,
         eval_world=eval_world,
+        connections=build_connection_deps(
+            sessions=effective_sessionmaker,
+            client=effective_anthropic,
+            fernet=fernet,
+            settings=effective_settings,
+            sender=sender,
+        ),
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
+    from daimon.adapters.mcp.middleware.isolated_tools import IsolationCheck
 
+    identity_middleware.attach_isolation_check(IsolationCheck(runtime))
     identity_middleware.attach_host_call_gate(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )
@@ -650,6 +674,10 @@ def create_mcp_app(
     vault.register_vault_tools(mcp, runtime)
     register_credential_request_tools(mcp, runtime)
     register_secret_share_tools(mcp, runtime)
+    register_connection_chat_tools(mcp, runtime)
+    register_connection_form_tools(mcp, runtime)
+    register_connection_message_tools(mcp, runtime)
+    register_connection_use_tools(mcp, runtime)
     register_setup_target_tools(mcp, runtime)
     register_task_continuity_tools(mcp, runtime)  # hand off a task / start fresh
     register_helper_tools(mcp, runtime)  # ask helper agents inside this turn
@@ -812,7 +840,7 @@ def create_mcp_app(
                     if effective_settings.mcp.public_url is not None
                     else None
                 ),
-                door_names=effective_settings.mcp_identity.door_names,
+                settings=effective_settings,
                 denied_tools=effective_settings.tool_safety.denied,
                 resolver_cache=runtime.resolver_cache,
                 deployment_default=deployment_default,
@@ -824,7 +852,7 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
-    signed_room = None
+    signed_room = app_read = None
     signed_servers = None
     if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
@@ -857,19 +885,44 @@ def create_mcp_app(
         if identity.doors:
             if signer is not None:
                 from daimon.adapters.mcp.company_data_changes import ChangeDesk
-                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.door_relay import at_its_level, build_door_handler
                 from daimon.adapters.mcp.file_access import FileDesk
                 from daimon.adapters.mcp.personal_decision import decide_personal
+                from daimon.core.connections.calls import refusal
                 from daimon.core.discord_admission import DiscordAdmission
+                from daimon.core.door_hosted import HostedCredential
+                from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
+                from daimon.core.mcp_auth import SessionCredential
 
                 # The session relay and personal tools share one Discord reader.
                 discord = DiscordAdmission(effective_settings, effective_sessionmaker)
-                signed_room = build_door_handler(
+                assert runtime.connections is not None, "built above"
+                allowed = partial(refusal, runtime.connections)
+
+                async def agent_behind(credential: SessionCredential | HostedCredential) -> str:
+                    agent = await find_agent_by_derived_uuid_cached(
+                        runtime.client,
+                        runtime.resolver_cache,
+                        tenant_id=credential.tenant_id,
+                        agent_id=credential.agent_id,
+                        records=runtime.session_factory,
+                    )
+                    if agent is None:
+                        raise LookupError("the agent of this session wasn't found")
+                    return agent.id
+
+                signed_room = at_its_level(
+                    build_door_handler(
+                        settings=effective_settings,
+                        discord=discord,
+                        signer=signer,
+                        client=effective_anthropic,
+                        sessions=effective_sessionmaker,
+                    ),
                     settings=effective_settings,
-                    discord=discord,
-                    signer=signer,
-                    client=effective_anthropic,
                     sessions=effective_sessionmaker,
+                    agent_id=agent_behind,
+                    refused=partial(allowed, attached=True),
                 )
                 app.state.decide_personal = partial(
                     decide_personal,
@@ -888,6 +941,7 @@ def create_mcp_app(
                     settings=effective_settings,
                     signer=signer,
                     decide=app.state.decide_personal,
+                    allowed=allowed,
                 )
                 app.state.change_desk = desk
                 files = FileDesk(
@@ -898,7 +952,7 @@ def create_mcp_app(
                     changes=desk,
                 )
                 app.state.file_desk = files
-                register_agent_company_data_tools(
+                app_read = register_agent_company_data_tools(
                     mcp,
                     runtime,
                     decide=app.state.decide_personal,
@@ -951,6 +1005,18 @@ def create_mcp_app(
             signed=signed_servers,
             calls=calls,
         )
+        if sender is not None and app_read is not None:
+            from daimon.adapters.mcp.door_sender import Routes
+            from daimon.adapters.mcp.tools.hub import wait_left
+
+            sender.routes = Routes(
+                relay,
+                app_read,
+                app.state.decide_personal,
+                app.state.change_desk,
+                app.state.file_desk,
+                wait_left,
+            )
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])
@@ -1039,7 +1105,7 @@ def create_mcp_app(
             # server names: pinned to a public address, no redirects, no proxies.
             http_client_factory=lambda: pinned_http_client(timeout=20.0),
         )
-        app.add_route("/oauth/mcp/start", mcp_oauth_start, methods=["GET"])
+        app.add_route("/oauth/mcp/start", mcp_oauth_start, methods=["GET", "POST"])
         app.add_route("/oauth/mcp/callback", mcp_oauth_callback, methods=["GET"])
     else:
         log.info("mcp oauth disabled", reason="no crypto keys or public url")

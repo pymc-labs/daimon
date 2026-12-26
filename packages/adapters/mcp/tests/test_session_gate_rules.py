@@ -14,7 +14,7 @@ from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
 from daimon.core.stores.domain import Role
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import CONNECTION_CARD_TOOLS, ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
 
 from .harness import auth_identity, discord_turn_origin
@@ -472,20 +472,32 @@ async def test_recorded_pre_watch_cards_preserve_non_watch_actions_only(
     ) is (modern or requested == "request_agent_backend_switch")
 
 
+_SERVER_SKILL_CARDS = {"add_server_skill", "approve_server_skill_update"}
+
+
 @pytest.mark.parametrize(
-    ("tool", "proven"),
-    [("add_skill", True), ("add_server_skill", False), ("approve_server_skill_update", False)],
+    ("before", "tool", "proven"),
+    [
+        (CONNECTION_CARD_TOOLS, "add_skill", True),
+        (CONNECTION_CARD_TOOLS, "add_server_skill", True),
+        (CONNECTION_CARD_TOOLS, "make_change", False),
+        (CONNECTION_CARD_TOOLS, "review_connection", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_skill", True),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_server_skill", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "approve_server_skill_update", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "make_change", False),
+    ],
 )
-async def test_a_bind_from_before_server_skills_proves_other_cards_never_theirs(
-    monkeypatch, tool, proven
+async def test_a_bind_from_before_new_carded_tools_proves_other_cards_never_theirs(
+    monkeypatch, before, tool, proven
 ):
+    """Claim 3: a session bound before a card existed never proves that card's press."""
     from daimon.core.tool_safety import CARDED_TOOLS, CONFIRMED_DAIMON_TOOLS, WATCH_CONFIRMED_TOOLS
 
     policy = ToolSafetyPolicy(enabled=True)
     runtime = _runtime()
     runtime.settings.tool_safety = policy
     monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
-    before = {"add_server_skill", "approve_server_skill_update"}
     recorded = session_tools(
         AGENT,
         frozenset(),
@@ -493,7 +505,7 @@ async def test_a_bind_from_before_server_skills_proves_other_cards_never_theirs(
         public_url="https://mcp.example/mcp",
         confirmed_tools=(WATCH_CONFIRMED_TOOLS | set(CARDED_TOOLS) | {"approve_reach"}) - before,
     )
-    # Policy on asks on every confirmed tool; the older bind held all but the new two.
+    # Policy on asks on every confirmed tool; the older bind held all but the new ones.
     older = _session_gate._without_configs(recorded, frozenset(before))  # pyright: ignore[reportPrivateUsage]
     assert before <= set(CONFIRMED_DAIMON_TOOLS)
     live = SimpleNamespace(

@@ -119,9 +119,7 @@ async def _setup(
     )
     client = build_fake_anthropic(world.router.dispatch)
     deps = AgentChangeDeps(
-        edit=AgentEditDeps(
-            door_names=frozenset(), client=client, session_factory=factory, public_url=None
-        ),
+        edit=AgentEditDeps(settings=None, client=client, session_factory=factory, public_url=None),
         view=AgentViewDeps(client=client, session_factory=factory, markup=Decimal(1)),
     )
     actor = AgentActor(

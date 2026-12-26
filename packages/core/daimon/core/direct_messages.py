@@ -28,7 +28,9 @@ from daimon.core.access_policy import (
 from daimon.core.authz import build_subject
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
-from daimon.core.dm_access import dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.continuity.continuation import check_wake_responder
+from daimon.core.dm_access import DMS_OFF, dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.dm_access import SEALED_SINCE_MESSAGE as SEALED_SINCE_MESSAGE
 from daimon.core.dm_access import source_is_sealed as _source_is_sealed
 from daimon.core.dm_access import tenant_ready as tenant_ready
 from daimon.core.errors import UserFacingError
@@ -352,12 +354,6 @@ SEALED_SOURCE_MESSAGE = (
 
 SHARED_SOURCE_MESSAGE = (
     "This channel is shared with another organisation, so it can't move to a DM. Keep working here."
-)
-
-
-SEALED_SINCE_MESSAGE = (
-    "This DM was closed because its channel no longer lets its conversation move to a DM."
-    "\n\nKeep working in that channel."
 )
 
 
@@ -804,6 +800,7 @@ async def _run_admitted_dm_turn(
     destination: AbstractAsyncContextManager[None] | None = None,
     origin: TurnContext = "chat",
     watch_row: TaskContinuationRow | None = None,
+    continues: TaskContinuationRow | None = None,
     confirm_write: ConfirmationHook | None = None,
     approval_host: RoomWriteHost | None = None,
     card_for: DmTurnCard | None = None,
@@ -825,7 +822,8 @@ async def _run_admitted_dm_turn(
     sealed during the turn (it may raise its own refusal). Without `card_for`
     nothing is rendered while the turn runs and the caller delivers the answer;
     with it, the adapter's lifecycle shows progress and may deliver the answer
-    itself. A recovery after a dead session renders nothing either way. Without
+    itself. A recovery after a dead session renders nothing either way. `continues` is the
+    queued work of the person's own that the turn carries on. Without
     `confirm_write` a write that needs approval is refused, as on any surface with
     no card. `request_text` is the person's own words, for the turn's MCP context, and
     `request_ref` their message's id; `platform_channel_id` and `platform_message_id`
@@ -882,7 +880,7 @@ async def _run_admitted_dm_turn(
                 user_message=user_message,
                 request_text=None if watch_row is not None else request_text,
                 request_ref=request_ref,
-                continues=watch_row,
+                continues=watch_row or continues,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
                 workspace_files=workspace_files,
@@ -985,6 +983,7 @@ async def reply_to_dm_result(
     platform_channel_id: str | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
+    continues: TaskContinuationRow | None = None,
 ) -> DirectMessageReply | None:
     """Admit every DM, serialize its scope, run a billed turn, retain bounded history.
 
@@ -1010,6 +1009,11 @@ async def reply_to_dm_result(
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
+
+    `continues` is the queued work this turn carries on after a request card
+    (`continuity.private_chats`), with `text` its seed and `message_id` its key. The person
+    wrote nothing, so the turn has no message to act for them by, and it runs only as the
+    agent that asked.
     """
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
@@ -1033,7 +1037,7 @@ async def reply_to_dm_result(
                 if not await dm_enabled(session, tenant_id=conversation.tenant_id):
                     raise DirectMessageAccessRevoked(
                         "dm_disabled",
-                        message="Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable.",
+                        message=DMS_OFF,
                     )
             async with deps.sessionmaker() as session:
                 tenant = await get_tenant(session, conversation.tenant_id)
@@ -1080,6 +1084,14 @@ async def reply_to_dm_result(
                     platform=conversation.platform,
                     user_id=conversation.external_user_id,
                     groups=groups,
+                )
+            if continues is not None:
+                check_wake_responder(
+                    reason=continues.reason,
+                    target_ma_agent_id=continues.target_ma_agent_id,
+                    target_name=continues.target_name,
+                    admitted_ma_agent_id=admission.agent.id,
+                    admitted_name=admission.agent.name,
                 )
             if on_agent is not None:
                 await on_agent(admission.agent.name)
@@ -1164,10 +1176,13 @@ async def reply_to_dm_result(
                     approval_host_for(conversation) if approval_host_for is not None else None
                 ),
                 card_for=card_for(conversation) if card_for is not None else None,
-                request_text=text,
+                continues=continues,
+                request_text=text if continues is None else None,
                 request_ref=message_id,
                 platform_channel_id=platform_channel_id,
-                platform_message_id=message_id if platform_channel_id is not None else None,
+                platform_message_id=(
+                    message_id if platform_channel_id is not None and continues is None else None
+                ),
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
                 workspace_files=workspace_files,
@@ -1176,7 +1191,7 @@ async def reply_to_dm_result(
                     if reseed_prefix is None
                     else lambda: _reseed_prompt(context, reseed_prefix, text)
                 ),
-                own_dm_reach=platform == "discord",
+                own_dm_reach=platform == "discord" and continues is None,
             )
             turns = bounded_turns(
                 [
@@ -1389,7 +1404,8 @@ async def run_channel_timer(
         # A timer is a standing task, and a person with no internal role has room turns only.
         raise DirectMessageAccessRevoked("client_requester", message="Timers are for the team.")
     channel_id = row.parent_channel_id
-    scope_id = f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"
+    # Its own per timer: one that is offered again finds the session its last try never used.
+    scope_id = f"{CHANNEL_SCOPE_PREFIX}{row.idempotency_key}"
     owner = row.requester_external_user_id
     now = datetime.now(UTC)
     async with deps.sessionmaker() as session:
@@ -1441,7 +1457,7 @@ async def run_channel_timer(
             external_user_id=owner,
             thread_id=scope_id,
             session_account_id=admission.account_id,
-            reuse_existing=False,
+            reuse_existing=True,
             deadline=deadline,
         )
     except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
@@ -1488,7 +1504,9 @@ async def _run_dm_fire(
             raise DirectMessageAccessRevoked(
                 "tenant_unavailable", message="This workspace is not available."
             )
-        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+        # A wake that is offered again finds the session its last try made and never used.
+        wake = watch_row or timer_row
+        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4() if wake is None else wake.idempotency_key}"
         try:
             admission = await admit(
                 deps,
@@ -1575,7 +1593,7 @@ async def _run_dm_fire(
                 external_user_id=owner_user_id,
                 thread_id=scope_id,
                 session_account_id=admission.account_id,
-                reuse_existing=False,
+                reuse_existing=wake is not None,
                 deadline=deadline,
             )
         except DmSourceSealedError as error:
@@ -1814,7 +1832,7 @@ async def require_dm_enabled(deps: TurnDeps, *, tenant_id: uuid.UUID) -> None:
     async with deps.sessionmaker() as session:
         enabled = await dm_enabled(session, tenant_id=tenant_id)
     if not enabled:
-        raise UserFacingError("Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable.")
+        raise UserFacingError(DMS_OFF)
 
 
 #: How often a held owner fence is checked: a turn whose fence dropped stops within it.

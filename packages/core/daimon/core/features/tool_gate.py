@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Final
+from collections.abc import Iterable, Mapping
+from typing import Final, Literal
 
 from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 
+ALSO_GATED: Final[dict[str, str]] = {"agent_connections": "connections"}
+"""A second feature on all of another's tools: Off for either takes them. Refusals and
+`server_gate_key` name the first feature; `second_gate` finds the other."""
+
 GATED_KEYS: Final[tuple[str, ...]] = (
-    *CAPABILITY_KEYS, "repo_memory", "web_awareness", "self_knowledge",
+    *CAPABILITY_KEYS, *ALSO_GATED, "repo_memory", "web_awareness", "self_knowledge",
 )  # fmt: skip
 
 WEB_APP_TOOLS: Final[frozenset[str]] = frozenset(
@@ -53,6 +57,8 @@ SESSION_KEPT_TOOLS: Final[frozenset[str]] = frozenset(
 """Compute Off hides the rest of its tools from a session but not these two: a running sandbox
 session must stay stoppable from chat. Long jobs have no such exception; their tools all go."""
 
+CONNECTION_KEYS: Final = ("connections", "agent_connections")
+
 _TOOLS: Final[dict[str, frozenset[str]]] = {
     **CAPABILITY_TOOLS,
     "repo_memory": REPO_MEMORY_TOOLS,
@@ -60,6 +66,23 @@ _TOOLS: Final[dict[str, frozenset[str]]] = {
     "self_knowledge": SELF_KNOWLEDGE_TOOLS,
 }
 _FEATURE_OF: Final[dict[str, str]] = {tool: key for key, tools in _TOOLS.items() for tool in tools}
+_TOOLS.update({second: _TOOLS[first] for second, first in ALSO_GATED.items()})
+
+
+def connections_open(features: Mapping[str, ResolvedFeature]) -> bool:
+    """Whether the workspace has connections on and the agent is not blocked from them. One
+    that was not read counts as Off."""
+    found = [features.get(key) for key in CONNECTION_KEYS]
+    return all(each is not None and each.on for each in found)
+
+
+def connections_told(features: Mapping[str, ResolvedFeature]) -> Literal["on", "off"] | None:
+    """What a turn's controls say of connections: open here, off for the whole workspace, or
+    nothing, for a blocked agent and where the setting was not read."""
+    whole = features.get("connections")
+    if whole is not None and not whole.on:
+        return "off"
+    return "on" if connections_open(features) else None
 
 
 def hides_tools(found: ResolvedFeature) -> bool:
@@ -91,3 +114,8 @@ def gated_tools(keys: Iterable[str]) -> frozenset[str]:
 def server_gate_key(tool: str) -> str | None:
     """The feature whose Off makes the server refuse `tool`; None when nothing gates it."""
     return None if tool in STOP_TOOLS else _FEATURE_OF.get(tool)
+
+
+def second_gate(key: str) -> str | None:
+    """The feature that must be on besides `key` for `key`'s tools (`ALSO_GATED`)."""
+    return next((second for second, first in ALSO_GATED.items() if first == key), None)

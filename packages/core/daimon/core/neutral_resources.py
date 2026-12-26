@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import structlog
+from daimon.core.config import Settings
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ISOLATED,
@@ -26,6 +27,7 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
     tenant_scoped_display_title,
 )
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.skills.ingest import (
     SkillBundle,
@@ -406,12 +408,16 @@ class NeutralResourceHost:
         new_name: str,
         *,
         recheck: AgentGate,
-        public_url: str | None,
+        settings: Settings | None,
         extra_metadata: Mapping[str, str] | None = None,
         on_provider_create: Callable[[Agent], None] | None = None,
     ) -> HostAgentCopy:
         from daimon.core.agent_guidance import apply_credential_guidance
-        from daimon.core.features.model_input import guidance_applies
+        from daimon.core.features.model_input import (
+            MEMORY_KEYS,
+            guidance_applies,
+            memory_applies,
+        )
         from daimon.core.features.snapshot import resolve_agent_features
 
         source = await self.read(source_id)
@@ -514,9 +520,12 @@ class NeutralResourceHost:
             raise CatalogConflict("source changed before native copy creation")
         original = source.agent.spec
         servers = tuple(
-            server for server in original.mcp_servers or () if server.credential_ref is None
+            server
+            for server in original.mcp_servers or ()
+            if server.credential_ref is None and definition_may_hold(server.url, settings)
         )
-        if public_url is not None:
+        if settings is not None and settings.mcp.public_url is not None:
+            public_url = str(settings.mcp.public_url)
             servers = tuple(server for server in servers if server.name != "daimon-mcp") + (
                 MCPConnection(name="daimon-mcp", url=public_url),
             )
@@ -534,13 +543,14 @@ class NeutralResourceHost:
             None,
             tenant_id=uuid.UUID(self.scope.tenant_id),
             agent_id=source_id,
-            keys=("guidance",),
+            keys=("guidance", *MEMORY_KEYS),
         )
         isolated = (original.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
         system = apply_credential_guidance(
             original.system or "",
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
+            memory=memory_applies(features),
         )
         spec = original.model_copy(
             update={

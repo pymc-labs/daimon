@@ -29,7 +29,6 @@ the DB binding is the isolation boundary).
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 
@@ -43,7 +42,6 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
-from daimon.core.session_exit import finish_door_recovery, is_protected
 from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     clear_channel_memory_store,
@@ -208,23 +206,13 @@ async def _ensure_store(
     try:
         async with session_factory() as session, session.begin():
             store_id = await insert_binding(session, created.id)
-    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-        if is_protected(session_factory) and store_id != created.id:
-            await finish_door_recovery(session_factory, delete_orphan)
-        raise
     except Exception:
-        if is_protected(session_factory):
-            await finish_door_recovery(session_factory, delete_orphan)
-        else:
-            await delete_orphan()
+        await delete_orphan()
         raise
 
     if store_id != created.id:
         _log.info("memory_store.race_lost", orphan=created.id, winner=store_id)
-        if is_protected(session_factory):
-            await finish_door_recovery(session_factory, delete_orphan)
-        else:
-            await delete_orphan()
+        await delete_orphan()
     else:
         _log.info("memory_store.provisioned", memory_store_id=store_id, name=name)
     return store_id

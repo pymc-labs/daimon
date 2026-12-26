@@ -43,7 +43,7 @@ class World:
         self.scope = resource_scope(tenant_id=str(tenant), account_id=str(account))
         self.records = SelfHostedAgents(factory)
         self.deps = AgentEditDeps(
-            door_names=frozenset(), client=KEYLESS, session_factory=factory, public_url=None
+            settings=None, client=KEYLESS, session_factory=factory, public_url=None
         )
         self.actor = AgentActor(
             tenant_id=tenant,

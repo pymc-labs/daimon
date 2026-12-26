@@ -17,6 +17,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 - [Open the web app](web.md).
 <!-- /knowledge -->
 - [Connect a tool](mcp-servers.md).
+- [Share a connection](connections.md) with your team.
+- [Choose who gets connection messages](connection-messages.md).
 - [Add a skill a server serves](mcp-skills.md).
 - [Build a tool server](door-package.md) that Daimon calls with a signed identity.
 

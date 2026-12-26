@@ -17,6 +17,7 @@ from daimon.core._models import (
     AgentChatConversation,
     ChannelChange,
     ComputeTaskRecord,
+    Connection,
     ConnectorToken,
     CredentialRequest,
     DirectMessageConversation,
@@ -318,7 +319,8 @@ async def delete_unfinished_sign_in_tokens(
     sign-in keeps its mark as long as its token (`delete_credential_requests` keeps the
     record), and a new one is marked within its callback, so the cutoff must leave that
     time. A sign-in again restarts `created_at`; a refresh does not. The agent's own
-    tokens (no account) have no sign-in record and stay.
+    tokens (no account) have no sign-in record and stay. So does a sign-in to a connection:
+    it is stored finished or not at all, and signing out deletes it.
     """
     _check(before)
     finished = exists().where(
@@ -328,8 +330,15 @@ async def delete_unfinished_sign_in_tokens(
         func.rtrim(McpOAuthFlow.mcp_server_url, "/") == func.rtrim(ConnectorToken.server_url, "/"),
         McpOAuthFlow.completed_at.is_not(None),
     )
+    connection = exists().where(
+        Connection.tenant_id == ConnectorToken.tenant_id,
+        Connection.id == ConnectorToken.agent_id,
+    )
     condition = and_(
-        ConnectorToken.account_id.is_not(None), ConnectorToken.created_at < before, ~finished
+        ConnectorToken.account_id.is_not(None),
+        ConnectorToken.created_at < before,
+        ~finished,
+        ~connection,
     )
     return await _delete_batch(
         session, ConnectorToken, condition, limit, order=ConnectorToken.created_at, cursor=cursor

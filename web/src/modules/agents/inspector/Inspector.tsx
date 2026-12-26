@@ -4,6 +4,7 @@ import { useCan, useKey } from "@/lib/hooks"
 import { nodeEffect } from "../api"
 import { EffectTag, Pill } from "../bits"
 import { PANEL_W } from "../Canvas"
+import { CONNECTIONS_KEY } from "../lib"
 import { History } from "../History"
 import type { Props } from "./parts"
 import { AgentEditor } from "./AgentEditor"
@@ -11,7 +12,8 @@ import { InstructionsEditor } from "./InstructionsEditor"
 import { ModelEditor } from "./ModelEditor"
 import { SkillEditor, SkillsEditor } from "./SkillEditors"
 import { ToolsEditor } from "./ToolsEditor"
-import { NewServer, ServerEditor } from "./ServerEditors"
+import { ServerEditor } from "./ServerEditors"
+import { ConnectionsPanel } from "../setup/ConnectionsPanel"
 import { PlacesEditor } from "./PlacesEditor"
 import { CodingPanel } from "../setup/CodingPanel"
 import { KnowledgePanel } from "../setup/KnowledgePanel"
@@ -29,7 +31,7 @@ import { SUPPORT_KEYS } from "@/modules/admin/support/lib"
 
 const TITLES: Record<string, string> = {
   agent: "Agent", instructions: "Instructions", model: "Model", skills: "Skills", tools: "Tools", places: "Channels",
-  history: "History", features: "Features", "mcp:new": "New MCP server", keys: "Keys", coding: "Access via MCP", people: "People", knowledge: "Knowledge", github: "GitHub",
+  history: "History", features: "Features", connections: "Connections", keys: "Keys", coding: "Access via MCP", people: "People", knowledge: "Knowledge", github: "GitHub",
 }
 
 export function Inspector(props: Props) {
@@ -42,8 +44,8 @@ export function Inspector(props: Props) {
   const server = kind === "mcp" ? config.mcp_servers.find((s) => node.startsWith(`mcp:${s.key}`)) : undefined
   const skill = kind === "skill" ? config.skills.find((s) => `skill:${s.skill_id}` === node) : undefined
   const platform = kind === "node" ? agent.nodes.find((n) => `node:${n.kind}` === node && n.server) : undefined
-  const title = server ? "MCP server" : skill ? "Skill" : platform ? platform.label : kind === "place" ? TITLES.places! : TITLES[node] ?? ""
-  const effect = ["history", "features", "mcp:new", "keys", "coding", "people", "knowledge", "github"].includes(node) || (p.ro && kind !== "node") ? null : nodeEffect(kind === "place" ? "places" : kind, agent.model.backend)
+  const title = server ? "Server" : skill ? "Skill" : platform ? platform.label : kind === "place" ? TITLES.places! : TITLES[node] ?? ""
+  const effect = ["history", "features", "connections", "keys", "coding", "people", "knowledge", "github"].includes(node) || (p.ro && kind !== "node") ? null : nodeEffect(kind === "place" ? "places" : kind, agent.model.backend)
   let body: React.ReactNode = null
   if (node === "agent") body = <AgentEditor {...p} />
   else if (node === "instructions") body = <InstructionsEditor {...p} />
@@ -57,10 +59,10 @@ export function Inspector(props: Props) {
   else if (node === "knowledge") body = <KnowledgePanel {...p} />
   else if (node === "github") body = <GithubPanel {...p} />
   else if (node === "places" || kind === "place") body = <PlacesEditor {...p} />
-  else if (node === "mcp:new") body = <NewServer {...p} />
+  else if (node === "connections") body = <ConnectionsPanel {...p} />
   else if (server) body = <ServerEditor {...p} server={server} />
   else if (node === "history") body = <History agent={agent} />
-  else if (node === "features") body = <FeatureSettings place={{ agent: agent.id }} tier="agent" edit={!p.ro} hide={SUPPORT_KEYS} notes={monitoringNotes(agent.id, monitoring)} />
+  else if (node === "features") body = <FeatureSettings place={{ agent: agent.id }} tier="agent" edit={!p.ro} hide={[...SUPPORT_KEYS, CONNECTIONS_KEY]} notes={monitoringNotes(agent.id, monitoring)} />
   else if (platform) {
     const { Panel } = nodeUi(platform.kind)
     body = <Panel agent={agent} node={platform} ro={p.ro} select={select} />
@@ -71,7 +73,7 @@ export function Inspector(props: Props) {
       <div className="flex h-11 shrink-0 items-center gap-2 border-b px-3">
         <span className="pl-1 text-xs font-medium text-muted-foreground">{title}</span>
         {effect && <EffectTag effect={effect} />}
-        {p.ro && !["history", "features", "keys", "coding", "people", "knowledge", "github"].includes(node) && kind !== "node" && <Pill>View only</Pill>}
+        {p.ro && !["history", "features", "connections", "keys", "coding", "people", "knowledge", "github"].includes(node) && kind !== "node" && <Pill>View only</Pill>}
         <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label="Close" onClick={() => select("")}><X /></Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">{body}</div>

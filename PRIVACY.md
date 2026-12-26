@@ -166,16 +166,20 @@ First go the vaults, with your tool-server sign-ins and copies of agents' shared
 keys, including vaults Daimon no longer uses. Your conversations go afterwards,
 because finding them can take some minutes. That includes conversations Daimon
 had archived. Daimon tells you what it is still deleting, and tries again if that
-fails. It tries once to delete your conversations stored at OpenAI. The operator
-can check there and remove the rest.
+fails. That includes your conversations stored at OpenAI, which Daimon keeps
+trying to delete until OpenAI no longer has them. If an OpenAI key is no longer
+set, they wait for the operator to set it again.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
 Deletion removes your stored name, your private conversations with the
 routing records behind them, the records admins can read for a monitored
 agent, the failure records tied to your account, your skill records and your
-personal agent memory. It clears your account and platform-user identifiers
-from security logs and your link to promo redemptions. You can read your
+personal agent memory. It removes your links to a company email, a GitHub
+account and other accounts. In the same workspace, it also removes the same
+link where it waits for a chat ID that has no Daimon account yet. It clears your
+account and platform-user identifiers from security logs and your link to promo
+redemptions. You can read your
 personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 
 ## What stays after deletion

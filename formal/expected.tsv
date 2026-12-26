@@ -68,9 +68,11 @@ staging_ssh_overlap	StagingSSHJoin	StagingSSHJoinMissingJoin	violates:NoRefreshB
 discord_test_connections	DiscordTestConnections	DiscordTestConnectionsSafe	clean	4	-	separate connections preserve single-owner transaction boundaries
 discord_test_connections	DiscordTestConnections	DiscordTestConnectionsShared	violates:AtMostOneOwner	4	-	unsafe shared fixture lets concurrent tenant and message operations own one connection
 # ---- scheduler ----
-privacy_delete	PrivacyDelete	PrivacyDeleteSafe	clean	49	-	durable local commit keeps upstream work across crashes and failures
+privacy_delete	PrivacyDelete	PrivacyDeleteSafe	clean	309	-	durable local commit keeps upstream work across crashes and failures
 privacy_delete	PrivacyDelete	PrivacyDeleteUnsafe	violates:LocalDeletionTracked	2	-	old local commit loses the target immediately
-privacy_delete	PrivacyDelete	PrivacyDeleteProgress	clean	49	-	fair restarts and successful API calls eventually delete the session
+privacy_delete	PrivacyDelete	PrivacyDeleteProgress	clean	309	-	fair restarts and successful API calls eventually delete the session
+privacy_delete	PrivacyDelete	PrivacyDeleteEarlyFinish	violates:NoPrematureFinish	19	-	the code before the conversations mark: a finish before the listing loses them
+privacy_delete	PrivacyDelete	PrivacyDeleteStranded	violates:EventuallyFinished	409	-	the code before the atomic finish: a crash between the last removal and the finish strands the row
 scheduler	RoutineScheduler	RoutineScheduler	clean	11972	-	claims, outcomes and grant retirement
 scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	11972	-	progress under fairness
 scheduler	RoutineScheduler	InterruptedRecovery	clean	18465	-	interruption, competition and fallback

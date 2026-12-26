@@ -15,6 +15,7 @@ from daimon.core.config import load_crypto_settings
 from daimon.core.env_file import ENV_NAME_PATTERN, env_name_hard_denied
 from daimon.core.errors import StoreError
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import AgentFileRow
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -165,6 +166,7 @@ async def put_agent_file(
     every later replacement of its value.
     """
     _require_storable(key, content)
+    await end_for_change(session, tenant_id=tenant_id, agent_id=agent_id, by=set_by_account_id)
 
     cipher = _write_cipher(session)
     content, encoding = encode_value(cipher, content)
@@ -232,6 +234,7 @@ async def put_agent_file_if_unchanged(
     row in its own transaction is not racing itself.
     """
     _require_storable(key, content)
+    await end_for_change(session, tenant_id=tenant_id, agent_id=agent_id, by=set_by_account_id)
 
     cipher = _write_cipher(session)
     content, encoding = encode_value(cipher, content)
@@ -342,8 +345,10 @@ async def delete_agent_file(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     key: str,
+    deleted_by_account_id: uuid.UUID | None,
 ) -> None:
     """Delete the row at (tenant_id, agent_id, key). Idempotent — no raise if absent."""
+    await end_for_change(session, tenant_id=tenant_id, agent_id=agent_id, by=deleted_by_account_id)
     await session.execute(
         delete(AgentFile).where(
             AgentFile.tenant_id == tenant_id,

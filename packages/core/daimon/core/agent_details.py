@@ -20,6 +20,7 @@ from datetime import datetime
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_servers import definition_servers
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -166,6 +167,8 @@ def build_agent_details(
     reader connected, and listing it as an external connection invites
     removing it.
 
+    A person's connections are theirs, never listed as the agent's.
+
     Pure — no I/O, no clock.
     """
     places = answering_places(agent.name, tenant=tenant, channels=channels, default=default)
@@ -194,9 +197,9 @@ def build_agent_details(
         ),
         skills_listing_truncated=skills_truncated,
         mcp_servers=tuple(
-            McpServerEntry(name=server.name, url=server.url)
-            for server in agent.mcp_servers
-            if public_mcp_url is None or server.url != public_mcp_url
+            McpServerEntry(name=server.name, url=server.address)
+            for server in definition_servers(agent)
+            if public_mcp_url is None or server.address != public_mcp_url
         ),
         keys=tuple(
             KeyEntry(

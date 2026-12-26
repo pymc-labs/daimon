@@ -37,7 +37,6 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_ma_handler,
 )
-from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import shown_text
@@ -174,11 +173,10 @@ def _build_runtime(
     db_factory: async_sessionmaker[AsyncSession],
     *,
     anthropic_handler: Any = None,
-    mcp_configured: bool = False,
 ) -> SlackRuntime:
     settings = MagicMock()
-    settings.mcp.public_url = "https://mcp.example.com/mcp" if mcp_configured else None
-    settings.mcp.jwt_secret = SecretStr("x" * 32) if mcp_configured else None
+    settings.mcp.public_url = None
+    settings.mcp.jwt_secret = None
     settings.github.oauth_scopes = ("repo",)
     return build_slack_runtime(
         fernet_key,

@@ -65,7 +65,7 @@ async def _run_sweep(
         defaults_root=Path("defaults"),
         deployment_default=DeploymentDefault(agent_name=agent_name),
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
 
 

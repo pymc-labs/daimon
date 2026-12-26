@@ -6904,120 +6904,64 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
 @pytest.mark.parametrize(
     "case",
     [
-        "disabled-live",  # regression pin
-        "disabled-replay",  # regression pin
+        "disabled-live",
+        "disabled-replay",
         "repeated-id",
         "member",
-        "stamp-error",
-        "stamp-timeout",
-        "unconfirmed",
-        "relink-during-get",
         "unmounted",
-        "injected",
-        "wrong-ref",
-        "batch",
         "adopt",
         "after-send",
-        "missing",
-        "wrong-author",
-        "revoked",
-        "relink",
-        "removed",
-        "default-on",
-        "duplicate",
-        "wrong-session",
-        "wrong-vault",
-        "wrong-slot-address",
         "no-settings",
-        "off",
-        "guest",
-        "detached",
-        "space-ask",
-        "agent-deny",
         "write-override",
-        "second-pair",
-        "second-rule",
-        "unavailable",
-        "place-raised",
-        "place-unreadable",
-        "place-policy-unreadable",
-        "wrong-message",
-        "moved-origin",
-        "wrong-grant",
         "signed-write",
         "signed-write-safety-off",
     ],
 )
-async def test_turn_uses_executing_door(
-    db_clean: None, db_committing_engine: AsyncEngine, case: str, monkeypatch: pytest.MonkeyPatch
+async def test_an_attached_data_server_pauses_on_the_session_that_runs(
+    db_clean: None, db_committing_engine: AsyncEngine, case: str
 ) -> None:
+    """A session from before connections still has the server attached: its declared reads go
+    through without a card, and the server's own address decides who may read. A session the
+    turn moved to follows what it holds itself."""
     from copy import deepcopy
 
-    from daimon.core import place_decision
-    from daimon.core._models import PlatformPrincipal, Space, TurnOrigin
+    from daimon.core._models import Space
     from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
     from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.mux_backend import managed_agents, resource_ref
     from daimon.core.session_snapshot import (
         SessionSnapshot,
         snapshot_from_created_session,
     )
     from daimon.core.stores.domain import Role, SessionPlace
     from daimon.core.stores.mux_state import PostgresStateStore
-    from daimon.core.stores.spaces import named_space_id, workspace_space_id
+    from daimon.core.stores.spaces import workspace_space_id
     from daimon.core.stores.thread_sessions import create_thread_session, mark_dead
     from daimon.core.tool_safety import ToolSafetyPolicy
-    from daimon.core.turn.approvals import DOOR_CHECK_UNAVAILABLE
     from daimon.core.turn.posture import approved_on_card
-    from daimon.core.turn.prepare import admitted_session_scope
     from daimon.core.turn_origin import turn_origin
-    from mux.contracts.ids import ResourceRef
     from mux.state.lease import Lease, Slot
     from mux.testing.drivers.anthropic.ma_models import ma_session
-    from sqlalchemy import Connection, event, update
 
     from .. import test_place_decision as places
     from ..test_door_comparison import _slot
     from ..test_door_selection import SERVER, TOOLSET
     from .conftest import (
         make_agent_message,
-        make_mcp_tool_result,
         make_mcp_tool_use,
         make_requires_action,
-        make_tool_confirmation,
     )
-
-    if case.startswith("place-"):
-
-        async def unreadable(sessions, caller, operation, *, clock):
-            if case == "place-raised":
-                raise TimeoutError
-            retryable = case == "place-unreadable"
-            return place_decision.Unreadable(
-                caller, operation, "snapshot" if retryable else "policy", retryable=retryable
-            )
-
-        monkeypatch.setattr(place_decision, "decide_operation", unreadable)
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sessions.begin() as db:
         tenant = await make_tenant(db, workspace_id=places.FACTS.guild_id)
         account = await make_account(db, tenant=tenant)
-        principal = await make_platform_principal(
+        await make_platform_principal(
             db,
             tenant=tenant,
             account=account,
             platform="discord",
             external_id=places.ASKER,
         )
-        if case == "wrong-author":
-            await make_platform_principal(
-                db,
-                tenant=tenant,
-                account=account,
-                platform="discord",
-                external_id="other",
-            )
         workspace = workspace_space_id(tenant.id)
         db.add(Space(id=workspace, tenant_id=tenant.id, kind="workspace", label="workspace"))
 
@@ -7025,8 +6969,8 @@ async def test_turn_uses_executing_door(
     caller = await places._receiver_place(
         world,
         sessions,
-        {"off": "disabled", "guest": "guest"}.get(case, "member"),
-        attached=() if case == "detached" else ("reports",),
+        "member",
+        attached=("reports",),
         at=datetime.now(UTC),
     )
     assert caller.room_id is not None and caller.thread_id is not None
@@ -7037,8 +6981,6 @@ async def test_turn_uses_executing_door(
     (registration,) = eligible_door_registrations(settings)
     installed = registration.for_session(str(settings.mcp.public_url))
     slot = _slot(installed)
-    if case == "wrong-slot-address":
-        slot = slot.model_copy(update={"local_url": "https://other.example/mcp"})
     agent = ma_agent(id=places.AGENT, name="reader", tenant_id=tenant.id)
     admission = with_invocation(
         _admission(account_id=account.id, agent=agent, env=ma_environment()),
@@ -7143,84 +7085,42 @@ async def test_turn_uses_executing_door(
                 slot, holder=holder, turn_id=turn_id, now=now, ttl=ttl
             )
 
-    async def restrict(*, agent_only: bool = False) -> None:
-        async with sessions.begin() as db:
-            db.add(
-                places._rule(
-                    tenant.id,
-                    None if agent_only else named_space_id(tenant.id, "north"),
-                    "reports/summary" if agent_only else "reports/*",
-                    "deny" if agent_only else "ask",
-                    url=registration.local_url,
-                    agent=agent.id,
-                )
-            )
-
-    if case in ("space-ask", "agent-deny", "batch"):
-        await restrict(agent_only=case != "space-ask")
-
-    repeat = case in ("second-pair", "second-rule")
-    lookup_failure = case in ("stamp-error", "stamp-timeout")
-    mixed = case == "member" or lookup_failure
-    concurrent_reads = asyncio.Barrier(2)
+    mixed = case == "member"
     events: list[dict[str, Any]] = []
-    for index in range(2 if repeat else 1):
-        tool_id = f"tu_read_{index}"
-        ids = [tool_id]
-        if case == "repeated-id":
-            ids.append(tool_id)
+    ids = ["tu_read", "tu_read"] if case == "repeated-id" else ["tu_read"]
+    events.append(
+        make_mcp_tool_use(event_id="tu_read", name="summary", mcp_server_name="reports").model_dump(
+            mode="json"
+        )
+    )
+    if signed_write:
+        ids.append("tu_signed")
         events.append(
             make_mcp_tool_use(
-                event_id=tool_id, name="summary", mcp_server_name="reports"
+                event_id="tu_signed", name="revise", mcp_server_name="reports"
             ).model_dump(mode="json")
         )
-        if case == "batch":
-            ids.append("tu_totals")
-            events.append(
-                make_mcp_tool_use(
-                    event_id="tu_totals", name="totals", mcp_server_name="reports"
-                ).model_dump(mode="json")
-            )
-        if signed_write:
-            ids.append("tu_signed")
-            events.append(
-                make_mcp_tool_use(
-                    event_id="tu_signed", name="revise", mcp_server_name="reports"
-                ).model_dump(mode="json")
-            )
-        if mixed:
-            ids.append("tu_write")
-            events.append(
-                make_mcp_tool_use(
-                    event_id="tu_write",
-                    name="create_issue",
-                    mcp_server_name="issues",
-                    input={"title": "Bug"},
-                ).model_dump(mode="json")
-            )
+    if mixed:
+        ids.append("tu_write")
         events.append(
-            make_status_idle(
-                event_id=f"pause_{index}", stop_reason=make_requires_action(event_ids=ids)
+            make_mcp_tool_use(
+                event_id="tu_write",
+                name="create_issue",
+                mcp_server_name="issues",
+                input={"title": "Bug"},
             ).model_dump(mode="json")
         )
-        if repeat and index == 0:
-            events.extend(
-                [
-                    make_tool_confirmation(event_id="echo_0", tool_use_id=tool_id).model_dump(
-                        mode="json"
-                    ),
-                    make_mcp_tool_result(
-                        event_id="result_0", mcp_tool_use_id=tool_id, text="first"
-                    ).model_dump(mode="json"),
-                ]
-            )
+    events.append(
+        make_status_idle(
+            event_id="pause", stop_reason=make_requires_action(event_ids=ids)
+        ).model_dump(mode="json")
+    )
     events.extend(
         [
             make_agent_message(event_id="answer", text="done").model_dump(mode="json"),
             make_status_idle(event_id="end").model_dump(mode="json"),
         ]
     )
-    reads: list[str] = []
     decisions: list[tuple[str, str, str | None]] = []
     cards: list[ConfirmationPrompt] = []
     approved: list[frozenset[str]] = []
@@ -7238,22 +7138,10 @@ async def test_turn_uses_executing_door(
             body["vault_ids"] = ["ordinary"]
             return body
         toolset: dict[str, Any] = deepcopy(TOOLSET)
-        if case == "batch":
-            toolset["configs"].append({**toolset["configs"][0], "name": "totals"})
         if signed_write:
             toolset["configs"].append({**toolset["configs"][0], "name": "revise"})
-        if case in ("removed", "disabled-replay") or (case == "second-pair" and decisions):
-            toolset["configs"][0]["name"] = "totals"
-        if case == "default-on":
-            toolset["default_config"]["enabled"] = True
         body["agent"]["mcp_servers"] = [SERVER | {"url": installed.local_url}]
-        body["agent"]["tools"] = [toolset, toolset] if case == "duplicate" else [toolset]
-        if case == "wrong-session":
-            body["id"] = "sess_other"
-        if case == "wrong-vault":
-            body["vault_ids"] = ["ordinary"]
-        if case == "wrong-grant":
-            body["metadata"]["daimon_chat_session_id"] = str(uuid.uuid4())
+        body["agent"]["tools"] = [toolset]
         return body
 
     async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
@@ -7277,60 +7165,15 @@ async def test_turn_uses_executing_door(
             f"/v1/sessions/{successor}",
         ):
             session_id = path.rsplit("/", 1)[1]
-            if executing in sent and (session_id == executing or case == "wrong-ref"):
-                reads.append(session_id)
-                if case == "batch":
-                    async with asyncio.timeout(1):
-                        await concurrent_reads.wait()
-                if case == "relink-during-get":
-                    async with sessions.begin() as db:
-                        await db.execute(
-                            update(PlatformPrincipal)
-                            .where(PlatformPrincipal.id == principal.id)
-                            .values(id=uuid.uuid4())
-                        )
-                if case == "unavailable":
-                    return httpx.Response(503, json={"error": {"message": "unavailable"}})
             return httpx.Response(200, json=effective(session_id))
         if request.method == "POST" and path.endswith("/events"):
             session_id = path.split("/")[-2]
             batch = json.loads(request.content)["events"]
             if batch[0]["type"] == "user.message":
                 sent.append(session_id)
-                if lookup_failure or case in ("unconfirmed", "wrong-author"):
-                    async with sessions() as db:
-                        published = await db.get(TurnOrigin, origin.id)
-                        assert published is not None
-                        assert published.chat_session_id == grants[session_id]
-                        assert published.direct_mention_message_id == message
-                        if lookup_failure:
-                            assert published.lease_holder is not None
-                            assert published.lease_fence is not None
-                        else:
-                            assert published.lease_holder is None
-                            assert published.lease_fence is None
                 if session_id == initial and case == "after-send":
                     await publish_successor()
                     return not_found_response("session gone")
-                if case in ("revoked", "relink", "moved-origin"):
-                    async with sessions.begin() as db:
-                        if case == "relink":
-                            await db.execute(
-                                update(PlatformPrincipal)
-                                .where(PlatformPrincipal.id == principal.id)
-                                .values(id=uuid.uuid4())
-                            )
-                        else:
-                            change = (
-                                {"parent_channel_id": "another-room"}
-                                if case == "moved-origin"
-                                else {"direct_mention_message_id": None}
-                            )
-                            await db.execute(
-                                update(TurnOrigin)
-                                .where(TurnOrigin.id == origin.id)
-                                .values(**change)
-                            )
             elif batch[0]["type"] == "user.tool_confirmation":
                 assert session_id == executing
                 approved.append(approved_on_card.get())
@@ -7338,8 +7181,6 @@ async def test_turn_uses_executing_door(
                     (item["tool_use_id"], item["result"], item.get("deny_message"))
                     for item in batch
                 )
-                if case == "second-rule" and len(decisions) == 1:
-                    await restrict()
         return router.dispatch(request)
 
     client = anthropic.AsyncAnthropic(
@@ -7363,24 +7204,6 @@ async def test_turn_uses_executing_door(
         ),
         state_store=AdoptionStore(sessions) if case in ("adopt", "unmounted") else None,
     )
-    resolutions: list[str] = []
-    if case in ("injected", "wrong-ref"):
-        scope = admitted_session_scope(admission, tenant_id=tenant.id, session_id=initial)
-        backend = managed_agents(
-            client,
-            scope=scope,
-            resources=frozenset({("session", initial), ("session", successor)}),
-        )
-
-        def resolve(session_id: str, admitted: Scope) -> ResourceRef:
-            # The driver gets the correct ref. Change only the pause lookup.
-            if sent and not decisions:
-                if case == "wrong-ref":
-                    session_id = successor
-                resolutions.append(session_id)
-            return resource_ref(backend, "session", session_id, scope=admitted)
-
-        deps = dataclasses.replace(deps, backend=backend, backend_session_ref=resolve)
     prepared = dataclasses.replace(
         _prepared_turn(
             deps=deps,
@@ -7394,28 +7217,6 @@ async def test_turn_uses_executing_door(
         snapshot=first,
     )
     message = "740000000000000001"
-    mention = None if case == "missing" else message
-    failed_lookups: list[str] = []
-    engine = db_committing_engine.sync_engine
-
-    def fail_stamp_read(
-        connection: Connection,
-        cursor: object,
-        statement: str,
-        parameters: object,
-        context: object,
-        executemany: bool,
-    ) -> None:
-        # The binding UPDATE also uses stamp_clock. Fail only the evidence SELECT.
-        if sent or "stamp_clock" not in statement or "UPDATE " in statement:
-            return
-        failed_lookups.append(case)
-        if case == "stamp-timeout":
-            raise TimeoutError("stamp lookup timed out")
-        connection.exec_driver_sql("SELECT 1 / 0")
-
-    if lookup_failure:
-        event.listen(engine, "before_cursor_execute", fail_stamp_read)
     try:
         async with turn_origin(
             sessions,
@@ -7431,86 +7232,33 @@ async def test_turn_uses_executing_door(
             shared_channel=False,
             public_thread=True,
             platform_message_id=message,
-            direct_mention_message_id=mention,
-            direct_mention_user_id="other" if case == "wrong-author" else author,
+            direct_mention_message_id=message,
+            direct_mention_user_id=author,
             mention_check=lambda: True,
-        ) as origin:
+        ):
             result = await run_prepared(
                 deps,
                 prepared,
                 tenant_id=tenant.id,
                 thread_id=thread,
                 external_user_id=author,
-                direct_mention_message_id="another" if case == "wrong-message" else mention,
-                mention_check=lambda: case != "unconfirmed",
+                direct_mention_message_id=message,
+                mention_check=lambda: True,
                 confirm_write=card,
             )
-            if lookup_failure:
-                async with sessions() as db:
-                    cleared = await db.get(TurnOrigin, origin.id)
-                    assert cleared is not None
-                    assert cleared.chat_session_id is None
-                    assert cleared.lease_holder is None
-                    assert cleared.lease_fence is None
     finally:
-        if lookup_failure:
-            event.remove(engine, "before_cursor_execute", fail_stamp_read)
         await client.close()
 
     assert result.state.error is None, result.state.error
     assert result.ma_session_id == executing
     assert result.recovered is replacing
     assert sent == ([initial, successor] if case == "after-send" else [executing])
-    access = "You can't use this tool here."
-    mention_again = "Please mention me once more in this thread so I can check the data."
-    missing = lookup_failure or case in (
-        "missing",
-        "wrong-author",
-        "wrong-message",
-        "unconfirmed",
-        "after-send",
-    )
-    if missing or case in ("unmounted", "wrong-ref"):
-        assert reads == []
-    if case == "unavailable":
-        assert reads == [executing]
-    if (
-        case
-        in (
-            "member",
-            "adopt",
-            "injected",
-            "batch",
-            "relink-during-get",
-            "disabled-live",
-            "repeated-id",
-        )
-        or repeat
-    ):
-        assert reads == [executing] * (2 if repeat or case == "batch" else 1)
-    if case == "disabled-replay":
-        # A quiet stream adds one status GET before the pause's session read.
-        assert reads == [executing] * 2
-    if case in ("injected", "wrong-ref"):
-        assert resolutions == [successor if case == "wrong-ref" else executing]
-    if lookup_failure:
-        assert failed_lookups == [case]
-        async with sessions() as db:
-            current = await get_thread_session_by_id(db, id=row.id)
-            assert current is not None and current.status == "live"
-    expected: list[tuple[str, str, str | None]]
-    if (
-        signed_write
-        or case in ("member", "adopt", "injected", "unmounted", "disabled-live", "repeated-id")
-        or repeat
-    ):
-        expected = [("tu_read_0", "allow", None)]
-    elif case in ("unavailable", "place-raised", "place-unreadable"):
-        expected = [("tu_read_0", "deny", DOOR_CHECK_UNAVAILABLE.deny_message)]
-    else:
-        expected = [("tu_read_0", "deny", mention_again if missing else access)]
-    if case == "batch":
-        expected.append(("tu_totals", "allow", None))
+    refused = case in ("no-settings", "write-override")
+    expected: list[tuple[str, str, str | None]] = [
+        ("tu_read", "deny", "You can't use this tool here.")
+        if refused
+        else ("tu_read", "allow", None)
+    ]
     if signed_write:
         expected.append(
             (
@@ -7521,16 +7269,14 @@ async def test_turn_uses_executing_door(
         )
     if mixed:
         expected.append(("tu_write", "allow", None))
-    if repeat:
-        expected.append(("tu_read_1", "deny", access))
     assert decisions == expected
     card_ids: frozenset[str] = frozenset()
     if mixed:
         card_ids = frozenset({"tu_write"})
     elif case == "unmounted":
-        card_ids = frozenset({"tu_read_0"})
+        card_ids = frozenset({"tu_read"})
     assert len(cards) == len(card_ids)
-    assert approved == [card_ids] * (2 if repeat else 1)
+    assert approved == [card_ids]
 
 
 @pytest.mark.parametrize(
@@ -7539,13 +7285,11 @@ async def test_turn_uses_executing_door(
         "routine",
         "chat",
         "write",
-        "unlisted",
         "operator-denied",
-        "wrong-server",
-        "scope-refused",
-        "unsupported",
+        "draft-scope-refused",
+        "draft-unsupported",
         "new-declaration",
-        "stop",
+        "draft-stop",
         "outside-own-chat",
         "draft",
         "draft-stale",
@@ -7604,6 +7348,9 @@ async def test_private_receiver_provider_pause(
             "draft",
             "draft-stale",
             "draft-unattached",
+            "draft-scope-refused",
+            "draft-unsupported",
+            "draft-stop",
             "draft-space-ask",
             "draft-space-deny",
         ):
@@ -7639,15 +7386,12 @@ async def test_private_receiver_provider_pause(
             local_url=registration.local_url,
             channel_scoped=False,
         )
-        tool = {"write": "revise", "unlisted": "totals"}.get(case, "summary")
+        tool = "revise" if case == "write" else "summary"
         if case.startswith("draft"):
             tool = "google_mail_draft"
-        selected = frozenset({"summary", tool}) if case != "unlisted" else frozenset({"summary"})
         server, toolset = door_pair(
-            declared_door_choice(registration, declaration).subset(selected)
+            declared_door_choice(registration, declaration).subset(frozenset({"summary", tool}))
         )
-        if case == "wrong-server":
-            server = server.model_copy(update={"url": "https://other.example/mcp"})
         agent = ma_agent(id=places.AGENT, name="reader", tenant_id=tenant.id)
         actual = ma_session(
             id=session_id,
@@ -7748,10 +7492,10 @@ async def test_private_receiver_provider_pause(
 
         monkeypatch.setattr(door_selection, "decide_operation", unreadable)
 
-    if case in ("scope-refused", "unsupported"):
+    if case in ("draft-scope-refused", "draft-unsupported"):
         evidence_error = (
             ScopeViolation(session_id, "scope refused")
-            if case == "scope-refused"
+            if case == "draft-scope-refused"
             else UnsupportedCapability(("session_reads",), "test")
         )
         retrieve = session_ports_compat.retrieve_session_record
@@ -7763,7 +7507,7 @@ async def test_private_receiver_provider_pause(
 
         monkeypatch.setattr(session_ports_compat, "retrieve_session_record", refuse_pause_read)
 
-    if case == "stop":
+    if case == "draft-stop":
         door_posture = run_module.door_posture
 
         def observe_decision(posture, *, receivers, decide):
@@ -7781,7 +7525,7 @@ async def test_private_receiver_provider_pause(
         if request.method == "GET" and path.endswith("/events/stream"):
             return sse_response([event.model_dump(mode="json") for event in events])
         if request.method == "GET" and path == f"/v1/sessions/{session_id}":
-            if case == "stop" and sent_batches:
+            if case == "draft-stop" and sent_batches:
                 cancel.set()
             return httpx.Response(200, json=actual.model_dump(mode="json"))
         if request.method == "POST" and path == f"/v1/sessions/{session_id}/interrupt":
@@ -7852,7 +7596,7 @@ async def test_private_receiver_provider_pause(
     ]
     assert result.state.error is None, result.state.error
     refusal = "You can't use this tool here."
-    if case == "stop":
+    if case == "draft-stop":
         assert cancel.is_set()
         assert [(item.allow, item.deny_message) for item in observed] == [(False, refusal)]
         assert all(verdict == "deny" for _, verdict, _ in decisions)

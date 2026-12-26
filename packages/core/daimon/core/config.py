@@ -2583,6 +2583,25 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+_CANONICAL_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# The whole id a provider gives an agent (`agent_01...`) or Daimon gives one it keeps
+# (`sh_agent_` or `dm_agent_`, then a ULID). A name that only starts like one is still a name.
+_PROVIDER_AGENT_ID = re.compile(
+    r"(?:agent_01[0-9A-Za-z]{18,}|(?:sh|dm)_agent_[0-9A-HJKMNP-TV-Z]{26})"
+)
+
+
+def agent_entry_id(entry: str) -> str | None:
+    """The lower-case id an `agents` entry holds, or None when the entry is a name.
+
+    Only the canonical 36-character form is an id; 32 bare digits, braces and `urn:uuid:` stay
+    names, as they were before ids were accepted.
+    """
+    if _CANONICAL_UUID.fullmatch(entry) is None:
+        return None
+    return str(uuid.UUID(entry))
+
+
 SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
 
@@ -2607,6 +2626,9 @@ class SignedIdentityServer(BaseModel):
     workspaces: frozenset[str] | None = None
     ca_certificate: str | None = None
     requester_meta: bool = False
+    # Agents that may use the server: each entry is an agent name or an agent id (a name does
+    # not follow a rename, an id does). Empty: any agent. The rule is
+    # `daimon.core.signed_server_access`.
     agents: tuple[str, ...] = ()
     # True: the server answers with what the channel's readers can read, so an agent
     # using it stays in its channel (`daimon.core.relay_scope`). False: the server checks
@@ -2619,6 +2641,13 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
+    # True: this server is a connection in each workspace it names
+    # (`daimon.core.connections.declared`), its calls signed for the person who asks
+    # (`daimon.core.connections.signing`). A signed server only. A door always is one.
+    # Left out of a dump while off, so a door's registration digest keeps its bytes.
+    connection: bool = Field(default=False, exclude_if=lambda value: value is False)
+    # False: the connection answers everyone it is shared with alike.
+    answers_per_person: bool = Field(default=True, exclude_if=lambda value: value is True)
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2626,6 +2655,10 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
+        if self.connection and (self.auth != "signed" or not self.workspaces):
+            raise ValueError("connection needs a signed server and its workspaces")
+        if not self.answers_per_person and not self.connection:
+            raise ValueError("answers_per_person needs connection")
         return self
 
     @model_validator(mode="after")
@@ -2644,8 +2677,32 @@ class SignedIdentityServer(BaseModel):
     @classmethod
     def _agent_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if any(not name for name in value):
-            raise ValueError("agents must be non-empty names")
+            raise ValueError("agents must be agent names or agent ids, none empty")
+        for entry in value:
+            if _PROVIDER_AGENT_ID.fullmatch(entry):
+                raise ValueError(
+                    f"agents entry {entry!r} is a provider agent id. List the agent's name, or "
+                    "the id that `daimon mcp signed-pairs` prints under 'id to list' (a UUID); "
+                    "a door's list takes names only"
+                )
         return value
+
+    def lists_agent(self, *, name: str, agent_id: uuid.UUID | None) -> bool:
+        """Whether an entry of `agents` is this agent's name or this agent's id.
+
+        An entry that parses as a uuid is an id and matches only ids (in canonical form, so case
+        never matters); any other entry is a name and matches only names, so an agent named like
+        a listed id gains nothing. With no `agent_id`, only a name can match.
+        """
+        wanted = None if agent_id is None else str(agent_id)
+        for entry in self.agents:
+            entry_id = agent_entry_id(entry)
+            if entry_id is None:
+                if entry == name:
+                    return True
+            elif entry_id == wanted:
+                return True
+        return False
 
     @field_validator("url")
     @classmethod
@@ -2981,7 +3038,7 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door audience")
         if self.workspaces is None or len(self.workspaces) != 1:
             raise ValueError("invalid door workspace")
-        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.connection:
             raise ValueError("invalid door registration")
         return self
 
@@ -3066,7 +3123,7 @@ class McpIdentitySettings(BaseModel):
             "asker only while that person's turn is live in the calling session's thread. "
             'A server may instead set auth to "bearer": Daimon then sends the key from '
             "DAIMON_MCP_IDENTITY__BEARERS and no issuer or audience, and workspaces and "
-            "agents (agent names that may use it) are required. Set requester_meta to true "
+            "agents (agent names or ids that may use it) are required. Set requester_meta to true "
             "for a server that attributes writes to the requester: Daimon removes any "
             "requester fields the caller supplied and stamps each tool call with who it is "
             "for and where: the asker while their turn is live, or the person an unattended "
@@ -3088,6 +3145,10 @@ class McpIdentitySettings(BaseModel):
             "each POST of the work's outcome to it wakes the conversation once. Each call "
             "gets its own link to one watch per conversation, which lasts a day after the "
             "latest call. Needs the watches feature and DAIMON_WATCHES__CALLBACK_BASE_URL. "
+            "Set connection to true on a signed server to make it a connection in each of its "
+            "workspaces, which it must then name: admins check its tools and share it, and each "
+            "call is signed for the person who asks. Set answers_per_person to false as well if "
+            "it answers everyone alike. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."
@@ -3469,8 +3530,8 @@ class WatchesSettings(BaseModel):
             "entries must be read_thread, read_channel or artifact_db_query (a page's data, "
             "read as the watch owner). Daimon's chat readers and chat_tools "
             "are refused on MCP servers. Credential owner polls with each watch owner's "
-            "own read-only key, which they send once through a private form: for example "
-            "a read-scoped API key the person creates on that server. Credential relay "
+            "own read-only key, saved before connections; a new watch reads through the "
+            "owner's connection instead. Credential relay "
             "polls a signed-identity relay server (<root>/mcp-identity/<name>) as the "
             "watch owner, marked unattended, at the place the watch reports to. "
             "A server's read-only "

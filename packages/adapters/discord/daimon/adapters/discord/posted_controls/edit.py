@@ -24,6 +24,7 @@ import structlog
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.core.continuity.messages import ConfigurationChange
+from daimon.core.credential_requests import discord_card_channel
 from daimon.core.credential_submit import credential_card_edit, note_credential_save_failure
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.posted_controls import CardState, RefusalReason, card_for_request
@@ -62,7 +63,8 @@ async def edit_posted_card(
     async with credential_card_edit(row, state):
         if state == "partial":
             note_credential_save_failure(row, outcome)
-        if row.origin_thread_id is None or row.posted_message_id is None:
+        card_channel = discord_card_channel(row)
+        if card_channel is None or row.posted_message_id is None:
             return
         view = build_card_view(
             card_for_request(
@@ -76,7 +78,7 @@ async def edit_posted_card(
                 saving_notice=saving_notice,
             )
         )
-        message = client.get_partial_messageable(int(row.origin_thread_id)).get_partial_message(
+        message = client.get_partial_messageable(int(card_channel)).get_partial_message(
             int(row.posted_message_id)
         )
         try:
@@ -85,9 +87,9 @@ async def edit_posted_card(
                 with suppress(discord.HTTPException):
                     fetched = await message.fetch()
             if isinstance(fetched, discord.Message) and fetched.webhook_id is not None:
-                channel = client.get_channel(
-                    int(row.origin_thread_id)
-                ) or await client.fetch_channel(int(row.origin_thread_id))
+                channel = client.get_channel(int(card_channel)) or await client.fetch_channel(
+                    int(card_channel)
+                )
                 if not isinstance(channel, discord.abc.Messageable):
                     return
                 transport = DiscordPostTransport(
@@ -116,9 +118,10 @@ async def edit_expired_posted_card(client: discord.Client, *, row: CredentialReq
     Unlike the click helper, failures/absent identities never look like success.
     A webhook replacement is forbidden: it does not retire the original control.
     """
+    card_channel = discord_card_channel(row)
     if (
         row.platform != "discord"
-        or row.origin_thread_id is None
+        or card_channel is None
         or row.posted_message_id is None
         or row.outcome != "expired_card_pending"
         or row.used_at is None
@@ -126,16 +129,20 @@ async def edit_expired_posted_card(client: discord.Client, *, row: CredentialReq
     ):
         return False
     try:
-        channel_id, message_id = int(row.origin_thread_id), int(row.posted_message_id)
+        channel_id, message_id = int(card_channel), int(row.posted_message_id)
     except ValueError:
         return False
     try:
         channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
-        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.DMChannel)):
             return False
-        if (
-            channel.id != channel_id
-            or derive_tenant_uuid(platform="discord", workspace_id=str(channel.guild.id))
+        if channel.id != channel_id:
+            return False
+        if isinstance(channel, discord.DMChannel):
+            if card_channel == row.origin_thread_id:
+                return False
+        elif (
+            derive_tenant_uuid(platform="discord", workspace_id=str(channel.guild.id))
             != row.tenant_id
         ):
             return False

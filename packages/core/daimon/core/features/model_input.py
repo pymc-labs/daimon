@@ -8,22 +8,28 @@ from typing import Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core.capability_tools import CAPABILITY_KEYS
+from daimon.core.capability_tools import CAPABILITY_KEYS, ISOLATED_AGENT_TOOLS
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
-from daimon.core.features.tool_gate import gated_tools, hides_tools
+from daimon.core.features.tool_gate import (
+    ALSO_GATED,
+    connections_open,
+    gated_tools,
+    hides_tools,
+)
 
 TOOL_KEYS: Final[tuple[str, ...]] = tuple(f"tool.{tool}" for tool in BUILTIN_TOOLS)
 SESSION_KEYS: Final[tuple[str, ...]] = (
     *TOOL_KEYS,
     "agent_env_file",
     *CAPABILITY_KEYS,
+    *ALSO_GATED,
 )
 _TURN_HIDING: Final[tuple[str, ...]] = ("repo_memory", "web_awareness", "self_knowledge")
 TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING)
 """What `SessionToolset.of` reads: `repo_memory`, `web_awareness` and `self_knowledge` also
 hide their tools, while they bind per turn."""
-HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *_TURN_HIDING)
+HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *ALSO_GATED, *_TURN_HIDING)
 """What `hidden_daimon_tools` reads; no backend narrows any of them."""
 TURN_KEYS: Final[tuple[str, ...]] = ("web_awareness", "self_knowledge")
 PER_TURN_KEYS: Final[tuple[str, ...]] = (
@@ -66,6 +72,17 @@ TOOLSET_TYPE: Final[str] = "agent_toolset_20260401"
 def guidance_applies(*, isolated: bool, features: FeatureSnapshot) -> bool:
     """The one predicate every guidance writer asks; an isolated agent never gets guidance."""
     return not isolated and features.on("guidance")
+
+
+MEMORY_KEYS: Final[tuple[str, ...]] = ("memory_shared", "memory_personal", "memory_channel")
+"""The features that mount a memory store in a session."""
+
+
+def memory_applies(features: FeatureSnapshot) -> bool:
+    """Whether the agent mounts a memory store in any place: the one predicate every
+    guidance writer asks, beside `guidance_applies`. A channel or thread that turns the
+    stores off later is not seen here: the block is the agent's, not the place's."""
+    return any(features.on(key) for key in MEMORY_KEYS)
 
 
 @dataclass(frozen=True)
@@ -141,6 +158,9 @@ class SessionToolset:
     tool config, so a broader tier decides only when the agent left that tool unset."""
 
     daimon_tools: bool = True
+    connections: bool = False
+    """An isolated agent where connections are open: of Daimon's tools it has those that use
+    them (`ISOLATED_AGENT_TOOLS`). Every other agent has them among the rest."""
     builtins: Mapping[str, bool] = field(default_factory=dict[str, bool])
     repo_memory: bool = True
     memory_on: bool = True
@@ -181,6 +201,7 @@ class SessionToolset:
         knows = features.features.get("self_knowledge")
         return cls(
             daimon_tools=not isolated,
+            connections=isolated and connections_open(features.features),
             builtins=builtins,
             repo_memory=memory is None or not hides_tools(memory),
             memory_on=memory is not None and memory.on,
@@ -189,7 +210,7 @@ class SessionToolset:
             self_knowledge=knows is None or not hides_tools(knows),
             off_capabilities=frozenset(
                 key
-                for key in CAPABILITY_KEYS
+                for key in (*CAPABILITY_KEYS, *ALSO_GATED)
                 if (cap := features.features.get(key)) is not None and hides_tools(cap)
             ),
         )
@@ -205,6 +226,15 @@ class SessionToolset:
             or not self.self_knowledge
             or bool(self.off_capabilities)
         )
+
+    @property
+    def isolated_tools(self) -> frozenset[str]:
+        """What an isolated agent keeps of Daimon's server where Daimon runs its tools: its own
+        memory, which Claude mounts instead, and connections where they are open."""
+        from daimon.core.host_memory import HOST_MEMORY_TOOLS
+
+        connections = ISOLATED_AGENT_TOOLS if self.connections else frozenset[str]()
+        return connections | {*HOST_MEMORY_TOOLS}
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:
         """`names` (already limited to a set-up deployment) while native memory is on here."""
@@ -275,7 +305,8 @@ def agent_toolset(
 
 
 def is_isolated(agent: BetaManagedAgentsAgent) -> bool:
-    """Whether `agent` is isolated (`daimon_isolated`): it gets no Daimon tools."""
+    """Whether `agent` is isolated (`daimon_isolated`): of Daimon's tools it gets
+    only those that use connections."""
     # Imported here: `defaults` reaches the session snapshot, which imports this module.
     from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 

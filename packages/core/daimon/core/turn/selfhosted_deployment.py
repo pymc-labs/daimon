@@ -304,11 +304,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
         )
         if not toolset.daimon_tools:
-            from daimon.core.host_memory import HOST_MEMORY_TOOLS
-
-            # An agent marked isolated has no Daimon tools, as Claude hides its server; its
-            # own memory stays, as Claude mounts the store (`SessionToolset`).
-            own = {f"daimon-mcp/{name}" for name in HOST_MEMORY_TOOLS}
+            # Of Daimon's tools an agent marked isolated has these alone (`SessionToolset`).
+            own = {f"daimon-mcp/{name}" for name in toolset.isolated_tools}
             for key in {*host_policy, "daimon-mcp/*"} - own:
                 if key.startswith("daimon-mcp/"):
                     host_policy[key] = "deny"
@@ -468,6 +465,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             answering_agent_id=request.admission.agent.id if agent_origin else None,
             host_builtins=host_builtins_allowed(),
             workflow_execution=current_workflow_step(),
+            isolated=not request.admission.toolset.daimon_tools,
         )
 
     async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:
@@ -694,7 +692,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             from daimon.core.stores.mux_state import PostgresStateStore
 
             store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
-            floor = await persisted_cursor(store, session_id)
+            projection = await store.projection(session_id)
+            # A turn an earlier reply lost is still open: its events tell this one to end it.
+            lost = projection is not None and projection.active_root_turn is not None
+            floor = 0 if lost else await persisted_cursor(store, session_id)
             if active is not None:
                 baseline = await active.store.get_operation(
                     active.scope, active.operation_key + ":baseline:0"

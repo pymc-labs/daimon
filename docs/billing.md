@@ -10,7 +10,9 @@ A self-hosted request on a model priced by report is billed the cost its gateway
 
 With no cost reported, the price when the turn was admitted bills: cache writes with no listed rate at the input rate. A search with no listed rate stays pending, or bills 0.05 USD in an estimate. Every spend that holds such an estimate is marked "(estimate)" wherever it is shown. A free model bills only the infrastructure cost.
 
-A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. A request the harness closed with its own estimate is read ten minutes more. It reads those of a reply nobody pays for too, which still bill nothing.
+A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. These reads never take a place in the harness that a reply could need, except in that day's last hour.
+
+A request the harness closed with its own estimate is read ten minutes more. The scheduler reads those of a reply nobody pays for too, which still bill nothing.
 
 A self-hosted request billed by an estimate that a record may still replace is read a few times over the day, and starts its conversation's container only while the harness has a free slot.
 
@@ -87,6 +89,23 @@ daimon usage settle-backlog --internal <tenant-uuid> --apply
 ```
 
 Applying twice does not debit a row twice. Keep the command's receipt with the deployment's billing records.
+
+## Stripe top-ups
+
+Daimon credits a top-up when Stripe calls `<MCP root>/webhooks/stripe`, signed with the secret in `STRIPE_WEBHOOK_SECRET`. Enable these events on that endpoint: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `charge.refunded` and `charge.dispute.created`.
+
+Daimon credits a session only when Stripe reports it paid. A delayed payment method, such as a bank debit, completes the session before the money arrives; the credit follows when `checkout.session.async_payment_succeeded` arrives. A failed delayed payment is never credited.
+
+Enable `checkout.session.async_payment_succeeded` before you deploy this behaviour. Without it, or after a rollback to a release that ignores it, a delayed payment is taken and stays uncredited. Then do one of these, never both, because a credit by hand does not stop the event from crediting again:
+
+- Enable the event, run a release that reads it, and resend it from Stripe. This is the better way: a later refund still finds the credit.
+- Credit it by hand:
+
+```bash
+daimon tenants credit <platform> <workspace-id> <usd> --note "<Stripe payment id>"
+```
+
+A delayed payment that an older release already credited, and that then fails, keeps its credit. Daimon logs `stripe.webhook.async_payment_failed` with the payment id. No command takes a credit back, and there is nothing to refund at Stripe.
 
 ## Long jobs
 

@@ -289,7 +289,7 @@ async def test_a_channel_keeps_its_parent_when_a_later_sighting_lacks_it(
     assert row.last_seen_at is not None, "every sighting stamps when it was seen"
 
 
-async def test_a_nameless_sighting_only_fills_in_the_parent_of_a_stored_channel(
+async def test_a_nameless_sighting_keeps_the_name_and_adds_only_a_channel_of_a_known_kind(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="teams")
@@ -307,7 +307,7 @@ async def test_a_nameless_sighting_only_fills_in_the_parent_of_a_stored_channel(
         db_session,
         tenant_id=tenant.id,
         platform="teams",
-        names={"c-1": parent, "c-2": parent},
+        names={"c-1": parent, "c-2": parent, "c-3": ChannelSighting("", parent_id="team-1")},
     )
 
     rows = {
@@ -317,7 +317,10 @@ async def test_a_nameless_sighting_only_fills_in_the_parent_of_a_stored_channel(
         )
     }
 
-    assert set(rows) == {"c-1"}, "a channel never stored is not created"
+    assert set(rows) == {"c-1", "c-2"}, "one that says nothing of itself is not created"
+    assert (rows["c-2"].name, rows["c-2"].kind) == ("", "channel"), "the kind is kept, unnamed"
+    named = await list_channel_names(db_session, tenant_id=tenant.id, platform="teams")
+    assert [row.channel_id for row in named] == ["c-1"], "and no list shows it as named"
     row = rows["c-1"]
     assert (row.name, row.status) == ("Research", "gone"), "name and status are untouched"
     assert (row.parent_id, row.parent_name) == ("team-1", "Platform"), "the parent is filled in"

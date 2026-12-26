@@ -542,21 +542,18 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
     paused = asyncio.Event()
     release = asyncio.Event()
 
-    async def provider(_sessions):
+    async def hold_memories(*_args, **_kwargs):
         paused.set()
         await release.wait()
+        return True
 
-    async def real_purge(**kwargs):
-        return await purge_account(**kwargs, delete_provider=provider)
-
-    monkeypatch.setattr(submit_module, "purge_account", real_purge)
     monkeypatch.setattr("daimon.core.purge.anthropic_configured", lambda _: True)
     monkeypatch.setattr(
         "daimon.core.purge._delete_owed_vaults",
         AsyncMock(return_value=not incomplete),
     )
     monkeypatch.setattr(
-        "daimon.core.purge.delete_personal_memory_stores_for_account", AsyncMock(return_value=True)
+        "daimon.core.purge.delete_personal_memory_stores_for_account", hold_memories
     )
     web = MagicMock(views_update=AsyncMock())
     purge = asyncio.create_task(

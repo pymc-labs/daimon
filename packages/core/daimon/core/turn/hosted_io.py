@@ -15,8 +15,9 @@ import json
 import math
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import ClassVar, Protocol, cast
 
 import structlog
@@ -32,7 +33,7 @@ from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.ceiling import ceiling_error
-from daimon.core.turn.errors import HARNESS_UNREACHABLE
+from daimon.core.turn.errors import HARNESS_BUSY, HARNESS_UNREACHABLE
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -67,9 +68,11 @@ from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     DAIMON_UNREACHABLE,
+    MODEL_FORBIDDEN,
     MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
+    MODEL_OVERLOADED,
     MODEL_RATE_LIMITED,
     POOL_FULL,
     SANDBOX_LOST,
@@ -87,6 +90,8 @@ _PAGE_BOUND = 100
 #: How long a decided approval waits for a place in a full pool: other replies end within it.
 _ROOM_WAIT_S = 600.0
 _ROOM_POLL_S = 3.0
+#: How long after each lost answer the harness is sent the same input again.
+_RESEND_AFTER_S = (0.5, 1.0, 2.0, 4.0)
 _BUFFER_BOUND = 1000
 
 
@@ -119,6 +124,8 @@ _TOLD_REASONS = frozenset(
         MODEL_RATE_LIMITED,
         MODEL_NO_CREDIT,
         MODEL_KEY_REFUSED,
+        MODEL_FORBIDDEN,
+        MODEL_OVERLOADED,
         THREAD_TOO_LONG,
         MODEL_INCOMPLETE,
         DAIMON_UNREACHABLE,
@@ -129,7 +136,11 @@ _TOLD_REASONS = frozenset(
 def root_failed(native_reason: str | None) -> ProviderError:
     """The error for an errored root; a reason the person is told of keeps its code."""
     return ProviderError(
-        "rate_limited" if native_reason == MODEL_RATE_LIMITED else "upstream",
+        "rate_limited"
+        if native_reason == MODEL_RATE_LIMITED
+        else "overloaded"
+        if native_reason == MODEL_OVERLOADED
+        else "upstream",
         retryable=False,
         native_code=native_reason if native_reason in _TOLD_REASONS else "host_root_failed",
     )
@@ -523,6 +534,15 @@ class HostedTurnIO:
     def _expected_turn(self, new_turn: bool) -> str | None:
         return None
 
+    async def _deliver(
+        self, inputs: tuple[InputEvent, ...], key: str, expected: str | None
+    ) -> SendReceipt:
+        if expected is None:
+            return await self._backend.events.send(self._scope, self._session, inputs, key=key)
+        return await self._backend.events.send(
+            self._scope, self._session, inputs, key=key, expected_turn=expected
+        )
+
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
         inputs = _inputs(events, self.codec, host_calls=self.host_calls)
         resolved = await self._resolve_inputs(events, inputs)
@@ -557,19 +577,12 @@ class HostedTurnIO:
         )
         expected = self._expected_turn(new_turn)
 
-        async def deliver(key: str) -> SendReceipt:
-            if expected is None:
-                return await self._backend.events.send(self._scope, self._session, inputs, key=key)
-            return await self._backend.events.send(
-                self._scope, self._session, inputs, key=key, expected_turn=expected
-            )
-
         receipt = await self._edge(
             self._persistence.mutate(
                 self._session,
                 kind,
                 {"events": [item.model_dump(mode="json") for item in inputs]},
-                deliver,
+                lambda key: self._deliver(inputs, key, expected),
                 SendReceipt,
                 _send_status,
             )
@@ -743,6 +756,9 @@ class HostedTurnIO:
         """Whether the newest-first usage walk may stop early."""
         return False
 
+    async def _cancel(self, turn: str, key: str) -> CancelReceipt:
+        return await self._backend.events.cancel(self._scope, self._session, turn_id=turn, key=key)
+
     async def interrupt(self, *, timeout_s: float) -> StopObservation:
         self._stop_asked = True
         deadline = datetime.now(UTC) + timedelta(seconds=_timeout(timeout_s))
@@ -762,17 +778,12 @@ class HostedTurnIO:
                         )
                     self._root = root
 
-                async def deliver(key: str) -> CancelReceipt:
-                    return await self._backend.events.cancel(
-                        self._scope, self._session, turn_id=self._root or "", key=key
-                    )
-
                 receipt = await self._edge(
                     self._persistence.mutate(
                         self._session,
                         "cancel",
                         {"turn_id": self._root},
-                        deliver,
+                        lambda key: self._cancel(self._root or "", key),
                         CancelReceipt,
                         _cancel_status,
                     )
@@ -1098,13 +1109,17 @@ class SelfHostedTurnIO(HostedTurnIO):
                 "upstream", retryable=True, native_code=HARNESS_UNREACHABLE
             ) from error
         except ProviderError as error:
-            # No room for the conversation's container is a full pool's own notice.
-            if self._input_started or not error.retryable or error.category != "upstream":
+            busy = error.category == "rate_limited"
+            if (
+                self._input_started
+                or not error.retryable
+                or not (busy or error.category == "upstream")
+            ):
                 raise
             raise ProviderError(
-                "upstream",
+                error.category,
                 retryable=True,
-                native_code=HARNESS_UNREACHABLE,
+                native_code=HARNESS_BUSY if busy else HARNESS_UNREACHABLE,
                 native_error_code=error.native_error_code,
             ) from error
 
@@ -1137,9 +1152,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         stop asked already; a steered message it still holds then reads as undelivered."""
         if self._root is None or self._terminal is not None or self._stop_asked:
             return
-        await self._backend.events.cancel(
-            self._scope, self._session, turn_id=self._root, key="steer-end-" + self._root
-        )
+        await self._cancel(self._root, "steer-end-" + self._root)
 
     async def _steer(self, text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
         """Steer a person's message into this reply's own turn, through its own admission;
@@ -1150,11 +1163,14 @@ class SelfHostedTurnIO(HostedTurnIO):
         event = cast(BetaManagedAgentsEventParams, {"type": "user.message", "content": content})
         (read,) = _inputs((event,), self.codec, host_calls=False)
         message = cast(UserMessage, read).model_copy(update={"mode": "steer"})
-        receipt = await self._backend.events.send(
-            self._scope, self._session, (message,), key=key, expected_turn=self._root
+        receipt = await self._resent(
+            partial(super()._deliver, (message,), key, self._root),
         )
         if receipt.status in ("queued", "processed") and key not in self._steers_recorded:
-            await self._record_message(message, "steer:" + key)
+            # Learned only once the reply ended, there is no lease left to journal it under;
+            # the loop still took it, so the next reply must not answer it again.
+            with suppress(ScopeViolation):
+                await self._record_message(message, "steer:" + key)
             self._steers_recorded.add(key)
         return receipt.status
 
@@ -1293,6 +1309,59 @@ class SelfHostedTurnIO(HostedTurnIO):
         if not new_turn and self._root is None:
             raise UnsupportedCapability(("host_approval_root_identity",), self.codec.profile)
         return self._root if not new_turn else None
+
+    async def _resent[R: SendReceipt | CancelReceipt](self, send: Callable[[], Awaitable[R]]) -> R:
+        """The harness takes a message, a decision or a stop once, by its id: one whose answer
+        was lost goes again, or the reply would wait for it until its time limit."""
+        for wait in _RESEND_AFTER_S:
+            try:
+                receipt = await send()
+            except ProviderError as error:
+                if not error.retryable or error.category == "rate_limited":
+                    raise
+            else:
+                # A stop's unknown outcome is the harness's answer, not a lost one.
+                if not isinstance(receipt, SendReceipt) or receipt.status != "outcome_unknown":
+                    return receipt
+            await asyncio.sleep(wait)
+        return await send()
+
+    async def _deliver(
+        self, inputs: tuple[InputEvent, ...], key: str, expected: str | None
+    ) -> SendReceipt:
+        send = partial(super()._deliver, inputs, key, expected)
+        try:
+            return await self._resent(send)
+        except ProviderError as error:
+            if error.native_code != "turn_already_running":
+                raise
+        await self._end_left_over()
+        return await self._resent(send)
+
+    async def _end_left_over(self) -> None:
+        """End a turn this conversation's earlier reply lost: this reply holds the conversation,
+        so nobody reads that one any more."""
+        events = self._backend.events
+        turn = (await events.reconcile(self._scope, self._session)).active_root_turn
+        if turn is None:
+            return
+        receipt = await self._cancel(turn, "left-over-" + turn)
+        await events.wait_stopped(
+            self._scope, receipt, deadline=datetime.now(UTC) + timedelta(seconds=REPLAY_TIMEOUT_S)
+        )
+
+    async def _cancel(self, turn: str, key: str) -> CancelReceipt:
+        return await self._resent(partial(super()._cancel, turn, key))
+
+    async def replay_usage(self, *, timeout_s: float = 8.0) -> tuple[UsageObservation, ...]:
+        """A stopped reply the harness no longer answers has told the person so already; its
+        last requests are read later (`note_unread_tail`)."""
+        try:
+            return await super().replay_usage(timeout_s=timeout_s)
+        except (ProviderError, TurnConnectionLost, TimeoutError) as error:
+            if not self._stop_asked or (isinstance(error, ProviderError) and not error.retryable):
+                raise
+            return ()
 
     async def _open_source(self) -> AsyncIterator[Event]:
         return await self._edge(

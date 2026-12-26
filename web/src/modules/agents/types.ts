@@ -20,9 +20,6 @@ export type McpServer = {
   key: string
   name: string
   url: string
-  auth: "oauth" | "token" | "none"
-  /** `agent_mcp_credentials`: stored once per agent, mirrored into each caller's vault. */
-  credential: "connected" | "missing" | "expired" | null
   tools: McpTool[]
   /** False when the server's own tool list could not be read for this viewer. */
   listed?: boolean
@@ -85,8 +82,6 @@ export type Agent = AgentConfig & {
   /** Prompt, credentials and reach detail: owners, co-owners and admins. */
   can_view_details: boolean
   nodes: AgentNode[]
-  /** Keys of the servers nobody may save a shared token for; absent from an older server. */
-  no_shared_token?: string[]
 }
 
 export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "spend_estimated" | "can_edit" | "co_owners"> & {
@@ -129,7 +124,7 @@ export type AgentVersion = { version: number; at: string; by: PersonRef; note: s
 /** The files of a custom skill version; a null `content` is a binary or large file, kept as is. */
 export type SkillFiles = { skill_id: string; version: string; files: { path: string; size: number; content: string | null }[] }
 
-export type Template = { id: string; name: string; purpose: string; icon: string; skills: number; servers: number; model: string }
+export type Template = { id: string; name: string; purpose: string; icon: string; skills: number; model: string }
 
 export type Catalog = { models: CatalogModel[]; skills: Skill[]; channels: Place[]; tools: { name: string; label: string }[] }
 
@@ -268,8 +263,10 @@ export type MemoryPlace = { store: string; platform: string; name: string }
 export type KnowledgeStores = { shared: boolean; channels: MemoryPlace[] }
 
 /** An agent's own rule on one tool (`connection/tool`), for every channel; `revision` 0 is no rule yet. */
-export type AgentToolRule = { tool: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number }
-export type AgentToolRules = { active: boolean; rules: AgentToolRule[] }
+export type AgentToolRule = { tool: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
+/** `active` is tool safety with agent rules; while it is off only rules for the connections' `connection_urls` can be kept.
+ * `choices` are the tools of the workspace's connections a rule can name. */
+export type AgentToolRules = { active: boolean; connection_urls: string[]; choices: { tool: string; label: string }[]; rules: AgentToolRule[] }
 
 /** The Google Workspace identity bound to an agent by its operator; shown, never changed here. */
 export type GoogleBinding = { email: string; scopes: string[] }

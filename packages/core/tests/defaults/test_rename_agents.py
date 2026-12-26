@@ -18,6 +18,7 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import archive_agent_and_cleanup
 from daimon.core.agent_rename import AgentRenameRefused, AgentRenameResult, rename_user_agent
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults import _reconcile, apply_defaults
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
@@ -32,7 +33,7 @@ from daimon.core.defaults.rename_agents import (
     rename_seeded_agent,
 )
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
-from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -139,7 +140,7 @@ async def _apply(
 
     client = build_fake_anthropic(handler)
     return await apply_defaults(
-        factory, client, root, dry_run=dry_run, run_preflight=False, door_names=frozenset()
+        factory, client, root, dry_run=dry_run, run_preflight=False, settings=None
     )
 
 
@@ -608,6 +609,8 @@ async def _rename_own(
     requests: list[str] | None = None,
     archived: dict[str, dict[str, object]] | None = None,
     fail_after_apply: str | None = None,
+    relay_servers: tuple[SignedIdentityServer, ...] = (),
+    old: str = _OWN,
 ) -> AgentRenameResult:
     return await rename_user_agent(
         _fake_client(
@@ -619,11 +622,12 @@ async def _rename_own(
         ),
         factory,
         tenant_id=_TENANT,
-        old=_OWN,
+        old=old,
         new=new,
         replace_seeded=replace_seeded,
         dry_run=dry_run,
         today=dt.date(2026, 11, 21),
+        relay_servers=relay_servers,
     )
 
 
@@ -948,6 +952,7 @@ async def test_rename_user_agent_when_daimon_keeps_the_record_then_renames_it_an
         tenant_id=_TENANT,
         old=_OWN,
         new="helper",
+        relay_servers=(),
     )
 
     assert result.plan.agent.id == ids[_OWN]
@@ -1027,7 +1032,9 @@ async def test_rename_and_archive_take_records_before_the_policy_row(
         )
         await archive_has_records.wait()
         rename = tasks.create_task(
-            rename_user_agent(client, sessions, tenant_id=_TENANT, old="a", new="a2")
+            rename_user_agent(
+                client, sessions, tenant_id=_TENANT, old="a", new="a2", relay_servers=()
+            )
         )
 
     assert rename.result().plan.agent.id == ids["a"]
@@ -1074,7 +1081,107 @@ async def test_rename_user_agent_when_a_record_holds_the_new_name_then_refuses(
             tenant_id=_TENANT,
             old=_OWN,
             new="helper",
+            relay_servers=(),
         )
 
     names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
     assert names == [_OWN], "nothing moved"
+
+
+def _relay(*agents: str, workspaces: frozenset[str] | None = None) -> SignedIdentityServer:
+    return SignedIdentityServer(
+        name="tools",
+        url="https://tools.example.com/mcp",
+        auth="bearer",
+        workspaces=workspaces or frozenset({"cli:local"}),
+        agents=agents,
+    )
+
+
+_AGENT_ID = str(derive_agent_uuid(tenant_id=_TENANT, ma_agent_id="ag_internal"))
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+@pytest.mark.parametrize("typed", [_OWN, _OWN.upper()], ids=["as stored", "other case"])
+@pytest.mark.parametrize(
+    ("server", "message"),
+    [
+        (_relay(_OWN), f"'tools'.*'{_OWN}'.*{_AGENT_ID}"),
+        (_relay(_OWN, _AGENT_ID), f"'tools'.*'{_OWN}'"),
+        (_relay("internal"), "'tools'.*'internal'"),
+    ],
+    ids=["old name only", "old name left beside the id", "new name listed for another agent"],
+)
+async def test_rename_user_agent_when_a_relay_list_would_lock_out_or_let_in_then_refuses(
+    dry_run: bool,
+    typed: str,
+    server: SignedIdentityServer,
+    message: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _tenant_with_routines(db_session, _OWN)
+    state = FakeMAState()
+    _seed(state, _own_agent())
+    requests: list[str] = []
+
+    with pytest.raises(AgentRenameRefused, match=message):
+        await _rename_own(
+            db_session_factory,
+            state,
+            new="internal",
+            old=typed,
+            dry_run=dry_run,
+            requests=requests,
+            relay_servers=(server,),
+        )
+
+    assert not [r for r in requests if r.startswith(("POST", "DELETE"))], "no provider write"
+    assert set(_live(state)) == {_OWN}, "the agent kept its name"
+    names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert names == [_OWN], "no database row moved"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        _relay(_AGENT_ID),
+        _relay("someone-else"),
+        _relay(_OWN, workspaces=frozenset({"discord:other"})),
+    ],
+    ids=["listed by id", "list of other agents", "other workspace"],
+)
+async def test_rename_user_agent_when_no_relay_list_is_affected_then_renames(
+    server: SignedIdentityServer,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _tenant_with_routines(db_session, _OWN)
+    state = FakeMAState()
+    _seed(state, _own_agent())
+
+    await _rename_own(db_session_factory, state, new="internal", relay_servers=(server,))
+
+    assert set(_live(state)) == {"internal"}
+
+
+async def test_the_plan_says_how_many_server_lists_it_checked(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    await _tenant_with_routines(db_session, _OWN)
+    state = FakeMAState()
+    _seed(state, _own_agent())
+    servers = (
+        _relay(_AGENT_ID),
+        _relay("someone-else", workspaces=frozenset({"discord:other"})),
+    )
+
+    plan = (
+        await _rename_own(
+            db_session_factory, state, new="internal", dry_run=True, relay_servers=servers
+        )
+    ).plan
+    none = (await _rename_own(db_session_factory, state, new="internal", dry_run=True)).plan
+
+    assert (plan.relay_lists_checked, plan.relay_servers_configured) == (1, 2)
+    assert (none.relay_lists_checked, none.relay_servers_configured) == (0, 0)

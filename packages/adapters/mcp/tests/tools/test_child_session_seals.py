@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,6 +21,7 @@ from daimon.core.stores.domain import Role
 from ..harness import auth_identity
 
 _SEALED = "sealed-room"
+_AT = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _provider_auth(seals: frozenset[str]) -> AuthIdentity:
@@ -99,6 +101,7 @@ async def test_compute_child_stamp_is_sealed_by_the_provider_credential(
     events = [
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name="compute_launch_session",
             mcp_server_name=calls.DAIMON_SERVER_NAME,
             input={"template": "mmm", "origin_context_id": "origin", "region": "us-central1"},

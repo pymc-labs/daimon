@@ -481,6 +481,27 @@ def test_a_late_loss_keeps_the_loss_the_controls_already_name() -> None:
     assert state["lost"] == ["earlier hand-off details", "checkout", "hand-off summary"]
 
 
+@pytest.mark.parametrize(
+    "session_state", ["replaced", ["lost"], {"lost": "checkout"}, {"lost": None}]
+)
+def test_a_late_loss_survives_controls_with_a_session_state_of_another_shape(
+    session_state: object,
+) -> None:
+    from daimon.core.turn_origin import with_session_loss
+
+    message = (
+        "<turn_controls>\n"
+        + json.dumps({"session_state": session_state})
+        + "\n</turn_controls>\nhi"
+    )
+
+    told = with_session_loss(message, SessionState(state="replaced"), ["hand-off summary"])
+
+    state = _controls(told)["session_state"]
+    assert isinstance(state, dict)
+    assert state["lost"] == ["hand-off summary"]
+
+
 def test_rendering_the_same_facts_twice_produces_the_same_bytes() -> None:
     state = SessionState(state="updated", applied=("TOGGL_TOKEN",))
     notice = HandoffNotice(
@@ -774,6 +795,69 @@ def _features(**values: str) -> FeatureSnapshot:
     found = {key: resolve_one(spec, None, place, []) for key, spec in FEATURES.items()}
     found |= {key: ResolvedFeature(key, value, "workspace") for key, value in values.items()}
     return FeatureSnapshot(place, 1, found)
+
+
+@pytest.mark.parametrize("setting", ["on", "ask"])
+def test_connections_on_says_who_may_have_some(setting: str) -> None:
+    from daimon.core.self_knowledge import CONNECTIONS_HINT, RUN_CONNECTIONS_HINT
+
+    features = _features(connections="on", agent_connections=setting)
+
+    def line(**origin: object) -> object:
+        row = _origin(**({"attended": True} | origin))
+        text = render_turn_origin(row, effective_is_admin=False, features=features)
+        return _controls(text)["connections"]
+
+    assert line() == CONNECTIONS_HINT, "a person's turn: people here can have some"
+    for given in (
+        {"attended": False},
+        {"helper_of": uuid.uuid4()},
+        {"sender_foreign": True},
+        {"shared_channel": True},
+    ):
+        assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
+
+
+@pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
+def test_a_blocked_agent_reads_nothing_about_connections(daimon_tools: bool) -> None:
+    """Claim 10: a blocked agent is not told of connections, nor that it is blocked."""
+    text = render_turn_origin(
+        _origin(attended=True, shared_channel=True),
+        effective_is_admin=False,
+        features=_features(connections="on", agent_connections="off"),
+        daimon_tools=daimon_tools,
+    )
+    assert "onnection" not in text, "no word of connections in the controls"
+
+
+@pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
+def test_a_turn_is_told_that_connections_are_off(daimon_tools: bool) -> None:
+    """Company data is gone with them, so the agent says so instead of answering without it."""
+    from daimon.core.self_knowledge import CONNECTIONS_OFF_HINT
+
+    text = render_turn_origin(
+        _origin(attended=True),
+        effective_is_admin=False,
+        features=_features(connections="off", agent_connections="on"),
+        daimon_tools=daimon_tools,
+    )
+    assert CONNECTIONS_OFF_HINT in text and "what_can_i_use" not in text
+
+
+def test_an_isolated_agent_reads_of_connections_by_the_tools_it_has() -> None:
+    row = _origin(attended=True)
+    features = _features(connections="on", agent_connections="on", self_knowledge="on")
+    text = render_turn_origin(row, effective_is_admin=False, features=features, daimon_tools=False)
+    controls = _controls(text)
+    assert "what_can_i_use" in str(controls["connections"])
+    assert "call_tool" not in text, "its few tools are in its own list, not behind call_tool"
+    assert "self_knowledge" not in controls, "it has no docs tools"
+
+
+def test_connections_are_on_by_default() -> None:
+    row = _origin(attended=True)
+    text = render_turn_origin(row, effective_is_admin=False, features=_features())
+    assert "connections" in _controls(text), "a workspace that chose nothing has them"
 
 
 def test_self_knowledge_on_points_the_agent_at_its_docs_tools() -> None:

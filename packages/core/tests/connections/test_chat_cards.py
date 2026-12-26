@@ -1,0 +1,327 @@
+"""A connection request waits for an admin, messages none, and its requester hears the answer."""
+
+from __future__ import annotations
+
+import dataclasses
+import uuid
+from datetime import datetime, timedelta
+
+from daimon.core import stores
+from daimon.core._models import ConnectionRequest, PlatformPrincipal
+from daimon.core.connections import chat_cards, inbox, requests, review
+from daimon.core.connections.model import ADMIN_ONLY, Decided, Done, Refused, Waiting
+from daimon.core.connections.presser import Presser
+from daimon.core.mcp_skills.manifest import SkillEntry
+from daimon.core.posted_controls import PostedCard
+from daimon.core.stores import connection_moves
+from daimon.core.stores import connection_requests as queue
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
+from daimon.core.web_links import TenantLinks
+from daimon.testing.shared_connections import moved_row
+from daimon.testing.workflows import make_settings
+
+from .conftest import NOW, World
+
+
+class _Chat:
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.sent: list[tuple[str, PostedCard]] = []
+        self.failing = False
+        self.settings = make_settings()
+
+    async def _send(self, _: uuid.UUID, user: str, card: PostedCard) -> object:
+        if self.failing:
+            raise RuntimeError("chat is down")
+        self.sent.append((user, card))
+        return object()
+
+    async def _links(self, *_: object) -> TenantLinks | None:
+        return None
+
+    async def round(self, now: datetime = NOW) -> int:
+        return await chat_cards.follow_connection_requests(
+            self.world.deps,
+            self.settings,
+            platform="discord",
+            send=self._send,
+            links=self._links,
+            now=now,
+        )
+
+
+async def _chat(world: World) -> _Chat:
+    """Every person linked on Discord, the admins holding the role, connections on."""
+    async with world.deps.sessions.begin() as session:
+        await set_dm_enabled(session, tenant_id=world.tenant_id, enabled=True)
+        for actor in (world.admin, world.other_admin, world.member, world.other_member):
+            person = actor.person
+            session.add(
+                PlatformPrincipal(
+                    tenant_id=person.tenant_id,
+                    platform="discord",
+                    external_id=person.platform_user_id,
+                    account_id=person.account_id,
+                )
+            )
+    await _admins(world, Role.ADMIN)
+    await _connections(world, "on")
+    return _Chat(world)
+
+
+async def _admins(world: World, role: Role) -> None:
+    async with world.deps.sessions.begin() as session:
+        for actor in (world.admin, world.other_admin):
+            await set_role(session, actor.person.account_id, role)
+
+
+async def _connections(world: World, value: str) -> None:
+    async with world.deps.sessions.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value=value,
+            set_by=None,
+            surface="chat",
+        )
+
+
+async def _share_request(world: World) -> uuid.UUID:
+    added = await requests.add(
+        world.deps, world.member, name="Docs", url="https://docs.example.com/mcp", sign_in="none"
+    )
+    assert isinstance(added, Done) and added.connection is not None
+    asked = await requests.share(world.deps, world.member, added.connection.id, audience="everyone")
+    assert isinstance(asked, Waiting)
+    return asked.request.id
+
+
+async def test_what_waits_for_an_admin_messages_nobody(world: World) -> None:
+    """A request to share, tools and skills to review: each waits in the list, also later. A
+    share tells nobody either, not even the one person it names."""
+    chat = await _chat(world)
+    await _share_request(world)
+    added = await requests.add(
+        world.deps, world.admin, name="Wiki", url="https://wiki.example.com/mcp", sign_in="none"
+    )
+    assert isinstance(added, Done) and added.connection is not None
+    conn = added.connection
+    named = world.member.person.account_id
+    shared = await requests.share(
+        world.deps, world.admin, conn.id, audience="person", person_id=named
+    )
+    assert isinstance(shared, Done)
+    async with world.deps.sessions.begin() as session:
+        await review.note_listing(session, conn, [{"name": "look"}])
+        skill = SkillEntry(uri="skill://a", name="a", frontmatter={}, files=())
+        await review.note_skills(session, conn, [skill])
+
+    assert (await chat.round(), await chat.round(NOW + timedelta(days=8))) == (0, 0)
+    assert not chat.sent
+    async with world.deps.sessions() as session:
+        waiting = await queue.list_open(session, tenant_id=world.tenant_id)
+    assert sorted(request.kind for request in waiting) == ["share", "skills", "tools"]
+
+
+async def test_the_card_of_a_request_has_its_buttons(world: World) -> None:
+    request_id = await _share_request(world)
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None
+    [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
+    assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"]
+    parsed = [chat_cards.parse_custom_id(b.custom_id or "") for b in card.buttons]
+    assert parsed == [
+        (request_id, "decline"), (request_id, "approve"), (world.tenant_id, "stop-share"),
+    ]  # fmt: skip
+
+
+async def test_the_press_of_a_guest_of_another_workspace_decides_nothing(world: World) -> None:
+    """Whatever the chat app calls them, a guest is no admin here; the same press by an admin
+    who is at home decides."""
+    await _chat(world)
+    request_id = await _share_request(world)
+    person = world.admin.person
+    async with world.deps.sessions.begin() as session:
+        principal = await find_platform_principal(
+            session, tenant_id=person.tenant_id, platform="discord", external_id="u0"
+        )
+        assert principal is not None
+        await mark_principal_foreign(session, principal_id=principal.id, home_id="other-workspace")
+    approve = f"cnr:{request_id}:approve"
+
+    def pressed(user: str) -> Presser:
+        return Presser(person.tenant_id, "discord", user, "123", admin=True)
+
+    guest = await chat_cards.press(world.deps, make_settings(), pressed("u0"), approve)
+    assert guest == Refused(ADMIN_ONLY), "a guest"
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None and entry.request.state == "open"
+
+    home = await chat_cards.press(world.deps, make_settings(), pressed("u1"), approve)
+    assert isinstance(home, PostedCard) and "Approved by" in home.facts[-1]
+
+
+async def test_the_move_of_servers_messages_nobody(world: World) -> None:
+    """What moved, and the request it opened where nobody can say who may use a server, wait
+    where an admin looks: the operator who starts the move tells people."""
+    chat = await _chat(world)
+    request_id = await _share_request(world)
+    async with world.deps.sessions.begin() as session:
+        request = await session.get_one(ConnectionRequest, request_id)
+        request.payload, request.requested_by = {"moved": True}, None
+        row = moved_row(tenant_id=world.tenant_id, connection_id=request.connection_id)
+        await connection_moves.save(session, row)
+
+    assert (await chat.round(), await chat.round(NOW + timedelta(days=8))) == (0, 0)
+    assert not chat.sent
+    async with world.deps.sessions() as session:
+        assert [r.id for r in await queue.list_open(session, tenant_id=world.tenant_id)] == [
+            request_id
+        ]
+
+
+async def _declined(world: World) -> None:
+    decided = await requests.decide(
+        world.deps, world.admin, await _share_request(world), approve=False
+    )
+    assert isinstance(decided, Decided)
+
+
+async def test_a_failed_round_is_tried_again(world: World) -> None:
+    chat = await _chat(world)
+    await _declined(world)
+    works = chat.settings
+    chat.settings = works.model_copy(update={"direct_message_policies": 0})
+
+    assert await chat.round() == 0 and not chat.sent
+    chat.settings = works
+    assert await chat.round() == 1, "the answer got its claim back"
+
+
+async def test_a_card_claimed_before_the_process_ended_is_sent_after_a_while_and_only_once(
+    world: World,
+) -> None:
+    chat = await _chat(world)
+    await _declined(world)
+    async with world.deps.sessions.begin() as session:
+        claimed = await queue.claim_untold(session, platform="discord", now=NOW)
+    assert len(claimed) == 1, "claimed, and the process ended before it sent"
+
+    assert await chat.round(NOW + stores.CLAIM_LAPSES - timedelta(seconds=1)) == 0, "not yet"
+    assert await chat.round(NOW + stores.CLAIM_LAPSES) == 1
+    assert len(chat.sent) == 1
+    assert await chat.round(NOW + 3 * stores.CLAIM_LAPSES) == 0, "sent, so never again"
+    assert len(chat.sent) == 1
+
+
+async def test_a_decision_tells_the_requester_once(world: World) -> None:
+    chat = await _chat(world)
+    request_id = await _share_request(world)
+    await chat.round()
+    chat.sent.clear()
+
+    decided = await requests.decide(
+        world.deps, world.admin, request_id, approve=True, skills="review"
+    )
+    assert isinstance(decided, Decided)
+
+    assert await chat.round() == 1
+    [(user, card)] = chat.sent
+    assert user == "u2" and card.headline == "✅ Your request to share Docs was approved."
+    assert await chat.round() == 0
+
+
+async def test_the_card_of_an_operators_server_never_shows_its_address(world: World) -> None:
+    request_id = await _share_request(world)
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None and entry.connection is not None
+    conn = entry.connection.model_copy(
+        update={"signed_server": "records", "url": "https://records.example.com/mcp?key=secret"}
+    )
+
+    [card] = chat_cards.request_cards(
+        dataclasses.replace(entry, connection=conn), asker=None, who=None, owner=None, web=None
+    )
+
+    assert "Server: records" in card.facts
+    assert not any("secret" in fact or "example.com" in fact for fact in card.facts)
+
+
+def _tool(name: str, level: Level = "ask", kind: ToolKind = "read") -> ConnectionToolRow:
+    return ConnectionToolRow(
+        tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), name=name, digest=name, kind=kind,
+        level=level, snapshot={}, reviewed_by=None, reviewed_at=None, noted_at=NOW,
+    )  # fmt: skip
+
+
+async def _asked_with(world: World, tools: list[ConnectionToolRow]) -> inbox.Asked:
+    request_id = await _share_request(world)
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None
+    return dataclasses.replace(entry, tools=tuple(tools))
+
+
+def _card_text(card: PostedCard) -> str:
+    return "\n".join(card.facts)
+
+
+async def test_a_card_cuts_a_list_too_long_to_send_and_says_how_many_are_left(
+    world: World,
+) -> None:
+    long = [_tool(f"read_item_{i:03d}_" + "x" * 20) for i in range(60)]
+    entry = await _asked_with(world, long)
+
+    [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
+
+    shown = _card_text(card)
+    assert sum(map(len, card.facts)) < 4000 and "…" not in shown
+    left = 60 - shown.count("read_item_")
+    assert left > 0 and f"And {left} more tools." in card.facts
+    assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"], (
+        "none of them gets full access"
+    )
+
+
+async def test_a_card_that_cannot_show_a_tool_with_full_access_offers_approval_only_on_the_web(
+    world: World,
+) -> None:
+    safe = [_tool(f"read_item_{i:03d}_" + "x" * 20, "ask") for i in range(60)]
+    full = [_tool(f"write_item_{i:03d}_" + "x" * 20, "full", "change") for i in range(60)]
+    entry = await _asked_with(world, [*safe, *full])
+    web = TenantLinks(
+        base="https://app.example.com",
+        tenant_id=world.tenant_id,
+        modules=frozenset({"integrations"}),
+        admin=True,
+    )
+
+    [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=web)
+
+    assert chat_cards.CANNOT_SHOW_ALL in card.facts
+    assert [b.label for b in card.buttons] == ["Open in web", "Decline", "Stop these"], "no Approve"
+
+    cards = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
+
+    assert len(cards) > 1 and all(len(_card_text(c)) < 4000 for c in cards)
+    assert [b.label for c in cards for b in c.buttons] == ["Decline", "Approve", "Stop these"]
+    assert cards[-1].buttons and not any(c.buttons for c in cards[:-1]), "on the last"
+    every = "\n".join(map(_card_text, cards))
+    assert all(tool.name in every for tool in [*safe, *full]), "all of them are shown"
+    assert "more tool" not in every
+
+
+async def test_an_answer_held_while_connections_are_off_goes_out_when_on(world: World) -> None:
+    chat = await _chat(world)
+    await _declined(world)
+    await _connections(world, "off")
+    assert await chat.round() == 0
+    await _connections(world, "on")
+    assert await chat.round() == 0, "not in every round"
+    assert await chat.round(NOW + chat_cards.RETRY_AFTER) == 1, "the answer kept its claim"

@@ -1,0 +1,12 @@
+{
+  "description": [
+    "Show the connections that can be used here: their tools (which change things, and",
+    "which ask first), skills, knowledge and server instructions, and where a sign-in is",
+    "needed first."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

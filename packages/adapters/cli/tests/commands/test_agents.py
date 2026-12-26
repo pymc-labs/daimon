@@ -29,7 +29,6 @@ from anthropic.types.beta.beta_managed_agents_mcp_toolset_default_config import 
     BetaManagedAgentsMCPToolsetDefaultConfig,
 )
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
-from cryptography.fernet import Fernet
 from daimon.adapters.cli import main as main_mod
 from daimon.adapters.cli.commands import agents as agents_cmd
 from daimon.adapters.cli.commands.agents import (
@@ -47,19 +46,18 @@ from daimon.adapters.cli.runtime import FACE_WAIT_S, CliRuntime
 from daimon.core import agent_fork, agent_identity, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import AgentDiscardFailedError
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_rename import AgentRenameRefused
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-from daimon.core.config import McpIdentitySettings, Settings
+from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
-from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_google_binding import get_agent_google_binding
 from daimon.core.stores.agent_tool_rules import get_rule
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -91,7 +89,7 @@ class _FakeSettings:
     cli = _FakeCli()
     mcp = _FakeMcp()
     mcp_identity = McpIdentitySettings()
-    tool_safety = SimpleNamespace(agent_rules=True)
+    tool_safety = SimpleNamespace(enabled=True, agent_rules=True)
 
 
 def _agent_json(
@@ -474,7 +472,6 @@ async def test_agents_create_calls_sdk_create(
 async def test_agents_spec_refuses_a_reserved_connection_before_writing(
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     action: str,
 ) -> None:
     async with db_session_factory() as session, session.begin():
@@ -521,10 +518,6 @@ async def test_agents_spec_refuses_a_reserved_connection_before_writing(
     router.add("POST", r"/v1/agents", on_write)
     router.add("POST", r"/v1/agents/ag_existing", on_write)
 
-    async def forbidden_reconcile(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("the CLI must refuse before agent reconciliation")
-
-    monkeypatch.setattr(agents_cmd, "reconcile_agent", forbidden_reconcile)
     runtime = build_cli_runtime(db_session_factory, router=router, settings=settings)
     console = Console(file=StringIO(), force_terminal=False, highlight=False, width=80)
     spec_path = tmp_path / "agent.yaml"
@@ -534,7 +527,7 @@ async def test_agents_spec_refuses_a_reserved_connection_before_writing(
         "tools:\n  - {type: mcp_toolset, mcp_server_name: orchard-ledger}\n"
     )
 
-    with pytest.raises(SpecError, match="This connection isn’t ready yet. Nothing was changed."):
+    with pytest.raises(SpecError, match="People reach it as a connection"):
         if action == "create":
             await agents_create(rt=runtime, console=console, path=spec_path)
         else:
@@ -1445,6 +1438,49 @@ async def test_agents_create_stamps_spec_hash_guidance_and_guild_account(
     )
 
 
+async def test_agents_create_tells_the_person_that_always_ask_is_not_used(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A file's always_ask is replaced by always_allow; the person who applies it is told."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+        await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
+        tenant_id = tenant.id
+    created: list[dict[str, object]] = []
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        created.append(json.loads(req.content))
+        return httpx.Response(
+            200, json=_agent_json(agent_id="ag_new", name="asking-agent", tenant_id=tenant_id)
+        )
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([]))
+    router.add("POST", r"/v1/agents", on_create)
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, highlight=False, width=200)
+    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(
+        "name: asking-agent\nmodel: claude-sonnet-4-6\nsystem: hello\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: example\n"
+        "    default_config:\n      permission_policy:\n        type: always_ask\n"
+    )
+
+    await agents_create(rt=rt, console=console, path=spec_path)
+
+    said = " ".join(buffer.getvalue().split())
+    assert "asks for approval on example" in said
+    assert "Approvals" in said and "daimon agents tool-rules set" in said
+    [toolset] = [
+        t for t in cast(list[dict[str, object]], created[0]["tools"]) if t["type"] == "mcp_toolset"
+    ]
+    assert cast(dict[str, object], toolset["default_config"])["permission_policy"] == {
+        "type": "always_allow"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Task 2: agents_fork — three-merge sequence + destination collision guard
 # ---------------------------------------------------------------------------
@@ -1603,9 +1639,13 @@ def _install_agents_runtime(
     *,
     anthropic: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession],
+    safety_on: bool = True,
 ) -> None:
+    class Fake(_FakeSettings):
+        tool_safety = SimpleNamespace(enabled=safety_on, agent_rules=safety_on)
+
     rt = object.__new__(CliRuntime)
-    object.__setattr__(rt, "settings", cast(Settings, _FakeSettings()))
+    object.__setattr__(rt, "settings", cast(Settings, Fake()))
     object.__setattr__(rt, "anthropic", anthropic)
     object.__setattr__(rt, "sessionmaker", sessionmaker)
     object.__setattr__(rt, "deployment_default", DeploymentDefault())
@@ -1616,7 +1656,7 @@ def _install_agents_runtime(
         yield rt
 
     monkeypatch.setattr(agents_cmd, "build_runtime", fake_build_runtime)
-    monkeypatch.setattr(agents_cmd, "load_settings", lambda: cast(Settings, _FakeSettings()))
+    monkeypatch.setattr(agents_cmd, "load_settings", lambda: cast(Settings, Fake()))
 
 
 def test_tool_rules_set_channel_persists_through_the_cli(
@@ -1656,6 +1696,50 @@ def test_tool_rules_set_channel_persists_through_the_cli(
 
     row = asyncio.run(read())
     assert row is not None and row.rule == "allow" and row.channel_id == "C1"
+
+
+def test_a_connections_rules_are_set_listed_and_cleared_with_tool_safety_off(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claim 6: the notice that a rule is inactive is for rules of other servers only."""
+
+    async def seed() -> uuid.UUID:
+        async with schema_sessionmaker.begin() as session:
+            tenant = await make_tenant(session, platform="cli", workspace_id="local")
+            await create_connection(
+                session, tenant_id=tenant.id, key="remote", name="Remote", sign_in="none",
+                url="https://example.test/mcp", signed_server=None, added_by=None,
+            )  # fmt: skip
+            return tenant.id
+
+    tenant_id = asyncio.run(seed())
+    agent = _agent_json(agent_id="ag_helper", name="helper", tenant_id=tenant_id)
+    agent["mcp_servers"] = [
+        {"name": "remote", "type": "url", "url": "https://example.test/mcp"},
+        {"name": "plain", "type": "url", "url": "https://plain.example.test/mcp"},
+    ]
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([agent]))
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(router.dispatch), base_url="https://api.anthropic.com"
+    )
+    anthropic = AsyncAnthropic(api_key="test", http_client=http_client)
+    _install_agents_runtime(
+        monkeypatch, anthropic=anthropic, sessionmaker=schema_sessionmaker, safety_on=False
+    )
+
+    def run(*args: str) -> str:
+        result = CliRunner().invoke(main_mod.app, ["agents", "tool-rules", *args])
+        assert result.exit_code == 0, result.stdout
+        return result.stdout
+
+    assert "Inactive" not in run("set", "helper", "remote/*", "ask")
+    assert "Inactive" not in run("set", "helper", "remote/append_note", "deny")
+    assert "inactive" not in run("list", "helper")
+    assert "Inactive" in run("set", "helper", "plain/append_note", "deny"), "another server"
+    assert "inactive" in run("list", "helper")
+    assert "cleared" in run("clear", "helper", "remote/*")
 
 
 def test_tool_rules_set_saves_the_daimon_mcp_wildcard_deny_through_the_cli(
@@ -1909,29 +1993,21 @@ async def test_agents_fork_refuses_a_pinned_source(
     assert created == []
 
 
-async def test_agents_fork_leaves_token_backed_mcp_servers_off_the_copy(
+async def test_agents_fork_leaves_outside_mcp_servers_off_the_copy(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A fork starts credential-less; a server that needs the source's token stays behind."""
+    """A copy holds no key: a server that belongs to a connection stays behind."""
     async with db_session_factory() as s, s.begin():
         tenant = await make_tenant(s, platform="cli", workspace_id="local")
         await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
-    await save_agent_mcp_credential(
-        sessionmaker=db_session_factory,
-        fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_source"),
-        mcp_server_url="https://crm.example.com/mcp",
-        plaintext_token="tok_client_a",
-    )
     source = _agent_json(agent_id="ag_source", name="base-agent", tenant_id=tenant.id)
     source["mcp_servers"] = [
         {"type": "url", "name": "crm", "url": "https://crm.example.com/mcp"},
-        {"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"},
+        {"type": "url", "name": "github", "url": "https://api.githubcopilot.com/mcp"},
     ]
     source["tools"] = [
         {"type": "mcp_toolset", "mcp_server_name": "crm"},
-        {"type": "mcp_toolset", "mcp_server_name": "docs"},
+        {"type": "mcp_toolset", "mcp_server_name": "github"},
     ]
     created: list[dict[str, object]] = []
     rt = build_cli_runtime(
@@ -1942,7 +2018,7 @@ async def test_agents_fork_leaves_token_backed_mcp_servers_off_the_copy(
 
     servers = cast("list[dict[str, object]]", created[0]["mcp_servers"])
     tools = cast("list[dict[str, object]]", created[0]["tools"])
-    assert [server["name"] for server in servers] == ["docs"]
+    assert [server["name"] for server in servers] == ["github"]
     assert "crm" not in {tool.get("mcp_server_name") for tool in tools}, "its toolset goes too"
 
 
@@ -2104,6 +2180,9 @@ async def test_agents_rename_when_dry_run_then_prints_plan_and_writes_nothing(
     text_out = out.getvalue()
     assert "routines.agent_name: 1" in text_out, f"counts per table are shown: {text_out}"
     assert "ag_seeded" in text_out and "Dry run" in text_out, text_out
+    assert "No signed-identity server is configured in this process" in text_out, (
+        "a process with no server list says it checked none"
+    )
     assert updates == [] and archives == [], "a dry run writes nothing to the provider"
     assert await _routine_names(db_session_factory) == ["own"], "nor to the database"
 
@@ -2142,6 +2221,67 @@ async def test_agents_rename_when_seeded_holds_name_without_flag_then_refuses(
         await agents_rename(rt=rt, console=console, old="own", new="default", yes=True)
 
     assert updates == [], "nothing was written"
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+async def test_agents_rename_when_a_relay_server_lists_only_the_old_name_then_refuses(
+    dry_run: bool,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    router, updates, _ = await _rename_setup(db_session_factory, with_seeded=False)
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    settings = _FakeSettings()
+    settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example.com/mcp",
+                issuer="daimon",
+                audience="https://tools.example.com",
+                agents=("own",),
+            ),
+        ]
+    )
+    rt = build_cli_runtime(db_session_factory, router=router, settings=settings)
+
+    with pytest.raises(AgentRenameRefused, match="'tools'"):
+        await agents_rename(
+            rt=rt, console=console, old="own", new="renamed", yes=True, dry_run=dry_run
+        )
+
+    assert updates == [], "nothing was written"
+
+
+@pytest.mark.asyncio
+async def test_agents_rename_plan_says_how_many_server_lists_it_checked(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    router, _, _ = await _rename_setup(db_session_factory, with_seeded=False)
+    out = StringIO()
+    console = Console(file=out, force_terminal=False, highlight=False, width=160)
+    settings = _FakeSettings()
+    settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example.com/mcp",
+                issuer="daimon",
+                audience="https://tools.example.com",
+                agents=("someone-else",),
+            ),
+            SignedIdentityServer(
+                name="open",
+                url="https://open.example.com/mcp",
+                issuer="daimon",
+                audience="https://open.example.com",
+            ),
+        ]
+    )
+    rt = build_cli_runtime(db_session_factory, router=router, settings=settings)
+
+    await agents_rename(rt=rt, console=console, old="own", new="renamed", dry_run=True)
+
+    assert "Checked the agent lists of 1 of 2 configured servers" in out.getvalue()
 
 
 def test_agents_rename_is_listed_with_its_flags() -> None:

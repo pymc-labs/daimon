@@ -68,6 +68,7 @@ async def test_a_conversation_is_created_and_run_unpaid_with_the_claude_run_outp
         "operator",
         account_id,
     ), "nobody pays, and the operator's own account runs it"
+    assert row.personal_memory is False, "docs/isolation.md: the shared store alone"
     assert (state.admitted[0]["personless_account_id"], state.admitted[0]["billing_exempt"]) == (
         account_id,
         "cli-operator-run",

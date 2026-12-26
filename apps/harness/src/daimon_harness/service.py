@@ -68,7 +68,14 @@ from .auth import Authenticator
 from .budget import spent
 from .catalog import Catalog, ModelsUnavailableError
 from .checkpoint_archive import OverLimit
-from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
+from .checkpoints import (
+    Checkpoints,
+    Snapshot,
+    configured_checkpoints,
+    newer_version,
+    sync_directory,
+    told,
+)
 from .codex_adapter import CodexModelAdapter
 from .completions import CompleteRefused, Completions
 from .credentials import (
@@ -442,9 +449,7 @@ class Supervisor:
                 await self.io(self.checkpoint_result, session_id, None)
 
     def checkpoint_notice(self, session_id: str) -> None:
-        if not self.checkpoint_warned and not any(
-            event.type == "checkpoint_warning" for event in self.journal.events(session_id)
-        ):
+        if not self.checkpoint_warned and not told(self.journal, session_id):
             # Uploads can finish after the completed turn's reader has closed.
             # Keep the notice durable until a new turn can display it.
             marker = self.journal.root / "checkpoint.notice"
@@ -461,7 +466,8 @@ class Supervisor:
         if marker.read_text() != request.session_id:
             raise ConflictError("session_bound")
         if not any(
-            event.type == "checkpoint_warning" for event in self.journal.events(request.session_id)
+            event.type == "checkpoint_warning" and event.turn_id == request.turn_id
+            for event in self.journal.events(request.session_id)
         ):
             self.journal.append(
                 request,
@@ -534,17 +540,12 @@ class Supervisor:
             self.tasks.pop(turn_id, None)
 
     def busy(self) -> bool:
-        """A turn is running, or a stopped request's cost is still being looked up; a turn
-        parked on an approval or host call is not."""
-        return (
-            any(
-                not task.done()
-                and not (turn_id in self.contexts and self.contexts[turn_id].pending)
-                for turn_id, task in self.tasks.items()
-            )
-            or any(not cleanup.done() for cleanup in self.cleanups.values())
-            or any(not lookup.done() for lookup in lookups.values())
-        )
+        """A turn is running; one parked on an approval or host call is not. Nor is a stopped
+        request's cost still being looked up: a stop leaves it to the next start."""
+        return any(
+            not task.done() and not (turn_id in self.contexts and self.contexts[turn_id].pending)
+            for turn_id, task in self.tasks.items()
+        ) or any(not cleanup.done() for cleanup in self.cleanups.values())
 
     async def report_unsettled(self, session_id: str | None = None) -> None:
         """Take up again each request the journal shows closed as `usage_unavailable` and not
@@ -897,6 +898,12 @@ class Supervisor:
                     ) from None
                 if isinstance(exc, HarnessError):
                     raise exc
+                if isinstance(exc, ValidationError) and any(
+                    error["type"] in ("extra_forbidden", "literal_error", "enum")
+                    for error in exc.errors()
+                ):
+                    # A whole record with fields or values this version does not know.
+                    raise newer_version() from None
                 raise HTTPException(status_code=503, detail="Session restore unavailable") from None
             self.restored = True
         self.journal.flush_inventory(session_id)
@@ -1966,6 +1973,8 @@ def create_app(
         )
         return content(output_id, await output_operation(home, uid, "read", path, version))
 
+    sent_outputs = asyncio.Lock()  # each delete rewrites its session's record of sent files
+
     async def delete_output(
         session_id: str,
         output_id: str,
@@ -1975,10 +1984,11 @@ def create_app(
         home, uid, path, version = await output_target(
             session_id, output_id, context_session_id, after_seq
         )
-        await output_operation(home, uid, "delete", path, version)
-        # Checkpoint before answering, so a restart cannot restore a delivered file and
+        async with sent_outputs:
+            await output_operation(home, uid, "delete", path, version)
+        # Checkpoint before answering, so a restart cannot forget a file was delivered and
         # post it twice. A failed upload is retried and announced as for any turn, but
-        # this delete is not answered as done: the driver must not treat the file as gone.
+        # this delete is not answered as done: the driver must not treat the file as sent.
         await supervisor.checkpoint(session_id)
         if supervisor.checkpoint_pending == session_id:
             raise HTTPException(status_code=503, detail="Checkpoint unavailable")

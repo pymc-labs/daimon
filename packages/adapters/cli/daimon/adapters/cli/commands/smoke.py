@@ -69,7 +69,7 @@ def smoke_command(
                 topup_key=topup_key,
                 markup=rt.settings.billing.markup,
                 tool_safety=rt.settings.tool_safety,
-                door_names=rt.settings.mcp_identity.door_names,
+                settings=rt.settings,
                 timeout_s=timeout,
                 on_stage=on_stage,
             )

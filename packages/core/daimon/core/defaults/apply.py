@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from anthropic import AsyncAnthropic
+from daimon.core.config import Settings
 from daimon.core.defaults._reconcile import _reconcile_core  # pyright: ignore[reportPrivateUsage]
 from daimon.core.defaults._reconcile import (
     rename_selfhosted_defaults as rename_selfhosted_defaults,
@@ -30,7 +31,7 @@ async def apply_defaults(
     client: AsyncAnthropic,
     defaults_root: Path,
     *,
-    door_names: frozenset[str],
+    settings: Settings | None,
     dry_run: bool = False,
     public_url: str | None = None,
     run_preflight: bool = True,
@@ -54,5 +55,5 @@ async def apply_defaults(
         dry_run=dry_run,
         run_preflight=run_preflight,
         public_url=public_url,
-        door_names=door_names,
+        settings=settings,
     )

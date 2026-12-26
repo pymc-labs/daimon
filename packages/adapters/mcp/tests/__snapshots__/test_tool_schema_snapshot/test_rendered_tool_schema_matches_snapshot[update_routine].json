@@ -16,7 +16,10 @@
     "``catch_up_policy`` selects ``skip`` or one coalesced ``run-once`` after downtime.",
     "",
     "``agent_name`` reassigns the routine to a different daimon-tagged agent;",
-    "the tool resolves it to a live MA agent id at the call boundary."
+    "the tool resolves it to a live MA agent id at the call boundary.",
+    "",
+    "``stop_connection`` is a connection's name: its owner ends their yes for the",
+    "routine to use it, with no card. Send it alone."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -103,6 +106,17 @@
       "routine_id": {
         "format": "uuid",
         "type": "string"
+      },
+      "stop_connection": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "timezone": {
         "anyOf": [

@@ -16,6 +16,7 @@ from daimon.core.channel_member_check import slack_reads
 from daimon.core.channel_post_check import SLACK_API, PlatformUnreadable, as_dict, response_json
 from daimon.core.routine_destinations import slack_may_deliver
 from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
+from daimon.core.slack_guest import user_is_guest
 from daimon.core.stores.domain import RoutineDestinationKind
 
 #: Slack errors that say the place is gone or closed to Daimon. Any other error, such as a
@@ -73,7 +74,7 @@ class SlackRestDestinationResolver:
         private, guest, owner_in = bool(channel.get("is_private")), False, False
         if bot_in and not archived and not im:
             user = as_dict((await api("users.info", user=self._owner_id)).get("user"))
-            guest = bool(user.get("is_restricted") or user.get("is_ultra_restricted"))
+            guest = user_is_guest(user)
             if private or guest:
                 owner_in = await slack_reads(http, token, self._owner_id, channel_id)
         if not slack_may_deliver(

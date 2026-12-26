@@ -245,7 +245,7 @@ async def test_ordinary_agent_copy_preserves_resolved_effort_without_backend_swi
             tenant_id=tenant.id,
             source=source,
             new_name="copy",
-            public_url=None,
+            settings=None,
             subject=Subject(is_admin=True),
             default_agent_name="daimon",
         )
