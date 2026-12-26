@@ -721,17 +721,15 @@ class Journal:
             request = self.find(turn_id)
             if request is None:
                 raise HarnessError("durability_unavailable", "Pending usage has no turn claim")
+            record = json.loads(body)
+            # A row written before worker threads holds the usage data alone.
+            data, thread_id = (
+                (record["data"], record["thread_id"]) if "thread_id" in record else (record, None)
+            )
             if not any(
                 event.type == "usage" and event.data.get("request_id") == request_id
                 for event in self.events(session_id, include_pending=True)
-            ):
-                record = json.loads(body)
-                # A row written before worker threads holds the usage data alone.
-                data, thread_id = (
-                    (record["data"], record["thread_id"])
-                    if "thread_id" in record
-                    else (record, None)
-                )
+            ) or self.late_usage(db, turn_id, data):
                 self.append(request, "usage", data, thread_id)
             with db:
                 db.execute("DELETE FROM pending_usage WHERE request_id=?", (request_id,))

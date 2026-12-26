@@ -231,11 +231,29 @@ class WriteAhead(BaseModel):
     inventory: list[Event]
 
 
+def inventory_key(event: Event) -> tuple[str, ...]:
+    """What an inventory holds once. An estimate and the outcome that settles it are two
+    (`Journal.late_usage`)."""
+    if event.type == "turn_ended":
+        return ("turn_ended",)
+    request_id = event.data.get("request_id")
+    if not isinstance(request_id, str):
+        raise ValueError("write-ahead inventory has no request id")
+    if event.type == "usage":
+        awaiting = event.data.get("estimated") is True and bool(event.data.get("generation_id"))
+        return ("estimate" if awaiting else "usage", request_id)
+    if event.type == "model_request_started":
+        return (event.type, request_id)
+    if event.type == "error" and event.data.get("kind") == "usage_unavailable":
+        return ("unknown", request_id)
+    raise ValueError("invalid write-ahead inventory")
+
+
 def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
-    """Union immutable inventory; a measured outcome always dominates unknown."""
+    """Union immutable inventory; a billed outcome always dominates unknown."""
     if remote.request != local.request or remote.digest != local.digest:
         raise ValueError("write-ahead claim changed")
-    inventory: dict[tuple[str, str], Event] = {}
+    inventory: dict[tuple[str, ...], Event] = {}
     for event in [*remote.inventory, *local.inventory]:
         if (
             event.session_id != local.request.session_id
@@ -243,28 +261,11 @@ def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
             or event.seq > max(remote.high_water, local.high_water)
         ):
             raise ValueError("foreign write-ahead inventory")
-        if event.type == "turn_ended":
-            key = ("turn_ended", "")
-        else:
-            request_id = event.data.get("request_id")
-            if not isinstance(request_id, str):
-                raise ValueError("write-ahead inventory has no request id")
-            if event.type == "model_request_started":
-                key = ("model_request_started", request_id)
-            elif event.type == "usage" or (
-                event.type == "error" and event.data.get("kind") == "usage_unavailable"
-            ):
-                key = ("outcome", request_id)
-            else:
-                raise ValueError("invalid write-ahead inventory")
-        previous = inventory.get(key)
-        if previous is not None and previous != event:
-            if key[0] == "outcome" and previous.type != event.type:
-                if previous.type == "usage":
-                    continue
-            else:
-                raise ValueError("write-ahead changed an immutable event")
-        inventory[key] = event
+        if inventory.setdefault(inventory_key(event), event) != event:
+            raise ValueError("write-ahead changed an immutable event")
+    billed = {key[1] for key in inventory if key[0] in {"estimate", "usage"}}
+    for request_id in billed:
+        inventory.pop(("unknown", request_id), None)
     events = sorted(inventory.values(), key=lambda event: event.seq)
     if len({event.seq for event in events}) != len(events):
         raise ValueError("write-ahead reused an event sequence")
@@ -498,13 +499,18 @@ class Checkpoints:
         for record in sorted(records, key=lambda value: value.high_water):
             request = record.request
             existing = journal.find(request.turn_id)
-            if existing is not None and journal.ended(request.turn_id):
+            ended = next((e.seq for e in record.inventory if e.type == "turn_ended"), None)
+            late = ended is not None and any(
+                event.type == "usage" and event.seq > ended for event in record.inventory
+            )
+            # Only usage reported after its turn ended can be missing from an ended turn.
+            if existing is not None and journal.ended(request.turn_id) and not late:
                 continue
             if existing is None:
                 journal.remember_recovery(request, record.digest)
             Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
             known = {
-                (event.type, event.data.get("request_id"))
+                inventory_key(event)
                 for event in journal.events(session_id, include_pending=True)
                 if event.turn_id == request.turn_id
                 and (
@@ -516,7 +522,7 @@ class Checkpoints:
                 if (
                     event.type in {"model_request_started", "usage", "turn_ended"}
                     or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-                ) and (event.type, event.data.get("request_id")) not in known:
+                ) and inventory_key(event) not in known:
                     # Import an existing event, never allocate a new identity or
                     # sequence for WAL replay (acknowledged or not).
                     db = journal.connection(session_id)
@@ -531,7 +537,7 @@ class Checkpoints:
                             "VALUES (?, ?, ?, ?)",
                             (event.seq, event.model_dump_json(), event.turn_id, event.type),
                         )
-                    known.add((event.type, event.data.get("request_id")))
+                    known.add(inventory_key(event))
             if any(event.type == "turn_ended" for event in record.inventory):
                 with journal.db:
                     journal.db.execute(

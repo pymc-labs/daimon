@@ -1719,6 +1719,49 @@ async def test_conflicting_measured_wal_update_preserves_original_blob(tmp_path)
         journal.close()
 
 
+class EstimatingAdapter(FakeModelAdapter):
+    """Bills each request by an estimate that names its generation."""
+
+    async def run(self, context, history):
+        emit = context.emit
+
+        async def estimated(kind, data):
+            extra = {"estimated": True, "generation_id": "gen-1"} if kind == "usage" else {}
+            await emit(kind, data | extra)
+
+        context.emit = estimated
+        return await super().run(context, history)
+
+
+@pytest.mark.parametrize("unusable", [False, True])
+@pytest.mark.parametrize("sandbox_lost", [False, True])
+async def test_a_conversation_goes_on_after_an_estimate_is_settled(
+    tmp_path, sandbox_lost, unusable
+):
+    blobs, home = MemoryBlobs(), tmp_path / "home"
+    async with harness(home, blobs, EstimatingAdapter()) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn())).status_code == 202
+        await supervisor.tasks["turn-1"]
+        await supervisor.flush_checkpoints()
+        journal = supervisor.journal
+        ((request, estimate),) = await supervisor.io(journal.estimated, "session-1")
+        record = estimate.data | (
+            {"generation_id": None} if unusable else {"estimated": False, "cost_usd": "0.002"}
+        )
+        settled = await supervisor.io(journal.append, request, "usage", record)
+    if sandbox_lost:
+        shutil.rmtree(home)
+    async with harness(home, blobs) as (supervisor, client):
+        accepted = await client.post("/v0/turns", json=turn(turn_id="next", key="next"))
+        assert accepted.status_code == 202
+        await supervisor.tasks["next"]
+        events = await supervisor.io(supervisor.journal.events, "session-1")
+        assert [e for e in events if e.turn_id == "turn-1" and e.type == "usage"] == [
+            estimate,
+            settled,
+        ]
+
+
 @pytest.mark.parametrize("lost_ack", [False, True])
 @pytest.mark.parametrize("cleanup_timeout", [False, True])
 async def test_divergence_seals_appends_until_remote_merge_succeeds_in_same_process(
