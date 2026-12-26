@@ -72,7 +72,7 @@ from daimon.core.stores.user_skills import list_user_skills_for_agent_name
 from daimon.core.stores.web_people import get_people_for_accounts
 from daimon.core.stores.workspace_members import list_chat_standings
 from mux.errors import MuxError
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -185,8 +185,6 @@ class ResyncResults(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     results: list[SyncedSkill]
-    moved: list[str] = Field(default_factory=list[str], exclude=True)
-    """Sources skipped because their files changed after `approve` read them."""
 
 
 #: Told the agent's name, what each readable source would change and the sources that
@@ -821,8 +819,8 @@ async def resync(
     """Sync the agent's repo skills now from their recorded sources; a no-op change is skipped.
 
     With `approve`, every source is read first and `approve` sees all of them before the first
-    upload; if it says no, nothing at all is changed. A source whose files changed between
-    that read and its sync is skipped and named in `moved`; the run is audited with it.
+    upload; if it says no, nothing at all is changed. If yes, the sync uses the very files that
+    were read, so it is all as shown or nothing.
 
     Holds each source's push-queue lock throughout, so a push sync or another
     manual one of the same branch, in any process, gets a conflict instead.
@@ -838,13 +836,13 @@ async def resync(
         )
         sources = repo_sources(target.agent, rows, target.agent_id)
     results: list[SyncedSkill] = []
-    moved: list[str] = []
-    gate: SyncGate | None = None
+    tarballs: dict[tuple[str, str], bytes] | None = None
     refs = {(s.repo, f"refs/heads/{s.branch}") for s in sources}
     async with hold_resync_locks(deps.session_factory, refs) as free:
         if not free:
             raise AgentEditError("A sync is running. Try again when it ends.", kind="conflict")
         if approve is not None:
+            tarballs = {}
             read: dict[tuple[str, str, str], SourcePlan] = {}
             unreadable: list[SyncedSkill] = []
             for source in sources:
@@ -863,6 +861,7 @@ async def resync(
                     agent_name,
                     app=(app_id, app_key),
                     gate=collect,
+                    tarballs=tarballs,
                 )
                 if seen:
                     read[(seen[0].repo_url, seen[0].branch, seen[0].path)] = seen[0]
@@ -870,31 +869,29 @@ async def resync(
                     unreadable.extend(r for r in outcome if r.action in ("skipped", "failed"))
             if not await approve(agent_name, list(read.values()), unreadable):
                 return ResyncResults(results=[])
-
-            async def same_as_read(plan: SourcePlan) -> bool:
-                if read.get((plan.repo_url, plan.branch, plan.path)) == plan:
-                    return True
-                moved.append(plan.repo_url)
-                return False
-
-            gate = same_as_read
         for source in sources:
             results.extend(
                 await _resync_one(
-                    deps, actor, target, source, sync, agent_name, app=(app_id, app_key), gate=gate
+                    deps,
+                    actor,
+                    target,
+                    source,
+                    sync,
+                    agent_name,
+                    app=(app_id, app_key),
+                    tarballs=tarballs,
                 )
             )
-    note = f"; {len(moved)} changed after approval and were skipped" if moved else ""
     async with deps.session_factory() as session, session.begin():
         await _audit(
             session,
             actor,
             target,
             tool="github_resync",
-            reason=f"{len(sources) - len(moved)} source(s) resynced{note}",
+            reason=f"{len(sources)} source(s) resynced",
             audited=audited,
         )
-    return ResyncResults(results=results, moved=moved)
+    return ResyncResults(results=results)
 
 
 async def _resync_one(
@@ -907,6 +904,7 @@ async def _resync_one(
     *,
     app: tuple[str, SecretStr],
     gate: SyncGate | None = None,
+    tarballs: dict[tuple[str, str], bytes] | None = None,
 ) -> list[SyncedSkill]:
     async with deps.session_factory() as session:
         grant = await active_grant_for_repo(
@@ -938,6 +936,7 @@ async def _resync_one(
             max_tarball_bytes=sync.max_tarball_bytes,
             max_tarball_decompressed_bytes=sync.max_tarball_decompressed_bytes,
             gate=gate,
+            tarballs=tarballs,
         )
     # Boundary: one source failing must not stop the others or lose their results.
     except Exception as exc:

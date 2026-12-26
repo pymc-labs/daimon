@@ -570,11 +570,14 @@ async def sync_agent_skills(
     max_tarball_decompressed_bytes: int = DEFAULT_MAX_TARBALL_DECOMPRESSED_BYTES,
     max_tarball_members: int = MAX_TARBALL_MEMBERS,
     gate: SyncGate | None = None,
+    tarballs: dict[tuple[str, str], bytes] | None = None,
 ) -> SyncReport:
     """Sync an agent's skill repos using its active GitHub App grants.
 
     With a `gate`, each fetched source is shown to it first (what it would add, replace and
     remove, and a hash of its files); the first `False` ends the sync before anything changes.
+    `tarballs` keeps each downloaded repository by (url, branch), so a second run that is given
+    the same dict syncs the very files the first run showed, without downloading them again.
 
     A repo without a grant is fetched anonymously, allowing public skills.
     Private repos need a grant on this agent before their tarball can be read.
@@ -641,36 +644,40 @@ async def sync_agent_skills(
     with tempfile.TemporaryDirectory(prefix="daimon-skill-sync-") as tmp_root:
         tmp_root_path = Path(tmp_root)
         for repo in repos:
-            try:
-                async with sessionmaker() as session:
-                    credential = await mint_granted_skill_token(
-                        session,
-                        http_client,
-                        tenant_id=tenant_id,
-                        agent_id=resolved_agent_id,
-                        repo_url=repo.url,
-                        app_id=app_id,
-                        app_private_key=app_private_key,
-                        now=int(time.time()),
-                    )
-            except DaimonError as err:
-                report.skipped_repos.append((repo.url, type(err).__name__))
-                continue
+            tarball = tarballs.get((repo.url, repo.branch)) if tarballs is not None else None
+            if tarball is None:
+                try:
+                    async with sessionmaker() as session:
+                        credential = await mint_granted_skill_token(
+                            session,
+                            http_client,
+                            tenant_id=tenant_id,
+                            agent_id=resolved_agent_id,
+                            repo_url=repo.url,
+                            app_id=app_id,
+                            app_private_key=app_private_key,
+                            now=int(time.time()),
+                        )
+                except DaimonError as err:
+                    report.skipped_repos.append((repo.url, type(err).__name__))
+                    continue
 
-            try:
-                tarball = await fetcher.fetch_tarball(
-                    credential=credential, url=repo.url, branch=repo.branch
-                )
-            except (GitHubAuthError, GitHubUnreachable, TarballTooLarge) as err:
-                report.skipped_repos.append((repo.url, type(err).__name__))
-                continue
-            except GitHubRateLimitError:
-                raise
-            except Exception as err:  # boundary
-                _log.warning("skill_sync.repo_fetch_failed", url=repo.url, error=str(err))
-                report.skipped_repos.append((repo.url, str(err)))
-                report.retryable_failure |= _is_retryable_error(err)
-                continue
+                try:
+                    tarball = await fetcher.fetch_tarball(
+                        credential=credential, url=repo.url, branch=repo.branch
+                    )
+                except (GitHubAuthError, GitHubUnreachable, TarballTooLarge) as err:
+                    report.skipped_repos.append((repo.url, type(err).__name__))
+                    continue
+                except GitHubRateLimitError:
+                    raise
+                except Exception as err:  # boundary
+                    _log.warning("skill_sync.repo_fetch_failed", url=repo.url, error=str(err))
+                    report.skipped_repos.append((repo.url, str(err)))
+                    report.retryable_failure |= _is_retryable_error(err)
+                    continue
+                if tarballs is not None:
+                    tarballs[(repo.url, repo.branch)] = tarball
 
             extract_root = tmp_root_path / hashlib.sha256(repo.url.encode()).hexdigest()
             extract_root.mkdir(parents=True, exist_ok=True)

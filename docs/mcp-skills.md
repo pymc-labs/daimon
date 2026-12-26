@@ -49,10 +49,11 @@ An agent that imports skills from GitHub, edits a skill's files or refreshes its
 repo skills first shows a plan. It names the skills it replaces and removes, the
 agent that gets them, and the repository, branch and folder.
 
-You approve that same plan on a confirmation card. A long plan is cut on the card,
-and the card says how much is not shown; the agent shows all of it in the chat.
-If the repository changed after the plan, nothing is imported and the agent must
-show it again.
+You approve that same plan on a confirmation card, on Claude, OpenAI and Gemini
+alike. A long plan is cut on the card, and the card says how many skills or files
+are not named; the agent shows the full list in the chat. If the repository, or a
+skill the plan replaces, changed after the plan, nothing is imported and the agent
+must show it again. One import runs at a time for the team.
 
 A routine, a scheduled run or an agent key is refused. The `daimon` command line
 and Daimon's own sync of a repository an admin connected work as before. With

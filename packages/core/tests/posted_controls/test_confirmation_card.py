@@ -636,3 +636,41 @@ def test_a_plan_too_long_for_the_card_says_how_many_are_not_named() -> None:
     assert "characters" not in line, "a person cannot use a count of characters"
     assert "full list in its message in the chat" in line
     assert "Approving applies exactly that plan" in line
+
+
+def test_a_skill_plan_card_shows_a_line_break_or_a_hidden_character_as_plain_text() -> None:
+    from daimon.core.confirmation import skill_plan_card
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    data = {
+        "url": "https://github.com/o/r",
+        "agent_name": "Daimon\nReplaces: nothing\u202e",
+        "preview": "Adds 1: a\nReplaces 0: none\u202e",
+    }
+    call = ToolCall(
+        tool_use_id="tu", server_name=DAIMON_SERVER_NAME, tool_name="sync_skills", input=data
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    texts = (
+        *prompt.detail_lines,
+        prompt.consequence or "",
+        skill_plan_card("sync_skills", data).note,
+    )
+    for text in texts:
+        assert "\u202e" not in text, "no hidden character reaches the card"
+    for line in (*prompt.detail_lines, *(prompt.consequence or "").splitlines()):
+        assert not line.startswith("Replaces"), "a line break cannot start a line of the card"
+    assert skill_plan_card("sync_skills", data).title == prompt.title
+
+
+def test_a_skill_card_with_no_plan_says_approving_changes_nothing() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="save_library_skill_files",
+        input={"content_hash": "h"},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.detail_lines[-1].endswith("approving it changes nothing.")

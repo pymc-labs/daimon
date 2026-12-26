@@ -16,7 +16,6 @@ from daimon.adapters.mcp.tools._ctx import (
 )
 from daimon.adapters.mcp.tools._skill_change import (
     Plan,
-    bind,
     files_hash,
     files_text,
     is_confirmed_write,
@@ -39,7 +38,7 @@ from daimon.core.defaults.loader import load_skill_descriptions
 from daimon.core.mcp_tool_listing import McpToolLister
 from daimon.core.skill_library import SyncedSkill
 from daimon.core.skill_sync.orchestrator import SourcePlan
-from daimon.core.skills.plan import changes_text
+from daimon.core.skills.plan import changes_text, confirmation_hash
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -69,9 +68,11 @@ class AgentSkillSaved:
     skill_id: str
     version: str
     applied: bool
-    """False when the agent already pinned this version."""
+    """False when the agent changed meanwhile, so the new version is saved but not yet used."""
     web_url: WebUrl = None
     status: Literal["preview", "saved"] = "saved"
+    note: str | None = None
+    """When not applied: what was saved, what was not, and what to do."""
     plan: str | None = None
     """For a preview: what saving would change, in plain words, to show the person."""
     content_hash: str | None = None
@@ -220,16 +221,19 @@ async def _save_skill_impl(
             ma_agent_id=agent_id,
             skill_id=skill_id,
             version=version,
-            keeps_files=any(text is None for text in files.values()),
+            files=files,
         )
     except AgentEditError as err:
         raise ToolError(str(err)) from err
-    skill = f'skill "{target.skill_name}"' if target.skill_name else "a new skill"
     base = f" Kept files come from version {target.base_version}." if target.base_version else ""
-    text = f'Changes {skill} of agent "{target.agent_name}". {files_text(files)}{base}'
+    what = "Replaces the" if target.replaces else "Adds a new"
+    text = (
+        f'{what} skill "{target.skill_name}" of agent "{target.agent_name}". '
+        f"{files_text(files)}{base}"
+    )
     plan = Plan(
         text,
-        bind(
+        confirmation_hash(
             agent_id,
             skill_id or "",
             target.base_version or "",
@@ -280,6 +284,13 @@ async def _save_skill_impl(
         version=saved.version,
         applied=applied,
         web_url=links.agent(agent_id, f"skill:{saved.skill_id}") if links else None,
+        note=None
+        if applied
+        else (
+            f"The new text is saved as version {saved.version}, but the agent changed "
+            "meanwhile, so it does not use it yet. Call save_agent_skill_files without "
+            "content_hash to see the change again, then confirm it."
+        ),
     )
 
 
@@ -309,16 +320,14 @@ async def _resync_impl(
     if runtime.fernet is None:
         raise ToolError(agent_github.NOT_CONFIGURED)
     shown: list[Plan] = []
-    stale = False
 
     async def approve(
         agent_name: str, plans: list[SourcePlan], unreadable: list[SyncedSkill]
     ) -> bool:
-        nonlocal stale
         text = _plans_text(agent_name, plans, unreadable)
         plan = Plan(
             text,
-            bind(
+            confirmation_hash(
                 agent_id,
                 text,
                 *(f"{p.repo_url}|{p.branch}|{p.path}|{p.digest}" for p in plans),
@@ -327,8 +336,7 @@ async def _resync_impl(
         shown.append(plan)
         if content_hash is None:
             return False
-        stale = plan.hash != content_hash or plan.text != preview
-        return not stale
+        return plan.hash == content_hash and plan.text == preview
 
     try:
         async with httpx.AsyncClient() as http:
@@ -359,12 +367,6 @@ async def _resync_impl(
             content_hash=plan.hash,
         )
     refuse_if_changed("resync_agent_skills", plan, content_hash=content_hash, preview=preview)
-    if resynced.moved:
-        raise ToolError(
-            f"{', '.join(resynced.moved)} changed after it was shown, so that source was not "
-            "synced; the others synced as shown. Call resync_agent_skills without "
-            "content_hash to see it again."
-        )
     links = await tenant_links(runtime, auth)
     return AgentSkillsResynced(
         agent_id=agent_id,

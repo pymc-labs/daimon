@@ -12,7 +12,6 @@ from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._skill_change import (
     Plan,
-    bind,
     files_hash,
     files_text,
     is_confirmed_write,
@@ -28,6 +27,7 @@ from daimon.core import skill_library_files
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.skill_library import RESTORED_ACTION, SAVED_ACTION
 from daimon.core.skill_library_files import SkillRef
+from daimon.core.skills.plan import confirmation_hash
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -74,7 +74,9 @@ async def _save_impl(
         f'Publishes a new version of the library skill "{name}", used by every agent that '
         f"has it. {files_text(files)} It starts from version {expected_version}."
     )
-    plan = Plan(text, bind(skill_id, expected_version, latest, files_hash(files), text))
+    plan = Plan(
+        text, confirmation_hash(skill_id, expected_version, latest, files_hash(files), text)
+    )
     if content_hash is None:
         return LibrarySkillVersion(
             skill_id=skill_id,

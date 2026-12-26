@@ -16,11 +16,12 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentConfigDoc, SkillDoc
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, tenant_scoped_display_title
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.skill_listing import reads_catalog
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import (
+    SkillBundle,
     SkillIngestError,
     bundle_from_files,
     retained_archive_files,
@@ -215,8 +216,10 @@ class SaveTarget(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     agent_name: str
-    skill_name: str | None
-    """None for a new skill."""
+    skill_name: str
+    """The skill the files write: the name SKILL.md gives it, under the agent's name."""
+    replaces: bool
+    """True when the agent already has that skill; False when the save adds it."""
     base_version: str | None
     """The concrete version kept files come from; None when no file is kept."""
     head_version: str | None = None
@@ -230,50 +233,64 @@ async def save_target(
     ma_agent_id: str,
     skill_id: str | None,
     version: str | None,
-    keeps_files: bool,
+    files: dict[str, str | None],
 ) -> SaveTarget:
-    """Who may save, which agent and skill it is, and the version kept files come from.
+    """Who may save, which skill the files really write, and the version kept files come from.
 
-    Refused unless the actor may edit the agent, as `save_skill_files` refuses.
+    Refused unless the actor may edit the agent, as `save_skill_files` refuses. The skill is
+    the one SKILL.md names; a `skill_id` that is another skill is refused, never written to.
     """
-    from daimon.core.skill_library import library_skill  # it imports this module
+    from daimon.core.skill_library import library_rows, own_skills  # it imports this module
 
     agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
+    keeps_files = any(body is None for body in files.values())
+    bundle = await _edited_bundle(
+        deps, actor=actor, agent=agent, skill_id=skill_id, version=version, files=files
+    )
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
-    skill_name: str | None = None
+    title = tenant_scoped_display_title(
+        tenant_id=actor.tenant_id, name=bundle.preview.name, agent_name=name
+    )
+    rows, _truncated = await library_rows(
+        deps.client, deps.session_factory, tenant_id=actor.tenant_id
+    )
+    held = {row.id: bare for row, bare in own_skills(actor, rows) if row.display_title == title}
+    if skill_id is not None and skill_id not in held:
+        if not any(row.id == skill_id for row in rows):
+            raise AgentEditError("No such skill.", kind="not_found")
+        raise AgentEditError(
+            f'SKILL.md names "{bundle.preview.name}", which is not the skill you chose. '
+            "Change the name in SKILL.md back, or choose that skill.",
+            kind="invalid",
+        )
     base: str | None = None
     head: str | None = None
     if skill_id is not None:
-        try:
-            _row, skill_name = await library_skill(deps, actor, skill_id)
-        except AgentEditError:
-            skill_name = None
         head = await concrete_version(deps, actor=actor, skill_id=skill_id, version="latest")
         if keeps_files:
             pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
             base = await concrete_version(
                 deps, actor=actor, skill_id=skill_id, version=version or pinned
             )
-    return SaveTarget(agent_name=name, skill_name=skill_name, base_version=base, head_version=head)
+    return SaveTarget(
+        agent_name=name,
+        skill_name=f"{name}/{bundle.preview.name}",
+        replaces=bool(held),
+        base_version=base,
+        head_version=head,
+    )
 
 
-async def save_skill_files(
+async def _edited_bundle(
     deps: AgentEditDeps,
     *,
     actor: AgentActor,
-    ma_agent_id: str,
+    agent: BetaManagedAgentsAgent,
     skill_id: str | None,
+    version: str | None,
     files: dict[str, str | None],
-    version: str | None = None,
-) -> SkillDoc:
-    """Publish ``files`` as a new version of the agent's skill, or as a new skill.
-
-    A file with None content keeps its bytes from ``version``, the one the editor loaded
-    (else the version the actor's draft pins), so a second save never rebuilds a file from an
-    older version than the first save wrote. The agent is not written; the caller pins the
-    returned version in its draft. A SKILL.md that names another skill creates that one instead.
-    """
-    agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
+) -> SkillBundle:
+    """The skill an edit would upload: kept files filled in from their version, then checked."""
     kept = {path for path, body in files.items() if body is None}
     bodies: dict[str, bytes] = {
         path: body.encode("utf-8") for path, body in files.items() if body is not None
@@ -314,6 +331,29 @@ async def save_skill_files(
         if edited.preview.name != old.preview.name:
             raise _refused(exc) from exc
         bundle = edited
+    return bundle
+
+
+async def save_skill_files(
+    deps: AgentEditDeps,
+    *,
+    actor: AgentActor,
+    ma_agent_id: str,
+    skill_id: str | None,
+    files: dict[str, str | None],
+    version: str | None = None,
+) -> SkillDoc:
+    """Publish ``files`` as a new version of the agent's skill, or as a new skill.
+
+    A file with None content keeps its bytes from ``version``, the one the editor loaded
+    (else the version the actor's draft pins), so a second save never rebuilds a file from an
+    older version than the first save wrote. The agent is not written; the caller pins the
+    returned version in its draft. A SKILL.md that names another skill creates that one instead.
+    """
+    agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
+    bundle = await _edited_bundle(
+        deps, actor=actor, agent=agent, skill_id=skill_id, version=version, files=files
+    )
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
 
     async def recheck(fresh: BetaManagedAgentsAgent) -> None:

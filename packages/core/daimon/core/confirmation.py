@@ -345,7 +345,9 @@ _SKILL_PLAN_CARDS = {
 
 def _plan_on_card(plan: object) -> str:
     """The plan as the card shows it; names that do not fit are counted, never silently cut."""
-    text = str(plan or "")
+    text = _one_line(plan or "")
+    if not text:
+        return "No plan came with this call, so approving it changes nothing."
     if len(text) <= _PLAN_ON_CARD:
         return text
     shown = text[:_PLAN_ON_CARD].rsplit(", ", 1)[0]
@@ -356,6 +358,52 @@ def _plan_on_card(plan: object) -> str:
         f"{shown} ... and {hidden} more skills or files are not named here. The agent showed "
         "the full list in its message in the chat. Approving applies exactly that plan."
     )
+
+
+def _skill_plan_parts(
+    tool_name: str, data: Mapping[str, object]
+) -> tuple[str, str, str, tuple[str, ...]]:
+    """What the card of a skill change says: its question, its refusal, what follows, and the
+    lines of detail. The one place the Claude card and the OpenAI and Gemini card both read."""
+    action, denied_action, consequence = _SKILL_PLAN_CARDS[tool_name]
+    agent = _one_line(data.get("agent_name") or "", limit=64)
+    source: tuple[str, ...] = ()
+    if tool_name == "sync_skills":
+        consequence = (
+            f"These skills become text {agent} follows."
+            if agent
+            else "These skills join the shared skill library."
+        )
+        source = (
+            f"Repo: {_one_line(data.get('url') or '', limit=200)}",
+            f"Branch: {_one_line(data.get('branch') or 'main', limit=100)}",
+            f"Folder: {_one_line(data.get('path') or '', limit=200) or 'top of the repo'}",
+            f"Agent: {agent or 'none, library only'}",
+        )
+    return (
+        action,
+        denied_action,
+        consequence,
+        (
+            *source,
+            f"What it does: {_plan_on_card(data.get('preview'))}",
+        ),
+    )
+
+
+def skill_plan_card(tool_name: str, data: Mapping[str, object]) -> ConnectionCard:
+    """The same card for a host that posts it (OpenAI, Gemini): a title and plain words, never
+    the call's values, which for a skill's files can be far longer than a card holds."""
+    action, denied, consequence, lines = _skill_plan_parts(tool_name, data)
+    return ConnectionCard(
+        title=f"{action}?",
+        note="\n".join((*lines, *((consequence,) if consequence else ()))),
+        denied=denied,
+    )
+
+
+#: The tools whose card is a plan the tool wrote.
+SKILL_PLAN_TOOLS: Final = frozenset(_SKILL_PLAN_CARDS)
 
 
 def is_control_or_format(char: str) -> bool:
@@ -929,26 +977,8 @@ def prompt_for_tool_call(
             f"Source: {source_label}",
         )
     elif call.tool_name in _SKILL_PLAN_CARDS and own_server:
-        action, denied_action, consequence = _SKILL_PLAN_CARDS[call.tool_name]
-        agent = str(data.get("agent_name") or "")
-        if call.tool_name == "sync_skills":
-            consequence = (
-                f"These skills become text {agent} follows."
-                if agent
-                else "These skills join the shared skill library."
-            )
+        action, denied_action, consequence, detail_lines = _skill_plan_parts(call.tool_name, data)
         title = f"{action}?"
-        source = (
-            (
-                f"Repo: {_short(str(data.get('url') or ''))}",
-                f"Branch: {_short(str(data.get('branch') or 'main'))}",
-                f"Folder: {_short(str(data.get('path') or '') or 'top of the repo')}",
-                f"Agent: {_short(agent) if agent else 'none, library only'}",
-            )
-            if call.tool_name == "sync_skills"
-            else ()
-        )
-        detail_lines = (*source, f"What it does: {_plan_on_card(data.get('preview'))}")
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server

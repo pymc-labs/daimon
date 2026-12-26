@@ -7,8 +7,11 @@ a live origin row, and a press is the host gate's consumed approval (`host_confi
 
 from __future__ import annotations
 
+import asyncio
+import io
 import re
 import uuid
+import zipfile
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
@@ -25,11 +28,15 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_edits, skill_library_edits
+from daimon.adapters.mcp.tools.agents import (
+    _edit_deps,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.mcp.tools.skills import register_skill_tools
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
+from daimon.core.skill_library_files import skill_lock
 from daimon.core.skills.fetch import FetchResult
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
@@ -326,6 +333,59 @@ async def test_sync_skills_refuses_plan_text_that_is_not_the_one_hashed(
     assert out.is_error and created == []
 
 
+def _library_serves(world: World, *, after: list[str]) -> None:
+    """The library as the provider shows it: alpha at version 1 and no beta until an import
+    has written (`after` is not empty), then alpha at version 2 and beta."""
+    tenant = world.auth.tenant_id
+
+    def listing(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        done = bool(after)
+        return list_response(
+            [
+                _skill_row(tenant, "sk_a", "alpha") | {"latest_version": "2" if done else "1"},
+                _skill_row(tenant, "sk_n", "notes"),
+                _skill_row(tenant, "sk_h", "helper/journal"),
+                *([_skill_row(tenant, "sk_new1", "beta")] if done else []),
+            ]
+        )
+
+    world.router.routes.insert(0, ("GET", re.compile(r"/v1/skills$"), listing))
+
+
+async def test_sync_skills_refuses_when_a_replaced_skill_got_a_new_version_after_the_card(
+    world: World, tmp_path: Path
+) -> None:
+    repo = _Repo(tmp_path)
+    shown = await _preview(world, repo)
+    _library_serves(world, after=["another save landed"])
+    async with _github(repo, world) as created:
+        with world.pressed() as pressed:
+            out = await world.call(pressed, "sync_skills", **_confirm(shown))
+    assert out.is_error and "changed since it was shown" in out.content[0].text
+    assert created == [], "alpha's newer version is not overwritten unseen"
+
+
+async def test_sync_skills_waits_for_the_team_s_import_lock_and_never_imports_twice(
+    world: World, tmp_path: Path
+) -> None:
+    repo = _Repo(tmp_path)
+    shown = await _preview(world, repo)
+    lock = skill_lock(_edit_deps(world.runtime), tenant_id=world.auth.tenant_id, skill_id="imports")
+    async with _github(repo, world) as created:
+        _library_serves(world, after=created)
+        async with lock:  # another import is running
+            with world.pressed() as pressed:
+                task = asyncio.create_task(world.call(pressed, "sync_skills", **_confirm(shown)))
+            await asyncio.sleep(0.1)
+            assert created == [] and not task.done(), "it waits for the other import"
+        first = await task
+        with world.pressed() as pressed:
+            replay = await world.call(pressed, "sync_skills", **_confirm(shown))
+    assert not first.is_error, first.content
+    assert replay.is_error, "the same card pressed again finds the skills already written"
+    assert len(created) == 2, "alpha and beta were written once, not twice"
+
+
 # --- save_library_skill_files and save_agent_skill_files ---------------------------------
 
 _NOTES = {"SKILL.md": "---\nname: notes\ndescription: d\n---\nbody"}
@@ -369,9 +429,17 @@ async def _versions(world: World, *, latest: str = "3") -> AsyncIterator[list[st
             ).model_dump(mode="json"),
         )
 
+    def content(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("journal/SKILL.md", _JOURNAL["SKILL.md"])
+            bundle.writestr("journal/run.py", "print('hi')")
+        return httpx.Response(200, content=archive.getvalue())
+
     world.router.routes[:0] = [
         ("GET", re.compile(r"/v1/skills/([^/]+)/versions"), listed),
         ("POST", re.compile(r"/v1/skills/([^/]+)/versions"), publish),
+        ("GET", re.compile(r"/v1/skills/([^/]+)/versions/[^/]+/content"), content),
     ]
     yield written
 
@@ -486,6 +554,67 @@ async def test_agent_skill_save_when_the_skill_moved_after_the_card_saves_nothin
     assert written == [], "no version was published"
 
 
+async def test_agent_skill_save_names_the_skill_the_files_really_write(world: World) -> None:
+    other = {"SKILL.md": "---\nname: billing\ndescription: d\n---\nbody"}
+    async with _versions(world) as written:
+        added = await world.call(
+            world.auth, "save_agent_skill_files", agent_id=_AGENT, skill_id=None, files=other
+        )
+        replaced = await world.call(
+            world.auth, "save_agent_skill_files", agent_id=_AGENT, skill_id=None, files=_JOURNAL
+        )
+        wrong_one = await world.call(
+            world.auth, "save_agent_skill_files", agent_id=_AGENT, skill_id="sk_h", files=other
+        )
+        unknown = await world.call(
+            world.auth,
+            "save_agent_skill_files",
+            agent_id=_AGENT,
+            skill_id="sk_nope",
+            files=_JOURNAL,
+        )
+    assert added.structured_content["plan"].startswith('Adds a new skill "helper/billing"')
+    assert replaced.structured_content["plan"].startswith('Replaces the skill "helper/journal"')
+    assert wrong_one.is_error and 'names "billing"' in wrong_one.content[0].text
+    assert unknown.is_error and "No such skill" in unknown.content[0].text
+    assert written == [], "none of these wrote anything"
+
+
+async def test_agent_skill_save_when_the_agent_changed_meanwhile_says_saved_but_not_used(
+    world: World,
+) -> None:
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": "sk_h", "files": _JOURNAL}
+    async with _versions(world) as written:
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+        world.router.routes.insert(
+            0,
+            (
+                "POST",
+                re.compile(rf"/v1/agents/{_AGENT}$"),
+                lambda _r, _m: httpx.Response(
+                    409,
+                    json={
+                        "type": "error",
+                        "error": {"type": "conflict_error", "message": "version conflict"},
+                    },
+                ),
+            ),
+        )
+        with world.pressed() as pressed:
+            out = await world.call(
+                pressed,
+                "save_agent_skill_files",
+                **arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]},
+            )
+    assert not out.is_error, out.content
+    saved = out.structured_content
+    assert saved["applied"] is False and len(written) == 1
+    assert "saved as version 9" in saved["note"] and "does not use it yet" in saved["note"]
+    assert "without content_hash" in saved["note"], "it says what to do"
+
+
 # --- resync_agent_skills ------------------------------------------------------------------
 
 
@@ -495,6 +624,7 @@ class Repos:
 
     tarballs: dict[str, bytes]
     versions: list[str] = field(default_factory=list[str])
+    downloads: list[str] = field(default_factory=list[str])
     one: str = ""
     two: str = ""
 
@@ -617,6 +747,7 @@ def _github_serves(repos: Repos) -> Iterator[None]:
             )
         for name, body in repos.tarballs.items():
             if f"/{name}/" in path or path.endswith(f"/{name}"):
+                repos.downloads.append(name)
                 return httpx.Response(200, content=body)
         return httpx.Response(404)
 
@@ -693,7 +824,44 @@ async def test_resync_approved_syncs_every_source_shown(world: World) -> None:
             )
     assert not out.is_error, out.content
     assert sorted(repos.versions) == ["sk_r1", "sk_r2"]
+    assert len(repos.downloads) == 4, (
+        "each repository is downloaded once per call, the write reusing what the card read"
+    )
     assert "github_resync" in await _audited(world)
+
+
+async def test_resync_by_the_agent_s_owner_who_is_not_an_admin_syncs_and_answers_with_data(
+    world: World,
+) -> None:
+    from daimon.core.agent_ownership import record_agent_creator
+
+    async with world.factory.begin() as db:
+        await set_role(db, world.auth.account_id, Role.USER)
+    owner = replace(world.auth, role=Role.USER, is_admin=False, is_platform_admin=False)
+    assert await record_agent_creator(
+        world.factory,
+        tenant_id=world.auth.tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=world.auth.tenant_id, ma_agent_id=_AGENT),
+        account_id=world.auth.account_id,
+    )
+    repos = await _repo_sources(world)
+    with _github_serves(repos):
+        first = await world.call(owner, "resync_agent_skills", agent_id=_AGENT)
+        assert not first.is_error, first.content
+        shown = first.structured_content
+        with world.pressed() as pressed:
+            out = await world.call(
+                replace(pressed, role=Role.USER, is_admin=False, is_platform_admin=False),
+                "resync_agent_skills",
+                agent_id=_AGENT,
+                content_hash=shown["content_hash"],
+                preview=shown["plan"],
+            )
+    assert not out.is_error, out.content
+    done = out.structured_content
+    assert sorted(repos.versions) == ["sk_r1", "sk_r2"]
+    assert {r["action"] for r in done["results"]} <= {"updated", "created", "unchanged"}
+    assert done["results"], "the results are data, not text"
 
 
 async def test_resync_changes_nothing_when_any_source_moved_after_the_card(world: World) -> None:

@@ -29,6 +29,8 @@ class PlanItem:
     name: str
     action: PlanAction
     note: str = ""
+    version: str = ""
+    """For a skill replaced: the library's newest version, which the import would build on."""
 
 
 async def plan_import(
@@ -50,7 +52,10 @@ async def plan_import(
         held = await find_library_row(
             client, sessions, tenant_id=tenant_id, display_title=canonical
         )
-        items.append(PlanItem(name, "adds" if held is None else "replaces"))
+        if held is None:
+            items.append(PlanItem(name, "adds"))
+        else:
+            items.append(PlanItem(name, "replaces", version=held.latest_version or ""))
     return items
 
 

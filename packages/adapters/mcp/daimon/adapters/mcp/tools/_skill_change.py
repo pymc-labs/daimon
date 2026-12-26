@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import CARDS_OFF, require_card
-from daimon.core.skills.plan import confirmation_hash
 from fastmcp.exceptions import ToolError
 
 
@@ -25,11 +24,6 @@ class Plan:
     hash: str
 
 
-def bind(*parts: str) -> str:
-    """The hash that names a plan: every part that decides what is written."""
-    return confirmation_hash(*parts)
-
-
 async def is_confirmed_write(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -37,17 +31,16 @@ async def is_confirmed_write(
     tool: str,
     content_hash: str | None,
     origin_context_id: str | None,
-) -> bool:
-    """True when this call is the write and a person approved it; False for a preview.
+) -> None:
+    """For a write, require the card; for a preview, only that cards are on.
 
     A preview is refused at once when cards are off, since the write could not follow.
     """
     if content_hash is None:
         if not runtime.settings.tool_safety.enabled:
             raise ToolError(CARDS_OFF)
-        return False
+        return
     await require_card(runtime, auth, tool_name=tool, origin_context_id=origin_context_id)
-    return True
 
 
 def refuse_if_changed(
