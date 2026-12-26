@@ -22,7 +22,7 @@ import uvicorn
 from daimon_harness.credentials import redact
 from daimon_harness.isolation import protect_process
 from daimon_harness.service import Supervisor, create_app
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 MODEL = "gpt-6-luna"
 
@@ -197,7 +197,7 @@ async def run_loop(
     supervisor.adapter.run = diagnosed_run
     state["supervisor"] = supervisor
     assert os.geteuid() == 10000 and "OPENAI_API_KEY" not in os.environ
-    mcp = FastMCP("probe", stateless_http=True)
+    mcp = MCPServer("probe")
     executed = []
 
     @mcp.tool()
@@ -207,7 +207,9 @@ async def run_loop(
         return "echo:" + text
 
     mcp_listener, mcp_port = listen()
-    mcp_server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), log_level="error"))
+    mcp_server = uvicorn.Server(
+        uvicorn.Config(mcp.streamable_http_app(stateless_http=True), log_level="error")
+    )
     mcp_task = asyncio.create_task(mcp_server.serve(sockets=[mcp_listener]))
     listener, port = listen()
     server = uvicorn.Server(uvicorn.Config(app, log_level="error"))

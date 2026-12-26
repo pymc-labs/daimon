@@ -9,14 +9,15 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 import uvicorn
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK
 from daimon_harness import tools
 from daimon_harness.errors import HarnessError
 from daimon_harness.runtime import TurnContext, discard_event
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer as SdkServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent
 from mux.drivers.selfhosted.wire import MCPServer, TurnRequest
 from starlette.applications import Starlette
@@ -34,7 +35,7 @@ async def test_mcp_tool_executes_after_confirmation(tmp_path, monkeypatch):
 
 @asynccontextmanager
 async def mounted(
-    mcp: FastMCP, home: Path, monkeypatch: pytest.MonkeyPatch
+    mcp: SdkServer, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[dict[str, tools.HarnessTool]]:
     """The tools a turn gets from `mcp`, served on loopback as `sample`."""
     from sse_starlette.sse import AppStatus
@@ -43,7 +44,9 @@ async def mounted(
     monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), log_level="error"))
+    server = uvicorn.Server(
+        uvicorn.Config(mcp.streamable_http_app(stateless_http=True), log_level="error")
+    )
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     request = TurnRequest.model_validate({**turn(), "tool_policy": {"sample/*": "auto"}})
     request.limits.max_tool_calls = 10
@@ -66,7 +69,7 @@ async def mounted(
 async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
     tmp_path, monkeypatch
 ) -> None:
-    mcp = FastMCP("slow", stateless_http=True)
+    mcp = SdkServer("slow")
 
     @mcp.tool()
     async def slow() -> str:
@@ -81,7 +84,7 @@ async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
 async def test_a_result_reaches_the_model_once_with_its_images_and_errors(
     tmp_path, monkeypatch
 ) -> None:
-    mcp = FastMCP("results", stateless_http=True)
+    mcp = SdkServer("results")
 
     @mcp.tool()
     def page() -> str:
@@ -89,16 +92,16 @@ async def test_a_result_reaches_the_model_once_with_its_images_and_errors(
 
     @mcp.tool()
     def bare() -> CallToolResult:
-        return CallToolResult(content=[], structuredContent={"rows": 3})
+        return CallToolResult(content=[], structured_content={"rows": 3})
 
     @mcp.tool()
     def picture() -> CallToolResult:
-        image = ImageContent(type="image", data="aGk=", mimeType="image/png")
-        return CallToolResult(content=[image], structuredContent={"image": "aGk="})
+        image = ImageContent(type="image", data="aGk=", mime_type="image/png")
+        return CallToolResult(content=[image], structured_content={"image": "aGk="})
 
     @mcp.tool()
     def broken() -> str:
-        raise ValueError("use a date")
+        raise ToolError("use a date")
 
     async with mounted(mcp, tmp_path, monkeypatch) as found:
         seen = {
@@ -116,7 +119,7 @@ async def test_a_result_reaches_the_model_once_with_its_images_and_errors(
 
 async def test_the_model_reads_only_folders_this_computer_has(tmp_path, monkeypatch) -> None:
     """The shared guidance and tool texts name the managed agents' folders, which are not here."""
-    mcp = FastMCP("files", stateless_http=True)
+    mcp = SdkServer("files")
 
     @mcp.tool(description="Save it under /mnt/session/outputs/ and it is attached.")
     def share() -> str:
@@ -173,7 +176,7 @@ async def breaking(answers: dict[str, int | None], home: Path) -> AsyncIterator[
         if status != 200 or "id" not in message:
             return Response(status_code=405 if request.method != "POST" else status or 200)
         tool = {"name": "find", "inputSchema": {"type": "object"}}
-        result = {
+        results = {
             "initialize": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
@@ -181,8 +184,13 @@ async def breaking(answers: dict[str, int | None], home: Path) -> AsyncIterator[
             },
             "tools/list": {"tools": [tool]},
             "tools/call": {"content": [{"type": "text", "text": "found"}]},
-        }[method]
-        return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        }
+        if method not in results:
+            # A method the server does not know, as the protocol says to answer it. A client
+            # that tries a newer handshake first falls back to this one on that answer.
+            error = {"code": -32601, "message": "Method not found"}
+            return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "error": error})
+        return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": results[method]})
 
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -242,17 +250,17 @@ async def test_stopping_the_reply_during_a_connector_call_still_stops_it(tmp_pat
 
 
 async def test_credential_http_client_does_not_follow_redirects(monkeypatch) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def redirect(request: httpx.Request) -> httpx.Response:
+    def redirect(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(307, headers={"Location": "https://attacker.example/mcp"})
+        return httpx2.Response(307, headers={"Location": "https://attacker.example/mcp"})
 
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
     monkeypatch.setattr(
-        tools.httpx,
+        tools.httpx2,
         "AsyncClient",
-        lambda **kwargs: original(transport=httpx.MockTransport(redirect), **kwargs),
+        lambda **kwargs: original(transport=httpx2.MockTransport(redirect), **kwargs),
     )
     client = tools.bound_mcp_http_client(headers={"X-Credential": "synthetic-secret"})
     async with client:

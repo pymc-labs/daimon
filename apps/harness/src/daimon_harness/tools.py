@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from itertools import count
 from typing import cast
 
-import httpx
+import httpx2
 from agents.mcp import MCPServerStreamableHttp
 from mcp.types import CallToolResult
 from mcp.types import Tool as MCPTool
@@ -59,16 +59,36 @@ class HarnessTool:
 
 def bound_mcp_http_client(
     headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
-) -> httpx.AsyncClient:
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+) -> httpx2.AsyncClient:
     # Redirects must never forward operator headers to an unbound origin.
-    return httpx.AsyncClient(
+    # The MCP SDK 2 client speaks httpx2 and refuses a client of any other kind.
+    return httpx2.AsyncClient(
         headers=headers,
-        timeout=timeout or httpx.Timeout(30, read=300),
+        timeout=timeout or httpx2.Timeout(30, read=300),
         auth=auth,
         follow_redirects=False,
     )
+
+
+def noting_refusals(refused: asyncio.Event) -> Callable[..., httpx2.AsyncClient]:
+    """`bound_mcp_http_client`, plus `refused` set when a response carries an error status."""
+
+    async def note(response: httpx2.Response) -> None:
+        if response.status_code >= 400:
+            refused.set()
+
+    def make(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        client = bound_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+        client.event_hooks["response"].append(note)
+        return client
+
+    return make
 
 
 async def gated(
@@ -279,8 +299,12 @@ class Mounted:
     """One MCP server, held open in a task of its own: its client cancels the task that opened it
     when the server refuses or drops a request, which must not read as someone stopping the turn."""
 
-    def __init__(self, server: MCPServerStreamableHttp) -> None:
+    def __init__(
+        self, server: MCPServerStreamableHttp, refused: asyncio.Event | None = None
+    ) -> None:
         self.server = server
+        # Set when the server's address answered a request with an error status.
+        self.refused = refused or asyncio.Event()
         self.name = server.name
         self.listed: asyncio.Future[list[MCPTool]] = asyncio.get_running_loop().create_future()
         self.closing = asyncio.Event()
@@ -301,6 +325,9 @@ class Mounted:
             {self.listed, self.task}, timeout=MCP_OPEN_S, return_when=asyncio.FIRST_COMPLETED
         )
         if self.listed.done():
+            # What the connect-time probes drew (an older server may answer one with an error
+            # status and then fall back) says nothing about the calls that follow.
+            self.refused.clear()
             return self.listed.result()
         if not self.task.done():
             self.error = "timeout"
@@ -313,7 +340,10 @@ class Mounted:
         try:
             await asyncio.wait({calling, self.task}, return_when=asyncio.FIRST_COMPLETED)
             lost = not calling.done() or calling.cancelled()
-            if lost or (self.task.done() and calling.exception()):
+            # The MCP client reports an error status as a bare protocol error and keeps the
+            # connection, so the status is read off the response as it passes.
+            failed = calling.done() and not calling.cancelled() and calling.exception()
+            if lost or (failed and (self.task.done() or self.refused.is_set())):
                 raise ToolErrorResult(
                     f"{self.name} stopped answering. This call may still have happened. "
                     "Its tools cannot be used for the rest of this reply."
@@ -368,6 +398,7 @@ async def harness_tools(
         )
         # A call has no limit but the turn's: one cut short still happens on its server.
         limit = context.request.limits.deadline_s
+        refused = asyncio.Event()
         mounts.append(
             Mounted(
                 MCPServerStreamableHttp(
@@ -377,11 +408,12 @@ async def harness_tools(
                         "headers": headers,
                         "timeout": 30,
                         "sse_read_timeout": limit,
-                        "httpx_client_factory": bound_mcp_http_client,
+                        "httpx_client_factory": noting_refusals(refused),
                     },
                     cache_tools_list=True,
                     client_session_timeout_seconds=limit,
-                )
+                ),
+                refused,
             )
         )
         stack.push_async_callback(mounts[-1].close)
@@ -405,7 +437,7 @@ async def harness_tools(
                     mount,
                     remote.name,
                     own_paths(remote.description or "", context.work),
-                    remote.inputSchema,
+                    remote.input_schema,
                 )
             )
     return [
@@ -444,12 +476,13 @@ def mcp_tool(
                 mount.server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
             )
             # Its content blocks repeat `structuredContent`; the model reads the result once.
-            kept = {"content" if result.content else "structuredContent"}
-            if result.isError:
-                kept.add("isError")
-            shown = result.model_dump(mode="json", include=kept, exclude_none=True)
+            # Dumped by alias: the model reads the wire's names (`isError`, `mimeType`).
+            kept = {"content" if result.content else "structured_content"}
+            if result.is_error:
+                kept.add("is_error")
+            shown = result.model_dump(mode="json", include=kept, exclude_none=True, by_alias=True)
             content = without_images(JSON.validate_python(shown), images)
-            if result.isError:
+            if result.is_error:
                 # The server's error text tells the model how to recover.
                 raise ToolErrorResult(content)
             return content
