@@ -10,7 +10,7 @@ from daimon.adapters.mcp.eval_mcp import EVAL_MCP_ROUTE, build_eval_mcp_route
 from daimon.core.evals.world import http_app
 from daimon.core.evals.world.model import ItemRef
 from daimon.testing.eval_world import eval_case
-from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from starlette.applications import Starlette
 from starlette.routing import Route
 

@@ -208,10 +208,10 @@ async def test_every_hub_tool_has_annotations(
     for tool in tools:
         hints = tool.annotations
         assert hints is not None, tool.name
-        read = hints.readOnlyHint
-        destroy = hints.destructiveHint
-        repeat = hints.idempotentHint
-        outside = hints.openWorldHint
+        read = hints.read_only_hint
+        destroy = hints.destructive_hint
+        repeat = hints.idempotent_hint
+        outside = hints.open_world_hint
         assert isinstance(read, bool) and isinstance(destroy, bool), tool.name
         assert isinstance(repeat, bool) and isinstance(outside, bool), tool.name
         groups.setdefault((read, destroy, repeat, outside), set()).add(tool.name)

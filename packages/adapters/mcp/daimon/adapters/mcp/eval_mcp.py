@@ -18,10 +18,11 @@ from daimon.core.evals.format import ExchangeResponse, McpTool
 from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError
 from daimon.core.evals.world.http_app import capped_body
 from daimon.core.evals.world.model import ItemRef
-from mcp_types.version import LATEST_HANDSHAKE_VERSION
 from pydantic import JsonValue
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+
+from mcp.types.version import LATEST_HANDSHAKE_VERSION
 
 #: Tools only eval callers see.
 EVAL_WORLD_TAG: Final = "eval-world"
