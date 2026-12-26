@@ -66,7 +66,8 @@ def test_gated_mcp_runs_unattended_and_hosted_shell_needs_the_sandbox_opt_in(
     if opted_in:
         _check(bash, profile, entry, gated=True)
     else:
-        with pytest.raises(AdmissionDenied, match="Automatic sandbox"):
+        refusal = SHELL_UNATTENDED if hosted_shell else "Automatic sandbox"
+        with pytest.raises(AdmissionDenied, match=refusal):
             _check(bash, profile, entry, gated=True)
 
 
