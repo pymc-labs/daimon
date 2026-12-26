@@ -252,8 +252,8 @@ def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str
         return frozenset(node.tools)
     agent = node.agent or (spec.defaults.agent if spec.defaults else None)
     tools = catalog.agents.get(agent or "", frozenset())
-    # Only a step that works in a channel or thread gets the company data servers.
-    return tools if node.at is not None else tools - data_tools(catalog).keys()
+    # A step gets company data only through the tools it lists.
+    return tools - data_tools(catalog).keys()
 
 
 def _exposed(node: AnyNode, spec: Spec, catalog: Catalog | None) -> bool:

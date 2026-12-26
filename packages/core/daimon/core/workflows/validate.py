@@ -1111,7 +1111,8 @@ def _check_data_tools(
     spec: Spec, catalog: Catalog | None, platform: str | None, report: _Report
 ) -> None:
     """A company data tool an agent step names, held to what its runs may do with it: read it
-    in a Discord channel or thread, and change data only as the step's `writes_to` allows."""
+    in a Discord channel or thread, and change data only as the step's `writes_to` allows. The
+    step lists it, so the publisher says yes to the connection."""
     known = data_tools(catalog)
     for node_id, outer in spec.nodes.items():
         node = outer.do if isinstance(outer, ForEachNode) else outer
@@ -1131,6 +1132,8 @@ def _check_data_tools(
                 problem = (
                     f"{label} uses company data, so choose the channel or thread this step works in"
                 )
+            elif not isinstance(node.tools, list):
+                problem = f"{label} uses company data, so list each tool this step may use"
             elif use == "unusable":
                 problem = f"A workflow can't use {label}: it needs a person or is turned off here"
             elif use == "write" and tool in rules:
@@ -1138,8 +1141,8 @@ def _check_data_tools(
             elif use == "write" and tool not in scoped:
                 problem = f"{label} changes company data, so it needs a scoped write"
             elif rule := (catalog.rules if catalog else {}).get(agent, {}).get(tool):
-                verb = "refuse" if rule == "deny" else "ask before"
-                problem = f"The agent's tool rules {verb} {label}, so a workflow can't use it"
+                verb = "is refused" if rule == "deny" else "asks a person first"
+                problem = f"{label} {verb} here, so a workflow can't use it. Ask an admin"
             if problem is not None:
                 report.error("data_tool", problem, node_id)
 

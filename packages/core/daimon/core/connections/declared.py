@@ -15,23 +15,31 @@ import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from itertools import product
+from typing import Final, Literal
 
 import structlog
-from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.door_selection import CallWhere, ToolFit, has_own_card, tool_fit
+from daimon.core.door_selection import (
+    CallWhere,
+    ToolFit,
+    has_own_card,
+    operator_permits_door_read,
+    tool_fit,
+)
 from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
-from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
 from daimon.core.stores.tenants import tenant_by_workspace
+from daimon.core.tool_safety import DeclaredPolicy, operator_denied_key
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -136,6 +144,49 @@ def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: st
     """The name of the connection's server when it declares a card of its own for this tool."""
     server = _door_of(identity, conn)
     return server.name if server is not None and has_own_card(server.door, tool) else None
+
+
+async def declared_policy(
+    session: AsyncSession, settings: Settings, tenant_id: uuid.UUID
+) -> DeclaredPolicy:
+    """The tool policy, reading each data server tool as its server declares it, not by its
+    name, under every name the workspace's agents have for the server. An operator's write pin
+    still makes a write of a read."""
+    policy, doors = settings.tool_safety, settings.mcp_identity.doors
+    effects = dict(policy.effects)
+    usable: dict[str, Literal["read", "write", "unusable"]] = {}
+    names = {door.name: {door.name} for door in doors}
+    if doors:
+        conns = await store.list_connections(session, tenant_id=tenant_id)
+        signed = {conn.id: names.get(conn.signed_server or "") for conn in conns}
+        for move in await connection_moves.list_moves(session, tenant_id=tenant_id):
+            known = signed.get(move.connection_id) if move.connection_id else None
+            if move.undone_at is None and known is not None:
+                known.add(move.name)
+    for server in doors:
+        for (tool, kind), name in product(server.door.tools, sorted(names[server.name])):
+            both, key = (server.name, name), f"{name}/{tool}"
+            runs = tool_fit(server.door, tool, "step") == "runs"
+            if kind == "read":
+                pinned = any(
+                    policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write"
+                    for n in both
+                )
+                effects[key] = "write" if pinned else "read"
+                runs = runs and all(
+                    operator_permits_door_read(policy, server=n, tool=tool, arguments=None)
+                    for n in both
+                )
+                usable[key] = "read" if runs else "unusable"
+            else:
+                effects[key] = "write"
+                denied = any(
+                    operator_denied_key(policy, server_name=n, tool_name=tool) for n in both
+                )
+                usable[key] = "write" if runs and not denied else "unusable"
+    return DeclaredPolicy.model_validate(
+        {**policy.model_dump(), "effects": effects, "data_tools": usable}
+    )
 
 
 def _plain(name: str) -> str:
@@ -253,6 +304,7 @@ __all__ = [
     "Limit",
     "add_new",
     "agrees",
+    "declared_policy",
     "every",
     "fit",
     "limits",

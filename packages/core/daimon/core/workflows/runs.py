@@ -21,7 +21,7 @@ import structlog
 from daimon.core import delivery as delivery_loop
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
-from daimon.core.door_selection import declared_policy
+from daimon.core.connections.declared import declared_policy
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
@@ -381,7 +381,8 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     )
     steps = await workflow_runs.list_steps(session, run.id)
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
-    catalog = catalog_of(declared_policy(settings), agent_tools, pins or None)
+    policy = await declared_policy(session, settings, run.tenant_id)
+    catalog = catalog_of(policy, agent_tools, pins or None)
     return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
 
 

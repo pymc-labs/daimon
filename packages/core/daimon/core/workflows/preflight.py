@@ -20,7 +20,7 @@ import structlog
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
-from daimon.core.door_selection import declared_policy
+from daimon.core.connections.declared import declared_policy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
@@ -287,7 +287,7 @@ async def check(
                 place.version,
                 place.spec,
                 float(default),
-                declared_policy(settings),
+                await declared_policy(session, settings, tenant.id),
                 node_id=node_id,
             )
         ):
@@ -335,6 +335,7 @@ async def provider_refusals(
         )
     home = place.workflow.home_channel_id
     offer: ModelOffer | None = None
+    company = (await declared_policy(session, settings, place.tenant_id)).data_tools
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
@@ -346,8 +347,7 @@ async def provider_refusals(
                 session, place.tenant_id, settings=settings, now=datetime.now(UTC)
             )
         if provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS) and any(
-            tool.rpartition("/")[0] in settings.mcp_identity.door_names
-            for tool in named_tools(inner)
+            tool in company for tool in named_tools(inner)
         ):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
