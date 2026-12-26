@@ -156,6 +156,8 @@ async def sweep_stale_admin_credentials(
     # mounts such a vault on a new session (none is created or found by name any
     # more), so a session started during the pass cannot lose one it needs.
     mounted: frozenset[str] | None = None
+    # One failed listing is not repeated for each vault: each one records the failure.
+    mounted_failure: str | None = None
 
     for vault_id in daimon_mcp_ids:
         vault = vault_by_id[vault_id]
@@ -167,8 +169,15 @@ async def sweep_stale_admin_credentials(
             account_id = uuid.UUID(parts[0])
             if len(parts) == 1:
                 try:
+                    if mounted_failure is not None:
+                        failures.append((vault_id, mounted_failure))
+                        continue
                     if mounted is None:
-                        mounted = await mounted_live_vault_ids(client, scope=scope)
+                        try:
+                            mounted = await mounted_live_vault_ids(client, scope=scope)
+                        except (APIError, SQLAlchemyError, ValueError) as exc:
+                            mounted_failure = type(exc).__name__
+                            raise
                     if vault_id in mounted:
                         in_use_vault_ids.append(vault_id)
                         continue

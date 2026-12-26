@@ -2,7 +2,7 @@
 
 import httpx
 import pytest
-from anthropic import NotFoundError
+from anthropic import APIResponseValidationError, NotFoundError
 from mux.contracts.ids import Scope
 from mux.drivers.anthropic import AnthropicManagedAgents
 from mux.drivers.anthropic.resources._authorization import ResourceAuthorization
@@ -160,8 +160,7 @@ async def test_live_vault_ids_reads_every_page_and_keeps_only_unarchived_visible
     archived["archived_at"] = "2026-06-29T00:00:00Z"
     foreign = _wire(id="c", vault_ids=["v_foreign"], metadata={"daimon_tenant": "other"})
     ungranted = _wire(id="d", vault_ids=["v_ungranted"])
-    none_mounted = _wire(id="e")
-    none_mounted["vault_ids"] = None
+    none_mounted = _wire(id="e", vault_ids=[])
     late = _wire(id="f", vault_ids=["v_f"])
     transport = ScriptedTransport()
     transport.queue(
@@ -192,9 +191,18 @@ async def test_live_vault_ids_reads_every_page_and_keeps_only_unarchived_visible
         b"",
         b"not json",
         b'{"next_page": null}',
-        b'{"data": [{"archived_at": null}], "next_page": null}',
-        b'{"data": [{"id": "s", "vault_ids": "v_1"}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}]}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}], "next_page": ""}',
         b'{"data": {"id": "s"}, "next_page": null}',
+        b'{"data": [{"archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": null}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": null, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": "", "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": "false", "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": "v_1"}], "next_page": null}',
     ],
 )
 async def test_live_vault_ids_raises_on_an_unreadable_page(body: bytes) -> None:
@@ -208,9 +216,57 @@ async def test_live_vault_ids_raises_on_an_unreadable_page(body: bytes) -> None:
     )
     async with transport.client() as client:
         port = AnthropicSessions(client, "org", ResourceAuthorization(SCOPE))
-        with pytest.raises(ProviderError):
+        with pytest.raises(ProviderError) as error:
             _ = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
+    assert isinstance(error.value.__cause__, APIResponseValidationError)
+    assert "not json" not in repr(error.value.__cause__.__dict__)
     transport.assert_consumed()
+
+
+async def test_live_vault_ids_raises_on_a_repeated_cursor() -> None:
+    transport = ScriptedTransport()
+    for _ in range(2):
+        transport.queue(
+            ScriptedReply(
+                "GET",
+                "/v1/sessions",
+                _page([_wire(id="a", vault_ids=["v_a"])], "same"),
+            )
+        )
+    async with transport.client() as client:
+        port = AnthropicSessions(
+            client, "org", ResourceAuthorization(SCOPE, frozenset({("session", "a")}))
+        )
+        with pytest.raises(ProviderError) as error:
+            _ = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
+    assert isinstance(error.value.__cause__, APIResponseValidationError)
+    transport.assert_consumed()
+
+
+async def test_live_vault_ids_retries_like_the_sdk_list() -> None:
+    transport = ScriptedTransport()
+    for status in (429, 500):
+        transport.queue(
+            ScriptedReply(
+                "GET",
+                "/v1/sessions",
+                httpx.Response(
+                    status,
+                    json={"error": {"type": "api_error", "message": "x"}},
+                    headers={"retry-after-ms": "1"},
+                ),
+            )
+        )
+    transport.queue(
+        ScriptedReply("GET", "/v1/sessions", _page([_wire(id="a", vault_ids=["v"])], None))
+    )
+    async with transport.client(max_retries=2) as client:
+        port = AnthropicSessions(
+            client, "org", ResourceAuthorization(SCOPE, frozenset({("session", "a")}))
+        )
+        assert [v async for v in port.live_vault_ids(SCOPE)] == ["v"]
+    transport.assert_consumed()
+    assert len(transport.requests) == 3
 
 
 async def test_live_vault_ids_normalizes_sdk_error_and_does_not_end_quietly() -> None:
