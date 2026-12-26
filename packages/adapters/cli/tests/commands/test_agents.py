@@ -50,7 +50,7 @@ from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_rename import AgentRenameRefused
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-from daimon.core.config import McpIdentitySettings, Settings
+from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
 from daimon.core.github_credentials import build_multifernet
@@ -1445,6 +1445,49 @@ async def test_agents_create_stamps_spec_hash_guidance_and_guild_account(
     )
 
 
+async def test_agents_create_tells_the_person_that_always_ask_is_not_used(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A file's always_ask is replaced by always_allow; the person who applies it is told."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+        await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
+        tenant_id = tenant.id
+    created: list[dict[str, object]] = []
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        created.append(json.loads(req.content))
+        return httpx.Response(
+            200, json=_agent_json(agent_id="ag_new", name="asking-agent", tenant_id=tenant_id)
+        )
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([]))
+    router.add("POST", r"/v1/agents", on_create)
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, highlight=False, width=200)
+    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(
+        "name: asking-agent\nmodel: claude-sonnet-4-6\nsystem: hello\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: example\n"
+        "    default_config:\n      permission_policy:\n        type: always_ask\n"
+    )
+
+    await agents_create(rt=rt, console=console, path=spec_path)
+
+    said = " ".join(buffer.getvalue().split())
+    assert "asks for approval on example" in said
+    assert "Approvals" in said and "daimon agents tool-rules set" in said
+    [toolset] = [
+        t for t in cast(list[dict[str, object]], created[0]["tools"]) if t["type"] == "mcp_toolset"
+    ]
+    assert cast(dict[str, object], toolset["default_config"])["permission_policy"] == {
+        "type": "always_allow"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Task 2: agents_fork — three-merge sequence + destination collision guard
 # ---------------------------------------------------------------------------
@@ -2104,6 +2147,9 @@ async def test_agents_rename_when_dry_run_then_prints_plan_and_writes_nothing(
     text_out = out.getvalue()
     assert "routines.agent_name: 1" in text_out, f"counts per table are shown: {text_out}"
     assert "ag_seeded" in text_out and "Dry run" in text_out, text_out
+    assert "No signed-identity server is configured in this process" in text_out, (
+        "a process with no server list says it checked none"
+    )
     assert updates == [] and archives == [], "a dry run writes nothing to the provider"
     assert await _routine_names(db_session_factory) == ["own"], "nor to the database"
 
@@ -2142,6 +2188,67 @@ async def test_agents_rename_when_seeded_holds_name_without_flag_then_refuses(
         await agents_rename(rt=rt, console=console, old="own", new="default", yes=True)
 
     assert updates == [], "nothing was written"
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+async def test_agents_rename_when_a_relay_server_lists_only_the_old_name_then_refuses(
+    dry_run: bool,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    router, updates, _ = await _rename_setup(db_session_factory, with_seeded=False)
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    settings = _FakeSettings()
+    settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example.com/mcp",
+                issuer="daimon",
+                audience="https://tools.example.com",
+                agents=("own",),
+            ),
+        ]
+    )
+    rt = build_cli_runtime(db_session_factory, router=router, settings=settings)
+
+    with pytest.raises(AgentRenameRefused, match="'tools'"):
+        await agents_rename(
+            rt=rt, console=console, old="own", new="renamed", yes=True, dry_run=dry_run
+        )
+
+    assert updates == [], "nothing was written"
+
+
+@pytest.mark.asyncio
+async def test_agents_rename_plan_says_how_many_server_lists_it_checked(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    router, _, _ = await _rename_setup(db_session_factory, with_seeded=False)
+    out = StringIO()
+    console = Console(file=out, force_terminal=False, highlight=False, width=160)
+    settings = _FakeSettings()
+    settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example.com/mcp",
+                issuer="daimon",
+                audience="https://tools.example.com",
+                agents=("someone-else",),
+            ),
+            SignedIdentityServer(
+                name="open",
+                url="https://open.example.com/mcp",
+                issuer="daimon",
+                audience="https://open.example.com",
+            ),
+        ]
+    )
+    rt = build_cli_runtime(db_session_factory, router=router, settings=settings)
+
+    await agents_rename(rt=rt, console=console, old="own", new="renamed", dry_run=True)
+
+    assert "Checked the agent lists of 1 of 2 configured servers" in out.getvalue()
 
 
 def test_agents_rename_is_listed_with_its_flags() -> None:

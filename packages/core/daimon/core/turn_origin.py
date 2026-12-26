@@ -614,7 +614,13 @@ def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str
                 current = cast("dict[str, object]", parsed)
                 tail = rest
     named = current.get("session_state")
-    already = cast("dict[str, list[str]]", named).get("lost", []) if named is not None else []
+    earlier = cast("dict[str, object]", named).get("lost") if isinstance(named, dict) else None
+    # A state or a list of another shape is kept out, never a reason to fail the turn.
+    already = (
+        [item for item in cast("list[object]", earlier) if isinstance(item, str)]
+        if isinstance(earlier, list)
+        else []
+    )
     current["session_state"] = {
         "state": state.state,
         "applied": list(state.applied),

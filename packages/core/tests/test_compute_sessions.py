@@ -1879,12 +1879,22 @@ async def test_a_status_read_does_not_cut_short_the_kill_of_an_overdue_command(d
         owner, session.id, command="sleep 600", timeout_minutes=1, request_key="k"
     )
     clock["now"] = task.deadline_at + timedelta(minutes=6)
-    read = asyncio.create_task(service.task_status(owner, task.id, wait_seconds=0.05))
-    await entered.wait()
-    await asyncio.sleep(0.1)  # past the wait: the kill still runs
-    assert not read.done()
-    release.set()
-    seen = await asyncio.wait_for(read, 5)
+    loop = asyncio.get_running_loop()
+    real_time, skew = loop.time, [0.0]
+    # The wait is long enough that the kill always starts inside it, however slow the
+    # machine. Then the loop's clock jumps past it: the wait is over while the kill runs.
+    loop.time = lambda: real_time() + skew[0]  # type: ignore[method-assign]
+    try:
+        read = asyncio.create_task(service.task_status(owner, task.id, wait_seconds=60))
+        await entered.wait()
+        skew[0] = 120.0
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not read.done()
+        release.set()
+        seen = await asyncio.wait_for(read, 5)
+    finally:
+        del loop.time
     assert killed == [True] and seen.state == "timed_out"
 
 

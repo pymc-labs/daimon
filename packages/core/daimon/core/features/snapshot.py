@@ -511,7 +511,8 @@ async def resolve_agent_features(
     saved or synced; a person's own agent-tier value still wins over them."""
     place = FeaturePlace(tenant_id, "", agent_id=agent_id, backend=backend)
     revision, rows = 0, list[FeatureValueRow]()
-    if sessions is not None and agent_id is not None:
+    # With no agent yet (a new or owned agent being written) the workspace's rows still apply.
+    if sessions is not None:
         async with sessions() as session:
             revision, rows = await _place_rows(session, place, cache)
     if spec_values:

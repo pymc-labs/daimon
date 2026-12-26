@@ -1343,13 +1343,15 @@ def proxy_refusal(name: str) -> str | None:
     The tools that wait for a person's Approve are listed under their own name
     so Managed Agents pauses on the name it sees; through the proxy the pause
     would be on `call_tool`, and a card there would approve nothing. The MCP
-    server refuses them with this text, and so does the driver.
+    server refuses them with this text, and so does the driver. The text is true
+    whether the tool is listed or a feature, a hold or the workspace hid it, so it
+    names none of those and says nothing of the workspace's settings.
     """
     if name not in APPROVAL_TOOLS:
         return None
     return (
-        f"Call {name} directly, not through call_tool: it is listed under its own "
-        "name so the person can approve it. Nothing was done."
+        f"{name} can't run through call_tool. If it is listed under its own name, call it "
+        "directly; if it is not listed, it is not available here. Nothing was done."
     )
 
 
