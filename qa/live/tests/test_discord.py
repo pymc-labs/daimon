@@ -1409,13 +1409,20 @@ def test_unattributed_followup_timeout_is_pending_through_the_runner(
 
 
 def test_silent_followup_timeout_without_overlap_evidence_still_fails(
-    backend: DiscordBackend, driver: FakeDriver, tmp_path: Path
+    backend: DiscordBackend, driver: FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import time
 
+    # Both windows are long. The follow-up's ends when the test moves the watchers' clock,
+    # once the predecessor has settled: no machine speed can end either window early.
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], sleep=time.sleep)
+    monkeypatch.setattr("qa.live.discord.time", clock)
     stream = SharedThread(backend, driver)
-    futures = run_concurrently(backend, stream, 0.5)
-    time.sleep(0.1)
+    futures = run_concurrently(backend, stream, 60)
+    while stream.first.progress_seen_s is None:  # the predecessor's card was seen working
+        assert not futures[0].done()
+        time.sleep(0.001)
     # The predecessor finishes; the follow-up never produces anything at all.
     stream.rows = [
         {
@@ -1425,6 +1432,8 @@ def test_silent_followup_timeout_without_overlap_evidence_still_fails(
             "edited_timestamp": stream.at(-0.5),
         },
     ]
+    futures[0].result(timeout=30)
+    skew[0] = 3600.0
     result = join_as_runner(
         tmp_path, {1: futures[0], 2: futures[1]}, [stream.first, stream.second], backend
     )
