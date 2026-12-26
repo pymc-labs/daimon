@@ -58,15 +58,11 @@ class Model:
     wait_for_stop: bool = False
     error: Exception | None = None
     hangs: bool = False
-    fails_from: int = 1
-    """The first order that raises `error`."""
-    root: str = "/w"
-    setup: str = "SETUP"
     orders: list[Order] = field(default_factory=list[Order])
 
     async def run(self, order: Order) -> Answer:
         self.orders.append(order)
-        if self.error is not None and len(self.orders) >= self.fails_from:
+        if self.error is not None:
             raise self.error
         outcome = self.outcome
         if self.hangs:
@@ -91,10 +87,6 @@ class Model:
 
 def review_text(*findings: Mapping[str, object], **more: object) -> str:
     return json.dumps({"summary": "S", "findings": findings, "files_read": ["a.py"], **more})
-
-
-def verdicts(refuted: bool) -> str:
-    return json.dumps({"verdicts": [{"index": 0, "refuted": refuted, "evidence": "a.py:1"}]})
 
 
 @dataclass
@@ -132,7 +124,7 @@ class World:
             waiting = await store.queued(db, limit=50)
         return next(a.id for a in waiting if a.comment_key == f"issue_comment:{self.count}")
 
-    def runner(self, reviewer: Model, answerer: Model | None = None, **limits: Any) -> ReviewRunner:
+    def runner(self, model: Model, **limits: Any) -> ReviewRunner:
         settings = Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
@@ -147,8 +139,7 @@ class World:
             self.sm,
             settings,
             self.http,
-            reviewer,
-            answerer or reviewer,
+            model,
             clock=lambda: self.now,
             heartbeat_s=0.02,
             grace_s=0.5,
@@ -181,17 +172,15 @@ async def world(committing_sessionmaker: Sessions) -> AsyncIterator[World]:
         yield World(committing_sessionmaker, tenant.id, github, http)
 
 
-async def test_a_review_is_checked_posted_once_and_costed(world: World) -> None:
+async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
     ask_id = await world.ask()
-    model = Model([review_text(FINDING), verdicts(False)])
+    model = Model([review_text(FINDING)])
     await world.drain(world.runner(model))
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd, row.reserved_usd) == ("done", Decimal("2.40"), 0), (
-        "both model runs are charged and nothing stays reserved"
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("done", Decimal("1.20"), 0), (
+        "the run is charged and nothing stays reserved"
     )
-    assert [o.step for o in model.orders] == ["review", "check"], "findings get a second check"
-    assert model.orders[0].max_usd + Decimal("1.25") == 5, "the check keeps a share of the limit"
-    assert model.orders[1].max_usd == Decimal("3.80"), "the check may use what is left"
+    assert [(o.step, o.max_usd) for o in model.orders] == [("review", 5)], "one run, one limit"
     assert len(world.github.reviews) == 1, "one review is posted"
     posted = world.github.reviews[0]
     assert posted["commit_id"] == SHA and posted["comments"][0]["line"] == 2, "it is on the line"
@@ -200,24 +189,9 @@ async def test_a_review_is_checked_posted_once_and_costed(world: World) -> None:
     assert world.github.token_bodies[0]["repositories"] == ["model"], "one repository only"
 
 
-async def test_a_disproved_finding_is_not_posted(world: World) -> None:
-    await world.ask()
-    await world.drain(world.runner(Model([review_text(FINDING), verdicts(True)])))
-    assert world.github.reviews[0]["comments"] == [], "the refuted finding is dropped"
-    assert "No findings" in world.github.reviews[0]["body"], "and not counted"
-
-
-async def test_a_failed_check_keeps_the_findings_and_says_so(world: World) -> None:
-    await world.ask()
-    await world.drain(world.runner(Model([review_text(FINDING), "sorry"])))
-    review = world.github.reviews[0]
-    assert len(review["comments"]) == 1, "an unreadable check removes nothing"
-    assert "second check of these findings did not finish" in review["body"], "it is admitted"
-
-
 async def test_the_next_review_is_told_what_the_last_one_found(world: World) -> None:
     await world.ask()
-    await world.drain(world.runner(Model([review_text(FINDING), verdicts(False)])))
+    await world.drain(world.runner(Model([review_text(FINDING)])))
     await world.ask()
     model = Model([review_text(earlier=[{"index": 0, "status": "fixed"}])])
     await world.drain(world.runner(model))
@@ -230,14 +204,10 @@ async def test_the_next_review_is_told_what_the_last_one_found(world: World) -> 
     assert (await world.row(third)).state == "done", "the third review ends too"
 
 
-async def test_a_file_left_unread_is_asked_for_once(world: World) -> None:
+async def test_a_file_left_unread_is_said(world: World) -> None:
     await world.ask()
-    model = Model([review_text(files_read=[])])
-    await world.drain(world.runner(model))
-    more = model.orders[0].follow_up(review_text(files_read=[]))
-    assert more is not None and "a.py" in more, "the worker is sent back for the file"
-    assert model.orders[0].follow_up(review_text()) is None, "a full reading needs no more"
-    assert "did not read: a.py" in world.github.reviews[0]["body"], "what is still unread is said"
+    await world.drain(world.runner(Model([review_text(files_read=[])])))
+    assert "did not read: a.py" in world.github.reviews[0]["body"], "the reader is told"
 
 
 async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:
@@ -274,8 +244,8 @@ async def test_someone_who_cannot_push_gets_silence(world: World, asker: dict[st
 
 
 async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
-    answerer = Model(["Because of `a.py`, says @bo.", "In the thread."])
-    runner = world.runner(Model([]), answerer)
+    model = Model(["Because of `a.py`, says @bo.", "In the thread."])
+    runner = world.runner(model)
     await world.ask("question")
     await world.drain(runner)
     assert world.github.comments[100].startswith("Because of `a.py`"), "the answer is the comment"
@@ -325,9 +295,7 @@ async def test_a_restart_ends_the_run_and_the_next_process_starts_it_again(world
     await world.drain(world.runner(second))
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("1.50")), "both runs are on its bill"
-    assert second.orders[0].max_usd == Decimal("4.70") * Decimal("0.75"), (
-        "the second run gets what is left of the limit"
-    )
+    assert second.orders[0].max_usd == Decimal("4.70"), "the second run gets what is left"
     assert len(world.github.comments) == 1, "the person sees one status comment"
 
 
@@ -363,7 +331,7 @@ async def test_a_rate_limit_only_delays_a_paid_review(world: World) -> None:
 async def test_an_answer_arrives_without_its_status_comment(world: World) -> None:
     ask_id = await world.ask("question")
     world.github.fail_comments = 1
-    await world.drain(world.runner(Model([]), Model(["Because."])))
+    await world.drain(world.runner(Model(["Because."])))
     assert (await world.row(ask_id)).result_url == "https://r/c", "the record links to it"
     assert world.github.comments[100].startswith("Because."), "the answer is a new comment"
 
@@ -530,18 +498,10 @@ async def test_a_review_that_waited_says_working_only_once_it_runs(world: World)
     await runner.close()
 
 
-async def test_a_paid_review_is_posted_when_its_check_cannot_start(world: World) -> None:
-    ask_id = await world.ask()
-    refused = NotStarted("full", later=True)
-    await world.drain(world.runner(Model([review_text(FINDING)], error=refused, fails_from=2)))
-    assert "second check of these findings did not finish" in world.github.reviews[0]["body"]
-    assert (await world.row(ask_id)).cost_usd == Decimal("1.20"), "for what the review cost"
-
-
 async def test_a_line_github_refuses_goes_in_the_text(world: World) -> None:
     world.github.refuse_lines = True
     await world.ask()
-    await world.drain(world.runner(Model([review_text(FINDING), verdicts(False)])))
+    await world.drain(world.runner(Model([review_text(FINDING)])))
     assert len(world.github.reviews) == 1, "it is posted once"
     assert "Wrong sign" in world.github.reviews[0]["body"], "with the finding in its text"
 
@@ -558,7 +518,7 @@ async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
 
 
 async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> None:
-    runner = world.runner(Model([review_text(FINDING), verdicts(False)]), Model(["yes"]))
+    runner = world.runner(Model([review_text(FINDING), "yes"]))
     await world.ask()
     await world.drain(runner)
     await world.ask("question", asker_id=6, asker_login="bo")
@@ -570,12 +530,12 @@ async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> Non
             rows = await store.spend(db, tenant_id=world.tenant_id, by=by, since=since)
         return [(r.name, r.asks, r.cost_usd) for r in rows]
 
-    assert await spend("repo") == [("acme/model", 2, Decimal("3.60"))], "by repository"
-    assert await spend("person") == [("ana", 1, Decimal("2.40")), ("bo", 1, Decimal("1.20"))], (
+    assert await spend("repo") == [("acme/model", 2, Decimal("2.40"))], "by repository"
+    assert await spend("person") == [("ana", 1, Decimal("1.20")), ("bo", 1, Decimal("1.20"))], (
         "by the person who asked"
     )
-    assert await spend("model") == [("m", 2, Decimal("3.60"))], "by model"
-    assert await spend("month") == [("2026-12", 2, Decimal("3.60"))], "by month"
+    assert await spend("model") == [("m", 2, Decimal("2.40"))], "by model"
+    assert await spend("month") == [("2026-12", 2, Decimal("2.40"))], "by month"
     assert [r[0].startswith("acme/model#12 ") for r in await spend("ask")] == [True, True], (
         "by single ask"
     )
@@ -583,20 +543,18 @@ async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> Non
 
 async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
     await world.ask()
-
-    class Dies(Model):
-        async def run(self, order: Order) -> Answer:
-            self.error = RuntimeError("boom") if order.step == "check" else None
-            return await super().run(order)
-
-    await world.drain(world.runner(Dies([review_text(FINDING)])))
+    first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(first)
+    await world.started(runner, first)
+    await runner.close()
+    await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
     async with world.sm() as db:
         rows = await store.spend(
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
         )
     assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
-        ("unknown (the run was lost)", Decimal("3.80"), True),
-        ("m", Decimal("1.20"), False),
+        ("unknown (the run was lost)", Decimal("4.70"), True),
+        ("m", Decimal("0.30"), False),
     ], "the two add up to the 5 dollars the month was charged"
 
 

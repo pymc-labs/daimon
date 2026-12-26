@@ -60,15 +60,7 @@ CAPABILITIES = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"}
 CAPABILITY_MASK = 0xEB
 # The kit's MCP case serves on this machine's loopback, which a conversation cannot reach by design.
 NOT_IN_A_POOL = {"mcp_delivery"}
-MUST_RUN = {
-    "allowed_hosts",
-    "zero_retention",
-    "models",
-    "complete",
-    "isolation",
-    "restart_without_rerun",
-    "complete_restart",
-}
+MUST_RUN = {"models", "complete", "isolation", "restart_without_rerun", "complete_restart"}
 UPGRADED = "daimon-harness:pool-upgraded"
 CLONE_URL = "https://github.com/octocat/Hello-World"  # small, public and long-lived
 GIT_PORT = 18093  # the private-style repository's host, allowlisted
@@ -401,7 +393,6 @@ def providers() -> tuple[FakeProvider, ...]:
         FakeProvider(
             "fake-chat",
             web_search_tool={"type": "fake_web_search"},
-            zero_retention={"provider": {"zdr": True}},
         ),
         FakeProvider("fake-chat-free", price="free"),
     )
@@ -418,7 +409,6 @@ def write_files() -> None:
             "price": provider.price,
             "defaults": {"supports": ["effort"]},
             "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
-            "zero_retention": dict(provider.zero_retention) if provider.zero_retention else None,
         }
         for provider in providers()
     ]

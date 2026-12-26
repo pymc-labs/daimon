@@ -105,7 +105,6 @@ def build_review(
     ask_id: UUID,
     ran_code: bool,
     moved: bool,
-    checked: bool,
     earlier: Sequence[Finding] = (),
     unread: Sequence[str] = (),
 ) -> ReviewRequest:
@@ -137,9 +136,7 @@ def build_review(
     gaps = list[str]()
     if unread:
         more = f" and {len(unread) - 20} more" if len(unread) > 20 else ""
-        gaps.insert(0, "Changed files I did not read: " + ", ".join(unread[:20]) + more)
-    if review.findings and not checked:
-        gaps.insert(0, "The second check of these findings did not finish.")
+        gaps.append("Changed files I did not read: " + ", ".join(unread[:20]) + more)
     if gaps:
         parts.append(_bullets(gaps))
     # Folded: on a phone the findings come first.

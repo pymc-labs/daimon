@@ -137,18 +137,6 @@ def _request(head: bytes) -> tuple[Destination, bytes | None]:
     )
 
 
-def reaches(head: bytes, hosts: frozenset[str]) -> bool:
-    """Whether a proxy request opens a TLS tunnel to one of `hosts`, read exactly as the proxy
-    reads it. Plain HTTP is refused: its `Host` header, and any later request on the connection,
-    could name another site behind the same address. Inside the tunnel nothing is read, so a site
-    that shares an address with others is trusted not to serve them under its own name."""
-    try:
-        (host, port), plain = _request(head)
-    except _Refused:
-        return False
-    return plain is None and port == 443 and host in hosts
-
-
 async def _resolve(host: str, port: int) -> list[Address]:
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return list(dict.fromkeys(ip_address(info[4][0]) for info in infos))

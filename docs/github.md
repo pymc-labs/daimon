@@ -142,23 +142,13 @@ never runs it.
 1. In the App's settings, give it **Issues** and **Pull requests** read and
    write, and subscribe to **Issue comment** and **Pull request review
    comment**. The webhook from [Connect GitHub](#connect-github) receives them.
-2. [Connect the paying workspace to a harness](self-hosted-harness.md#connect-daimon-to-a-harness)
-   that has an OpenRouter key. If an admin chose the self-hosted models it
-   offers, `openrouter/deepseek/deepseek-v4.1-flash` must be among them.
+2. Set `DAIMON_CHANNEL_GEMINI_KEY` on the scheduler. Gemini reads the pull
+   requests, with the key that conversations on Gemini use.
 3. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)
    to the workspace that pays, and
    [`DAIMON_GITHUB_REVIEWS__OWNERS`](configuration.md#daimon_github_reviews__owners)
    to the GitHub organizations or accounts whose repositories may ask.
 4. Restart the MCP server and the scheduler.
-
-DeepSeek V4.1 Flash writes the reviews, on the paying workspace's harness. OpenRouter
-sends the code only to hosts that keep none of it. Gemini answers the questions
-when `DAIMON_CHANNEL_GEMINI_KEY` is set, and DeepSeek does otherwise.
-
-Each review takes one of the harness's containers while it runs, and waits when
-all are busy. If conversations use the same harness, keep
-[`DAIMON_GITHUB_REVIEWS__MAX_RUNNING`](configuration.md#daimon_github_reviews__max_running)
-below its `HARNESS_POOL_MAX_RUNNING`.
 
 ### Limit and track the cost
 

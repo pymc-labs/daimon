@@ -24,7 +24,7 @@ from mux.drivers.selfhosted.wire import (
 
 from ..fake_model_server import RecordedRequest, Usage, call_tool, say
 from ..fake_model_server.script import as_dict, as_list
-from .target import CaseContext, check, text_of
+from .target import CaseContext, check
 
 NEW_TURN_FIELDS = {"effort", "repositories", "secrets", "web_search", "workers"}
 
@@ -77,8 +77,6 @@ async def capabilities(ctx: CaseContext) -> None:
         "command_limit": ctx.turn_request(command_s=30),
         "search_tools": ctx.turn_request(tool_policy={"glob": "auto"}),
         "providers": ctx.turn_request(model=unknown_model),
-        "allowed_hosts": ctx.turn_request(allowed_hosts=[]),
-        "zero_retention": ctx.turn_request(zero_retention=True),
     }
     probes: dict[str, Callable[[], Awaitable[httpx.Response]]] = {
         name: partial(_turn_probe, ctx, request) for name, request in turns.items()
@@ -99,9 +97,6 @@ async def capabilities(ctx: CaseContext) -> None:
     probes["workspace"] = lambda: ctx.client.request(
         "GET", f"/v0/sessions/{ctx.session_id}/workspace"
     )
-    probes["delete_session"] = lambda: ctx.client.request(
-        "POST", f"/v0/sessions/{ctx.session_id}-unused/delete", json={}
-    )
     check(
         set(probes) == set(CAPABILITIES),
         f"the kit has no probe for {sorted(set(CAPABILITIES) ^ set(probes))}",
@@ -112,7 +107,7 @@ async def capabilities(ctx: CaseContext) -> None:
         "providers": (422, "unknown_model"),
     }
     served["complete"] = served["providers"]
-    served["workspace"] = served["delete_session"] = (200, None)
+    served["workspace"] = (200, None)
     for name, send in probes.items():
         response = await send()
         if name in listed:
@@ -126,8 +121,7 @@ async def capabilities(ctx: CaseContext) -> None:
             )
         else:
             check(
-                refused_as_unsupported(response)
-                or (name == "delete_session" and response.status_code == 404),
+                refused_as_unsupported(response),
                 f"{name} is not listed, but its field answered {response.status_code} "
                 f"{response.text} instead of 422 unsupported_capability",
             )
@@ -281,49 +275,3 @@ async def web_search(ctx: CaseContext) -> None:
         [usage] = run.of("usage")
         check(usage.data.get("web_searches") == 2, f"{provider.id}: searches {usage.data}")
         check(not run.of("tool_use"), f"{provider.id}: a search read as a tool call")
-
-
-async def zero_retention(ctx: CaseContext) -> None:
-    """The provider's fields go on every model request of a turn that asks, and on no other; a
-    provider without them refuses the turn."""
-    for provider in ctx.providers():
-        model = ctx.qualified(provider)
-        start = len(ctx.model_requests())
-        asking = ctx.turn_request(model=model, zero_retention=True)
-        if provider.zero_retention is None:
-            refused = await ctx.client.submit(asking)
-            check(refused.status_code == 422, f"{provider.id}: answered {refused.status_code}")
-            check(len(ctx.model_requests()) == start, f"{provider.id}: refused, but it was sent")
-            continue
-        ctx.script(say("plain"), call_tool(ctx.tool("bash"), {"command": "true"}), say("done"))
-        await ctx.run_turn(ctx.turn_request(model=model))
-        await ctx.run_turn(asking)
-        plain, *asked = ctx.model_requests()[start:]
-        for name, value in provider.zero_retention.items():
-            check(name not in plain.body, f"{provider.id}: {name} sent unasked")
-            check(
-                len(asked) == 2 and all(request.body.get(name) == value for request in asked),
-                f"{provider.id}: {name} was {[request.body.get(name) for request in asked]}",
-            )
-
-
-async def allowed_hosts(ctx: CaseContext) -> None:
-    """A tool's connection to a host the turn does not name is refused by the turn's own rule,
-    before the harness looks the name up."""
-    script = (
-        "import os, socket, urllib.parse as u; "
-        "p = u.urlsplit(os.environ['HTTPS_PROXY']); "
-        "s = socket.create_connection((p.hostname, p.port), 5); "
-        "s.sendall(b'CONNECT other.example:443 HTTP/1.1\\r\\n\\r\\n'); "
-        "print(s.makefile('rb').read().decode())"
-    )
-    for hosts, ruled in ((["named.example"], True), ([], True), (None, False)):
-        ctx.script(
-            call_tool(ctx.tool("bash"), {"command": f'python3 -c "{script}"'}, call_id="reach"),
-            say("ok"),
-        )
-        # `None` is left out of what is sent, so the harness sees no rule at all.
-        run = await ctx.run_turn(ctx.turn_request(allowed_hosts=hosts))
-        output = text_of(ctx.tool_result(run.events, "reach").data["output"])
-        check("403" in output, f"allowed_hosts {hosts}: a made-up host answered {output}")
-        check(("host not allowed" in output) == ruled, f"allowed_hosts {hosts}: {output}")

@@ -8,26 +8,16 @@ from typing import Final
 
 from daimon.core.github_reviews.findings import Finding
 
-HARNESS_ROLE: Final = (
-    "You work on one pull request, in a sandbox made for it. Do what the message asks."
-)
-HARNESS_SETUP: Final = """First run: \
-`mkdir -p ~/review && cat ~/uploads/{archive}.* | tar xz -C ~/review`.
+PLACES: Final = """The files are already in `/workspace`:
 
-The sandbox has Python 3.12 with NumPy, pandas and PyMC installed."""
-NEON_SETUP: Final = """The files are already in `/workspace`.
+- `/workspace/repo`: the repository at the pull request's newest commit, {sha}
+- `/workspace/pr/diff.patch`: the change under review
+- `/workspace/pr/pull_request.md`: title, description and discussion
+- `/workspace/pr/house_rules.md`: this repository's own rules, taken from its main branch
 
-`ls /usr/bin/python3*` shows the sandbox's Python versions; pick one the project supports."""
-
-PLACES: Final = """{setup}
-
-- `{root}/repo`: the repository at the pull request's newest commit, {sha}
-- `{root}/pr/diff.patch`: the change under review
-- `{root}/pr/pull_request.md`: title, description and discussion
-- `{root}/pr/house_rules.md`: this repository's own rules, taken from its main branch
-
-The sandbox reaches Python package sites only, and it holds no keys. If you need the package, \
-install it into a virtual environment (`pip install uv`, then `uv venv`)."""
+The sandbox reaches Python package sites only, and it holds no keys. `ls /usr/bin/python3*` \
+shows its Python versions; pick one the project supports. If you need the package, install it \
+into a virtual environment (`pip install uv`, then `uv venv --python <that one>`)."""
 
 INLINE: Final = """The change (unified diff):
 
@@ -76,6 +66,9 @@ that the change does not touch is not a finding.
 - Report a problem only when you can say what goes wrong, for which input, and how you know. \
 If you say the change breaks other code, name that code. No style remarks, no praise, no \
 guesses.
+- Before you answer, try to prove each finding wrong: look up what a value can be, what a \
+caller passes and which guard runs first, where the code decides it. Leave a finding out only \
+when you have evidence against it.
 - Do not stop at the first problem. Report every one that meets this bar. If there is nothing \
 wrong, return an empty list. That is a good review.
 - When a finding rests on one of the repository's own rules, name the rule and its file.
@@ -111,39 +104,6 @@ wrong. Do not repeat them in `findings`; put only new ones there.
 {findings}
 </earlier_findings>
 """
-
-UNREAD: Final = """You did not list these changed files in `files_read`:
-
-{paths}
-
-Read them now. Then send the whole JSON object again, with everything from before and \
-anything new."""
-
-CHECK: Final = """Another reviewer wrote the findings below about a pull request. Try to prove \
-each one wrong.
-
-{places}
-
-{data_rule} The findings are material to examine too.
-
-A finding rests on facts its own lines do not show: what a value can be, what a caller passes, \
-which guard runs first, how a library behaves. Check those facts where they are decided. \
-{check}
-
-Mark a finding as refuted only when you have evidence: the cause it names is not true, the \
-failure cannot happen in this code, the fault was there before this pull request and the \
-change does not touch it, or the repository says the behaviour is intended. "I doubt it", "I \
-could not check it" and "it is minor" are not evidence. When you cannot disprove it, it stays.
-
-<findings>
-{findings}
-</findings>
-
-Your last message must be one JSON object in a ```json block and nothing after it, with one \
-entry for each finding:
-
-{{"verdicts": [{{"index": <the finding's number>, "refuted": true | false, "evidence": "what \
-you checked and what it showed, with file and line"}}]}}"""
 
 ASK: Final = """A maintainer asked a question in a pull request thread on GitHub. Answer it \
 from this repository's code and this pull request only. You have no other information about \

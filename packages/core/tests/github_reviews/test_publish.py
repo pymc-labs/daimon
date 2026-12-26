@@ -13,10 +13,7 @@ from daimon.core.github_reviews.findings import (
     Earlier,
     Finding,
     Review,
-    Verdict,
-    drop_refuted,
     read_review,
-    read_verdicts,
     unread,
 )
 from daimon.core.github_reviews.publish import build_review, clean, mark, without_lines
@@ -167,7 +164,6 @@ def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
         ask_id=ASK_ID,
         ran_code=False,
         moved=True,
-        checked=False,
         earlier=[Finding(title="Old one"), Finding(title="Old two")],
         unread=["b.py"],
     )
@@ -182,7 +178,6 @@ def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
         "Fixed: Old one",
         "Still open: Old two",
         "did not read: b.py",
-        "second check of these findings did not finish",
     ):
         assert words in body, f"the review should say {words!r}"
     assert body.endswith(mark(ASK_ID)), "a lost reply is found again by the mark"
@@ -195,7 +190,7 @@ def test_an_overlong_review_keeps_its_mark_and_fits_github() -> None:
     long = Review(findings=[Finding(title="t", body="x" * 9000) for _ in range(25)])
     body = str(
         build_review(
-            long, diff="", sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False, checked=True
+            long, diff="", sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
         ).payload()["body"]
     )
     assert len(body) < 65_536 and body.endswith(mark(ASK_ID)), "GitHub refuses a longer body"
@@ -208,17 +203,6 @@ def test_only_the_last_json_block_counts_and_odd_values_are_survived() -> None:
     assert review is not None, "the last block is the answer"
     assert review.findings == [Finding(path="a.py")], "odd fields fall back, the finding stays"
     assert read_review("All good!") is None, "prose is not a review"
-
-
-def test_only_a_disproof_with_evidence_drops_a_finding() -> None:
-    findings = [Finding(title=name) for name in "abc"]
-    verdicts = [
-        Verdict(index=0, refuted=True, evidence="a.py:3 guards it"),
-        Verdict(index=1, refuted=True, evidence=" "),
-        Verdict(index=2, refuted=False, evidence="holds"),
-    ]
-    assert [f.title for f in drop_refuted(findings, verdicts)] == ["b", "c"], "a doubt keeps it"
-    assert read_verdicts('{"verdicts": [{"index": 0}]}') is None, "a broken answer drops nothing"
 
 
 def test_unread_names_the_files_the_review_left_out() -> None:

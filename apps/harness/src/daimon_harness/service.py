@@ -22,7 +22,6 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from functools import partial
 from pathlib import Path
 from typing import Annotated, TypeVar, cast
 
@@ -79,7 +78,7 @@ from .credentials import (
     redact,
     turn_credentials,
 )
-from .egress_forward import EGRESS_PORT, Admits, forward_loopback
+from .egress_forward import EGRESS_PORT, forward_loopback
 from .errors import HarnessError
 from .isolation import (
     can_switch_uid,
@@ -102,7 +101,6 @@ from .model_adapter import AzureModelAdapter, ModelAdapter, placeholder
 from .outputs import content, listing
 from .outputs import operate as output_operation
 from .pi_adapter import PiModelAdapter, check_pi_version
-from .pool_egress import reaches
 from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import (
     check_extras,
@@ -181,10 +179,9 @@ def served_registry(loop: str, registry: ProviderRegistry) -> ProviderRegistry:
     return ProviderRegistry(providers, "azure" if providers else None)
 
 
-def capabilities(loop: str, registry: ProviderRegistry, *, pooled: bool = False) -> frozenset[str]:
+def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     """What `/v0/healthz` lists for a loop: the one place this is decided. A capability is
-    named for a loop only once it works there. `pooled`: behind the pool manager, whose proxy is
-    the tools' only way out and which can delete a conversation."""
+    named for a loop only once it works there."""
     names = set(CAPABILITIES)
     if loop == "pi":
         names |= {
@@ -195,10 +192,6 @@ def capabilities(loop: str, registry: ProviderRegistry, *, pooled: bool = False)
             "web_search",
             "workers",
         }
-        if any(provider.zero_retention for provider in registry.providers.values()):
-            names.add("zero_retention")
-    if pooled:
-        names |= {"allowed_hosts", "delete_session"}
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}
@@ -298,7 +291,6 @@ class Supervisor:
                 raise RuntimeError("pending checkpoint requires storage configuration")
             self.checkpoint_pending = identifier(pending.read_text())
         self.session_mode = session_mode
-        self.allowed_hosts: frozenset[str] | None = None  # the running turn's (single mode)
         if session_mode == "single":
             try:
                 self.journal.configure_single_session()
@@ -1039,11 +1031,6 @@ class Supervisor:
             self.tasks[turn_id] = asyncio.create_task(self.run(resumed, credentials, waiting))
             return True
 
-    def egress_rule(self) -> Admits | None:
-        """What the running turn's tools may reach; None for no rule of its own."""
-        hosts = self.allowed_hosts
-        return None if hosts is None else partial(reaches, hosts=hosts)
-
     async def cancel_parked(self, turn_id: str) -> bool:
         """End an undecided parked turn interrupted; False when none waits."""
         async with self.submissions:
@@ -1126,8 +1113,6 @@ class Supervisor:
         async def named(request_id: str, generation_id: str) -> None:
             await self.io(self.journal.name_generation, request, request_id, generation_id)
 
-        hosts = request.allowed_hosts
-        self.allowed_hosts = None if hosts is None else frozenset(hosts)
         outcome = "completed"
         context: TurnContext | None = None
         state_dir = self.state_dir(request.session_id)
@@ -1535,8 +1520,7 @@ def create_app(
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
     served = served_registry(loop, registry)
-    pooled = session_mode == "single" and bool(os.environ.get("HARNESS_EGRESS_SOCKET"))
-    offered = capabilities(loop, registry, pooled=pooled)
+    offered = capabilities(loop, registry)
     pi_binary = os.environ.get("HARNESS_PI_BINARY", "pi")
     # Provider keys are read here, before `protect_process` clears the environment.
     selected = adapter or loop_adapter(loop, served, os.environ, pi_binary, root)
@@ -1629,13 +1613,8 @@ def create_app(
                 await supervisor.io(supervisor.recover)
                 await supervisor.report_unsettled()
             egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
-
             forwarder = (
-                await forward_loopback(
-                    EGRESS_PORT, Path(egress_socket), admits=supervisor.egress_rule
-                )
-                if egress_socket
-                else None
+                await forward_loopback(EGRESS_PORT, Path(egress_socket)) if egress_socket else None
             )
             try:
                 yield
@@ -1716,7 +1695,7 @@ def create_app(
             except UnknownModelError:
                 raise refused(request.turn_id, "unknown_model") from None
             try:
-                check_extras(resolved.provider, request.web_search, request.zero_retention)
+                check_extras(resolved.provider, request.web_search)
             except HarnessError as exc:
                 raise refused(request.turn_id, exc.kind) from None
             if (

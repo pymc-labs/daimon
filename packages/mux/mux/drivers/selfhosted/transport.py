@@ -21,8 +21,6 @@ from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, POOL_FULL
 from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError, certificate_unverified
 
 _JSON = TypeAdapter[JsonValue](JsonValue)
-UNREACHED = "unreached"
-"""The `native_code` of a request that never got a connection, so the harness did not see it."""
 TokenProvider = Callable[[], Awaitable[str]]
 
 
@@ -190,7 +188,6 @@ class DirectTransport:
             or "\r" in mcp_authorization
         ):
             raise ValueError("invalid per-turn MCP authorization")
-        reached = False
         for attempt in range(6):
             token = await self._token_provider() if self._token_provider else self._token
             if not token or not token.strip():
@@ -214,7 +211,6 @@ class DirectTransport:
                         headers=headers,
                         follow_redirects=False,
                     )
-                reached = True
                 if (
                     replay
                     and response.status_code in (429, 502, 503, 504)
@@ -232,9 +228,6 @@ class DirectTransport:
                 checked(response)
                 return _JSON.validate_json(response.content)
             except (httpx.HTTPError, TimeoutError) as error:
-                reached = reached or not isinstance(
-                    error, httpx.ConnectError | httpx.ConnectTimeout
-                )
                 if certificate_unverified(error):
                     raise ProviderError(
                         "upstream", retryable=False, native_code=CERTIFICATE_UNVERIFIED
@@ -248,9 +241,7 @@ class DirectTransport:
                     )
                     await asyncio.sleep(max(0, min(delay, remaining)))
                     continue
-                raise ProviderError(
-                    "transient_network", retryable=True, native_code=None if reached else UNREACHED
-                ) from None
+                raise ProviderError("transient_network", retryable=True) from None
             except ValueError:
                 raise ProviderError(
                     "upstream", retryable=True, native_code="malformed_response"

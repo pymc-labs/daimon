@@ -159,8 +159,11 @@ These variables of the `harness` service tune it; set one in
 
 ### Name a gateway's search tool
 
-A model searches only where its gateway has a search tool, which you name in
-the providers file with a price per search. Every `openrouter` model searches, unless `tool.web_search` is off. For another:
+Daimon runs no web search of its own. A model searches only where its gateway
+has a search tool, which you name in the providers file with a price per
+search. Every model of the built-in `openrouter` provider searches, and agents use it
+unless `tool.web_search` is off. For
+another gateway:
 
 ```toml
 [[provider]]
@@ -171,9 +174,6 @@ key_env = "ACME_KEY"
 web_search_tool = { type = "acme:web_search" }
 web_search_price = "0.01"
 ```
-
-[GitHub reviews](github.md) also need its no-retention fields, such as
-`zero_retention = { store = false }`; `openrouter` has them.
 
 ## Know the limits
 

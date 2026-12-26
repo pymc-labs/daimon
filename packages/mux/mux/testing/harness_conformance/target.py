@@ -69,8 +69,6 @@ class FakeProvider:
     computed by the host, or always zero."""
     web_search_tool: Mapping[str, JsonValue] | None = None
     """The tool the harness appends to ``tools`` when a turn asks for web search."""
-    zero_retention: Mapping[str, JsonValue] | None = None
-    """The fields the harness lays over a request when a turn asks for zero retention."""
 
 
 @dataclass

@@ -953,38 +953,28 @@ def with_videos(body: bytes, videos: Mapping[str, Video]) -> bytes:
     return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def check_extras(provider: Provider, web_search: bool, zero_retention: bool = False) -> None:
-    """Refuse a search the provider has no tool for, and a zero-retention turn it cannot route."""
+def check_extras(provider: Provider, web_search: bool) -> None:
+    """Refuse a search the provider has no tool for."""
     if web_search and provider.web_search_tool is None:
         raise HarnessError("unsupported_field", "Web search is not available for this provider")
-    if zero_retention and provider.zero_retention is None:
-        raise HarnessError("unsupported_field", "This provider cannot promise zero retention")
 
 
-def with_extras(
-    provider: Provider, body: bytes, web_search: bool, zero_retention: bool = False
-) -> bytes:
-    """The request body with the provider's search tool appended to `tools` (once) and its
-    zero-retention fields laid over the loop's own. With neither the bytes come back as they are."""
-    check_extras(provider, web_search, zero_retention)
-    if not web_search and not zero_retention:
+def with_extras(provider: Provider, body: bytes, web_search: bool) -> bytes:
+    """The request body with the provider's search tool appended to `tools` (once). Without
+    search the bytes come back as they are."""
+    check_extras(provider, web_search)
+    if not web_search:
         return body
     plain = json.loads(body)
     if not isinstance(plain, dict):
         raise HarnessError("model_failed", "Model request body is not a JSON object")
     request = cast(dict[str, JsonValue], plain)
-    if web_search and provider.web_search_tool is not None:
+    if provider.web_search_tool is not None:
         tools = request.get("tools")
         tools = tools if isinstance(tools, list) else []
         if provider.web_search_tool not in tools:
             tools.append(dict(provider.web_search_tool))
         request["tools"] = tools
-    if zero_retention:
-        for name, value in (provider.zero_retention or {}).items():
-            asked = request.get(name)
-            if isinstance(asked, dict) and isinstance(value, dict):
-                value = {**asked, **value}
-            request[name] = value
     return json.dumps(request).encode()
 
 
@@ -1000,7 +990,6 @@ async def forward(
     query: str = "",
     headers: Mapping[str, str] | None = None,
     web_search: bool = False,
-    zero_retention: bool = False,
     request_id: str | None = None,
     named: Named | None = None,
 ) -> AsyncIterator[Reply]:
@@ -1009,14 +998,14 @@ async def forward(
     `auth` is the provider's key headers; `model` is the id events carry. `named` keeps the
     generation id as soon as the answer names it, so a restart can still look it up; with no
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
-    `web_search` and `zero_retention` add the provider's fields for them to the body (see
-    `with_extras`); one the provider lacks raises before anything is recorded. On exit exactly
-    one usage outcome is emitted: a request that never connected is a zero `usage`, a whole
-    answer whose usage is missing or malformed is its estimate, and one cut before its end is
-    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
+    `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
+    search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
+    request that never connected is a zero `usage`, a whole answer whose usage is missing or
+    malformed is its estimate, and one cut before its end is `usage_unavailable`, followed
+    by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
-    body = with_extras(provider, body, web_search, zero_retention)
+    body = with_extras(provider, body, web_search)
     request_id = request_id or str(uuid4())
     sent = input_estimate(body)
     await emit(
@@ -1101,7 +1090,6 @@ class Grant:
     model: str  # the id events carry: as the turn requested it
     emit: Emit
     web_search: bool = False  # the turn's search switch
-    zero_retention: bool = False  # the turn's, for every request
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
@@ -1128,15 +1116,14 @@ class ModelRelay:
         model: str | None = None,
         *,
         web_search: bool = False,
-        zero_retention: bool = False,
         videos: Mapping[str, Video] | None = None,
         named: Named | None = None,
         min_output: int = 0,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
-        A search or a zero retention the provider lacks raises `unsupported_field`."""
-        check_extras(provider, web_search, zero_retention)
+        A search the provider lacks raises `unsupported_field`."""
+        check_extras(provider, web_search)
         capability = secrets.token_urlsafe(32)
         self.grants[capability] = Grant(
             provider,
@@ -1144,7 +1131,6 @@ class ModelRelay:
             model or f"{provider.id}/{upstream_model}",
             emit,
             web_search,
-            zero_retention,
             {} if videos is None else videos,
             named,
             min_output,
@@ -1260,7 +1246,6 @@ class ModelRelay:
                         if name in request.headers
                     },
                     web_search=grant.web_search,
-                    zero_retention=grant.zero_retention,
                     named=grant.named,
                 ) as reply:
                     refusal = [chunk async for chunk in reply.chunks()] if reply.refused else []

@@ -1570,7 +1570,7 @@ class GithubReviewsSettings(BaseModel):
         default=Decimal("5"),
         gt=0,
         allow_inf_nan=False,
-        description="Most one review or question may spend in USD, its second check included.",
+        description="Most one review or question may spend in USD.",
     )
     monthly_usd: Decimal = Field(
         default=Decimal("150"),
@@ -1582,12 +1582,7 @@ class GithubReviewsSettings(BaseModel):
         ),
     )
     max_running: int = Field(
-        default=6,
-        gt=0,
-        description=(
-            "Most GitHub reviews and questions running at once. Each review takes a container "
-            "of the self-hosted harness."
-        ),
+        default=6, gt=0, description="Most GitHub reviews and questions running at once."
     )
     max_minutes: int = Field(
         default=90, gt=0, description="Longest one GitHub review or question may run, in minutes."

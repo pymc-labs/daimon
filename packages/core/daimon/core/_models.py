@@ -1941,12 +1941,12 @@ class GithubAsk(Base):
 
 
 class GithubAskRun(Base):
-    """One model run an ask paid for: the review, its second check, or an answer."""
+    """One model run an ask paid for: a review or an answer."""
 
     __tablename__ = "github_ask_runs"
     __table_args__ = (
         UniqueConstraint("ask_id", "native_id", name="uq_github_ask_runs_ask_native"),
-        CheckConstraint("step IN ('review', 'check', 'answer')", name="ck_github_ask_runs_step"),
+        CheckConstraint("step IN ('review', 'answer')", name="ck_github_ask_runs_step"),
     )
 
     id: Mapped[UuidPk]

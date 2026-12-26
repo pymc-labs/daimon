@@ -45,7 +45,7 @@ type State = Literal[
     "refused",
     "ignored",
 ]
-type Step = Literal["review", "check", "answer"]
+type Step = Literal["review", "answer"]
 type Refusal = Literal["month_spent", "already_running", "stopped"]
 SpendBy = Literal["repo", "person", "model", "month", "ask"]
 

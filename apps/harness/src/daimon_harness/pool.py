@@ -246,7 +246,6 @@ def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> 
         "defaults": provider.defaults.model_dump(mode="json", exclude_none=True),
         "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         "web_search_price": provider.web_search_price,
-        "zero_retention": dict(provider.zero_retention) if provider.zero_retention else None,
     }
 
 
@@ -395,7 +394,7 @@ class Pool:
             self.registry,
             client,
             self.keys,
-            capabilities("pi", self.registry, pooled=True),
+            capabilities("pi", self.registry),
             quiet_effort=self.catalog.quiet_effort,
         )
 
@@ -716,26 +715,13 @@ class Pool:
                 paths = (*self.directories(key), named / key)
                 present = [path for path in paths if path.exists()]
                 if present and max(path.stat().st_mtime for path in present) < cutoff:
-                    await self.erase(conversation)
-
-    async def erase(self, conversation: Conversation) -> None:
-        """Delete what a conversation without a container left. The caller holds the key's lock."""
-        key = conversation.key
-        await self.runtime.drop_volume(key)
-        for path in (*self.directories(key), self.config.run_root / "named" / key):
-            if path.is_dir():
-                shutil.rmtree(path)
-            else:
-                path.unlink(missing_ok=True)
-        conversation.named = None
-
-    async def delete(self, key: str) -> None:
-        """Remove the conversation now, whatever it is doing, and everything it kept."""
-        conversation = self.conversation(key)
-        async with conversation.lock:
-            if conversation.nonce is not None:
-                await self.drop(conversation)
-            await self.erase(conversation)
+                    await self.runtime.drop_volume(key)
+                    for path in present:
+                        if path.is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                    conversation.named = None
 
     async def stop(self) -> None:
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))
@@ -981,9 +967,7 @@ def create_pool_apps(
     pool: Pool, completions: Completions, auth: Authenticator, version: str
 ) -> tuple[FastAPI, FastAPI]:
     """The host app (C3, for Daimon) and the conversation app (served to containers)."""
-    listed = sorted(
-        capabilities("pi", pool.registry, pooled=True)
-    )  # as a fresh conversation container
+    listed = sorted(capabilities("pi", pool.registry))  # as a fresh conversation container
 
     async def authenticate(authorization: Annotated[str | None, Header()] = None) -> None:
         await auth.verify(authorization)
@@ -1039,14 +1023,6 @@ def create_pool_apps(
         assert conversation is not None
         return await pool.forward(conversation, request)
 
-    async def delete(request: Request) -> dict[str, bool]:
-        try:
-            await pool.delete(key_of(request))
-        except (PoolRuntimeError, httpx.HTTPError) as exc:
-            logger.warning("pool.delete_failed error=%s", exc)
-            raise HTTPException(status_code=503, detail="pool_delete_failed") from None
-        return {"deleted": True}
-
     async def readiness() -> dict[str, bool]:
         return {"ready": True}
 
@@ -1073,9 +1049,6 @@ def create_pool_apps(
         ("/v0/sessions/{session_id}/workspace", "POST"),
     ):
         host.add_api_route(path, conversation_route, methods=[method], dependencies=secured)
-    host.add_api_route(
-        "/v0/sessions/{session_id}/delete", delete, methods=["POST"], dependencies=secured
-    )
     host.add_api_route("/readiness", readiness, methods=["GET"])
     conversations = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     conversations.add_api_route(

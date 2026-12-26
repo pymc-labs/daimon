@@ -550,24 +550,9 @@ async def test_pi_capabilities_reach_pi_and_the_request(tmp_path, monkeypatch):
     assert set(health) >= {"effort", "web_search", "search_tools", "providers"}
 
 
-async def test_zero_retention_rides_every_request_over_what_the_loop_asked(tmp_path, monkeypatch):
-    extras = EXTRAS + "zero_retention = { provider = { zdr = true } }\n"
-    async with pi_loop(tmp_path, monkeypatch, extras=extras) as (client, server, fake):
-        server.script([say("Ok")])
-        fake.script([{"expect": "prompt"}, REQUEST, *reply("Ok"), session("hi", "Ok"), SETTLED])
-        await client.post("/v0/turns", json=pi_turn(zero_retention=True))
-    (upstream,) = server.requests
-    assert upstream.body["provider"] == {"zdr": True}
-
-
-@pytest.mark.parametrize("field", ["web_search", "zero_retention"])
-async def test_an_extra_the_provider_lacks_answers_422_before_the_turn(
-    tmp_path, monkeypatch, field
-):
-    # Another provider here has it, so the harness lists the capability.
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+async def test_a_refused_search_answers_422_before_the_turn(tmp_path, monkeypatch):
     async with pi_loop(tmp_path, monkeypatch) as (client, _, fake):
-        response = await client.post("/v0/turns", json=pi_turn(**{field: True}))
+        response = await client.post("/v0/turns", json=pi_turn(web_search=True))
     assert (response.status_code, response.json()["detail"]) == (422, "unsupported_field")
     assert fake.records("start") == [], "pi never started"
 

@@ -61,16 +61,6 @@ class Review(BaseModel):
     not_checked: Texts = Field(default_factory=list[str])
 
 
-class Verdict(BaseModel):
-    index: int
-    refuted: bool
-    evidence: Text = ""
-
-
-class _Verdicts(BaseModel):
-    verdicts: list[Verdict]
-
-
 def _last_object(text: str) -> object:
     blocks = re.findall(r"```json\s*\n(.*?)\n\s*```", text, re.S)
     raw = blocks[-1] if blocks else text[text.find("{") : text.rfind("}") + 1]
@@ -90,19 +80,6 @@ def read_review(text: str) -> Review | None:
     except ValidationError:
         return None
     return review.model_copy(update={"findings": review.findings[:MAX_FINDINGS]})
-
-
-def read_verdicts(text: str) -> list[Verdict] | None:
-    try:
-        return _Verdicts.model_validate(_last_object(text)).verdicts
-    except ValidationError:
-        return None
-
-
-def drop_refuted(findings: list[Finding], verdicts: list[Verdict]) -> list[Finding]:
-    """Drop only what the second check disproved with evidence; a doubt keeps the finding."""
-    gone = {v.index for v in verdicts if v.refuted and v.evidence.strip()}
-    return [finding for index, finding in enumerate(findings) if index not in gone]
 
 
 def unread(changed: list[str], review: Review) -> list[str]:

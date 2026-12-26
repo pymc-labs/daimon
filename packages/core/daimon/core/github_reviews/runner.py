@@ -34,9 +34,7 @@ from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import (
     Finding,
     Review,
-    drop_refuted,
     read_review,
-    read_verdicts,
     unread,
 )
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome, Worker
@@ -48,11 +46,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger(__name__)
 
 HOUSE_RULES: Final = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md")
-REVIEW_SHARE: Final = Decimal("0.75")
-"""How much of an ask's limit the review may use; the second check gets what is left."""
 _RETRY_FOR: Final = timedelta(hours=1)
 _WAITING: Final = "Waiting for a free place to run. It starts by itself."
-_CHECK_MIN_USD: Final = Decimal("0.02")
+_MIN_USD: Final = Decimal("0.10")
 _DIFF_MAX, _FILES_MAX, _FILE_MAX = 400_000, 600_000, 120_000
 
 
@@ -77,9 +73,10 @@ class _Material:
         """The changed files that still exist and hold text."""
         return sorted(diff_lines(self.diff))
 
-    def places(self, worker: Worker) -> str:
+    @property
+    def places(self) -> str:
         if self.trusted:
-            return prompts.PLACES.format(root=worker.root, setup=worker.setup, sha=self.pr.head_sha)
+            return prompts.PLACES.format(sha=self.pr.head_sha)
         return prompts.INLINE.format(
             diff=self.diff[:_DIFF_MAX],
             files=self.texts,
@@ -98,8 +95,7 @@ class ReviewRunner:
     sm: async_sessionmaker[AsyncSession]
     settings: Settings
     http: httpx.AsyncClient
-    reviewer: Worker
-    answerer: Worker
+    worker: Worker
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     heartbeat_s: float = 5.0
     grace_s: float = 30.0
@@ -334,7 +330,7 @@ class ReviewRunner:
         what = "review" if ask.kind == "review" else "answer"
         if ask.status_comment_id is None:
             await self._working(ask, pr.head_sha)
-        if self._left(ask) < _CHECK_MIN_USD:
+        if self._left(ask) < _MIN_USD:
             await self._ended(ask, pr.head_sha, "over_budget")
             return
         # Outsiders' code is read, never run: what runs in the worker could write its answer.
@@ -380,7 +376,7 @@ class ReviewRunner:
         ]
         return _Material(pr, diff, discussion, rules, "", await asyncio.to_thread(pack, packed))
 
-    async def _run(self, worker: Worker, order: Order) -> Answer:
+    async def _run(self, order: Order) -> Answer:
         if order.stop.is_set():
             return Answer(
                 "stopped",
@@ -389,7 +385,7 @@ class ReviewRunner:
             )
         self._spending.add(order.ask_id)  # still there after an error: the cost is unknown
         try:
-            answer = await worker.run(order)
+            answer = await self.worker.run(order)
         except NotStarted:
             self._spending.discard(order.ask_id)
             raise
@@ -442,91 +438,34 @@ class ReviewRunner:
             last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
         earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
 
-        def not_read(text: str) -> str | None:
-            found = read_review(text)
-            left = unread(changed, found) if found is not None else []
-            return prompts.UNREAD.format(paths="\n".join(left)) if left else None
-
-        limit = self._left(ask)
-
-        def order(step: store.Step, prompt: str, max_usd: Decimal) -> Order:
-            return Order(
+        result = await self._run(
+            Order(
                 ask_id=ask.id,
                 tenant_id=ask.tenant_id,
-                step=step,
-                prompt=prompt,
-                files=material.archive,
-                max_usd=max_usd,
-                deadline=deadline,
-                stop=stop,
-                follow_up=not_read if step == "review" else lambda _text: None,
-                started=partial(self._under_way, ask, sha),
-            )
-
-        places = material.places(self.reviewer)
-        first = await self._run(
-            self.reviewer,
-            order(
-                "review",
-                prompts.REVIEW.format(
-                    places=places,
+                step="review",
+                prompt=prompts.REVIEW.format(
+                    places=material.places,
                     data_rule=prompts.DATA_RULE,
                     check=material.check,
                     earlier=prompts.EARLIER.format(findings=prompts.listed(earlier))
                     if earlier
                     else "",
                 ),
-                limit * REVIEW_SHARE,
+                files=material.archive,
+                max_usd=self._left(ask),
+                deadline=deadline,
+                stop=stop,
+                started=partial(self._under_way, ask, sha),
             ),
         )
-        if await self._ended(ask, sha, first.outcome):
+        if await self._ended(ask, sha, result.outcome):
             return
-        review = read_review(first.text)
+        review = read_review(result.text)
         if review is None:
             await self._say(
                 ask, f"No review for `{sha[:8]}`: I could not read the result. Ask again to retry."
             )
             return await self._finish(ask, "failed", note="unreadable result")
-        checked, left = True, limit - first.cost.cost_usd
-        if review.findings:
-            checked = False
-            if left >= _CHECK_MIN_USD:
-                try:
-                    second = await self._run(
-                        self.reviewer,
-                        order(
-                            "check",
-                            prompts.CHECK.format(
-                                places=places,
-                                data_rule=prompts.DATA_RULE,
-                                check=material.check,
-                                findings=prompts.listed(review.findings),
-                            ),
-                            left,
-                        ),
-                    )
-                except NotStarted as error:
-                    log.warning("github_reviews.unchecked", ask_id=str(ask.id), error=str(error))
-                    second = None
-                # A restart here posts the review unchecked: better than paying for it again.
-                stopped = second is not None and second.outcome == "stopped"
-                if stopped and not await self._restarting(ask):
-                    await self._ended(ask, sha, "stopped")
-                    return
-                verdicts = (
-                    read_verdicts(second.text)
-                    if second is not None and second.outcome == "done"
-                    else None
-                )
-                if verdicts is not None:
-                    kept = drop_refuted(review.findings, verdicts)
-                    log.info(
-                        "github_reviews.checked",
-                        ask_id=str(ask.id),
-                        found=len(review.findings),
-                        kept=len(kept),
-                    )
-                    review, checked = review.model_copy(update={"findings": kept}), True
         moved = (await client.pull_request(ask.pr_number)).head_sha != sha
         request = publish.build_review(
             review,
@@ -535,7 +474,6 @@ class ReviewRunner:
             ask_id=ask.id,
             ran_code=material.trusted,
             moved=moved,
-            checked=checked,
             earlier=earlier,
             unread=unread(changed, review),
         )
@@ -558,13 +496,12 @@ class ReviewRunner:
         deadline: datetime,
     ) -> None:
         answer = await self._run(
-            self.answerer,
             Order(
                 ask_id=ask.id,
                 tenant_id=ask.tenant_id,
                 step="answer",
                 prompt=prompts.ASK.format(
-                    places=material.places(self.answerer),
+                    places=material.places,
                     data_rule=prompts.DATA_RULE,
                     check=material.check,
                     question=ask.question,
