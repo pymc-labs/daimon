@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from daimon.adapters.slack.member_sync import SlackMemberSync, member_entry
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token, token_jti
+from daimon.core.member_reloads import MemberState
+from daimon.core.stores import connections as connection_store
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.tenants import list_tenants_by_platform
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -36,10 +39,23 @@ def test_only_people_of_the_workspace_are_members() -> None:
             _user("U4", deleted=True),
             _user("USLACKBOT"),
             {"id": "U5", "team_id": "T_OTHER"},
+            _user("U6", is_restricted=True, is_ultra_restricted=False),
+            _user("U7", is_restricted=False, is_ultra_restricted=True),
+            _user("U8", is_restricted=False, is_ultra_restricted=False),
         )
     ]
 
-    assert entries == [("U1", True), ("U2", False), None, None, None, None]
+    assert entries == [
+        ("U1", MemberState(True)),
+        ("U2", MemberState(False)),
+        None,
+        None,
+        None,
+        None,
+        ("U6", MemberState(False, is_guest=True)),
+        ("U7", MemberState(False, is_guest=True)),
+        ("U8", MemberState(False, is_guest=False)),
+    ]
 
 
 def _client() -> Any:
@@ -60,6 +76,56 @@ async def _rows(factory: async_sessionmaker[AsyncSession]) -> dict[str, bool]:
             text("SELECT platform_user_id, is_admin FROM workspace_members")
         )
         return {user_id: is_admin for user_id, is_admin in rows.tuples()}
+
+
+async def _shared_with(
+    factory: async_sessionmaker[AsyncSession], tenant_id: Any, users: tuple[str, ...]
+) -> None:
+    """A connection of the workspace, shared with each of these people."""
+    async with factory.begin() as session:
+        conn = await connection_store.create_connection(
+            session, tenant_id=tenant_id, key="docs", name="Docs", url="https://docs.example.com",
+            sign_in="none", signed_server=None, added_by=None,
+        )  # fmt: skip
+        for user in users:
+            principal = await get_or_create_platform_principal(
+                session, tenant_id=tenant_id, platform="slack", external_id=user
+            )
+            await connection_store.add_share(
+                session, tenant_id=tenant_id, connection_id=conn.id, audience="person",
+                person_id=principal.account_id, state="approved", requested_by=None,
+            )  # fmt: skip
+
+
+async def _people_shared_with(factory: async_sessionmaker[AsyncSession]) -> set[str]:
+    async with factory() as session:
+        rows = await session.execute(
+            text(
+                "SELECT p.external_id FROM connection_shares s "
+                "JOIN platform_principals p ON p.account_id = s.person_id"
+            )
+        )
+        return {user for (user,) in rows.tuples()}
+
+
+async def test_a_person_who_leaves_loses_what_was_shared_with_them(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack", workspace_id=_TEAM)
+    await db_session.commit()
+    await _shared_with(db_session_factory, tenant.id, ("U2", "U3", "U9"))
+    sync = SlackMemberSync(
+        MagicMock(sessionmaker=db_session_factory), clock=lambda: datetime(2026, 5, 1, tzinfo=UTC)
+    )
+    await sync.user_event(_TEAM, _user("U2", deleted=True))
+    assert await _people_shared_with(db_session_factory) == {"U3", "U9"}, "a deactivation"
+
+    with patch(
+        "daimon.adapters.slack.member_sync.resolve_web_client", AsyncMock(return_value=_client())
+    ):
+        assert sync.claim_load(_TEAM)
+        await sync.load(_TEAM)
+    assert await _people_shared_with(db_session_factory) == set(), "a full list without them"
 
 
 async def test_load_pages_users_list_then_events_keep_it_current(

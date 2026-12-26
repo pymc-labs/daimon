@@ -154,6 +154,10 @@ class StepWork:
     catalog: Catalog | None = None
 
 
+#: The ids of a step's agent and environment.
+Targets = Callable[[StepWork], Awaitable[tuple[str, str]]]
+
+
 @dataclass(frozen=True)
 class Park:
     """The step waits instead of settling: on the open wait `wait` (a question its tool

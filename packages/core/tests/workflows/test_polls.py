@@ -49,7 +49,13 @@ class Fake:
         self.error: Exception | None = None
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        **who: object,
     ) -> polls.Polled:
         self.calls += 1
         if self.error is not None:
@@ -194,7 +200,13 @@ async def test_a_failing_poll_does_not_stop_the_others(db_session: AsyncSession)
             self.good = Fake(rows(("a", 2, "Todo")))
 
         async def read(
-            self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+            self,
+            tenant_id: uuid.UUID,
+            agent: str,
+            tool: str,
+            args: dict[str, JsonValue],
+            /,
+            **who: object,
         ) -> polls.Polled:
             if agent == "broken":
                 raise RuntimeError("boom")
@@ -320,12 +332,17 @@ def test_polls_only_record_events_and_the_client_decides_every_call() -> None:
     }
     assert not {"start_run", "start"} & used, "a poll never starts a run itself"
     tree = ast.parse((root / "tool_client.py").read_text())
-    listing = next(
-        f for f in ast.walk(tree) if isinstance(f, ast.AsyncFunctionDef) and f.name == "_listing"
-    )
     called = {
-        c.func.id
-        for c in ast.walk(listing)
-        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+        f.name: {
+            c.func.id if isinstance(c.func, ast.Name) else c.func.attr
+            for c in ast.walk(f)
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name | ast.Attribute)
+        }
+        for f in ast.walk(tree)
+        if isinstance(f, ast.AsyncFunctionDef | ast.FunctionDef)
     }
-    assert "decide_unattended_call" in called, "the poll client asks the one unattended decision"
+    for read in ("read", "_read_connection"):
+        assert "_checked" in called[read], f"{read} reads a tool without checking its listing"
+    assert "decide_unattended_call" in called["_checked"], (
+        "the poll client asks the one unattended decision"
+    )

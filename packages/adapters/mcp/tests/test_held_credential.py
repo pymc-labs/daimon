@@ -48,6 +48,7 @@ from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.context import Context
@@ -255,6 +256,10 @@ def _identity_app(
     async def admin_only() -> str:  # pyright: ignore[reportUnusedFunction]
         return "admin"
 
+    @mcp.tool
+    async def what_can_i_use() -> str:  # pyright: ignore[reportUnusedFunction]
+        return "connections"
+
     return mcp.http_app()  # pyright: ignore[reportReturnType]
 
 
@@ -274,6 +279,7 @@ async def test_held_identity_is_never_admin_whatever_the_stored_role(
     assert identity.hold == HOLD
     assert identity.client is True
     assert "admin_only" not in names
+    assert "what_can_i_use" in names, "a held turn on any chat platform keeps the connection tools"
 
 
 # --- allowlist and visibility -------------------------------------------------
@@ -309,7 +315,7 @@ async def test_held_session_lists_and_searches_only_allowlisted_tools(
     account_id = await _slack_account(sessionmaker, role=Role.ADMIN)
     held = await _chat_token(sessionmaker, account_id, HOLD)
     unheld = await _chat_token(sessionmaker, account_id, None)
-    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker, anthropic=no_agents())
 
     listed = await mcp_session(app, token=held, method="tools/list")
     held_listed = {t["name"] for t in listed["result"]["tools"]}  # type: ignore[index]
@@ -334,7 +340,7 @@ async def test_held_call_to_a_tool_off_the_allowlist_is_refused(
 ) -> None:
     account_id = await _slack_account(sessionmaker, role=Role.ADMIN)
     held = await _chat_token(sessionmaker, account_id, HOLD)
-    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker, anthropic=no_agents())
 
     direct = await mcp_session(
         app, token=held, method="tools/call", params={"name": name, "arguments": {}}
@@ -377,8 +383,6 @@ def test_allowlist_excludes_the_administrative_and_directory_tools() -> None:
         "delete_routine",
         "get_routine",
         "request_agent_key",
-        "request_mcp_token",
-        "request_mcp_oauth",
         "get_cli_token",
         "delete_report",
         "add_skill",
@@ -419,7 +423,7 @@ async def test_a_foreign_principal_with_an_unheld_token_sees_only_the_held_allow
 ) -> None:
     account_id = await _foreign_slack_account(sessionmaker, role=Role.ADMIN)
     unheld = await _chat_token(sessionmaker, account_id, None)
-    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker, anthropic=no_agents())
 
     listed = await mcp_session(app, token=unheld, method="tools/list")
     names = {t["name"] for t in listed["result"]["tools"]}  # type: ignore[index]
@@ -442,7 +446,7 @@ async def test_an_unmarked_principal_with_an_unheld_token_is_unchanged(
 ) -> None:
     account_id = await _slack_account(sessionmaker, role=Role.ADMIN)
     unheld = await _chat_token(sessionmaker, account_id, None)
-    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker, anthropic=no_agents())
 
     assert "list_agents" in await _search_names(app, unheld, "list agents")
 
@@ -476,7 +480,7 @@ async def test_a_held_call_cannot_publish_a_report_or_a_blog_or_an_editable_note
             ),
         }
     )
-    app = create_mcp_app(settings=publishing, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=publishing, sessionmaker=sessionmaker, anthropic=no_agents())
 
     report = await mcp_session(
         app, token=held, method="tools/call", params={"name": "publish_report", "arguments": {}}

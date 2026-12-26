@@ -106,15 +106,6 @@ if __package__:
         bind_platform_text,
         evaluate_platform_catalog,
     )
-    from .rejected_token_catalog import (
-        SCENARIO as REJECTED_TOKEN_SCENARIO,
-    )
-    from .rejected_token_catalog import (
-        RejectedTokenBinding,
-        RejectedTokenRun,
-        rejected_token_host_outcome,
-        rejected_token_outcome,
-    )
 else:
     from anthropic_catalog_replay import AnthropicRecipe, AnthropicTurnSource
     from catalog_product_context import ProductContext
@@ -143,13 +134,6 @@ else:
         CatalogLifecycle,
         bind_platform_text,
         evaluate_platform_catalog,
-    )
-    from rejected_token_catalog import SCENARIO as REJECTED_TOKEN_SCENARIO
-    from rejected_token_catalog import (
-        RejectedTokenBinding,
-        RejectedTokenRun,
-        rejected_token_host_outcome,
-        rejected_token_outcome,
     )
 
 
@@ -272,11 +256,8 @@ class CellResult(Record):
     source_sha256: str
     product_profile: ProductProfileName = "default"
     profile_state: Literal["executed", "unavailable", "unbound"] = "executed"
-    mode: Literal["offline_scripted", "offline_admin_http", "offline_admin_credential"] = (
-        "offline_scripted"
-    )
+    mode: Literal["offline_scripted", "offline_admin_http"] = "offline_scripted"
     admin_http: AdminHTTPRun | None = None
-    admin_credential: RejectedTokenRun | None = Field(default=None, exclude_if=lambda v: v is None)
     gaps: tuple[ExecutionGap, ...]
     evidence: RunEvidence
     catalog_outcome: OutcomeReport
@@ -296,8 +277,6 @@ class CellResult(Record):
     def status(self) -> Status:
         if self.catalog_outcome.status == "FAIL" or self.host_outcome.status == "FAIL":
             return "FAIL"
-        if self.mode == "offline_admin_credential" and self.host_outcome.status == "PENDING":
-            return "PENDING"
         if self.gaps:
             return "PENDING"
         return self.catalog_outcome.status
@@ -338,43 +317,12 @@ class CellResult(Record):
             raise ValueError("HTTP administration cannot claim or replace turn evidence")
         return self
 
-    @model_validator(mode="after")
-    def credential_administration_is_not_a_turn(self) -> CellResult:
-        admin = self.admin_credential
-        if admin is None:
-            if self.mode == "offline_admin_credential":
-                raise ValueError("credential administration needs its actual observation envelope")
-            return self
-        if (
-            self.mode != "offline_admin_credential"
-            or (self.scenario_id, self.backend, self.source_sha256)
-            != (admin.scenario_id, admin.backend, admin.source_sha256)
-            or (self.evidence.scenario_id, self.evidence.backend)
-            != (self.scenario_id, self.backend)
-            or self.evidence.turns
-            or self.gaps
-            or self.step_receipts
-            or self.headless_outputs
-            or self.discord_surfaces
-            or self.platform_surfaces
-            or self.rendered_text
-            or self.expected_failure is not None
-            or self.request_count != 0
-            or self.catalog_outcome != rejected_token_outcome(admin)
-            or self.host_outcome != rejected_token_host_outcome(admin)
-        ):
-            raise ValueError("credential administration cannot claim or replace turn evidence")
-        return self
-
     @computed_field
     @property
     def reported_status(
         self,
     ) -> Literal["PASS", "PASS under opt-in profile", "FAIL", "EXPECTED-FAIL", "PENDING"]:
         if self.product_profile == "opt-in-product" and self.profile_state != "executed":
-            return "PENDING"
-        # The mapped readback is diagnostic; the frozen invalid SQL earns no cell credit.
-        if self.mode == "offline_admin_credential" and self.host_outcome.status == "PENDING":
             return "PENDING"
         failures = [
             i for i, check in enumerate(self.catalog_outcome.checks) if check.status == "FAIL"
@@ -887,28 +835,7 @@ async def execute_cell(
     admin: AdminBindings | None = None,
     admin_values: Mapping[str, str] | None = None,
     product_context: ProductContext | None = None,
-    rejected_token: RejectedTokenBinding | None = None,
 ) -> CellResult:
-    if rejected_token is not None:
-        if native_gaps or any(
-            value is not None
-            for value in (replay, native_recipe, admin, admin_values, product_context)
-        ):
-            raise ValueError("credential administration cannot replace selected turn inputs")
-        observed = await rejected_token.execute(plan)
-        return CellResult(
-            scenario_id=plan.scenario.id,
-            backend=plan.backend,
-            scored=plan.scored,
-            source_sha256=plan.scenario.sha256,
-            mode="offline_admin_credential",
-            admin_credential=observed,
-            gaps=(),
-            evidence=RunEvidence(scenario_id=plan.scenario.id, backend=plan.backend, turns=()),
-            catalog_outcome=rejected_token_outcome(observed),
-            host_outcome=rejected_token_host_outcome(observed),
-            input_provenance="real-modal-loopback-post-scoped-readback",
-        )
     if native_recipe is not None:
         native_recipe.validate(plan)
         if replay != ScenarioReplay.model_validate(native_recipe.scenario.model_dump(mode="json")):
@@ -1453,9 +1380,6 @@ class CatalogProductBindings:
     product_contexts: Mapping[tuple[str, Provider], ProductContext] = field(
         default_factory=dict[tuple[str, Provider], ProductContext]
     )
-    rejected_token_runs: Mapping[tuple[str, Provider], RejectedTokenBinding] = field(
-        default_factory=dict[tuple[str, Provider], RejectedTokenBinding]
-    )
 
 
 async def execute_catalog_profiles(
@@ -1488,7 +1412,6 @@ async def execute_catalog_profiles(
                 surfaces.append(actual.http_observer)
             surfaces.extend(run.binding for run in actual.admin_runs.values())
             surfaces.extend(actual.product_contexts.values())
-            surfaces.extend(actual.rejected_token_runs.values())
             if any(surface is old for surface in surfaces for old in prior):
                 raise ValueError("catalog profiles reused a mutable product surface")
             prior.extend(surfaces)
@@ -1502,7 +1425,6 @@ async def execute_catalog_profiles(
                 admin_runs=actual.admin_runs,
                 product_contexts=actual.product_contexts,
                 http_observer=actual.http_observer,
-                rejected_token_runs=actual.rejected_token_runs,
             )
 
     return await run_product_profiles(
@@ -1521,17 +1443,11 @@ async def execute_catalog(
     admin_runs: Mapping[tuple[str, Provider], AdminStepBinding] | None = None,
     product_contexts: Mapping[tuple[str, Provider], ProductContext] | None = None,
     http_observer: HTTPObserver | None = None,
-    rejected_token_runs: Mapping[tuple[str, Provider], RejectedTokenBinding] | None = None,
 ) -> ExecutionReport:
     # Always regenerate from pinned source files, never execute an unvalidated saved plan.
     matrix: CatalogMatrix = build_matrix(root, integration_sha=integration_sha, run_id=run_id)
     admins = dict(admin_runs or {})
     contexts = dict(product_contexts or {})
-    credential_runs = dict(rejected_token_runs or {})
-    if any(key != (REJECTED_TOKEN_SCENARIO, "anthropic") for key in credential_runs):
-        raise ValueError("rejected-token administrative opt-in is Anthropic-only (A3)")
-    if set(credential_runs) & (set(admins) | set(contexts)):
-        raise ValueError("rejected-token administrative opt-in conflicts with turn inputs")
     cells_with_source = {(p.scenario.id, p.backend) for p in matrix.plans if p.scored}
     if any(key not in cells_with_source for key in admins) or any(
         selected != run.binding.backend for (_, selected), run in admins.items()
@@ -1557,10 +1473,6 @@ async def execute_catalog(
         if plan.scored:
             if http_observer is not None and http_only_source(plan):
                 cells.append(await execute_http_cell(plan, http_observer))
-                continue
-            rejected_token = credential_runs.get((plan.scenario.id, plan.backend))
-            if rejected_token is not None:
-                cells.append(await execute_cell(plan, None, rejected_token=rejected_token))
                 continue
             admin_run = admins.get((plan.scenario.id, plan.backend))
             admin = admin_run.binding if admin_run is not None else None

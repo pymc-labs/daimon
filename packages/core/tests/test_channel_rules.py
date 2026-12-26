@@ -17,7 +17,6 @@ from anthropic import AsyncAnthropic
 from daimon.core import agent_fork, agent_lifecycle, channel_rules
 from daimon.core.access_policy import AgentRule, ChannelReaders, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_fork import AgentCopy, fork_agent
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.authz import Subject
 from daimon.core.channel_environments import LIMITED_OPEN_NETWORK_WARNING
 from daimon.core.channel_rules import (
@@ -48,7 +47,6 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.testing.builders import skill_listed
-from daimon.testing.crypto import make_fernet
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -653,7 +651,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
             tenant_id=tenant.id,
             source_name="shared",
             new_name=new_name,
-            public_url=None,
+            settings=None,
             subject=ADMIN,
             default_agent_name=None,
         )
@@ -665,7 +663,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
             tenant_id=tenant.id,
             source_name="shared",
             new_name="nope",
-            public_url=None,
+            settings=None,
             subject=Subject(),
             default_agent_name=None,
         )
@@ -685,7 +683,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
         await fork("team-beta")
 
 
-async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_skills(
+async def test_fork_agent_leaves_off_outside_servers_and_copies_its_own_skills(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """The copy a channel gets holds no token, gets the source's own
@@ -699,7 +697,7 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         tenant_id=tenant.id,
         mcp_servers=[
             {"type": "url", "name": "crm", "url": "https://crm.example.com/mcp"},
-            {"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"},
+            {"type": "url", "name": "github", "url": "https://api.githubcopilot.com/mcp"},
         ],
         tools=[
             {
@@ -711,7 +709,7 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
                 },
                 "configs": [],
             }
-            for name in ("crm", "docs")
+            for name in ("crm", "github")
         ],
         skills=[
             {"type": "custom", "skill_id": skill_id, "version": "1"}
@@ -772,14 +770,6 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         raise NotHandled
 
     client = build_fake_anthropic(combine_handlers(skills_handler, make_fake_ma_handler(state)))
-    await save_agent_mcp_credential(
-        sessionmaker=db_session_factory,
-        fernet=make_fernet(),
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_src"),
-        mcp_server_url="https://crm.example.com/mcp",
-        plaintext_token="tok",
-    )
     await upsert_user_skill(
         db_session,
         tenant_id=tenant.id,
@@ -803,14 +793,16 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         tenant_id=tenant.id,
         source_name="shared",
         new_name="team-alpha",
-        public_url=None,
+        settings=None,
         subject=ADMIN,
         default_agent_name=None,
     )
 
-    assert [server.name for server in copy.agent.mcp_servers] == ["docs"], (
-        "a server backed by the source's stored token is left off the copy"
+    assert [server.name for server in copy.agent.mcp_servers] == ["github"], (
+        "a server that belongs to a connection is left off the copy"
     )
+    toolsets = [t.mcp_server_name for t in copy.agent.tools if t.type == "mcp_toolset"]
+    assert toolsets == ["github"], "its toolset goes with it"
     new_id = skills[-1]["id"]
     assert skills[-1]["display_title"] == tenant_scoped_display_title(
         tenant_id=tenant.id, name="notes", agent_name="team-alpha"
@@ -907,7 +899,7 @@ async def test_fork_agent_returns_the_copy_when_its_final_reread_fails(
         tenant_id=tenant.id,
         source_name="shared",
         new_name="team-alpha",
-        public_url=None,
+        settings=None,
         subject=ADMIN,
         default_agent_name=None,
     )

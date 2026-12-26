@@ -22,11 +22,13 @@ those with the workspaces where it is installed and ready, on every call. It
 then finds or creates your account in each, as in chat. A turn started from
 Claude Code is permission-checked and billed as you in that workspace. Slack
 reads run with your own Slack visibility. The `artifact_*` tools publish and
-manage [pages](artifacts.md) as you, under the daimon you name.
+manage [pages](artifacts.md) as you, under the daimon you name. On Discord a
+login also reaches the [connections](connections.md) you can use.
 
-Reading from the Spaces you belong to requires a Discord sign-in and an agent
-set up for company data. Start a fresh conversation without attaching a file.
-You can reopen it only with the same Discord sign-in. After reading company
+Reading company data from the Spaces you belong to requires a Discord sign-in and
+[connections](connections.md) turned on. Where they are off, no app or agent reads it. To read it through an agent, start a fresh
+conversation without attaching a file. You can reopen it only with the same Discord
+sign-in. After reading company
 data, the agent can keep reading and working with company data. Start a new
 conversation for other work, or ask in a Daimon chat. If an admin enables
 `monitor_mcp`, workspace admins can read these answers, including company data.
@@ -38,10 +40,17 @@ your workspaces, or the deployment may have no mount for that platform.
 
 ## Confirm changes and edit Google files
 
-With a Discord sign-in, the agent prepares a change and your app asks you to
-confirm it. To edit a Google file, approve the request for that file in your
-app. Daimon can read its outline and make up to 100 edits in that conversation
-for 30 minutes. To end the permission early, ask your app to stop editing
+With a Discord sign-in, your app can change company data through its
+[connection](connections.md) with `make_change`, in one step. The change is made
+as soon as your app calls it, so your app is what asks you. The same change sent
+again within five minutes is not made twice: it answers with what happened.
+
+When you ask an agent from your app, it prepares the change and your app asks
+you to confirm it.
+
+To edit a Google file, approve the request for that file in your app. Daimon can
+read its outline and make up to 100 edits in that conversation for 30 minutes.
+To end the permission early, ask your app to stop editing
 (`stop_document_edits`).
 
 Keep confirmation on for these tools. Apps that offer "always allow" remember

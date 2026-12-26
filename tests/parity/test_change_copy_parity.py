@@ -8,7 +8,7 @@ drives the Discord key-add entry point on `credential_modals.py`, the one
 module that still owns a configuration-change ack after the legacy setup
 editor was removed, and asserts the posted text equals a fresh, independent
 call to the renderer with the same fields. The remaining ack sites
-(model/instructions, mcp/mcp_removed, skill_removed, repo) are covered the
+(model/instructions, skill_removed, repo) are covered the
 same way as unit tests colocated with each adapter module
 (`packages/adapters/discord/tests/...`); this file is the cross-adapter
 parity anchor, not the exhaustive sweep.

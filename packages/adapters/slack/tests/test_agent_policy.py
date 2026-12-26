@@ -429,7 +429,6 @@ async def test_the_agents_owner_passes_the_panel_gate_and_others_do_not(
         ("agent_spec_edit", False),
         ("skill_add", False),
         ("key_replace", False),
-        ("mcp_connect", False),
         # Spends the workspace's GitHub installation: an admin's call.
         ("repo_bind", True),
     ):

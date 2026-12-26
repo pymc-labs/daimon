@@ -31,11 +31,11 @@
   "DELETE /api/agents/{agent_id}/keys/{key}": {
    "tool": "remove_agent_key"
   },
-  "DELETE /api/agents/{agent_id}/mcp/{key}/token": {
-   "tool": "detach_mcp_server"
-  },
   "DELETE /api/agents/{agent_id}/nodes/data_server/tokens/{token_id}": {
    "gap": "data-server node token revoke; move nodes.data_server to core first"
+  },
+  "DELETE /api/agents/{agent_id}/shares/{share_id}": {
+   "tool": "unshare_agent"
   },
   "DELETE /api/artifacts/{artifact_id}": {
    "tool": "artifact_delete"
@@ -57,6 +57,18 @@
   },
   "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
    "exempt": "evals are web-only for now"
+  },
+  "DELETE /api/integrations/connections/{connection_id}": {
+   "tool": "remove_connection"
+  },
+  "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": {
+   "tool": "unshare_connection"
+  },
+  "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": {
+   "tool": "unshare_connection"
+  },
+  "DELETE /api/integrations/connections/{connection_id}/sign-in": {
+   "tool": "sign_in_to_connection"
   },
   "DELETE /api/integrations/tokens/{jti}": {
    "panel": {
@@ -127,6 +139,9 @@
   },
   "PATCH /api/evals/suites/{suite_id}": {
    "exempt": "evals are web-only for now"
+  },
+  "PATCH /api/integrations/connections/{connection_id}": {
+   "tool": "change_connection"
   },
   "PATCH /api/routines/{routine_id}": {
    "tool": "update_routine"
@@ -227,6 +242,9 @@
   },
   "POST /api/agents/{agent_id}/revert": {
    "tool": "revert_agent"
+  },
+  "POST /api/agents/{agent_id}/shares": {
+   "tool": "share_agent"
   },
   "POST /api/agents/{agent_id}/skill-follows/{skill_id}/apply": {
    "tool": "apply_server_skill_update"
@@ -344,6 +362,27 @@
   "POST /api/github/connect/{step}": {
    "exempt": "the GitHub connect pages every platform's link opens; the invitation is the authority"
   },
+  "POST /api/integrations/connections": {
+   "tool": "add_connection"
+  },
+  "POST /api/integrations/connections/asked/{request_id}": {
+   "tool": "add_connection"
+  },
+  "POST /api/integrations/connections/requests/{request_id}/decision": {
+   "tool": "decide_connection_request"
+  },
+  "POST /api/integrations/connections/{connection_id}/pause": {
+   "tool": "change_connection"
+  },
+  "POST /api/integrations/connections/{connection_id}/resume": {
+   "tool": "change_connection"
+  },
+  "POST /api/integrations/connections/{connection_id}/shares": {
+   "tool": "share_connection"
+  },
+  "POST /api/integrations/connections/{connection_id}/sign-in": {
+   "tool": "sign_in_to_connection"
+  },
   "POST /api/integrations/tokens": {
    "panel": {
     "discord": "daimon.adapters.discord.agent_setup.operator_tokens_view",
@@ -388,6 +427,9 @@
   },
   "POST /api/routines/{routine_id}/run": {
    "tool": "run_routine"
+  },
+  "POST /api/routines/{routine_id}/uses/{connection_id}/stop": {
+   "tool": "update_routine"
   },
   "POST /api/support/requests/{request_id}/decline": {
    "tool": "support_requests_settle"
@@ -457,6 +499,9 @@
   "POST /api/workflows/{workflow_id}/triggers/{key}/rotate": {
    "gap": "rotating a trigger's webhook secret; no chat tool yet"
   },
+  "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": {
+   "tool": "set_workflow_paused"
+  },
   "POST /api/workflows/{workflow_id}/validate": {
    "tool": "validate_workflow"
   },
@@ -495,9 +540,6 @@
   },
   "PUT /api/agents/{agent_id}/keys/{key}": {
    "tool": "request_agent_key"
-  },
-  "PUT /api/agents/{agent_id}/mcp/{key}/token": {
-   "tool": "request_mcp_token"
   },
   "PUT /api/agents/{agent_id}/nodes/data_server/tools": {
    "gap": "data-server node tool switches; move nodes.data_server to core first"
@@ -557,6 +599,18 @@
     "slack": "daimon.adapters.slack.settings",
     "teams": "daimon.adapters.teams.settings"
    }
+  },
+  "PUT /api/integrations/connections/{connection_id}/key": {
+   "tool": "set_connection_key"
+  },
+  "PUT /api/integrations/connections/{connection_id}/outside": {
+   "tool": "change_connection"
+  },
+  "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": {
+   "tool": "review_connection"
+  },
+  "PUT /api/integrations/connections/{connection_id}/tools": {
+   "tool": "review_connection"
   },
   "PUT /api/support/channel": {
    "tool": "support_channel_set"

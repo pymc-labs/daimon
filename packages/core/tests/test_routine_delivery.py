@@ -39,12 +39,14 @@ from daimon.core.routine_delivery import (
     render_fallback_post,
     render_routine_controls,
     resolve_routine_identity,
+    routine_connects,
     split_run_text,
     teams_thread_id,
 )
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import record_post
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import FeatureTarget, RoutineRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import (
     claim_routine_deliveries,
     get_routine,
@@ -57,6 +59,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.web_links import panel_links
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -152,6 +155,54 @@ def test_routine_controls_carry_the_knows_daimon_hint_unless_held() -> None:
     assert "self_knowledge" not in held, "a held fire refuses the tools, so no hint"
     isolated = render_routine_controls(row, platform="discord", knows=True, daimon_tools=False)
     assert "self_knowledge" not in isolated, "an isolated agent has no Daimon tools"
+
+
+def test_routine_controls_say_only_that_some_connections_may_work() -> None:
+    """Nobody asks in a routine, so nothing says that all of a person's connections work."""
+    from daimon.core.self_knowledge import CONNECTIONS_OFF_HINT, RUN_CONNECTIONS_HINT
+
+    row = _row()
+    for held in (False, True):
+        text = render_routine_controls(row, platform="discord", connects="on", held=held)
+        assert RUN_CONNECTIONS_HINT in text, "the agent learns that some may work"
+    assert "onnection" not in render_routine_controls(row, platform="discord")
+    off = render_routine_controls(row, platform="discord", connects="off")
+    assert CONNECTIONS_OFF_HINT in off, "off is said, not left for the agent to find out"
+    isolated = render_routine_controls(row, platform="discord", connects="on", daimon_tools=False)
+    assert "what_can_i_use" in isolated and "call_tool" not in isolated, "by the tools it has"
+
+
+@pytest.mark.parametrize(
+    ("connections", "agent", "expected"),
+    [
+        ("on", None, "on"),
+        ("on", "on", "on"),
+        ("on", "off", None),
+        (None, "on", "on"),
+        ("off", "on", "off"),
+    ],
+)
+async def test_a_routine_mentions_connections_only_where_its_agent_may_use_them(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    connections: str | None,
+    agent: str | None,
+    expected: str | None,
+) -> None:
+    """Claim 10: a blocked agent's routine is not told of connections."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        for key, value, target in (
+            ("connections", connections, FeatureTarget("workspace")),
+            ("agent_connections", agent, FeatureTarget("agent", agent_id="agent_analyst")),
+        ):
+            if value is not None:
+                await set_feature_value(
+                    session, tenant_id=tenant.id, target=target, key=key, value=value,
+                    set_by=None, surface="cli",
+                )  # fmt: skip
+    row = _row(tenant_id=tenant.id, agent_id="agent_analyst")
+    found = await routine_connects(committing_sessionmaker, make_settings(), row, "discord")
+    assert found == expected, "both the workspace and the agent must allow connections"
 
 
 def test_routine_controls_name_the_destination_and_schedule() -> None:

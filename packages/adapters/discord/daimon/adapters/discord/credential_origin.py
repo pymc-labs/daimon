@@ -9,8 +9,10 @@ from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import request_pin_refusal
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
 
 import discord
@@ -26,9 +28,17 @@ def is_credential_interaction_valid(
     """
     if str(interaction.user.id) != row.requester_platform_user_id:
         return False
+    if interaction.guild_id is None:
+        # A private chat has no server: only a card posted there is pressed there.
+        return (
+            row.platform == "discord"
+            and row.kind in CONNECT_KINDS
+            and is_dm_thread("discord", row.origin_thread_id or "")
+            and str(interaction.channel_id) == row.channel_id
+            and _is_posted_card(interaction, row)
+        )
     if (
-        interaction.guild_id is None
-        or derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
+        derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
         != row.tenant_id
     ):
         return False
@@ -43,6 +53,10 @@ def is_credential_interaction_valid(
         )
         if str(parent_id) != row.parent_channel_id:
             return False
+    return _is_posted_card(interaction, row)
+
+
+def _is_posted_card(interaction: discord.Interaction, row: CredentialRequestRow) -> bool:
     # Discord may omit message on modal-submit payloads. The bot-owned modal
     # already holds the row validated at the component click; recheck its
     # requester and location above, and reject a different message if supplied.

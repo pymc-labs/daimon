@@ -6,11 +6,7 @@ binding here drives the real product path for one such operation, offline and
 against an isolated database, and returns what it observed. A binding never
 judges: the catalog's own assertion decides PASS or FAIL from its receipt.
 
-`credential_submit.mcp_token` (QA-NEW27-MISTYPED-TOKEN-HEADLESS) submits a
-token through the real Discord MCP credential modal. The modal's own probe
-logic (`probe_mcp_server`) asks a real token-gated MCP server, the loopback QA
-host, whether it accepts the token; only the probe's HTTP transport is mapped
-to that host's loopback socket (`loopback_transport`). `db_check` runs one
+`db_check` runs one
 frozen read-only query exactly as written, and raises `DbCheckInvalid` when
 the database refuses it. `http_check` serves a real app on loopback, with its
 lifespan, and issues the catalog's unauthenticated GET.
@@ -25,11 +21,8 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 from anthropic import AsyncAnthropic
@@ -42,12 +35,6 @@ from sqlalchemy.ext.asyncio import (
 )
 from starlette.types import ASGIApp
 
-# A public-shaped name the product's URL policy accepts; the probe's transport
-# maps it to the in-process QA host, so no DNS lookup or network call happens.
-QA_TOKEN_MCP_URL = "https://qa-token-mcp.example.com/mcp"
-_GUILD_ID = 700000000000000027
-_REQUESTER = "7000000000000000270"
-_MA_AGENT_ID = "agent_qa_headless_new27"
 _PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*)\}")
 
 
@@ -128,202 +115,6 @@ def _owned_url(url: str, origins: frozenset[str]) -> str:
 
 class DbCheckInvalid(ValueError):
     """The frozen query cannot run against this schema: a catalog defect, not a verdict."""
-
-
-class _Loopback(httpx.AsyncBaseTransport):
-    """Send every request to one loopback origin, keeping its path and query."""
-
-    def __init__(self, origin: str) -> None:
-        self._origin = httpx.URL(origin)
-        self._inner = httpx.AsyncHTTPTransport(trust_env=False)
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        request.url = request.url.copy_with(
-            scheme=self._origin.scheme, host=self._origin.host, port=self._origin.port
-        )
-        return await self._inner.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        await self._inner.aclose()
-
-
-def loopback_transport(served_url: str) -> httpx.AsyncBaseTransport:
-    """A transport mapping a public-shaped URL to a served loopback QA host."""
-    origin = httpx.URL(served_url)
-    if origin.scheme != "http" or origin.host != "127.0.0.1" or origin.port is None:
-        raise BindingRefused("the QA host is served on loopback only")
-    return _Loopback(f"{origin.scheme}://{origin.host}:{origin.port}")
-
-
-@dataclass(frozen=True)
-class McpTokenSubmitReceipt:
-    """What one submit did: the request it used and every effect it reached."""
-
-    # The request's only UUID identity (`credential_requests` is keyed by its
-    # secret token and has no `id` column).
-    request_key: uuid.UUID
-    outcome: str | None
-    used: bool
-    probe_statuses: tuple[int, ...]
-    replies: tuple[str, ...]
-    # Every Managed Agents request the submit made, as "METHOD path".
-    ma_requests: tuple[str, ...]
-    values: dict[str, str] = field(default_factory=dict[str, str])
-
-
-def _agent_json(tenant_id: uuid.UUID) -> dict[str, Any]:
-    return {
-        "id": _MA_AGENT_ID,
-        "type": "agent",
-        "name": "qa-headless",
-        "description": None,
-        "system": None,
-        "model": {"id": "claude-sonnet-5"},
-        "mcp_servers": [],
-        "skills": [],
-        "tools": [],
-        "metadata": {"daimon_tenant": str(tenant_id)},
-        "archived_at": None,
-        "created_at": "2026-10-10T00:00:00Z",
-        "updated_at": "2026-10-10T00:00:00Z",
-        "version": 1,
-    }
-
-
-async def submit_mcp_token(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    mcp_transport: httpx.AsyncBaseTransport,
-    token: str,
-    url: str = QA_TOKEN_MCP_URL,
-) -> McpTokenSubmitReceipt:
-    """Submit `token` for `url` through the real MCP credential modal.
-
-    Seeds one live MCP credential request in a fresh install, then runs
-    `McpCredentialModal.on_submit` as its requester would. Managed Agents
-    answers only the agent reads the modal needs; any other request (a vault
-    write, an attach) is answered 500 and recorded, so a receipt always shows
-    whether the token was stored.
-    """
-    check_owned_sessionmaker(sessionmaker)
-    refuse_ambient_anthropic()
-    import discord
-    from cryptography.fernet import Fernet
-    from daimon.adapters.discord.credential_modals import McpCredentialModal
-    from daimon.adapters.discord.runtime import DiscordRuntime
-    from daimon.core.credential_requests import mint_request_token
-    from daimon.core.discord_card import component_text
-    from daimon.core.github_credentials import build_multifernet
-    from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.ma_resolver import new_resolver_cache
-    from daimon.core.mcp_oauth.discovery import McpProbe, probe_mcp_server
-    from daimon.core.notebooks._rate_limit import RateLimiter
-    from daimon.core.scope import DeploymentDefault
-    from daimon.core.stores.credential_requests import (
-        create_credential_request,
-        peek_credential_request,
-    )
-    from daimon.testing.factories import make_account, make_tenant
-    from daimon.testing.turn_fakes import deps_for
-    from pydantic import HttpUrl
-
-    async with sessionmaker() as session, session.begin():
-        tenant = await make_tenant(session, platform="discord", workspace_id=str(_GUILD_ID))
-        account = await make_account(session, tenant=tenant)
-        row = await create_credential_request(
-            session,
-            token=mint_request_token(),
-            kind="mcp",
-            tenant_id=tenant.id,
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_MA_AGENT_ID),
-            account_id=account.id,
-            target="qa-token-mcp",
-            mcp_server_url=url,
-            requester_platform_user_id=_REQUESTER,
-            channel_id="qa-headless",
-            platform=None,
-            parent_channel_id=None,
-            origin_thread_id=None,
-            posted_message_id=None,
-            expires_at=datetime.now(UTC) + timedelta(minutes=30),
-            idempotency_key=uuid.uuid4(),
-            target_ma_agent_id=_MA_AGENT_ID,
-            target_name="qa-headless",
-            requested_work=None,
-        )
-
-    ma_requests: list[str] = []
-
-    def managed_agents(request: httpx.Request) -> httpx.Response:
-        ma_requests.append(f"{request.method} {request.url.path}")
-        if request.method == "GET" and request.url.path == "/v1/agents":
-            return httpx.Response(
-                200, json={"data": [_agent_json(row.tenant_id)], "has_more": False}
-            )
-        if request.method == "GET" and request.url.path == f"/v1/agents/{_MA_AGENT_ID}":
-            return httpx.Response(200, json=_agent_json(row.tenant_id))
-        return httpx.Response(500, json={"error": {"message": "not served offline"}})
-
-    probe_statuses: list[int] = []
-
-    async def probe(mcp_server_url: str, bearer_token: str) -> McpProbe:
-        async with httpx.AsyncClient(transport=mcp_transport, follow_redirects=False) as http:
-            result = await probe_mcp_server(
-                http, mcp_server_url=mcp_server_url, bearer_token=bearer_token
-            )
-        probe_statuses.append(result.status_code)
-        return result
-
-    settings = MagicMock()
-    settings.mcp.public_url = HttpUrl("https://qa-daimon.example.com/mcp")
-    settings.mcp.jwt_secret.get_secret_value.return_value = "q" * 32
-    client = isolated_anthropic(managed_agents)
-    runtime = DiscordRuntime(
-        settings=settings,
-        anthropic=client,
-        sessionmaker=sessionmaker,
-        notebook_rate_limiter=RateLimiter(max_requests=999),
-        billing_config=None,
-        deployment_default=DeploymentDefault(),
-        resolver_cache=new_resolver_cache(),
-        turn_deps=replace(
-            deps_for(client, sessionmaker),
-            fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        ),
-        mcp_token_probe=probe,
-    )
-    modal = McpCredentialModal(runtime=runtime, request_row=row)
-    modal.token_input._value = token  # pyright: ignore[reportPrivateUsage]  # what the person typed
-
-    interaction = MagicMock()
-    interaction.guild_id = _GUILD_ID
-    # The requester submits as the server admin who asked for the token: connecting
-    # a new MCP server is a mutation of the agent, which needs its owner.
-    interaction.user = MagicMock(spec=discord.Member)
-    interaction.user.id = int(_REQUESTER)
-    interaction.user.guild_permissions.administrator = True
-    interaction.user.guild_permissions.manage_guild = False
-    interaction.guild.owner_id = int(_REQUESTER) + 1
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock()
-    interaction.edit_original_response = AsyncMock()
-    await modal.on_submit(interaction)
-
-    async with sessionmaker() as session:
-        after = await peek_credential_request(session, token=row.token)
-    replies = tuple(
-        "\n".join(component_text(call.kwargs["view"].to_components()))
-        for call in interaction.followup.send.call_args_list
-    )
-    return McpTokenSubmitReceipt(
-        request_key=row.idempotency_key,
-        outcome=after.outcome if after is not None else None,
-        used=after is None or after.used_at is not None,
-        probe_statuses=tuple(probe_statuses),
-        replies=replies,
-        ma_requests=tuple(ma_requests),
-        values={"headless.request_id": str(row.idempotency_key)},
-    )
 
 
 def bind_placeholders(sql: str, values: Mapping[str, str]) -> str:

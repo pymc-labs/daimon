@@ -14,12 +14,10 @@ from daimon.core.place_decision import Operation, PlaceCalculation, restriction_
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: What an agent in a signed-in person's coding-tool conversation reads company data with, prepares
-#: a change to it with, and edits an opened file with.
+#: What an agent in a signed-in person's coding-tool conversation prepares a change to company data
+#: with, and edits an opened file with. It reads through the data server's connection.
 COMPANY_DATA_TOOLS: Final = frozenset(
     {
-        "find_company_data",
-        "read_company_data",
         "prepare_company_data_change",
         "prepare_file_access",
         "edit_open_file",
@@ -63,7 +61,10 @@ async def personal_tools_in(
     safety: ToolSafetyPolicy,
     tool: str | None,
     arguments: Mapping[str, object] | None,
+    callers: frozenset[str] | None = None,
 ) -> PersonalTools | None:
+    """The person's rules for the tools, with the workspace's agents or only with `callers`;
+    None where they may use none of those agents."""
     tenant = str(calculation.place.tenant_id)
     evidence: dict[str, tuple[BetaManagedAgentsAgent, tuple[str | None, ...]]] = {}
     for agent in agents:
@@ -93,12 +94,12 @@ async def personal_tools_in(
     qualifying = tuple(
         sorted(
             agent_id
-            for agent_id, (agent, names) in evidence.items()
-            if agent.name in declaration.agents
+            for agent_id, (_, names) in evidence.items()
+            if (callers is None or agent_id in callers)
             and hub_sees(calculation.rules, is_admin=is_admin, names=names, responder=responder)
         )
     )
-    if not qualifying:
+    if not qualifying and callers != frozenset():
         return None
 
     server = registration.name
@@ -107,7 +108,7 @@ async def personal_tools_in(
         candidates.add(tool)
     denied: set[str] = set()
     asks: set[str] = set()
-    for agent_id in qualifying:
+    for agent_id in qualifying or ("",):
         restrictions = await calculation.restrictions_in(
             session,
             Operation(

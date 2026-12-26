@@ -13,7 +13,12 @@ from cryptography.fernet import MultiFernet
 from daimon.core.config import McpOAuthClientSettings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_credentials import decrypt_token
-from daimon.core.mcp_oauth.flow import McpOAuthFlowError, generate_pkce
+from daimon.core.mcp_oauth.flow import (
+    McpOAuthFlowError,
+    McpOAuthIncompleteFlowError,
+    generate_pkce,
+    registered_client,
+)
 from daimon.core.mcp_oauth.handshake import (
     begin_mcp_oauth_flow,
     callback_url,
@@ -84,6 +89,17 @@ async def test_begin_flow_binds_the_requesters_identity_and_a_verifier(
     assert flow.redirect_uri == f"{_ROOT}/oauth/mcp/callback"
     assert len(flow.code_verifier) >= 43, "a PKCE verifier is minted per flow"
     assert flow.expires_at == _NOW + timedelta(minutes=10)
+
+
+async def test_registered_client_refuses_a_flow_that_skipped_start(
+    db_session: AsyncSession,
+) -> None:
+    request = await _request(db_session)
+    flow = await begin_mcp_oauth_flow(
+        db_session, request=request, app_root_url=_ROOT, now=_NOW, state="st_1"
+    )
+    with pytest.raises(McpOAuthIncompleteFlowError):
+        registered_client(flow, fernet=make_fernet())
 
 
 async def test_begin_flow_refuses_a_request_of_another_kind(db_session: AsyncSession) -> None:
@@ -195,8 +211,9 @@ async def _prepare_with_clients(
 ) -> tuple[McpOAuthFlowRow, str, MultiFernet]:
     """Run `prepare_authorization` against one MCP server; return the saved row, URL and key.
 
-    The MCP server names `authorization_server`, whose metadata is `metadata`,
-    and publishes `resource_scopes` (default `["mcp.read"]`). Registration
+    The MCP server names `authorization_server`, whose metadata is `metadata` and which
+    calls itself by that name, as a compliant server does, and publishes
+    `resource_scopes` (default `["mcp.read"]`). Registration
     answers wherever it is offered; every request is recorded in `seen`.
     """
     request = await _request(db_session, mcp_server_url=mcp_server_url)
@@ -220,7 +237,7 @@ async def _prepare_with_clients(
         if req.url.host.rstrip(".") == issuer_host and path == (
             f"{issuer.path}/.well-known/openid-configuration"
         ):
-            return httpx.Response(200, json=metadata)
+            return httpx.Response(200, json=metadata | {"issuer": authorization_server})
         if req.method == "POST" and path == "/register":
             return httpx.Response(201, json={"client_id": "registered"})
         if req.method == "POST":
@@ -302,14 +319,13 @@ async def test_prepare_authorization_never_lends_the_client_to_an_unlisted_serve
 async def test_prepare_authorization_registers_when_the_metadata_host_matches_no_client(
     db_session: AsyncSession,
 ) -> None:
-    """Matching uses the host the metadata came from, not the issuer it claims."""
+    """Matching uses the host the metadata came from, and that host is the issuer's."""
     seen: list[httpx.Request] = []
     saved, authorize_url, _ = await _prepare_with_clients(
         db_session,
         clients=[_EXAMPLE_CLIENT],
         authorization_server="https://auth.example.org/tenant",
         metadata={
-            "issuer": "https://login.example.com/tenant",
             "authorization_endpoint": "https://auth.example.org/authorize",
             "token_endpoint": "https://auth.example.org/token",
             "registration_endpoint": "https://auth.example.org/register",

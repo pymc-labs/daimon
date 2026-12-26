@@ -6,7 +6,7 @@ export type ModuleKey = "chat" | "agents" | "channels" | "routines" | "workflows
 export type Capability =
   | "chat.use" | "files.attach" | "agents.view" | "agents.edit" | "agents.create" | "channels.view" | "channels.manage"
   | "routines.view" | "routines.manage" | "workflows.view" | "workflows.run" | "workflows.manage" | "artifacts.view" | "artifacts.manage" | "evals.use"
-  | "credits.view_own" | "credits.manage" | "people.manage" | "integrations.view" | "integrations.manage" | "audit.view" | "workspace.manage"
+  | "credits.view_own" | "credits.manage" | "people.manage" | "integrations.view" | "integrations.manage" | "audit.view" | "workspace.manage" | "connections.use"
 
 export type Workspace = { id: string; name: string; platform: Platform; role: Role; members: number }
 

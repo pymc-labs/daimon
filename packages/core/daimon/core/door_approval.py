@@ -12,6 +12,7 @@ from daimon_door import ToolKind, needs_exact_card
 WRITE_CHECK_FIRST = "The change may already have been made. Check before asking again."
 WRITE_ALREADY_DONE = "This change was already made."
 REFUSE_ROOM_MENTION = "Please mention me once more in this thread so I can check the data."
+REFUSE_SETUP_THREAD = "I can’t check the data in a setup thread. Please mention me in another one."
 REFUSE_WRITE_NEEDS_PERSON = "Nothing changed. A person needs to request and confirm this in chat."
 REFUSE_WRITE_RETRY = "Nothing changed. I couldn’t check access just now. Please try again shortly."
 

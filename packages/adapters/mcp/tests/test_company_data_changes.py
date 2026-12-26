@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -85,7 +84,7 @@ async def test_an_agent_prepares_and_nothing_is_sent(on: Setup) -> None:
     assert row.change == "Edit this page. Title: [Plan]."
     assert (row.kind, row.details, row.status) == ("everyday", None, "waiting")
     assert row.arguments == '{"title":"Plan"}'
-    assert on.seen == [], "the company's server hears nothing"
+    assert "tools/call" not in on.seen, "the company's server hears nothing"
 
 
 async def test_the_same_change_asked_twice_is_one_request(on: Setup) -> None:
@@ -254,7 +253,7 @@ async def test_a_previous_change_time_is_shown_in_utc(on: Setup, dispatched: boo
     [
         ("chat", {"title": "x"}, CHAT),
         ("summary", {}, "can't use this tool"),
-        ("invented", {}, "can't use this tool"),
+        ("invented", {}, "no tool with that name"),
         ("share", {"people": ["a"], "role": "reader"}, BAD_TEAM),
         ("share", {"team": " north", "people": ["a"], "role": "reader"}, BAD_TEAM),
         ("share", {"team": "", "people": ["a"], "role": "reader"}, BAD_TEAM),
@@ -275,7 +274,7 @@ async def test_what_an_app_may_not_change_is_never_stored(
     (call,) = counted
     assert (call.tool, call.outcome) == ("other" if tool == "invented" else tool, "refused")
     assert call.reason == (
-        "change_needs_chat" if why == CHAT else "tool" if "use this tool" in why else "not_prepared"
+        "change_needs_chat" if why == CHAT else "tool" if " tool" in why else "not_prepared"
     )
 
 
@@ -285,18 +284,16 @@ async def test_a_prepared_change_is_not_a_call_yet(on: Setup) -> None:
     assert await _calls(on) == []
 
 
-async def test_switched_off_prepares_and_lists_nothing(chat: Setup) -> None:
+async def test_switched_off_prepares_nothing(chat: Setup) -> None:
     assert await prepare(chat) == (True, OFF)
-    listed = (await chat.call("find_company_data", await chat.token()))[1]
-    assert [tool["name"] for tool in json.loads(listed)] == ["summary"]
 
 
 @pytest.mark.parametrize("chat", ["cardless"], indirect=True)
 async def test_the_list_names_the_changes_an_app_may_confirm(on: Setup) -> None:
     bearer = await on.token()
-    listed = (await on.call("find_company_data", bearer))[1]
-    assert [tool["name"] for tool in json.loads(listed)] == ["summary", "edit", "share"]
-    assert "inputSchema" in (await on.call("find_company_data", bearer, names=["edit"]))[1]
+    listed = (await on.call("what_can_i_use", bearer))[1]
+    assert "Tools: edit (changes things), share (changes things), summary (reads)\n" in listed
+    assert "Takes: " in (await on.call("find_tools", bearer, query="edit"))[1]
 
 
 def _reply(chat: Setup, start: datetime, end: datetime, *, idle: bool = True) -> None:
@@ -463,7 +460,7 @@ def test_only_an_app_that_always_asks_is_told_to_call(
     monkeypatch.setattr(hub_changes, "get_http_headers", lambda **_: {"user-agent": client})
     meta = {"claudecode/toolUseId": "t"} if marked else {}
     ctx = SimpleNamespace(request_context=SimpleNamespace(meta=meta))
-    assert hub_changes._app_asks(ctx) is asks  # type: ignore[arg-type]
+    assert hub_changes.app_asks(ctx) is asks  # type: ignore[arg-type]
 
 
 REFUSED = ("refused", "not_prepared")
@@ -511,9 +508,8 @@ async def test_prepare_checks_the_named_team_as_the_person_without_recording_a_r
         assert isinstance(document.operation, Read)
         assert isinstance(document.caller, PersonalCaller)
         assert document.caller.person.account == str(on.person.account_id)
-        assert on.seen == ["tools/call"], "only the team lookup reaches the company server"
-    else:
-        assert not on.seen
+    looked = on.seen.count("tools/call")
+    assert looked == int(bool(arguments)), "only the team lookup reaches the company server"
     async with on.room.sessions() as db:
         assert not await has_read_company_data(db, managed_session_id=SESSION)
 
@@ -521,7 +517,7 @@ async def test_prepare_checks_the_named_team_as_the_person_without_recording_a_r
 async def test_an_entry_without_the_team_tool_still_prepares_without_a_read(on: Setup) -> None:
     refused, said = await prepare(on, "share", arguments={"team": "Sales", "people": ["Rae"]})
     assert not refused and "Team: [Sales]" in said
-    assert len(await rows(on)) == 1 and not on.seen
+    assert len(await rows(on)) == 1 and "tools/call" not in on.seen
     async with on.room.sessions() as db:
         assert not await has_read_company_data(db, managed_session_id=SESSION)
 
@@ -540,7 +536,7 @@ async def test_team_lookup_preserves_the_access_refusal(
 ) -> None:
     monkeypatch.setattr(AgentChatDriver, "confirm", AsyncMock(side_effect=PersonalRefused(reason)))
     assert await prepare(on, "share", arguments={"team": "Sales"}) == (True, f"{NOTHING} {message}")
-    assert not on.seen and await rows(on) == []
+    assert "tools/call" not in on.seen and await rows(on) == []
 
 
 @pytest.mark.parametrize("chat", ["connected-teams"], indirect=True)
@@ -551,4 +547,4 @@ async def test_a_denied_change_sends_no_team_lookup(on: Setup) -> None:
         True,
         f"{NOTHING} This person can't use this tool here.",
     )
-    assert not on.seen and await rows(on) == []
+    assert "tools/call" not in on.seen and await rows(on) == []

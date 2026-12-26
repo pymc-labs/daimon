@@ -8,7 +8,8 @@
     "named. ``locked`` (an admin's, not at the thread tier) makes the value final",
     "below. Approvals, and approvals in direct messages, need a live admin of the chat",
     "platform; a thread's participation or progress plans are anyone's; the rest an",
-    "admin's. Read the returned ``note`` back."
+    "admin's, and a few ``agent`` ones also the agent owner's. Read the returned",
+    "``note`` back."
   ],
   "parameters": {
     "additionalProperties": false,

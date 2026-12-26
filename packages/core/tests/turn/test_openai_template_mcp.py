@@ -37,6 +37,7 @@ from mux.contracts.config import ConfigRevision
 
 from ..test_agent_backend import owned as owned
 from ..test_signed_evidence import certified_room as certified_room
+from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params, isolated_tools_of
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_bundles
 from .test_openai_agent_template import KEY, template_row
@@ -118,8 +119,8 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
 
 
 @pytest.fixture
-async def source_mcp(switched_request):
-    async with handoff_mcp(switched_request[0]) as app:
+async def source_mcp(switched_request, request):
+    async with handoff_mcp(switched_request[0], isolated_tools_of(request)) as app:
         yield app
 
 
@@ -1169,6 +1170,47 @@ async def test_a_tool_the_owner_turned_off_after_the_switch_keeps_it(template, s
     assert "search_tools" not in mcp["allowed_tools"], "the tool turned off never runs"
 
 
+async def assert_an_isolated_turn_ran(request, app, allowed: set[str]) -> None:
+    """The provider was given `allowed` alone, and the turn's own credential lists what an
+    isolated agent may reach and calls nothing else of Daimon's."""
+    from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
+    from daimon.core.host_memory import HOST_MEMORY_TOOLS
+    from daimon.testing.asgi import mcp_session
+
+    features = request.admission.features.features
+    expected = {*HOST_MEMORY_TOOLS}
+    if features["connections"].on:  # what waits for a card no provider can ask: a named loss
+        expected |= CONNECTION_USE_TOOLS - {"make_change"}
+    assert allowed == expected
+    token = await live_token(request)
+    listing = await mcp_session(app, token=token, method="tools/list")
+    listed = {tool["name"] for tool in listing["result"]["tools"]}
+    assert listed == {*HOST_MEMORY_TOOLS} | ISOLATED_AGENT_TOOLS
+    for name, refused in (("what_can_i_use", False), ("describe_agent", True)):
+        params = {"name": name, "arguments": {}}
+        answer = await mcp_session(app, token=token, method="tools/call", params=params)
+        assert answer["result"].get("isError", False) is refused, name
+
+
+@pytest.mark.parametrize("switched_request", isolated_params(PARAMS), indirect=True)
+async def test_an_isolated_agent_answers_from_the_template(template, source_mcp):
+    """Its consented catalogue is part of what Daimon's server lists for any other agent: the
+    credential is checked against that part, so the turn runs."""
+    request, _, wire, _ = template
+    await _turn(request, 0)
+    (body,) = wire.posts
+    (mcp,) = [tool for tool in body["agent"]["tools"] if tool["type"] == "mcp"]
+    await assert_an_isolated_turn_ran(request, source_mcp, set(mcp["allowed_tools"]))
+
+
+@pytest.mark.parametrize("switched_request", [NOTHING_SERVED | PARAMS], indirect=True)
+async def test_an_isolated_agent_with_nothing_of_daimons_answers(template):
+    request, _, wire, _ = template
+    await _turn(request, 0)
+    (body,) = wire.posts
+    assert not body["agent"].get("tools") and body["environment"]["type"] == "openai_hosted"
+
+
 async def isolated_representations(request, router, monkeypatch, *, memory: bool):
     """The agent's representation as it is, then marked isolated, from one Daimon catalogue
     (its memory tools listed or not), at a place whose features change nothing else."""
@@ -1198,16 +1240,17 @@ async def isolated_representations(request, router, monkeypatch, *, memory: bool
     return plain, isolated
 
 
-def assert_isolated_like_claude(plain, isolated) -> None:
+def assert_isolated_like_claude(plain, isolated, *, memory: bool) -> None:
     """Claude hides an isolated agent's Daimon server and mounts its memory: the same here,
     and every other part of the reply (tools, skills, sandbox, named losses) as it was."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
     from daimon.core.turn.runtime_manifest import preview_source_drops, represented_source
 
+    own_named = {"memory"} if memory else set()  # mounted, even where Daimon's tools were Off
     for before, after in zip(plain.representations, isolated.representations, strict=True):
         ran = set(before.target.mcp_servers[0].tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
         assert {"search_tools", "call_tool"} <= ran, "not isolated, its Daimon tools run"
-        own = ran & set(HOST_MEMORY_TOOLS)  # its own memory, where the provider mounts it
+        own = {*HOST_MEMORY_TOOLS} if memory else set()  # its own memory, as Claude mounts it
         servers = {s.name: set(s.tool_policy["allowed_tools"]) for s in after.target.mcp_servers}  # pyright: ignore[reportArgumentType]
         assert servers == ({"daimon-mcp": own} if own else {}), "no Daimon tools"
         kept = ("tools", "skills")
@@ -1218,7 +1261,8 @@ def assert_isolated_like_claude(plain, isolated) -> None:
         assert represented_source(isolated, after.target) == after, "the turn verifies it"
         model = after.target.model
         drops = preview_source_drops(isolated, model).declared_drops
-        assert drops == preview_source_drops(plain, model).declared_drops, "nothing else is lost"
+        lost = [d for d in preview_source_drops(plain, model).declared_drops if d not in own_named]
+        assert list(drops) == lost, "nothing else is lost"
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -1230,7 +1274,7 @@ async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
     plain, isolated = await isolated_representations(
         request, switched_request[5], monkeypatch, memory=memory
     )
-    assert_isolated_like_claude(plain, isolated)
+    assert_isolated_like_claude(plain, isolated, memory=memory)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

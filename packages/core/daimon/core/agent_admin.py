@@ -211,7 +211,7 @@ async def copy(
                     tenant_id=actor.tenant_id,
                     source=target.agent,
                     new_name=spec.name,
-                    public_url=deps.public_url,
+                    settings=deps.settings,
                     subject=actor.subject,
                     default_agent_name=deps.deployment_default.agent_name,
                     owner=actor.account_id,

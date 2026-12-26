@@ -398,7 +398,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         else {name for name in TABLES if not name.startswith("lead_")}
     )
     if expected != HEAD:
-        compared_tables = compared_tables - {"web_logins", "web_login_accounts"}
+        # 0298 lets `agent_owner` outlive its owner's account.
+        compared_tables = compared_tables - {"web_logins", "web_login_accounts", "agent_owner"}
     else:
         # 0187 folds progress_plan_scopes (no longer modelled) into feature_values.
         compared_tables = compared_tables | {
@@ -1007,6 +1008,7 @@ async def test_write_proof_migration_constraints_and_model_parity(db_session: As
             migration.downgrade()
             assert not inspect(sync).has_table("write_proofs", schema=schema)
             migration.upgrade()
+            load_migration("connections").allow_by_rule()
 
         def refuses(values: dict[str, object], constraint: str) -> None:
             with pytest.raises(IntegrityError) as error, sync.begin_nested():
@@ -1021,6 +1023,7 @@ async def test_write_proof_migration_constraints_and_model_parity(db_session: As
             ({"status": "unknown"}, "states"),
             ({"answered_at": answer}, "states"),
             ({"status": "approved", "answered_at": answer}, "states"),
+            ({"allowed_by": "other"}, "allowed_by"),
             ({"created_at": current["expires_at"]}, "chronology"),
             ({"receipt": {"text": "Premature"}}, "receipt"),
             ({"card": {"posted": True, "message_ids": []}}, "card"),

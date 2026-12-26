@@ -21,8 +21,8 @@ Chat execution identity uses ``chat_agent_id``, preserving the ordinary chat
 surface. ``agent_id`` remains the restricted external agent-chat credential.
 
 - Retired repository binding tools are absent from both tool sets.
-- ``request_mcp_token`` / ``request_agent_key`` are available on Discord and
-  Slack and require a platform-bound caller. This suite exercises Discord;
+- ``request_agent_key`` is available on Discord and
+  Slack and requires a platform-bound caller. This suite exercises Discord;
   the golden-query and authorization journeys cover the platform distinction.
 """
 
@@ -46,7 +46,10 @@ from daimon.core.config import (
 )
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_jwt
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
     DELETE_APPROVAL_TOOLS,
     REACH_APPROVAL_TOOLS,
     backend_switch_tools,
@@ -101,14 +104,12 @@ CHAT_TURN_TOOL_REACHABILITY: dict[str, ExpectedOutcome] = {
     # agents.py — the four tools this plan relaxed, plus the two reads that
     # were already ungated.
     "update_agent": ExpectedOutcome(discoverable=True),
-    "attach_mcp_server": ExpectedOutcome(discoverable=True),
     "create_agent": ExpectedOutcome(discoverable=True),
     "fork_agent": ExpectedOutcome(discoverable=True),
     "list_agents": ExpectedOutcome(discoverable=True),
     "get_agent": ExpectedOutcome(discoverable=True),
     "archive_agent": ExpectedOutcome(discoverable=False),
     # credential_requests.py — requester-only enrollment, not admin-gated.
-    "request_mcp_token": ExpectedOutcome(discoverable=True),
     "request_agent_key": ExpectedOutcome(discoverable=True),
     # routines.py — ungated by design; needs a platform user identity, which
     # this Discord-shaped session carries.
@@ -121,21 +122,10 @@ prompt-claim drift gate instead, not by this record."""
 _CALL_ARGS: dict[str, dict[str, object]] = {
     "list_skills": {},
     "update_agent": {"name": "demo-agent", "description": "hi"},
-    "attach_mcp_server": {
-        "agent_name": "demo-agent",
-        "server_name": "ctx7",
-        "url": "https://ctx7.example/mcp",
-    },
     "create_agent": {"name": "demo-new-agent", "model": "claude-opus-4-5"},
     "fork_agent": {"source_name": "demo-agent", "new_name": "demo-fork"},
     "list_agents": {},
     "get_agent": {"name": "demo-agent"},
-    "request_mcp_token": {
-        "agent_name": "demo-agent",
-        "server_name": "ctx7",
-        "url": "https://ctx7.example/mcp",
-        "channel_id": "channel-1",
-    },
     "request_agent_key": {
         "agent_name": "demo-agent",
         "key": "MY_KEY",
@@ -318,13 +308,48 @@ async def test_agent_id_claim_session_discovers_agent_chat_and_self_edit_tools_o
     roster_tool_names = {
         "create_agent",
         "update_agent",
-        "attach_mcp_server",
         "fork_agent",
     }
     assert not (roster_tool_names & tool_names), (
         f"an agent_id-claim session must not discover any tenant-wide roster tool; "
         f"got: {tool_names}"
     )
+
+
+async def test_a_chat_credential_lists_the_connection_cards_only_where_connections_are_on(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A provider set up before connections keeps its catalogue; the other connection tools are
+    found by search, so turning connections on lists two names, however many there are."""
+    async with sessionmaker() as session, session.begin():
+        tenant = await make_tenant(session, platform="discord", workspace_id="chat-cards")
+        account = await make_account(session, tenant=tenant)
+        token, _, _ = await mint_chat_mcp_token(
+            session,
+            account_id=account.id,
+            agent_id=uuid.uuid4(),
+            secret=SECRET.encode(),
+            now=dt.datetime.now(dt.UTC),
+        )
+    app = _make_app(sessionmaker, _build_client())
+
+    async def names() -> set[str]:
+        listed = await mcp_session(app, token=token, method="tools/list")
+        return {tool["name"] for tool in listed["result"]["tools"]}
+
+    listed = await names()
+    async with sessionmaker() as session, session.begin():
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+    assert listed >= CONNECTION_CARD_TOOLS, "connections are on unless a workspace says no"
+    assert await names() == listed - CONNECTION_CARD_TOOLS, "exactly the carded tools go"
 
 
 async def test_chat_execution_identity_preserves_exact_tools_list(

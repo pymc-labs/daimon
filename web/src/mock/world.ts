@@ -132,6 +132,14 @@ function live(pid: string, c: Me["credit"]): Me["credit"] {
   return { ...c, left_usd: Math.max(0, +(base - (spent[pid] ?? 0)).toFixed(2)) }
 }
 
+// `?connections=off|error|empty` at load picks the Connections demo: off removes the feature, error fails its list, empty has none.
+const K_CONNECTIONS = "daimon:mock:connections"
+try {
+  const flag = new URLSearchParams(location.search).get("connections")
+  if (flag !== null) localStorage.setItem(K_CONNECTIONS, flag)
+} catch { /* no storage */ }
+export const connectionsMode = () => localStorage.getItem(K_CONNECTIONS) ?? "on"
+
 export function me(): Me | null {
   const p = session.user()
   if (!p) return null
@@ -140,9 +148,13 @@ export function me(): Me | null {
   ))
   const ws = wss.find((w) => w.id === session.workspace()) ?? wss[0]!
   const role = ws.role
+  // Connections reach every signed-in member while the feature is on, and bring the Integrations page for members.
+  const shared = role !== "visitor" && connectionsMode() !== "off"
+  const caps = role === "visitor" && visitorFiles[p.id] ? [...CAPS.visitor, "files.attach" as const] : CAPS[role]
   return {
     id: p.id, name: p.name, email: p.email, workspace: ws, workspaces: wss, role,
-    modules: MODULES[role], capabilities: role === "visitor" && visitorFiles[p.id] ? [...CAPS.visitor, "files.attach"] : CAPS[role], identities: p.identities, accounts: accounts(), credit: live(p.id, CREDIT[role]),
+    modules: shared && !MODULES[role].includes("integrations") ? [...MODULES[role], "integrations"] : MODULES[role],
+    capabilities: shared ? [...caps, "connections.use"] : caps, identities: p.identities, accounts: accounts(), credit: live(p.id, CREDIT[role]),
     invited_by: role === "visitor" ? "Maya Lindqvist" : undefined,
   }
 }

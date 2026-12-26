@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import functools
 import logging
 import uuid
 from collections.abc import Callable
@@ -49,7 +47,6 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
-from daimon.core.session_exit import finish_door_recovery, is_protected, preserving
 from daimon.core.session_snapshot import SessionSnapshot, TokenScope, token_scope_parts
 from daimon.core.stores.github_access import (
     MAX_AGENT_INSTALLATIONS,
@@ -68,7 +65,6 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_app_installations import get as get_installation
 from daimon.core.stores.github_installation_reconciliation import enqueue as enqueue_reconciliation
 from daimon.core.stores.github_issued_tokens import (
-    GitHubTokenRowClosedError,
     IssuedToken,
     create_pending,
     decrypt_issued_token,
@@ -449,7 +445,6 @@ async def create_session_vault(
     jwt_secret: bytes | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     hold: TurnHold | None = None,
-    on_chat_jti: Callable[[uuid.UUID], None] | None = None,
 ) -> str:
     """Create the session's own GitHub-token vault.
 
@@ -462,7 +457,6 @@ async def create_session_vault(
         account_id=str(account_id) if account_id is not None else "service",
     )
     vault = await create_vault(anthropic, f"github-session:{uuid.uuid4()}", scope=scope)
-    chat_jti: uuid.UUID | None = None
     try:
         if public_url is not None and jwt_secret is not None and account_id is not None:
             async with sessionmaker() as session, session.begin():
@@ -476,31 +470,8 @@ async def create_session_vault(
                     hold=hold,
                 )
                 await store_credential(anthropic, vault.id, payload, scope=scope)
-                if is_protected(sessionmaker):
-                    chat_jti = uuid.UUID(payload["metadata"]["daimon_chat_jti"])
-        if chat_jti is not None and on_chat_jti is not None:
-            on_chat_jti(chat_jti)
     except BaseException:
-        if is_protected(sessionmaker):
-            from daimon.core.door_creation import door_cleanup_step, revoke_app_chat
-
-            async def recover_vault() -> None:
-                await door_cleanup_step(
-                    sessionmaker,
-                    "app_vault",
-                    functools.partial(archive_vault, anthropic, vault.id, scope=scope),
-                )
-                if chat_jti is not None:
-                    await door_cleanup_step(
-                        sessionmaker,
-                        "revoke",
-                        functools.partial(revoke_app_chat, sessionmaker, chat_jti),
-                    )
-
-            await finish_door_recovery(sessionmaker, recover_vault)
-        else:
-            with preserving(sessionmaker):
-                await archive_vault(anthropic, vault.id, scope=scope)
+        await archive_vault(anthropic, vault.id, scope=scope)
         raise
     return vault.id
 
@@ -743,10 +714,7 @@ async def prepare_app_access(
                     chunk=chunk if multi_installation else None,
                     router_session_id=router_session_id,
                 )
-                if is_protected(sessionmaker):
-                    pending_token_id = pending.token_id
-            if not is_protected(sessionmaker):
-                pending_token_id = pending.token_id
+            pending_token_id = pending.token_id
 
             def issued_token(
                 value: str,
@@ -786,10 +754,7 @@ async def prepare_app_access(
                     await _enqueue_mint_failure_reconciliation(
                         session, installation_id=installation_id, now=datetime.now(UTC)
                     )
-                    if is_protected(sessionmaker):
-                        pending_token_id = None
-                if not is_protected(sessionmaker):
-                    pending_token_id = None
+                pending_token_id = None
                 if multi_installation:
                     failed_installations.add(installation_id)
                     excluded_repo_ids.update(repo_ids_by_installation[installation_id])
@@ -798,21 +763,10 @@ async def prepare_app_access(
                     )
                     if previous_chunks:
                         refused_access = AppSessionAccess((), previous_chunks, None)
-                        if is_protected(sessionmaker):
-                            tokens = [
-                                item for item in tokens if item.installation_id != installation_id
-                            ]
-                            await finish_door_recovery(
-                                sessionmaker,
-                                functools.partial(
-                                    revoke_app_access, sessionmaker, client, refused_access
-                                ),
-                            )
-                        else:
-                            await revoke_app_access(sessionmaker, client, refused_access)
-                            tokens = [
-                                item for item in tokens if item.installation_id != installation_id
-                            ]
+                        await revoke_app_access(sessionmaker, client, refused_access)
+                        tokens = [
+                            item for item in tokens if item.installation_id != installation_id
+                        ]
                 else:
                     excluded_repo_ids.update(repo_ids)
                 _log.warning(
@@ -825,8 +779,6 @@ async def prepare_app_access(
                 raise GitHubTokenMintUnavailable(
                     "GitHub access is temporarily unavailable. Try again."
                 ) from exc
-            if is_protected(sessionmaker):
-                tokens.append(issued_token(token))
             pending_token_id = None
             try:
                 async with sessionmaker.begin() as session:
@@ -850,32 +802,16 @@ async def prepare_app_access(
                         grant_versions=versions,
                         turn_origin_id=current_origin_id.get(),
                     )
-            except GitHubTokenRowClosedError:
-                if not is_protected(sessionmaker):
-                    await revoke_token(client, token)
-                raise
             except Exception:
-                if not is_protected(sessionmaker):
-                    await revoke_token(client, token)
+                await revoke_token(client, token)
                 raise
-
-            if not is_protected(sessionmaker):
-                tokens.append(issued_token(token))
+            tokens.append(issued_token(token))
             async with sessionmaker() as session:
                 stale = await select_stale_tokens(session, include_live_version_bumps=True)
             if any(row.token_id == pending.token_id for row in stale):
                 raise ValueError("GitHub access changed during token mint")
-    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-        if is_protected(sessionmaker) and (pending_token_id is not None or tokens):
-            await finish_door_recovery(sessionmaker, cleanup_partial)
-        raise
     except Exception:
-        if is_protected(sessionmaker):
-            if pending_token_id is not None or tokens:
-                await finish_door_recovery(sessionmaker, cleanup_partial)
-        else:
-            with preserving(sessionmaker):
-                await cleanup_partial()
+        await cleanup_partial()
         raise
     by_repo = {repo_id: item.token for item in tokens for repo_id in item.repo_ids}
     resources: list[Resource] = []
@@ -1134,11 +1070,10 @@ async def finish_app_delivery(
         stale = await select_stale_tokens(session, include_live_version_bumps=True)
     stale_ids = {row.token_id for row in stale}
     if any(issued.token_id in stale_ids for issued in access.tokens):
-        if not is_protected(sessionmaker):
-            for issued in access.tokens:
-                await revoke_token(client, issued.token)
-                async with sessionmaker.begin() as session:
-                    await mark_revoked(session, token_id=issued.token_id)
+        for issued in access.tokens:
+            await revoke_token(client, issued.token)
+            async with sessionmaker.begin() as session:
+                await mark_revoked(session, token_id=issued.token_id)
         raise ValueError("GitHub access changed during session delivery")
 
 

@@ -18,13 +18,16 @@ from typing import cast
 from urllib.parse import urlencode
 
 import httpx
+from cryptography.fernet import MultiFernet
 from daimon.core.errors import DaimonError
+from daimon.core.github_credentials import decrypt_token
 from daimon.core.mcp_oauth.models import (
     AuthorizationServerMetadata,
     ClientRegistration,
     TokenEndpointAuthMethod,
     TokenResponse,
 )
+from daimon.core.stores.domain import McpOAuthFlowRow
 
 
 class McpOAuthFlowError(DaimonError):
@@ -38,6 +41,10 @@ class McpOAuthTokenRefusedError(McpOAuthFlowError):
         super().__init__(message)
         self.error_code = error_code
         """The RFC 6749 `error` field, e.g. `invalid_client` for a wrong secret."""
+
+
+class McpOAuthIncompleteFlowError(DaimonError):
+    """The callback arrived for a flow that never registered a client."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,3 +259,23 @@ async def _token_request(
     except ValueError as err:
         # Never include the body: a token response is a secret.
         raise McpOAuthFlowError(f"{grant} at {token_endpoint} returned an unusable body") from err
+
+
+def registered_client(flow: McpOAuthFlowRow, *, fernet: MultiFernet) -> ClientRegistration:
+    """The client `/oauth/mcp/start` registered, secret decrypted."""
+    if flow.client_id is None or flow.token_endpoint is None:
+        raise McpOAuthIncompleteFlowError(
+            f"flow {flow.state[:8]}… reached the callback without a registered client"
+        )
+    method: TokenEndpointAuthMethod = "none"
+    if flow.token_endpoint_auth_method in ("client_secret_basic", "client_secret_post"):
+        method = flow.token_endpoint_auth_method
+    return ClientRegistration(
+        client_id=flow.client_id,
+        client_secret=(
+            decrypt_token(fernet, flow.client_secret_encrypted.encode())
+            if flow.client_secret_encrypted is not None
+            else None
+        ),
+        token_endpoint_auth_method=method,
+    )

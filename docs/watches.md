@@ -125,9 +125,11 @@ is the only thing that allows a poll. Each entry names a `server`, a `tool`, a
   server URL. URLs are compared in canonical form, never by server name.
 - Native entries must be `read_thread` or `read_channel` with credential
   `none`.
-- `agent` polls with the agent's stored key for that URL. `owner` polls with
-  the owner's own read-only key, sent once through the private
-  `request_watch_credential` form.
+- `agent` polls with the agent's stored key for that URL. Where the watch's owner has a
+  [connection](connections.md#use-connections-through-an-agent) at that URL, the poll goes
+  through the connection instead, with its key and its reviewed tools. A watch is made on a connection only in its owner's own message, which names the connection and is the yes for that watch. `owner` polls with
+  a read-only key the owner saved in an older version. No new one can be
+  saved: add the server as a connection.
 - `relay` polls a server attached through this Daimon's
   [identity relay](mcp-servers.md#let-a-server-verify-who-is-calling)
   (`<root>/mcp-identity/<name>`). The server is told the watch owner asked, as

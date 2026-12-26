@@ -115,18 +115,25 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
 def without_removed_server_fields(servers: object) -> object:
     """A server list minus removed entry fields, logged once for the list by server name.
 
-    Their values are never read: true and false behave the same."""
+    Their values are never read: true and false behave the same. `agents` beside `connection` or
+    `door` is logged and kept: `connections.move` reads it once, to keep the server for who could
+    ask those agents, and nothing decides by it after that."""
     if not isinstance(servers, list):
         return servers
     kept: list[object] = []
     found: dict[str, list[str]] = {}
+    shared: list[str] = []
     for raw in cast("list[object]", servers):
         entry: object = raw
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
             if "door" in fields:
+                if fields.get("agents"):
+                    shared.append(str(fields.get("name")))
                 kept.append(entry)
                 continue
+            if fields.get("connection") and fields.get("agents"):
+                shared.append(str(fields.get("name")))
             if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
                 found[str(fields.get("name"))] = names
                 entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}
@@ -138,6 +145,14 @@ def without_removed_server_fields(servers: object) -> object:
             fields=found,
             hint="These keys have no effect: every signed server gets these claims. "
             "Delete them; Daimon 0.5.0 refuses them.",
+        )
+    if shared:
+        log.warning(
+            "settings.removed_variable_ignored",
+            variable="DAIMON_MCP_IDENTITY__SERVERS",
+            fields=dict.fromkeys(shared, ["agents"]),
+            hint="People reach a connection by its shares, not by these agents. Keep the list "
+            "until `daimon connections move` has run.",
         )
     return kept
 

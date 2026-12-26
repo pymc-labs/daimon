@@ -9,15 +9,21 @@ provider.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import card_satisfied
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
+from daimon.adapters.mcp.tools._conversation_calls import get_conversation_calls
 from daimon.adapters.mcp.tools._session_gate import CARD_UNVERIFIED, session_card_gap
+from daimon.core.host_calls import ASKED_AT
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.host_call_cards import get_card
 from daimon.core.tool_safety import CARDED_TOOLS, ProviderMoveTool
 from fastmcp.exceptions import ToolError
 
+CHANGED_SINCE = "This changed after the card was shown, so nothing was done. Ask again."
 NEEDS_CARD = "Confirm this in your chat conversation. Nothing changed."
 CARDS_OFF = (
     "This needs the person to press Approve on a confirmation card, and approval cards are "
@@ -30,6 +36,14 @@ async def require_card(
     runtime: McpRuntime, auth: AuthIdentity, *, tool_name: str, origin_context_id: str | None
 ) -> None:
     """Return only when a person confirmed this very call on a card; else refuse it."""
+    origin = await get_verified_origin(runtime, auth, origin_context_id)
+    await require_card_in(runtime, auth, origin, tool_name=tool_name)
+
+
+async def require_card_in(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow | None, *, tool_name: str
+) -> None:
+    """`require_card` in the turn `origin` records, for a caller that found it itself."""
     if (
         auth.agent_id is not None
         or auth.fire_bound
@@ -43,11 +57,45 @@ async def require_card(
     if tool_name not in CARDED_TOOLS and not runtime.settings.tool_safety.enabled:
         # Only the always-carded tools still get a card with the policy off.
         raise ToolError(CARDS_OFF)
-    origin = await get_verified_origin(runtime, auth, origin_context_id)
     if origin is None or not origin.attended:
         raise ToolError(NEEDS_CARD)
     if await session_card_gap(runtime, auth, origin, tool_name=tool_name) is not None:
         raise ToolError(NEEDS_CARD)
+
+
+async def require_older_than_card(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow | None,
+    *,
+    tool_name: str,
+    made: datetime,
+) -> None:
+    """Refuse a call its person approved (`require_card_in`) where `made`, when what it acts on
+    was recorded, is after the call: a card names a thing, and another may have its name since."""
+    assert origin is not None, "an approved call has its turn"
+    if not card_satisfied(auth) and made <= origin.created_at:
+        return  # The card came later, in this same turn.
+    asked = await _asked_at(runtime, auth, origin, tool_name)
+    if asked is None or made > asked:
+        raise ToolError(CHANGED_SINCE)
+
+
+async def _asked_at(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, tool_name: str
+) -> datetime | None:
+    """When the agent made the approved call that runs now. Where a session has more than one,
+    the first of them: none can use a later one's card."""
+    if card_satisfied(auth) and auth.confirmed_call_id is not None:
+        async with runtime.session_factory() as session:
+            card = await get_card(session, tenant_id=auth.tenant_id, card_id=auth.confirmed_call_id)
+        at = None if card is None else card.reference.get(ASKED_AT)
+        return None if at is None else datetime.fromisoformat(at)
+    record = await get_conversation_calls(runtime, auth, origin)
+    return min(
+        (c.at for c in record.calls if c.tool == tool_name and c.approved and not c.done and c.at),
+        default=None,
+    )
 
 
 async def provider_move_applies(

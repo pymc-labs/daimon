@@ -19,6 +19,8 @@ from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
 from daimon.core.authz import Subject
+from daimon.core.connections import sign_in
+from daimon.core.connections.model import Person
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -68,9 +70,11 @@ class MemoryOut(BaseModel):
 
 
 class ConnectionOut(BaseModel):
-    kind: Literal["microsoft", "slack", "mcp"]
+    """A saved account. `key` is a connection's id for `connection`, signed out at
+    `DELETE /api/integrations/connections/{id}/sign-in`."""
+
+    kind: Literal["microsoft", "slack", "connection"]
     label: str
-    agent: AgentRef | None
     key: str
 
 
@@ -108,9 +112,7 @@ class ForgetOut(BaseModel):
 
 
 class DisconnectBody(BaseModel):
-    kind: Literal["microsoft", "slack", "mcp"]
-    agent_id: str | None = None
-    key: str | None = None
+    kind: Literal["microsoft", "slack"]
 
 
 class DeletePreviewOut(BaseModel):
@@ -246,8 +248,18 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 if found is not None
                 else []
             )
-            connections = await profile.list_connections(
+            accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
+            )
+            principal = await caller.principal(db)
+            signed_in = await sign_in.held(
+                db,
+                Person(
+                    person.tenant_id,
+                    person.account_id,
+                    principal.platform,
+                    principal.external_id,
+                ),
             )
             keys = await coding_keys.list_my_coding_keys(
                 db, tenant_id=person.tenant_id, account_id=person.account_id, now=runtime.now()
@@ -272,13 +284,8 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             name=person.display_name,
             memory=[MemoryOut(agent=ref(names, m.agent_id), files=list(m.paths)) for m in memory],
             connections=[
-                ConnectionOut(
-                    kind=c.kind,
-                    label=c.label,
-                    agent=ref(names, c.agent_id) if c.agent_id is not None else None,
-                    key=c.key,
-                )
-                for c in connections
+                *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
+                *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),
             ],
             sign_ins=[
                 SignInOut(id=str(i.id), provider=i.provider, label=i.label)
@@ -319,32 +326,17 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/connections/disconnect")
     async def disconnect(body: DisconnectBody, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
         person = caller.person
-        if body.kind == "mcp":
-            if body.agent_id is None or not body.key:
-                raise HTTPException(status_code=422, detail=GONE)
-            async with runtime.sessionmaker() as db:
-                subject = await acting(db, caller)
-            gone = await profile.disconnect_mcp_sign_in(
-                client(),
-                sessionmaker=runtime.sessionmaker,
-                subject=subject,
-                tenant_id=person.tenant_id,
-                account_id=person.account_id,
-                agent_id=_uuid(body.agent_id),
-                server_url=body.key,
-            )
-        else:
-            async with runtime.sessionmaker() as db, db.begin():
-                gone = (
-                    await profile.disconnect_token(
-                        db,
-                        subject=await acting(db, caller),
-                        tenant_id=person.tenant_id,
-                        account_id=person.account_id,
-                        kind=body.kind,
-                    )
-                    > 0
+        async with runtime.sessionmaker() as db, db.begin():
+            gone = (
+                await profile.disconnect_token(
+                    db,
+                    subject=await acting(db, caller),
+                    tenant_id=person.tenant_id,
+                    account_id=person.account_id,
+                    kind=body.kind,
                 )
+                > 0
+            )
         if not gone:
             raise HTTPException(status_code=404, detail=GONE)
         async with runtime.sessionmaker() as db, db.begin():

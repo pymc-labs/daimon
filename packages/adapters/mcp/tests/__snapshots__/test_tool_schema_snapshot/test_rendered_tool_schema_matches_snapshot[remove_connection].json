@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Disconnect a server: remove its connection for everyone, with people's sign-ins to it.",
+    "The person confirms on a card."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

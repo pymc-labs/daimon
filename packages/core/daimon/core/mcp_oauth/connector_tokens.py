@@ -33,7 +33,6 @@ from daimon.core.mcp_oauth.flow import (
 )
 from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
-from daimon.core.session_exit import ordinary_factory
 from daimon.core.stores import agent_mcp_credentials as agent_tokens_store
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores import credential_requests
@@ -320,7 +319,7 @@ async def refresh_connector_token(
         )
     exchange = asyncio.create_task(
         _exchange_refresh(
-            ordinary_factory(session_factory),
+            session_factory,
             claim,
             fernet=fernet,
             http_factory=http_factory,

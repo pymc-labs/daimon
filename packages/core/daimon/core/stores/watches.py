@@ -34,7 +34,7 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.features.registry import limit_int
 from daimon.core.features.snapshot import FeaturePlace, feature_in, feature_in_or_none
-from daimon.core.stores import watch_credentials
+from daimon.core.stores import connection_consents, watch_credentials
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import (
     TaskContinuationRow,
@@ -304,6 +304,7 @@ async def register_page_watch(
     max_lifetime: timedelta = MAX_LIFETIME,
     delivery: WatchDelivery = "thread",
     select_path: str | None = None,
+    watch_id: uuid.UUID | None = None,
     where: dict[str, JsonValue] | None = None,
 ) -> WatchRow:
     """Register a human-admitted owner's exact live binding; never called by ingress.
@@ -347,6 +348,7 @@ async def register_page_watch(
             approved_by=permanent_approved_by,
         )
     row = Watch(
+        **({} if watch_id is None else {"id": watch_id}),
         tenant_id=binding.tenant_id,
         owner_account_id=binding.requester_account_id,
         owner_external_id=binding.requester_external_user_id,
@@ -1292,6 +1294,7 @@ async def delete_watch(session: AsyncSession, watch_id: uuid.UUID, *, now: datet
     """Revoke first. Preserve cancelled queue audit rows without evidence contents."""
     await revoke_capabilities(session, watch_id, now=now)
     await session.execute(delete(Watch).where(Watch.id == watch_id))
+    await connection_consents.end_for_place(session, kind="watch", place_id=str(watch_id))
 
 
 def require_delivery(binding: ContinuationRequest, delivery: WatchDelivery) -> WatchDelivery:
@@ -1433,11 +1436,13 @@ async def register_mcp_poll_watch(
     delivery: WatchDelivery = "thread",
     max_turns_per_day: int = DEFAULT_WATCH_CAP,
     permanent_approved_by: uuid.UUID | None = None,
+    watch_id: uuid.UUID | None = None,
 ) -> WatchRow:
     """A watch on a read tool of an attached MCP server, keyed by its canonical URL.
 
     The caller has already read the server's live listing with the poll's own
-    credential; `catalogue_digest` pins what the owner approved.
+    credential; `catalogue_digest` pins what the owner approved. `watch_id` is the id the
+    owner's yes to a connection was already kept under for that listing.
     """
     from daimon.core.continuity.poll_tools import require_listed, validate_mcp_poll
     from pydantic import TypeAdapter
@@ -1464,6 +1469,7 @@ async def register_mcp_poll_watch(
         max_turns_per_day=max_turns_per_day,
         source="mcp_poll",
         permanent_approved_by=permanent_approved_by,
+        watch_id=watch_id,
     )
     await session.execute(
         update(Watch)

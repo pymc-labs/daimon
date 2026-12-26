@@ -25,7 +25,9 @@ from daimon.core.permissions import with_agent_rule, with_channel_rule
 from daimon.core.scope import DeploymentDefault
 from daimon.core.selfhosted_models import ModelOffer
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget, TenantBackendPolicy
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -251,6 +253,40 @@ async def test_tool_rules_need_tool_safety_and_a_real_tool(
     with pytest.raises(ChannelChangeRefused) as bad:
         await put(tool_safety=True, tool_key="docs/search")
     assert bad.value.reason == "bad_tool"
+
+
+async def test_a_connection_s_tool_rule_is_set_and_cleared_with_tool_safety_off(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Claim 6: only a rule for a connection's address; any other server is refused as before."""
+    actor = await _actor(db_session)
+    async with db_session_factory.begin() as session:
+        await create_connection(
+            session, tenant_id=actor.tenant_id, key="docs", name="Docs", sign_in="none",
+            url="https://docs.example.com/mcp", signed_server=None, added_by=actor.account_id,
+        )  # fmt: skip
+    agent = ma_agent(
+        name="helper",
+        tenant_id=actor.tenant_id,
+        mcp_servers=[
+            {"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"},
+            {"type": "url", "name": "plain", "url": "https://plain.example.com/mcp"},
+        ],
+    )
+
+    async def put(tool_key: str, rule: Rule | None) -> None:
+        await set_tool_rule(
+            db_session_factory, actor, tool_safety=False, channel_id="c1", agent=agent,
+            tool_key=tool_key, rule=rule,
+        )  # fmt: skip
+
+    await put("docs/search", "ask")
+    await put("docs/*", "deny")
+    await put("docs/search", None)
+    for other in ("plain/search", "unknown/search"):
+        with pytest.raises(ChannelChangeRefused) as off:
+            await put(other, "deny")
+        assert off.value.reason == "tool_safety_off", other
 
 
 async def test_a_provider_pin_that_is_gone_is_stale(

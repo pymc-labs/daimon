@@ -543,3 +543,39 @@ async def test_role_ids_are_stored_and_standing_is_read_from_the_current_interna
     assert await standing("legacy", ("r3",)) is True
     assert await standing("a", ("r2",)) is True, "a role change event keeps the roles current"
     assert await standing("b", ("r1",)) is False, "a bare flag leaves stored roles alone"
+
+
+async def test_a_change_that_does_not_say_leaves_the_stored_guest_flag(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.member_reloads import MemberState
+
+    tenant = await make_tenant(db_session, workspace_id="344444444444444444")
+
+    async def guest(user: str) -> bool | None:
+        return await members_store.member_is_guest(db_session, tenant_id=tenant.id, user_id=user)
+
+    assert await guest("a") is None, "not listed"
+    await members_store.replace_members(
+        db_session,
+        tenant_id=tenant.id,
+        members={"a": MemberState(False, is_guest=True), "b": MemberState(False), "c": True},
+        workspace_name="W",
+        now=_NOW,
+    )
+    assert [await guest(u) for u in "abc"] == [True, None, None], "a row records what it is told"
+
+    await members_store.apply_changes(
+        db_session,
+        tenant_id=tenant.id,
+        changes={"a": MemberState(True), "b": MemberState(False, is_guest=False), "c": False},
+        now=_NOW,
+    )
+    assert [await guest(u) for u in "abc"] == [True, False, None], (
+        "a late write, as the events said"
+    )
+    await members_store.upsert_member(
+        db_session, tenant_id=tenant.id, platform_user_id="a", is_admin=False, now=_NOW,
+        is_guest=False,
+    )  # fmt: skip
+    assert await guest("a") is False, "a join or change that says so"

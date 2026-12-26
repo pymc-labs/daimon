@@ -159,7 +159,7 @@ async def test_copy_agent_stores_the_copys_face(
         tenant_id=tenant.id,
         source=source,
         new_name="Atlas Birch",
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True),
         default_agent_name="daimon",
     )

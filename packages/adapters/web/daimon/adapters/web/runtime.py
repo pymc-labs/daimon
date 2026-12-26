@@ -22,6 +22,7 @@ from daimon.core.agent_github import VersionTimeCache
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings, WebSettings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import (
@@ -83,6 +84,8 @@ class WebRuntime:
     # What the agent editor reads: servers' tool lists, the shipped skills' descriptions,
     # and the agent templates.
     mcp_tool_lister: McpToolLister | None = None
+    #: How connections reach their servers; None builds it from this runtime on first use.
+    connections: CallDeps | None = None
     deployment_default: DeploymentDefault = DeploymentDefault()
     skill_descriptions: Mapping[str, str] = field(default_factory=dict[str, str])
     agent_templates: Sequence[AgentSpec] = ()

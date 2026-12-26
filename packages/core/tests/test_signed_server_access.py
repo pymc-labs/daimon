@@ -164,27 +164,6 @@ def test_an_agent_name_that_only_starts_like_a_provider_id_is_still_a_name(name:
     assert _server(name).lists_agent(name=name, agent_id=None)
 
 
-# Doors keep their own name rule: a door's list is read by name at every step of its signed
-# write path, and `rename_refusal` is not asked for them. These files read a door's
-# (or a door's declaration's) list; any other file that looks a name up in an `agents` list is
-# a miss, since the answer then ignores ids.
-_DOOR_FILES = {
-    "agent_company_data.py",
-    "approvals.py",
-    "door_comparison.py",
-    "door_decision.py",
-    "door_issue.py",
-    "door_registration.py",
-    "door_routine.py",
-    "door_selection.py",
-    "mcp_auth.py",
-    "personal_tools.py",
-    "signed_evidence.py",
-    "swap.py",
-    "swap_spaces.py",
-}
-
-
 # The variable names the code gives a server entry (ordinary or door).
 _ENTRY_NAMES = {"server", "door", "declaration", "registration", "entry"}
 
@@ -220,5 +199,4 @@ def test_no_path_looks_a_name_up_in_a_servers_agent_list_outside_the_one_rule() 
     packages = Path(__file__).resolve().parents[2]
     found = _name_lookups(packages / "core" / "daimon", packages / "adapters")
 
-    assert not found - _DOOR_FILES, "ask `server.lists_agent` instead of `in <entry>.agents`"
-    assert not _DOOR_FILES - found, "a file that no longer looks a name up leaves the list"
+    assert not found, "ask `server.lists_agent` instead of `in <entry>.agents`"

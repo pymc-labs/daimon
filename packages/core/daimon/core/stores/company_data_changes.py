@@ -1,4 +1,4 @@
-"""Changes to company data an agent prepared and a person's own app confirms.
+"""Changes to company data an agent prepared and a person's own app confirms, or sent itself.
 
 One row, one confirmation, at most one send. `dispatch_started_at` is committed before the first
 byte leaves; nothing sends the row after that. A row's state is read from its times, by the
@@ -38,6 +38,9 @@ START_WITHIN: Final = timedelta(seconds=20)
 UNKNOWN_AFTER: Final = timedelta(seconds=150)
 """Longer than the longest send, so a live one is never called unknown."""
 REPEATS: Final = timedelta(hours=24)
+AGAIN: Final = timedelta(minutes=5)
+"""An app that lost an answer sends the same change again. For so long after it was made, it is
+not sent again."""
 KEPT: Final = timedelta(days=30)
 MAX_WAITING: Final = 10
 PER_HOUR: Final[dict[Kind, int]] = {"everyday": 30, "sensitive": 10, "file": 10}
@@ -46,14 +49,15 @@ _ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 @dataclass(frozen=True, slots=True)
 class Prepared:
-    """What the caller decided about a new change."""
+    """What the caller decided about a new change. One an app sends itself has no agent and no
+    conversation."""
 
     id: uuid.UUID
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     platform_user_id: str
-    agent_id: uuid.UUID
-    conversation: str
+    agent_id: uuid.UUID | None
+    conversation: str | None
     server: str
     registration: str
     tool: str
@@ -222,8 +226,15 @@ async def earlier_same(
     return None
 
 
+async def again_at(session: AsyncSession, earlier: Change) -> datetime | None:
+    """When an app may send this change again; None: now."""
+    at = CompanyDataChange.finished_at + AGAIN
+    return await session.scalar(select(at).where(CompanyDataChange.id == earlier.id, at > _now()))
+
+
 async def store(session: AsyncSession, change: Prepared) -> Change:
-    """Keep a new change, waiting. The database allows one open row per equal change."""
+    """Keep a new change, waiting. The database allows one open row per equal change. A change an
+    app sends itself never waits, so what does is not counted against it."""
     switch = await read_switch(session)
     if not switch.enabled:
         raise SwitchedOff
@@ -239,7 +250,8 @@ async def store(session: AsyncSession, change: Prepared) -> Change:
     waiting = await session.scalar(
         select(func.count()).where(mine, CompanyDataChange.status == "waiting")
     )
-    if (waiting or 0) >= MAX_WAITING:
+    stays = change.conversation is not None or change.kind == "file"
+    if stays and (waiting or 0) >= MAX_WAITING:
         raise TooMany
     drawn = "".join(secrets.choice(_ALPHABET) for _ in range(8))
     await session.execute(

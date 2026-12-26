@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Final
 
+from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.posted_controls.cards import (
     BOX_LIMIT,
     ENV_FILE_KEPT_LINE,
@@ -93,7 +94,8 @@ def _footer(card: PostedCard) -> str | None:
 
 
 def build_adaptive_card(card: PostedCard, *, token: str | None = None) -> dict[str, object]:
-    """Render one posted card; `token` rides in the form button's `task/fetch` data.
+    """Render one posted card; `token` rides in the form button's `task/fetch` data, with the
+    choice the button is.
 
     The token is the opaque request handle, never a secret value, and is
     required whenever the card has a form button (only the `requested` state).
@@ -107,7 +109,8 @@ def build_adaptive_card(card: PostedCard, *, token: str | None = None) -> dict[s
         if button.url is not None:
             actions.append({"type": "Action.OpenUrl", "title": button.label, "url": button.url})
             continue
-        if card.kind in _CONTROL_KINDS and button.custom_id is not None:
+        in_place = card.kind in _CONTROL_KINDS or button.in_place
+        if in_place and button.custom_id is not None:
             execute: dict[str, object] = {
                 "type": "Action.Execute",
                 "title": button.label,
@@ -120,7 +123,12 @@ def build_adaptive_card(card: PostedCard, *, token: str | None = None) -> dict[s
             continue
         if token is None:
             raise ValueError("a card with a private-form button needs its token")
-        data = {"msteams": {"type": "task/fetch"}, "dialog_id": CREDENTIAL_DIALOG, "token": token}
+        _, choice = read_button_value(button.custom_id or "")
+        data = {
+            "msteams": {"type": "task/fetch"},
+            "dialog_id": CREDENTIAL_DIALOG,
+            "token": build_button_value(token, choice),
+        }
         actions.append({"type": "Action.Submit", "title": button.label, "data": data})
     if card.box is not None:
         body.append(_box(card.box))

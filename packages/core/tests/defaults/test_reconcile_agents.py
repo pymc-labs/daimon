@@ -27,18 +27,18 @@ from daimon.core.defaults.report import Action
 from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import door_settings
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
-_reconcile_agent = partial(
-    reconcile_agent, tenant_id=TENANT_ID, dry_run=False, door_names=frozenset()
-)
+_reconcile_agent = partial(reconcile_agent, tenant_id=TENANT_ID, dry_run=False, settings=None)
 
 _DEFAULT_MCP_URL = "https://daimon.example/mcp"
 _OTHER_MCP_URL = "https://other.example/mcp"
+_GITHUB_MCP_URL = "https://api.githubcopilot.com/mcp"
 
 
 def _agent_spec(
@@ -224,7 +224,7 @@ async def test_reconcile_agent_creates_with_custom_skills() -> None:
         tenant_id=TENANT_ID,
         dry_run=False,
         skills_view=[],  # Apply must ignore a stale dry-run snapshot.
-        door_names=frozenset(),
+        settings=None,
     )
     assert outcome.action is Action.CREATED
     assert created_payload["skills"] == [{"type": "custom", "skill_id": "sk_resolved"}], (
@@ -299,7 +299,7 @@ async def test_reconcile_agent_no_op_for_mcp_servers_when_public_url_is_none() -
 
 async def test_reconcile_agent_preserves_author_mcp_and_appends_default_on_update() -> None:
     """spec has author mcp_servers; update branch fires; body has both entries in order."""
-    spec = _agent_spec(mcp_servers=[{"name": "other-mcp", "type": "url", "url": _OTHER_MCP_URL}])
+    spec = _agent_spec(mcp_servers=[{"name": "other-mcp", "type": "url", "url": _GITHUB_MCP_URL}])
     router = _router_with_agents(
         [_tagged_agent(id_="ag_1", name=spec.name, tenant_id=TENANT_ID, version=2)]
     )
@@ -323,7 +323,7 @@ async def test_reconcile_agent_preserves_author_mcp_and_appends_default_on_updat
         "PATCH body must contain exactly 2 mcp_servers entries (author + default); "
         f"got {mcp_servers!r}"
     )
-    assert mcp_servers[0].get("url") == _OTHER_MCP_URL, (
+    assert mcp_servers[0].get("url") == _GITHUB_MCP_URL, (
         "first mcp_servers entry must be the author entry"
     )
     assert mcp_servers[1].get("url") == _DEFAULT_MCP_URL, (
@@ -863,7 +863,7 @@ async def test_a_new_agent_follows_a_workspace_that_turned_memory_off(
         spec,
         tenant_id=tenant.id,
         dry_run=False,
-        door_names=frozenset(),
+        settings=None,
         sessions=db_session_factory,
     )
 
@@ -1178,13 +1178,14 @@ async def test_reconcile_agent_retries_once_on_version_conflict(
     )
 
     if reserved_pair_disappears:
-        with pytest.raises(SpecError, match="isn’t ready yet"):
+        with pytest.raises(SpecError, match="People reach it as a connection"):
             await reconcile_agent(
                 no_retry_client,
                 spec,
                 tenant_id=TENANT_ID,
                 dry_run=False,
-                door_names=frozenset({"orchard-ledger"}),
+                managed=False,
+                settings=door_settings("orchard-ledger"),
             )
         assert retrieve_count == 2 and update_count == 1
         return
@@ -1462,7 +1463,7 @@ async def test_reconcile_agent_when_creating_daimon_beside_the_renamed_seed_then
             dry_run=False,
             managed=False,
             create_only=True,
-            door_names=frozenset(),
+            settings=None,
         )
 
 
@@ -1481,5 +1482,5 @@ async def test_reconcile_agent_when_creating_default_beside_the_seeded_daimon_th
             dry_run=False,
             managed=False,
             create_only=True,
-            door_names=frozenset(),
+            settings=None,
         )

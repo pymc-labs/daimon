@@ -7,9 +7,9 @@ Rehearse the switch and rollback on staging with the same release and inputs.
 Set `DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS` to `true` for the rehearsal and
 `false` in production unless the production owner approves enabling it.
 
-Before registering the receiver in production, deploy a release that includes
-the [signed receiver on the session connector route](https://github.com/pymc-labs/daimon/pull/2242).
-Use the same release requirement for rollback.
+Agents reach the receiver as a [connection](connections.md). Before registering it
+in production, deploy a release where company data servers are connections, and
+keep Connections on. Use the same release requirement for rollback.
 
 After upgrading to [read-only shared memory in private chats](https://github.com/pymc-labs/daimon/pull/2251),
 the next message in an open Claude private chat with writable shared memory
@@ -83,8 +83,7 @@ where you run the `daimon` commands. Steps 10 and 11 need both too, because the
 move reads the old server's address from its registration. The running
 deployment gets the receiver declaration in step 15.
 
-The receiver declaration must serve one workspace and list every agent that
-moves. Each listed name must match exactly one active agent in that workspace.
+The receiver declaration must serve one workspace.
 
 ```bash
 daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"
@@ -137,12 +136,12 @@ After moving a room into or out of a pinned Space, start new threads there.
 Pause deploys through acceptance or rollback. Pause new work and let deliveries
 and approval cards finish. Handle room-set moves in step 8 with services stopped.
 
-Save and detach the old server connections on OpenAI and Gemini agents before
-shutting down. Any such connection blocks the preview in step 10 and the move.
+Note which OpenAI and Gemini agents have the old server, and ask Daimon to take it
+off them before shutting down. Any left blocks the preview in step 10 and the move.
 
 <!-- knowledge: web -->
-In the agent editor, select the old data server and choose **Disconnect**.
-For a plain MCP server, choose **Remove server**, then review and apply the draft.
+If it is the server of [a connection node](web.md#connect-agents-to-a-data-server),
+select it in the agent editor and choose **Disconnect**.
 <!-- /knowledge -->
 
 <!-- step stop -->
@@ -249,7 +248,7 @@ Exit 1 requires review.
 - A read with a saved `ask` rule is refused by the receiver, which has no
   approval step for reads. Clear that rule first if people need the read.
 - This command moves Claude agents. OpenAI and Gemini agents can use receivers
-  for company reads in Discord. Manage their saved connections separately.
+  for company reads in Discord. Take the old server off them yourself.
 
 <!-- step apply-swap -->
 ### 11. Move the agents
@@ -313,13 +312,9 @@ interactive workers on their recorded images. Skip the deploy refresh to keep
 the scheduler stopped. Match names and digests in the MCP and Discord
 `door.declaration` logs. Repoint incoming events as needed.
 
-Once company data is available, the next eligible message in an open Discord
-thread or private chat replaces the session once. The first reply can take
-longer as Daimon carries over a summary and files, or recent text. Budget one
-extra billed turn per person and conversation for each summarized session.
-
-If a restart interrupts an answer in a Discord thread with a recorded
-receiver session, Daimon shows a restart notice. Retry in the same thread.
+Once MCP is up, an admin [reviews the receiver's tools](connections.md#say-what-each-tool-may-do).
+Nobody can use one before that. Then open conversations reach it from their next message.
+If a restart interrupts an answer, retry in the same thread.
 
 <!-- step check -->
 ### 16. Check the working system
@@ -335,7 +330,8 @@ an unsent Gmail draft in a Claude DM and incoming events.
 
 Record and pause other enabled routines. Use
 [`Run now`](routines.md#who-may-do-what) or schedule an owner's private routine
-and a room routine for the test window. Recreate the scheduler on its
+and a room routine for the test window. Each routine asks its owner once whether it
+may use the receiver. Recreate the scheduler on its
 recorded image with the refreshed settings. Match its `door.declaration` log
 to MCP and Discord and verify both reads arrive.
 
@@ -362,9 +358,9 @@ Retire it later, after acceptance and with a separate authorization.
 
 ## Undo the move
 
-Use a release with the session connector route. Older releases can recover
-answers without checking room access. Removing the declaration blocks receiver
-calls and risks interrupting Gemini.
+Use a release with the receiver as a connection. Older releases can recover
+answers without checking room access. Removing the declaration stops every use
+of the receiver at once.
 
 Pause deploys, stop services (step 5) and reconcile completed external writes.
 In the command container, restore agents from step 11 files newest first.
@@ -383,11 +379,12 @@ follow your managed provider's procedure. Use targeted recovery after work
 resumes. [Database restore steps](operations.md#restore-a-database).
 
 Restore deployment and worker settings, event routes, Spaces and agent pins.
-Use recorded images. Start MCP and workers that reattach OpenAI and Gemini.
+Use recorded images. Start MCP and add the old server to the OpenAI and Gemini
+agents that had it.
 Verify the old path, start remaining workers and resume deploys.
 
 The next message in an open thread or private chat that cannot sign in to a
-restored signed server replaces the session once, as step 15 describes.
+restored signed server replaces the session once.
 
 Save files from Claude chats missing restored tools. Use `/new` in Discord DMs.
 In threads Daimon started, [`/new`](direct-messages.md#settings-for-direct-messages)

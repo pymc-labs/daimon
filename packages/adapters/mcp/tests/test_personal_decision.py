@@ -874,7 +874,7 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
         ("body", "unavailable"),
         ("tuple", "unavailable"),
         ("document", "unavailable"),
-        ("agents", "membership"),
+        ("agents", "connection"),
     ],
 )
 async def test_personal_dispatch_refusal(build, monkeypatch, fault, expected):

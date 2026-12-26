@@ -4,6 +4,7 @@ Convert by delete: the new agent is created under the same name, every row keyed
 by the old one moves to it in one transaction (`stores.agent_rekey`), then the old
 one is archived through the raw port. The replacement keeps the rules for the
 shared name.
+It keeps the servers in its definition, whose keys are among those rows.
 Each step is safe to repeat, so a re-run after a crash finishes the move.
 """
 
@@ -19,7 +20,6 @@ import structlog
 from anthropic import AnthropicError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsURLMCPServerParams
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import strip_credentialed_mcp_servers
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import require_anthropic_key
@@ -125,20 +125,9 @@ async def convert_agent_to_daimon(
         if projected is None:
             raise UserFacingError(f"{name} can't be converted.")
         spec = projected.spec
-        servers, _ = await strip_credentialed_mcp_servers(
-            sessionmaker=sessionmaker,
-            tenant_id=tenant_id,
-            source_agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id),
-            mcp_servers=[
-                {"type": "url", "name": s.name, "url": s.url} for s in spec.mcp_servers or ()
-            ],
-            tools=None,
-        )
-        kept = {str(server["name"]) for server in servers or ()}
         record = spec.model_copy(
             update={
                 "model": target,
-                "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
                 # The target host supplies its own tools; Claude skills and model
                 # config have no meaning there.
                 "tools": None,

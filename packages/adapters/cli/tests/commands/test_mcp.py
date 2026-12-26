@@ -724,7 +724,7 @@ _STDIN_ERROR = "Give the deployment choices as one JSON object on standard input
 _DEPLOYMENT_SHAPE = (
     "Invalid deployment choices. Check the required fields and remove unsupported fields."
 )
-_DEPLOYMENT_MEMBERS = "Give one workspace and at least one distinct, nonblank agent name."
+_DEPLOYMENT_MEMBERS = "Give one workspace."
 _DEPLOYMENT_RECEIVER = (
     "Give a valid receiver name, HTTPS address, issuer and public certificate if needed."
 )
@@ -740,7 +740,7 @@ _NO_RECEIVER = "No signed receiver has that name. Check the deployment and serve
 _TRUSTED = "Remove this receiver from trusted annotations before continuing."
 _PUBLIC_ADDRESS = "Set a public MCP address without credentials, a query or a fragment."
 _NO_SIGNED_READS = (
-    "This receiver is unavailable for signed reads. Check its agents, read tools and channel scope."
+    "This receiver is unavailable for signed reads. Check its read tools and channel scope."
 )
 _ADDRESS = "The receiver address conflicts with another connection or cannot be proved distinct. Choose a new address."
 _PERMISSION = "An enabled receiver permission has no usable destination. Check the registration."
@@ -798,7 +798,6 @@ def registration_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
         "url": _RECEIVER_MCP,
         "issuer": "example-issuer",
         "workspaces": ["discord:19"],
-        "agents": [uuid.uuid4().hex],
     }
 
 
@@ -936,7 +935,6 @@ def test_identity_entry_prints_one_loadable_receiver(
         "url": "https://records.example/mcp",
         "issuer": "example-issuer",
         "workspaces": ["discord:19"],
-        "agents": registration_env["agents"],
         "auth": "signed",
         "audience": "records",
         "channel_scoped": False,
@@ -1322,6 +1320,17 @@ def public_certificate() -> str:
     return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
+def test_identity_entry_leaves_out_the_agents_of_a_receiver(
+    runner: CliRunner, registration_env: dict[str, Any], reviewed_file: Path
+) -> None:
+    """The list decides nothing now, so an old file still works and any value will do."""
+    for agents in (["reader"], [], "reader"):
+        choices = registration_env | {"agents": agents}
+        result = _invoke_registration(runner, "identity-entry", reviewed_file, choices)
+        assert result.exit_code == 0, result.stderr
+        assert json.loads(result.stdout) == _configured_receiver(registration_env)
+
+
 @pytest.mark.parametrize(
     ("input_change", "message"),
     [
@@ -1366,25 +1375,18 @@ def public_certificate() -> str:
         pytest.param(
             {"workspaces": ["discord:19", "discord:19"]}, _DEPLOYMENT_MEMBERS, id="two-workspaces"
         ),
-        pytest.param({"agents": []}, _DEPLOYMENT_MEMBERS, id="no-agent"),
-        pytest.param({"agents": [" "]}, _DEPLOYMENT_MEMBERS, id="blank-agent"),
-        pytest.param({"agents": [" withheld-agent"]}, _DEPLOYMENT_MEMBERS, id="padded-agent"),
-        pytest.param(
-            {"agents": ["withheld-agent", "withheld-agent"]},
-            _DEPLOYMENT_MEMBERS,
-            id="repeated-agent",
-        ),
-        pytest.param({"agents": "withheld-agent"}, _DEPLOYMENT_MEMBERS, id="agent-scalar"),
         pytest.param({"door": {"erasure": "false"}}, _PERMISSION_TYPE, id="string-permission"),
         pytest.param({"door": {"personal_claims": 1}}, _PERMISSION_TYPE, id="integer-permission"),
         pytest.param({"door": {"private_answers": None}}, _PERMISSION_TYPE, id="null-permission"),
         pytest.param({"door": {"fourth": False}}, _DEPLOYMENT_SHAPE, id="permission-extra"),
         pytest.param(
-            {"door": {"fourth": True}, "agents": []},
+            {"door": {"fourth": True}, "workspaces": []},
             _DEPLOYMENT_SHAPE,
-            id="shape-before-agents",
+            id="shape-before-workspaces",
         ),
-        pytest.param({"agents": [], "name": "!"}, _DEPLOYMENT_MEMBERS, id="agents-before-name"),
+        pytest.param(
+            {"workspaces": [], "name": "!"}, _DEPLOYMENT_MEMBERS, id="workspaces-before-name"
+        ),
         pytest.param(
             {"url": "http://withheld.example/mcp", "door": {"erasure": "false"}},
             _DEPLOYMENT_RECEIVER,
@@ -1477,7 +1479,6 @@ def test_identity_entry_deployment_input(
         ("http", None, ("identity-entry", "identity-check-tools")),
         ("http-personal", _PERMISSION, ("identity-entry", "identity-check-tools")),
         ("channel-scope", _NO_SIGNED_READS, ("identity-check-tools",)),
-        ("no-agents", _NO_SIGNED_READS, ("identity-check-tools",)),
         ("no-read", _NO_SIGNED_READS, ("identity-check-tools",)),
         ("ordinary-upstream", _ADDRESS, ("identity-entry", "identity-check-tools")),
         ("ordinary-local", _ADDRESS, ("identity-entry", "identity-check-tools")),
@@ -1550,8 +1551,6 @@ def test_identity_entry_and_check_eligibility(
     elif case == "channel-scope":
         configured["channel_scoped"] = True
         ordinary["url"] = _RECEIVER_MCP
-    elif case == "no-agents":
-        configured["agents"] = []
     elif case == "no-read":
         configured["door"] = _reviewed_document(_REVIEWED_TOOLS[1:], _REVIEWED_WARNINGS)
     elif case == "ordinary-upstream":
@@ -1592,10 +1591,8 @@ def test_identity_entry_and_check_eligibility(
         choices["url"] = "https://gateway.example/mcp-identity/records"
     elif case in ("other-local", "other-upstream", "other-ineligible"):
         other_url = "https://spare.example/mcp" if case == "other-local" else _RECEIVER_MCP
-        agents = [] if case == "other-ineligible" else choices["agents"]
-        other.append(
-            _configured_receiver({**choices, "name": "spare", "url": other_url, "agents": agents})
-        )
+        spare = {**choices, "name": "spare", "url": other_url}
+        other.append(_configured_receiver(spare, channel_scoped=case == "other-ineligible"))
         if case == "other-local":
             choices["url"] = "https://gateway.example/mcp-identity/spare"
     elif case == "normalized":
@@ -1677,7 +1674,7 @@ def test_identity_entry_preserves_destinations(
             auth="bearer",
             issuer="",
             audience="",
-            agents=choices["agents"],
+            agents=["reader"],
             workspaces=choices["workspaces"],
         )
         monkeypatch.setenv("DAIMON_MCP_IDENTITY__BEARERS", '{"archive":"withheld-bearer"}')
@@ -1706,7 +1703,7 @@ def test_identity_entry_preserves_destinations(
         if case in ("old-off-new-on", "both-on"):
             choices["door"] = {"erasure": True}
         if case == "old-ineligible-for-reads":
-            old_fields["agents"] = []
+            old_fields["channel_scoped"] = True
     elif case == "distinct-opt-ins":
         old["door"] = choices["door"] = {"erasure": True}
     elif case == "old-target":
