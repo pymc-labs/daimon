@@ -131,14 +131,12 @@ def test_ma_router_dispatch_no_match_raises() -> None:
 
 
 def test_list_response_format() -> None:
-    """list_response produces the MA list envelope: {data: [...], next_page: None}."""
+    """list_response is a last page as the API sends it: `next_page` is left out, not null."""
     response = list_response([{"id": "x"}])
 
     assert response.status_code == 200, "list_response should return 200"
     body = response.json()
-    assert body == {"data": [{"id": "x"}], "next_page": None}, (
-        "list_response should wrap data in MA list envelope"
-    )
+    assert body == {"data": [{"id": "x"}]}, "list_response should wrap data in MA list envelope"
 
 
 def test_shared_constants_are_valid() -> None:

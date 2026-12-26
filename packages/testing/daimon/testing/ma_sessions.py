@@ -117,7 +117,6 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
     json_body,
-    list_response,
     ma_id,
     not_found_response,
     sse_response,
@@ -245,19 +244,21 @@ def _error_response(
 
 
 def _paginate(items: list[dict[str, Any]], params: httpx.QueryParams) -> httpx.Response:
-    """`{data, next_page}` cursor-page envelope shared by sessions.list,
+    """`{data, next_page, prev_page}` cursor-page envelope shared by sessions.list,
     sessions.resources.list, and sessions.events.list. `page` is an opaque
-    string offset into `items`; `limit` truncates."""
+    string offset into `items`; `limit` truncates.
+
+    Live fact (observed 2026-12-26): each list leaves `next_page` out of its last page, a
+    full one too, and never sends it null. sessions.list leaves `prev_page` out of its first."""
     start = int(params.get("page", "0"))
     limit_s = params.get("limit")
     end = start + int(limit_s) if limit_s is not None else len(items)
-    page_items = items[start:end]
-    next_page = str(end) if end < len(items) else None
-    return (
-        list_response(page_items)
-        if next_page is None
-        else httpx.Response(200, json={"data": page_items, "next_page": next_page})
-    )
+    body: dict[str, Any] = {"data": items[start:end]}
+    if end < len(items):
+        body["next_page"] = str(end)
+    if start > 0:
+        body["prev_page"] = str(max(0, start - int(limit_s or start)))
+    return httpx.Response(200, json=body)
 
 
 def _page_response(items: list[FileMetadata], params: httpx.QueryParams) -> httpx.Response:

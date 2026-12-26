@@ -151,8 +151,12 @@ def json_body(request: httpx.Request) -> dict[str, Any]:
 
 
 def list_response(data: list[dict[str, Any]]) -> httpx.Response:
-    """MA LIST shape: {data: [...], next_page: null}."""
-    return httpx.Response(200, json={"data": data, "next_page": None})
+    """MA LIST shape on its last page: {data: [...]}, with no `next_page`.
+
+    Live fact (observed 2026-12-26) for agents, sessions and vaults. Only environments
+    send `next_page: null` instead.
+    """
+    return httpx.Response(200, json={"data": data})
 
 
 def not_found_response(message: str) -> httpx.Response:
