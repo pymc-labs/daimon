@@ -66,6 +66,7 @@ class GitHub:
     head_after_diff: str | None = None
     archives_read: list[str] = field(default_factory=list[str])
     refuse_lines: bool = False
+    refuse_commit: bool = False
     down: bool = False
     fail_posts: int = 0
     review_page_failure: int | None = None
@@ -162,6 +163,8 @@ class GitHub:
                     403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}
                 )
             if self.refuse_lines and body["comments"]:
+                return httpx.Response(422, json={"message": "Unprocessable Entity"})
+            if self.refuse_commit and "commit_id" in body:
                 return httpx.Response(422, json={"message": "Unprocessable Entity"})
             self.reviews.append(
                 body | {"user": {"id": 1, "login": "pymc-daimon[bot]"}, "html_url": "https://r/1"}

@@ -965,6 +965,18 @@ async def test_a_line_github_refuses_goes_in_the_text(world: World) -> None:
     assert "Wrong sign" in world.github.reviews[0]["body"], "with the finding in its text"
 
 
+async def test_a_stale_commit_refusal_posts_the_body_without_a_commit(world: World) -> None:
+    world.github.refuse_lines = True
+    world.github.refuse_commit = True
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(ask_id)).state == "done"
+    assert len(world.github.reviews) == 1
+    posted = world.github.reviews[0]
+    assert "commit_id" not in posted and posted["comments"] == []
+    assert SHA[:8] in posted["body"]
+
+
 async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
     ask_id = await world.ask()
     world.github.down = True

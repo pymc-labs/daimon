@@ -241,9 +241,23 @@ class ReviewRunner:
                         ask.pr_number, cast(dict[str, object], primary), mark=mark
                     )
                 except LineRefused:
-                    url = await client.post_review(
-                        ask.pr_number, cast(dict[str, object], fallback), mark=mark
-                    )
+                    try:
+                        url = await client.post_review(
+                            ask.pr_number, cast(dict[str, object], fallback), mark=mark
+                        )
+                    except httpx.HTTPStatusError as error:
+                        if error.response.status_code != 422:
+                            raise
+                        # GitHub may also refuse the old commit after a force push.
+                        unanchored = dict(fallback)
+                        unanchored.pop("commit_id", None)
+                        url = await client.post_review(ask.pr_number, unanchored, mark=mark)
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 422:
+                        raise
+                    unanchored = dict(fallback)
+                    unanchored.pop("commit_id", None)
+                    url = await client.post_review(ask.pr_number, unanchored, mark=mark)
             elif saved.delivery_kind == "answer":
                 body = payload["body"]
                 if not isinstance(body, str):
