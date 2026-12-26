@@ -29,6 +29,7 @@ from daimon.core.config import (
     GithubReviewsSettings,
     Settings,
 )
+from daimon.core.github_reviews.client import RepoFile
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
@@ -308,6 +309,48 @@ async def test_a_file_left_unread_is_said(world: World) -> None:
     await world.ask()
     await world.drain(world.runner(Model([review_text(files_read=[])])))
     assert "did not read: a.py" in world.github.reviews[0]["body"], "the reader is told"
+
+
+async def test_unavailable_changed_files_are_named_even_if_the_model_claims_them(
+    world: World,
+) -> None:
+    world.github.changed_files += [
+        {"filename": "deleted.py", "status": "removed", "patch": "@@ -1 +0,0 @@\n-old"},
+        {"filename": "binary.png", "status": "modified"},
+        {"filename": "renamed.py", "status": "renamed", "patch": "@@ -1 +1 @@"},
+        {"filename": "mode.py", "status": "modified"},
+    ]
+    await world.ask()
+    names = [item["filename"] for item in world.github.changed_files]
+    await world.drain(world.runner(Model([review_text(files_read=names)])))
+    body = world.github.reviews[0]["body"]
+    for path in ("deleted.py", "binary.png", "renamed.py", "mode.py"):
+        assert path in body, f"{path} was named as unread"
+
+
+async def test_cut_and_dropped_outsider_files_are_named_unread(world: World) -> None:
+    world.github.author = "eve"
+    names = [f"f{i}.py" for i in range(7)]
+    world.github.changed_files = [
+        {"filename": name, "status": "modified", "patch": "@@ -1 +1 @@\n+x"} for name in names
+    ]
+    world.github.archive_files = [
+        RepoFile(f"top/{name}", b"x" * (150_000 if i == 0 else 100_000))
+        for i, name in enumerate(names)
+    ]
+    await world.ask()
+    await world.drain(world.runner(Model([review_text(files_read=names)])))
+    body = world.github.reviews[0]["body"]
+    assert "f0.py" in body, "the cut file is named"
+    assert "f6.py" in body, "the file that exceeds the combined text limit is named"
+
+
+async def test_a_cut_diff_names_its_changed_files_as_unread(world: World) -> None:
+    world.github.author = "eve"
+    world.github.diff_text += "x" * 400_000
+    await world.ask()
+    await world.drain(world.runner(Model([review_text(files_read=["a.py"])])))
+    assert "did not read: a.py" in world.github.reviews[0]["body"]
 
 
 async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:

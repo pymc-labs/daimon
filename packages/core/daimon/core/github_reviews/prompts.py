@@ -25,7 +25,7 @@ INLINE: Final = """The change (unified diff):
 {diff}
 </diff>
 
-The changed files in full, at the pull request's newest commit {sha}:
+The available changed file text at the pull request's commit {sha}:
 
 <files>
 {files}

@@ -33,13 +33,36 @@ class ReviewRequest:
     text: str
     mark: str
     comments: tuple[Mapping[str, object], ...]
+    unread: tuple[str, ...] = ()
 
     def payload(self) -> dict[str, object]:
         """The body of `POST /pulls/{n}/reviews`: a comment, never an approval."""
+        reserve = 80 if self.unread else 0
+        budget = BODY_MAX - len(self.mark) - 2 - reserve
+        text = self.text
+        if len(text) > budget:
+            cut = "\n\n(cut here: too long)"
+            text = text[: budget - len(cut)] + cut
+        if self.unread:
+            prefix = "\n\nChanged files I did not read: "
+            names = ""
+            included = 0
+            for path in self.unread:
+                name = clean(path, len(path) * 2 + 100)
+                candidate = names + (", " if names else "") + name
+                left = len(self.unread) - included - 1
+                suffix = f" ({left} changed files left out)" if left else ""
+                if len(text + prefix + candidate + suffix + "\n\n" + self.mark) > BODY_MAX:
+                    break
+                names, included = candidate, included + 1
+            left = len(self.unread) - included
+            if left:
+                names += f" ({left} changed files left out)"
+            text += prefix + names
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
-            "body": f"{self.text[:BODY_MAX]}\n\n{self.mark}",
+            "body": f"{text}\n\n{self.mark}",
             "comments": [dict(comment) for comment in self.comments],
         }
 
@@ -133,12 +156,6 @@ def build_review(
         parts.append(_since(review, earlier))
     if loose:
         parts.append("### Not tied to a changed line\n\n" + "\n\n".join(loose))
-    gaps = list[str]()
-    if unread:
-        more = f" and {len(unread) - 20} more" if len(unread) > 20 else ""
-        gaps.append("Changed files I did not read: " + ", ".join(unread[:20]) + more)
-    if gaps:
-        parts.append(_bullets(gaps))
     # Folded: on a phone the findings come first.
     details = f"**What I ran**\n\n{_bullets(review.ran)}"
     if review.not_checked:
@@ -151,6 +168,7 @@ def build_review(
         text="\n\n".join(part for part in parts if part),
         mark=mark(ask_id),
         comments=tuple(comments),
+        unread=tuple(unread),
     )
 
 

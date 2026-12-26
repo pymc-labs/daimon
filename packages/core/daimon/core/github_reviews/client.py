@@ -86,6 +86,12 @@ class RepoFile:
 
 
 @dataclass(frozen=True)
+class ChangedFile:
+    path: str
+    available_in_diff: bool
+
+
+@dataclass(frozen=True)
 class PullRequest:
     number: int
     title: str
@@ -243,6 +249,21 @@ class RepoClient:
             if error.response.status_code == 406:  # GitHub's answer over 20,000 lines
                 raise RepoTooLarge from error
             raise
+
+    async def changed_files(self, number: int) -> list[ChangedFile]:
+        """GitHub's complete file list, including changes with no commentable lines."""
+        files: list[ChangedFile] = []
+        for item in await self._pages(f"pulls/{number}/files"):
+            path, status, patch = item.get("filename"), item.get("status"), item.get("patch")
+            if not isinstance(path, str) or not path:
+                raise ValueError("GitHub returned a changed file without its name")
+            files.append(
+                ChangedFile(
+                    path,
+                    status not in ("removed", "renamed") and isinstance(patch, str) and bool(patch),
+                )
+            )
+        return files
 
     async def discussion(self, pr: PullRequest) -> str:
         """The pull request's text and its people's comments, without Daimon's own posts."""

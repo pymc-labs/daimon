@@ -28,7 +28,6 @@ from daimon.core.github_reviews.client import (
     pack,
     passing,
 )
-from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import (
     Finding,
     Review,
@@ -65,6 +64,8 @@ class _Material:
     texts: str
     """The changed files, for a worker that gets no archive."""
     archive: bytes | None
+    changed_paths: tuple[str, ...]
+    unavailable: tuple[str, ...]
 
     @property
     def trusted(self) -> bool:
@@ -72,8 +73,8 @@ class _Material:
         return self.archive is not None
 
     def changed(self) -> list[str]:
-        """The changed files that still exist and hold text."""
-        return sorted(diff_lines(self.diff))
+        """Every changed file GitHub listed, including files with no diff lines."""
+        return list(self.changed_paths)
 
     @property
     def places(self) -> str:
@@ -491,22 +492,53 @@ class ReviewRunner:
         # AGENTS.md and CLAUDE.md are often one file under two names.
         rules = "\n\n".join(dict.fromkeys(rule for rule in found if rule))[:60_000]
         diff, discussion = await client.diff(pr.number), await client.discussion(pr)
+        changed = await client.changed_files(pr.number)
         files = await client.files_at(pr.head_sha)
+        names = {file.path for file in files}
+        unavailable = {
+            item.path for item in changed if not item.available_in_diff or item.path not in names
+        }
+        changed_paths = tuple(sorted({item.path for item in changed}))
+        if not trusted and len(diff) > _DIFF_MAX:
+            unavailable.update(changed_paths)
         if not trusted:
-            changed = diff_lines(diff)
-            texts = "\n\n".join(
-                f"--- {file.path}\n{file.data[:_FILE_MAX].decode(errors='replace')}"
-                for file in files
-                if file.path in changed
+            parts: list[str] = []
+            size = 0
+            for file in files:
+                if file.path not in changed_paths or file.path in unavailable:
+                    continue
+                block = f"--- {file.path}\n{file.data[:_FILE_MAX].decode(errors='replace')}"
+                if len(file.data) > _FILE_MAX or size + len(block) > _FILES_MAX:
+                    unavailable.add(file.path)
+                if size + len(block) <= _FILES_MAX:
+                    parts.append(block)
+                    size += len(block)
+            return _Material(
+                pr,
+                diff,
+                discussion,
+                rules,
+                "\n\n".join(parts),
+                None,
+                changed_paths,
+                tuple(sorted(unavailable)),
             )
-            return _Material(pr, diff, discussion, rules, texts[:_FILES_MAX], None)
         packed = [RepoFile(f"repo/{file.path}", file.data, file.executable) for file in files]
         packed += [
             RepoFile("pr/diff.patch", diff.encode()),
             RepoFile("pr/pull_request.md", discussion.encode()),
             RepoFile("pr/house_rules.md", rules.encode()),
         ]
-        return _Material(pr, diff, discussion, rules, "", await asyncio.to_thread(pack, packed))
+        return _Material(
+            pr,
+            diff,
+            discussion,
+            rules,
+            "",
+            await asyncio.to_thread(pack, packed),
+            changed_paths,
+            tuple(sorted(unavailable)),
+        )
 
     async def _run(self, order: Order) -> Answer:
         async with self.sm() as db:
@@ -636,7 +668,7 @@ class ReviewRunner:
             ran_code=material.trusted,
             moved=moved,
             earlier=earlier,
-            unread=unread(changed, review),
+            unread=sorted(set(unread(changed, review)) | set(material.unavailable)),
         )
         flat = publish.without_lines(request, review)
         await self._save_and_deliver(

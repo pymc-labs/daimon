@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 import pytest
@@ -16,7 +17,7 @@ from daimon.core.github_reviews.findings import (
     read_review,
     unread,
 )
-from daimon.core.github_reviews.publish import build_review, clean, mark, without_lines
+from daimon.core.github_reviews.publish import BODY_MAX, build_review, clean, mark, without_lines
 from daimon.testing.github_reviews import comment_event
 
 ASK_ID = uuid.UUID(int=7)
@@ -198,6 +199,31 @@ def test_only_the_last_json_block_counts_and_odd_values_are_survived() -> None:
 
 def test_unread_names_the_files_the_review_left_out() -> None:
     assert unread(["a.py", "b.py"], Review(files_read=["./a.py"])) == ["b.py"], "b.py was missed"
+
+
+def test_every_unread_name_is_kept_until_the_body_limit() -> None:
+    names = [f"missing/{i:04d}/" + "x" * 70 for i in range(1000)]
+    request = build_review(
+        Review(),
+        diff="",
+        sha="a" * 40,
+        ask_id=ASK_ID,
+        ran_code=False,
+        moved=False,
+        unread=names,
+    )
+    body = str(request.payload()["body"])
+    included = sum(name in body for name in names)
+    found = re.search(r"\((\d+) changed files left out\)", body)
+    assert found is not None and included + int(found[1]) == len(names)
+    assert len(body) <= BODY_MAX + len(mark(ASK_ID)) + 2
+    assert body.endswith(mark(ASK_ID))
+
+
+def test_a_long_files_read_list_is_not_cut_at_two_hundred() -> None:
+    names = [f"file-{i}.py" for i in range(250)]
+    review = read_review(json.dumps({"summary": "S", "findings": [], "files_read": names}))
+    assert review is not None and unread(names, review) == []
 
 
 def test_an_archive_round_trip_drops_the_top_folder() -> None:

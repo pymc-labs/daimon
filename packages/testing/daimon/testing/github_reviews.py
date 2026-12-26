@@ -61,6 +61,7 @@ class GitHub:
 
     pushers: dict[str, int] = field(default_factory=lambda: {"ana": 5, "bo": 6})
     author: str = "bo"
+    diff_text: str = DIFF
     head: str = SHA
     refuse_lines: bool = False
     down: bool = False
@@ -77,6 +78,14 @@ class GitHub:
     """The conversation so far: who, and what."""
     comments: dict[int, str] = field(default_factory=dict[int, str])
     reviews: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    changed_files: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {"filename": "a.py", "status": "modified", "patch": "@@ -1 +1,2 @@\n one\n+two"}
+        ]
+    )
+    archive_files: list[RepoFile] = field(
+        default_factory=lambda: [RepoFile("top/a.py", b"one\ntwo\n")]
+    )
     replies: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     reactions: list[str] = field(default_factory=list[str])
     token_bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
@@ -102,7 +111,7 @@ class GitHub:
             )
         if path == "pulls/12":
             if "diff" in request.headers["accept"]:
-                return httpx.Response(200, text=DIFF)
+                return httpx.Response(200, text=self.diff_text)
             ids = {"ana": 5, "bo": 6, "eve": 8}
             return httpx.Response(
                 200,
@@ -123,8 +132,12 @@ class GitHub:
                     "user": {"id": ids[self.author], "login": self.author},
                 },
             )
+        if path == "pulls/12/files":
+            page = int(request.url.params.get("page", "1"))
+            size = int(request.url.params.get("per_page", "30"))
+            return httpx.Response(200, json=self.changed_files[(page - 1) * size : page * size])
         if path.startswith("tarball/"):
-            return httpx.Response(200, content=pack([RepoFile("top/a.py", b"one\ntwo\n")]))
+            return httpx.Response(200, content=pack(self.archive_files))
         if path.startswith("contents/"):
             return httpx.Response(404)
         if path.endswith("/reactions"):

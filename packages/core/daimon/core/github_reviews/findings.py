@@ -24,8 +24,13 @@ def _texts(value: object) -> list[str]:
     )
 
 
+def _paths(value: object) -> list[str]:
+    return [_text(item) for item in cast(list[object], value)] if isinstance(value, list) else []
+
+
 type Text = Annotated[str, BeforeValidator(_text)]
 type Texts = Annotated[list[str], BeforeValidator(_texts)]
+type Paths = Annotated[list[str], BeforeValidator(_paths)]
 type Severity = Annotated[
     Literal["must_fix", "should_fix", "nit"],
     BeforeValidator(lambda v: v if v in ("must_fix", "should_fix", "nit") else "should_fix"),
@@ -56,7 +61,7 @@ class Review(BaseModel):
     summary: Text = ""
     findings: list[Finding] = Field(default_factory=list[Finding])
     earlier: list[Earlier] = Field(default_factory=list[Earlier])
-    files_read: Texts = Field(default_factory=list[str])
+    files_read: Paths = Field(default_factory=list[str])
     ran: Texts = Field(default_factory=list[str])
     not_checked: Texts = Field(default_factory=list[str])
 
