@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from decimal import Decimal
 
 import pytest
@@ -12,7 +13,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _LISTED = "111111111111111111"
@@ -251,13 +252,12 @@ async def test_archiving_keeps_the_clock_of_a_workspace_the_list_refuses(
 ) -> None:
     """One rule: archiving an already archived or retired workspace the list refuses leaves
     `archived_at` and `retired_at` as they were. Everything else archives as before."""
-    from daimon.testing.builders import mark_retired
 
     first = await provision_tenant(db_session_factory, platform="discord", workspace_id=_OTHER)
     if state != "live":
         await set_provision_status(db_session_factory, tenant_id=first.tenant_id, archive=True)
     if state == "retired":
-        await mark_retired(db_session_factory, first.tenant_id)
+        await _mark_retired(db_session_factory, first.tenant_id)
     async with db_session_factory() as session:
         before = await get_tenant(session, first.tenant_id)
     allowed = AllowedWorkspaces(discord=frozenset({_OTHER if listed else _LISTED}))
@@ -311,3 +311,13 @@ def test_teams_installs_cannot_be_built_without_the_list() -> None:
 
     allowed = inspect.signature(TeamInstalls).parameters["allowed"]
     assert allowed.default is inspect.Parameter.empty
+
+
+async def _mark_retired(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> None:
+    """Mark an archived workspace retired, as `daimon tenants retire` does when it finishes."""
+    async with sessionmaker.begin() as session:
+        await session.execute(
+            text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": tenant_id}
+        )

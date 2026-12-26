@@ -19,6 +19,7 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.builders import provision_workspace
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -413,14 +414,13 @@ async def test_the_bot_leaving_an_already_archived_refused_server_keeps_its_cloc
     db_session_factory: async_sessionmaker[AsyncSession], retired: bool
 ) -> None:
     from daimon.core.stores.tenants import get_tenant
-    from daimon.testing.builders import mark_retired
 
     await _world(db_session_factory)
     from daimon.core.ma_identity import derive_tenant_uuid
 
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(_REFUSED))
     if retired:
-        await mark_retired(db_session_factory, tenant_id)
+        await _mark_retired(db_session_factory, tenant_id)
     async with db_session_factory() as session:
         before = await get_tenant(session, tenant_id)
     bot = _bot(db_session_factory, (str(_LISTED),))
@@ -456,3 +456,13 @@ async def test_a_wake_in_an_archived_server_opens_nothing_and_is_pushed_back(
     assert await bot._open_wake_thread(wake) is False  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage]
     private.assert_not_called()
     scoped.assert_not_called()
+
+
+async def _mark_retired(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> None:
+    """Mark an archived workspace retired, as `daimon tenants retire` does when it finishes."""
+    async with sessionmaker.begin() as session:
+        await session.execute(
+            text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": tenant_id}
+        )

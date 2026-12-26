@@ -177,19 +177,6 @@ async def provision_workspace(
     )
 
 
-async def mark_retired(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> None:
-    """Mark an archived workspace retired, as `daimon tenants retire` does when it finishes."""
-    from daimon.core._models import Tenant
-    from sqlalchemy import func
-
-    async with sessionmaker.begin() as session:
-        await session.execute(
-            update(Tenant).where(Tenant.id == tenant_id).values(retired_at=func.now())
-        )
-
-
 async def admit_chat(
     deps: TurnDeps,
     tenant: TenantRow | uuid.UUID,

@@ -1351,8 +1351,8 @@ class SlackApp:
 
         # ACK FIRST for all non-view_submission envelope types.
         if is_app_mention:
-            # Cover the ack-to-task handoff too: a signal can arrive while this
-            # await is suspended after Slack has received the response.
+            # Cover the ack-to-task handoff too: a signal can arrive while the ack or the
+            # gate's read is suspended after Slack has received the response.
             self._mention_acks_pending += 1
         try:
             await client.send_socket_mode_response(  # ACK FIRST — no I/O before this line
@@ -1362,10 +1362,15 @@ class SlackApp:
             if is_app_mention:
                 self._mention_acks_pending -= 1
             raise
-        if is_app_mention:
-            # No await occurs before the handler task is registered below.
-            self._mention_acks_pending -= 1
-        if await self._workspace_refused(payload):
+        try:
+            refused = await self._workspace_refused(payload)
+        finally:
+            if is_app_mention:
+                # Counted through the gate's read too, since a signal can arrive while it is
+                # suspended. No await occurs between here and the handler task's
+                # registration below.
+                self._mention_acks_pending -= 1
+        if refused:
             # Acked, and nothing more: no reply, no row, no name, no run. A removal is the
             # one exception: it must always reach the teardown, which for a workspace that
             # is already archived or retired cleans up and changes neither state nor clock.

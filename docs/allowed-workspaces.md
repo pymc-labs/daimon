@@ -56,6 +56,9 @@ runs without the list sets the server up again if someone invites it:
 daimon tenants leave discord SERVER_ID
 ```
 
+Compare the list with `daimon tenants list` before you leave servers: a workspace you keep
+but left out of the list works until its next removal, and then stays removed until you add it.
+
 The command works by id, not by name. It refuses a server that is on the list,
 and it refuses when no list is set. It shows the server's name, id, balance,
 routines and last use, then asks you to type the id. `--confirm-id SERVER_ID`

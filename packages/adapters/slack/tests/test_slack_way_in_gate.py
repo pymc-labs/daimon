@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import time
+import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +22,7 @@ from daimon.testing.turn_fakes import deps_for
 from pydantic import SecretStr
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _LISTED = "TLISTED1"
@@ -167,11 +170,10 @@ async def test_a_removal_cleans_up_a_retired_workspace_without_restarting_its_cl
 ) -> None:
     from daimon.core.ma_identity import derive_tenant_uuid
     from daimon.core.stores.tenants import get_tenant
-    from daimon.testing.builders import mark_retired
 
     await _world(db_session_factory)
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_RETIRED)
-    await mark_retired(db_session_factory, tenant_id)
+    await _mark_retired(db_session_factory, tenant_id)
     await _store_token(db_session_factory, _RETIRED)
     async with db_session_factory() as session:
         before = await get_tenant(session, tenant_id)
@@ -226,3 +228,44 @@ async def test_a_string_user_does_not_break_the_gate(
 ) -> None:
     app = _app(db_session_factory, (_LISTED,))
     assert await app._workspace_refused({"user": "U1"}) in {True, False}  # pyright: ignore[reportPrivateUsage]
+
+
+async def _mark_retired(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> None:
+    """Mark an archived workspace retired, as `daimon tenants retire` does when it finishes."""
+    async with sessionmaker.begin() as session:
+        await session.execute(
+            text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": tenant_id}
+        )
+
+
+async def test_a_mention_is_still_counted_while_the_gate_reads(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A shutdown while the gate reads must wait for the mention, which Slack will not resend."""
+    app, socket = _app(db_session_factory, (_LISTED,)), _Socket()
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_gate(_payload: dict[str, Any]) -> bool:
+        reading.set()
+        await release.wait()
+        return False
+
+    handled = AsyncMock()
+    req_type, payload = _mention(_LIVE)
+    with (
+        patch.object(app, "_workspace_refused", new=slow_gate),
+        patch.object(SlackApp, "_handle_app_mention", new=handled),
+        patch("daimon.adapters.slack.app.remember_payload_names", new=MagicMock()),
+    ):
+        task = asyncio.create_task(
+            app.on_request(socket, SocketModeRequest(req_type, "env", payload))  # type: ignore[arg-type]
+        )
+        await reading.wait()
+        assert app._mention_acks_pending == 1, "a drain now sees the mention"  # pyright: ignore[reportPrivateUsage]
+        release.set()
+        await task
+        await _drain(app)
+    assert app._mention_acks_pending == 0  # pyright: ignore[reportPrivateUsage]
+    handled.assert_called_once()
