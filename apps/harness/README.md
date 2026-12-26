@@ -204,8 +204,8 @@ and an estimate from the bytes sent and received. When its provider has a usage
 lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
 records the measured usage under the same request ID, after `turn_ended` if the
 turn is over; else it records the estimate, marked `estimated`. A lookup a stop
-cut short is taken up again at the next start, and holds the worker busy until
-then. A request a restart found open closes with the estimate its start recorded.
+cut short is taken up again at the next start, so it never holds the worker busy.
+A request a restart found open closes with the estimate its start recorded.
 An own-key request's cost adds the provider's charge to the gateway's fee.
 `/v0/complete` streams its call and records the same way: a call cut or failed
 after it was sent answers `completed` with no text and its usage, also after a

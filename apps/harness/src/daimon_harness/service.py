@@ -534,17 +534,12 @@ class Supervisor:
             self.tasks.pop(turn_id, None)
 
     def busy(self) -> bool:
-        """A turn is running, or a stopped request's cost is still being looked up; a turn
-        parked on an approval or host call is not."""
-        return (
-            any(
-                not task.done()
-                and not (turn_id in self.contexts and self.contexts[turn_id].pending)
-                for turn_id, task in self.tasks.items()
-            )
-            or any(not cleanup.done() for cleanup in self.cleanups.values())
-            or any(not lookup.done() for lookup in lookups.values())
-        )
+        """A turn is running; one parked on an approval or host call is not. Nor is a stopped
+        request's cost still being looked up: a stop leaves it to the next start."""
+        return any(
+            not task.done() and not (turn_id in self.contexts and self.contexts[turn_id].pending)
+            for turn_id, task in self.tasks.items()
+        ) or any(not cleanup.done() for cleanup in self.cleanups.values())
 
     async def report_unsettled(self, session_id: str | None = None) -> None:
         """Take up again each request the journal shows closed as `usage_unavailable` and not
