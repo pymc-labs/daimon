@@ -130,7 +130,11 @@ def _without_saved_links(text: str, message: GraphMessage) -> str:
         if all(stripped[n] in ("", "[image]") or stripped[n].startswith("- ") for n in tail):
             dropped = {start, *(n for n in tail if stripped[n].startswith("- "))}
     else:
-        links = [{f"- {name}", file_link(name, url)} for name, url in linked_files(message)]
+        links = [
+            # The last is how an older answer wrote a name that has markdown characters.
+            {f"- {name}", file_link(name, url), f"- [{name}]({url})"}
+            for name, url in linked_files(message)
+        ]
         index = len(lines)
         while index and links:
             index -= 1
