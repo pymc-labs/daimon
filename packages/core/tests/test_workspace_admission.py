@@ -176,6 +176,54 @@ async def test_an_archived_workspace_on_the_list_is_brought_back(
     assert row.archived_at is None
 
 
+async def test_a_retired_workspace_is_refused_while_unlisted_then_comes_back_once_listed(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The whole life: refused while unlisted, restored once listed, one trial credit only."""
+    from daimon.core.stores.tenant_ledger import get_balance
+    from sqlalchemy import update
+
+    credit = Decimal("10")
+    first = await provision_tenant(
+        db_session_factory, platform="discord", workspace_id=_OTHER, signup_credit=credit
+    )
+    await set_provision_status(db_session_factory, tenant_id=first.tenant_id, archive=True)
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            update(Tenant).where(Tenant.id == first.tenant_id).values(retired_at=func.now())
+        )
+
+    unlisted = AllowedWorkspaces(discord=frozenset({_LISTED}))
+    with pytest.raises(WorkspaceNotAllowed):
+        await provision_tenant(
+            db_session_factory,
+            platform="discord",
+            workspace_id=_OTHER,
+            signup_credit=credit,
+            allowed=unlisted,
+        )
+    row = await get_tenant(db_session, first.tenant_id)
+    assert row is not None and row.archived_at is not None and row.retired_at is not None
+    assert unlisted.refuses_row("discord", _OTHER, row)
+
+    listed = AllowedWorkspaces(discord=frozenset({_OTHER}))
+    await provision_tenant(
+        db_session_factory,
+        platform="discord",
+        workspace_id=_OTHER,
+        signup_credit=credit,
+        allowed=listed,
+    )
+    assert await set_provision_status(
+        db_session_factory, tenant_id=first.tenant_id, clear_archive=True, allowed=listed
+    )
+    db_session.expire_all()
+    row = await get_tenant(db_session, first.tenant_id)
+    assert row is not None and (row.archived_at, row.retired_at) == (None, None)
+    assert not listed.refuses_row("discord", _OTHER, row)
+    assert await get_balance(db_session, tenant_id=first.tenant_id) == credit, "no second credit"
+
+
 async def test_archiving_works_for_a_workspace_that_is_not_listed(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

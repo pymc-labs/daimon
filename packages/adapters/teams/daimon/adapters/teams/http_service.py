@@ -479,6 +479,9 @@ def create_teams_http_service(
     )
 
     feedback = TeamsFeedback(runtime, direct, spawn=spawn)
+    # First, so it covers every handler registered after it, now or later: nothing from an
+    # organisation the allowed list refuses is handled, and nothing is sent back to it.
+    teams_app.use(installs.gate)
     teams_app.on_message(turns.handle_message)
     teams_app.on_install_add(installs.on_install)
     if subscriptions is not None:

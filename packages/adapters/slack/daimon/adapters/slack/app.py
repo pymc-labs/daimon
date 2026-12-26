@@ -313,7 +313,7 @@ from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
     delete_slack_turn_context,
 )
-from daimon.core.stores.tenants import get_tenant, get_turn_cap
+from daimon.core.stores.tenants import get_tenant, get_tenant_liveness, get_turn_cap
 from daimon.core.stores.thread_agent_bindings import get_binding as get_setup_binding
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
@@ -372,6 +372,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import answers, chat_cards
+from daimon.core.workspace_admission import AllowedWorkspaces
 from mux.errors import MuxError, ProviderError, ScopeViolation
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
@@ -1185,6 +1186,40 @@ class SlackApp:
                 logged=False,
             )
 
+    async def _workspace_refused(self, payload: dict[str, Any]) -> bool:
+        """Whether the allowed list refuses the workspace this envelope came from.
+
+        The one check at the way in, for every kind of envelope. It reads the database
+        only when a list is set for Slack and the workspace is not on it, and afresh each
+        time, so a retire takes effect at the next event. A workspace that is archived,
+        retired or unknown is refused; so is one whose row cannot be read.
+        """
+        allowed = AllowedWorkspaces.of(self.runtime.settings)
+        if not allowed.restricts("slack"):
+            return False
+        event: dict[str, Any] = payload.get("event") or {}
+        team: object = payload.get("team")
+        sender: dict[str, Any] = payload.get("user") or {}
+        in_team: str = (
+            str(cast("dict[str, Any]", team).get("id") or "")
+            if isinstance(team, dict)
+            else str(team or "")
+        )
+        team_id = str(
+            payload.get("team_id") or event.get("team") or in_team or sender.get("team_id") or ""
+        )
+        if allowed.allows("slack", team_id):
+            return False
+        try:
+            row = await get_tenant_liveness(
+                self.runtime.sessionmaker,
+                derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            )
+        except Exception:  # an unreadable row is not a reason to answer an unlisted workspace
+            log.warning("slack.workspace_gate_unread", team_id=team_id)
+            return True
+        return allowed.refuses_row("slack", team_id, row)
+
     async def on_request(
         self,
         client: AsyncBaseSocketModeClient,
@@ -1226,6 +1261,13 @@ class SlackApp:
         # view_submission acks WITH the computed response_action payload.
         # evaluate_delete_submission is PURE (no I/O), safe to call before the ack.
         # All other envelope types fall through to the unconditional empty ack below.
+        if (
+            req.type == "interactive"
+            and payload.get("type") in {"view_submission", "block_suggestion"}
+            and await self._workspace_refused(payload)
+        ):
+            await client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
+            return
         if req.type == "interactive" and payload.get("type") == "view_submission":
             view_vs: dict[str, Any] = payload.get("view") or {}
             cb_id: str = str(view_vs.get("callback_id") or "")
@@ -1292,6 +1334,8 @@ class SlackApp:
         if is_app_mention:
             # No await occurs before the handler task is registered below.
             self._mention_acks_pending -= 1
+        if await self._workspace_refused(payload):
+            return  # acked, and nothing more: no reply, no row, no name, no run
         # For /billing's top spenders; in the background, never failing the event.
         remember_payload_names(self.runtime.sessionmaker, req.type, payload)
         if req.type == "events_api" and all(event_channel(payload)):

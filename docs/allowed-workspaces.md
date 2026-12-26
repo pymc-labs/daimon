@@ -20,12 +20,25 @@ workspace.
 
 ## What people see
 
-In an archived Discord server that is not listed, the bot stays silent: no
-welcome, no signup credit, no notice, and its commands answer as in an unregistered
-server. Only `/privacy` still works there. It logs `guild_not_allowed` once for each
-start. Slack's install page says who can install, and its callback says that this
-Daimon does not take new workspaces. A Teams organisation that is not listed gets no
-welcome.
+Nothing from a workspace that is archived, retired or unknown and not listed is
+handled: no reply, card, reaction, saved name, workflow run or alert. Each platform
+checks once, where events come in, so a feature added later is covered.
+
+- **Discord.** The bot stays silent, with one exception: a command, button or form
+  from that server gets the notice an unregistered server gets, because Discord shows
+  an error to anyone who gets no answer. `/privacy` and the panel it opens still work.
+  It logs `guild_not_allowed` once for each start.
+- **Slack.** Slack's install page says who can install, and its callback says that
+  this Daimon does not take new workspaces. A workspace archived by
+  `daimon tenants retire` keeps its token, and Slack still sends its events. They are
+  acknowledged and dropped.
+- **Teams.** An organisation that is not listed gets no welcome, no alert and no
+  reply. A database that cannot be read counts as a refusal for an organisation that
+  is not listed.
+
+The check reads the database only when a list is set for that platform and the
+workspace is not on it. It reads afresh for every event, so a retire takes effect at
+the next one. A listed workspace never waits on a read.
 
 ## Make the bot leave a server
 

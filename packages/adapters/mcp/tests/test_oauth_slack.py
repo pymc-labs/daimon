@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
@@ -796,7 +796,12 @@ async def _install_with_list(
     revoked: list[str] | None = None,
 ) -> httpx.Response:
     """Run an install with the Slack list set. `revoked` collects the tokens that Daimon
-    sent to Slack's auth.revoke; `revoke` is Slack's answer to that call."""
+    sent to Slack's auth.revoke; `revoke` is Slack's answer to that call.
+
+    Slack's answers are DOCUMENTED, not observed: `{"ok": true}` for a revoked token and
+    `{"ok": false, "error": "invalid_auth"}` for one it does not know. A live call would
+    revoke a real install's token, so none was made; the one to check on staging is whether
+    Slack then sends `tokens_revoked` for the workspace (see the pull request)."""
     from daimon.core.config import AllowedWorkspacesSettings
 
     settings = _build_slack_settings().model_copy(
@@ -882,6 +887,31 @@ async def test_a_workspace_we_hold_a_token_for_is_not_revoked_when_refused(
     r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
     assert r.status_code == 403
     assert revoked == []
+
+
+async def test_a_workspace_archived_during_the_install_is_refused_with_no_token_and_a_revoke(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live at the first call, archived before the second: the token is taken out and revoked."""
+    from daimon.adapters.mcp import oauth_slack
+
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    real = oauth_slack.provision_tenant
+
+    async def live_then_archived(*args: Any, **kwargs: Any) -> Any:
+        found = await real(*args, **kwargs)
+        await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+        return found
+
+    # patch-ok: the window between two calls cannot be hit any other way; the body is unchanged.
+    monkeypatch.setattr(oauth_slack, "provision_tenant", live_then_archived)
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
+    assert r.status_code == 403
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    assert revoked == ["Bearer xoxb-bot-token"]
 
 
 async def test_callback_does_not_bring_back_an_archived_workspace_that_is_not_listed(

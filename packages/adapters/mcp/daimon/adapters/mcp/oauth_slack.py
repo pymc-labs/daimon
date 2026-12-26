@@ -49,7 +49,7 @@ from daimon.core.stores.slack_bot_tokens import (
 from daimon.core.stores.slack_user_tokens import upsert_slack_user_token
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import set_provision_status
-from daimon.core.workspace_admission import REFUSAL_SENTENCE, AllowedWorkspaces, WorkspaceNotAllowed
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.exc import SQLAlchemyError
@@ -270,6 +270,8 @@ def _connected_html() -> HTMLResponse:
     return _page(title="daimon — Slack account connected", state_bar="", body_html=body)
 
 
+_REFUSAL_SENTENCE = "This Daimon does not take new workspaces."
+
 _ERROR_COPY: dict[str, tuple[str, str, int]] = {
     "expired": (
         "this install link expired",
@@ -291,7 +293,7 @@ _ERROR_COPY: dict[str, tuple[str, str, int]] = {
         "open daimon's connect link from your own Slack account and try again. nothing was saved.",
         400,
     ),
-    "not_allowed": (REFUSAL_SENTENCE, "Nothing was saved.", 403),
+    "not_allowed": (_REFUSAL_SENTENCE, "Nothing was saved.", 403),
 }
 
 
@@ -565,10 +567,14 @@ def build_oauth_slack_routes(
                 sessionmaker, tenant_id=tenant.tenant_id, clear_archive=True, allowed=allowed
             )
         except WorkspaceNotAllowed:
-            # Archived between the two calls; its token was just stored, so take it out.
+            # Archived between the two calls; its token was just stored, so take it out,
+            # and revoke the one Slack minted: no one holds it now.
+            logger.warning("slack install refused: workspace not allowed", team_id=team_id)
             async with sessionmaker.begin() as s:
                 await delete_slack_bot_token(s, team_id=team_id)
-            return _error_html(kind="not_allowed")
+            page = _error_html(kind="not_allowed")
+            await _revoke_unheld_bot_token(sessionmaker, team_id, result.access_token)
+            return page
         alert_ops(
             settings.ops.alert_webhook_url,
             key=f"install:slack:{team_id}",

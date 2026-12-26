@@ -56,6 +56,9 @@ def build_privacy_main_container(
 
 
 class PrivacyPanelView(discord.ui.LayoutView):
+    #: The bot's way-in gate lets this through in a server the allowed list refuses.
+    answers_when_refused = True
+
     def __init__(
         self,
         *,

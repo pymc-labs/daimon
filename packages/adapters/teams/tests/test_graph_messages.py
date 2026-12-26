@@ -160,6 +160,33 @@ async def _switch_on(factory: async_sessionmaker[AsyncSession]) -> None:
         )
 
 
+async def test_graph_messages_of_an_archived_organisation_that_is_not_listed_are_dropped(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.teams.installations import TeamInstalls
+    from daimon.core.config import AllowedWorkspacesSettings
+    from daimon.core.stores.tenants import set_provision_status
+    from daimon.core.workspace_admission import AllowedWorkspaces
+
+    await _switch_on(db_session_factory)
+    await set_provision_status(db_session_factory, tenant_id=TENANT, archive=True)
+    other = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
+    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=other)
+    installs = TeamInstalls(
+        db_session_factory,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        tenant_id=TENANT,
+        entra_tenant_id=ENTRA_TENANT_ID,
+        allowed=AllowedWorkspaces.of(runtime.settings),
+    )
+    teams = TeamsApp(
+        runtime=runtime, sender=FakeSender(), commands={}, bot_token=bot_token, installs=installs
+    )
+    routed = Routed(teams)
+    await routed.graph(_graph(ROOT, "<p>@Daimon summarise the week</p>", reply_to=None))
+    assert routed.paths == []
+
+
 async def test_a_typed_bot_name_on_a_root_post_starts_a_thread_turn(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

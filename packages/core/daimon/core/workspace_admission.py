@@ -12,19 +12,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from daimon.core.errors import UserFacingError
+from daimon.core.errors import DaimonError
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.stores.domain import TenantRow
 
-REFUSAL_SENTENCE = "This Daimon does not take new workspaces."
 
+class WorkspaceNotAllowed(DaimonError):
+    """The workspace is not on this deployment's list of allowed workspaces.
 
-class WorkspaceNotAllowed(UserFacingError):
-    """The workspace is not on this deployment's list of allowed workspaces."""
+    An internal error: each adapter says what it says (the Slack install page words it,
+    Discord and Teams stay silent), so this carries nothing a person would read.
+    """
 
     def __init__(self, *, platform: str, workspace_id: str) -> None:
-        super().__init__(REFUSAL_SENTENCE)
+        super().__init__(f"{platform} workspace is not on the allowed list")
         self.platform = platform
         self.workspace_id = workspace_id
 
@@ -59,6 +62,15 @@ class AllowedWorkspaces:
         """Whether the list refuses a workspace that is `archived` (or has no row at all:
         pass `archived=True`). A live workspace is never refused."""
         return (archived or retired) and not self.allows(platform, workspace_id)
+
+    def refuses_row(self, platform: str, workspace_id: str, row: TenantRow | None) -> bool:
+        """`refuses` for what the database says: no row, an archived row or a retired one."""
+        return self.refuses(
+            platform,
+            workspace_id,
+            archived=row is None or row.archived_at is not None,
+            retired=row is not None and row.retired_at is not None,
+        )
 
     def require(self, platform: str, workspace_id: str) -> None:
         if not self.allows(platform, workspace_id):

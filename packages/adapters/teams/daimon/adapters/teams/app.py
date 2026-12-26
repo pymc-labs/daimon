@@ -1050,6 +1050,8 @@ class TeamsApp:
         notice answered 202, and the caller moves its watermark past it, so the
         next boot's reclaim runs it.
         """
+        if self._installs is not None and await self._installs.refused_now():
+            return  # the list refuses this organisation: Graph's notices are not handled either
         source = GraphSource.of_subscription(channel)
         parsed = self._parse_graph(message, source, mentions=mentions)
         if self.draining:

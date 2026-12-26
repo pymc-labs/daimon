@@ -52,6 +52,9 @@ _STALE = (
 
 
 class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
+    #: The bot's way-in gate lets this through in a server the allowed list refuses.
+    answers_when_refused = True
+
     def __init__(
         self,
         *,

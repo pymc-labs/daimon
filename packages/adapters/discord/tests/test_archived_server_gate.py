@@ -111,63 +111,34 @@ def _text(view) -> str:
     return "\n".join(component_text(view.to_components()))
 
 
-def _every_command_callback(bot):
-    from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
-    from daimon.adapters.discord.commands.away import AwayCog
-    from daimon.adapters.discord.commands.billing import BillingCog
-    from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-    from daimon.adapters.discord.commands.github import GitHubCog
-    from daimon.adapters.discord.commands.help import HelpCog
-    from daimon.adapters.discord.commands.here import HereCog
-    from daimon.adapters.discord.commands.leads import LeadsCog
-    from daimon.adapters.discord.commands.memory import MemoryCog
-    from daimon.adapters.discord.commands.model import ModelCog
-    from daimon.adapters.discord.commands.privacy import PrivacyCog
-    from daimon.adapters.discord.commands.routines import RoutinesCog
-    from daimon.adapters.discord.commands.settings import SettingsCog
-    from daimon.adapters.discord.commands.share_secret import ShareSecretCog
-    from daimon.adapters.discord.commands.workflows import WorkflowsCog
-
-    for cog_class in (
-        AgentSetupCog,
-        AwayCog,
-        BillingCog,
-        DirectMessageCog,
-        GitHubCog,
-        HelpCog,
-        HereCog,
-        LeadsCog,
-        MemoryCog,
-        ModelCog,
-        PrivacyCog,
-        RoutinesCog,
-        SettingsCog,
-        ShareSecretCog,
-        WorkflowsCog,
-    ):
-        cog = cog_class(bot)
-        for command in cog.walk_app_commands():
-            if isinstance(command, discord.app_commands.Command):
-                yield command.qualified_name, command.callback
+async def _every_command_callback(bot):
+    """The commands the bot itself loads, found from its command tree, not from a list."""
+    await bot._async_setup_hook()  # pyright: ignore[reportPrivateUsage]  # as login does
+    await bot.setup_hook()
+    for task in list(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+        task.cancel()
+    assert bot.cogs, "the bot loaded no cogs"
+    for command in bot.tree.walk_commands():
+        if isinstance(command, discord.app_commands.Command):
+            yield command.qualified_name, command.callback
 
 
 # A command that is open in an archived server on purpose, and why.
 _OPEN_ON_PURPOSE = {
     "privacy": "a person's own data: viewing and erasing it stays available",
-    # Direct messages only (`allowed_contexts(guilds=False)`): no server is in the interaction,
-    # and a DM is answered only for a live workspace (`core/dm_access.py`, `archived_at is None`).
-    "new": "direct messages only",
+    # `allowed_contexts(guilds=False)`: no server is ever in the interaction, and a DM is
+    # answered only for a live workspace (`core/dm_access.py`, `archived_at is None`).
     "dm-settings": "direct messages only",
 }
 
 
-def test_every_command_is_gated_or_open_on_purpose(
+async def test_every_command_is_gated_or_open_on_purpose(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     bot = _bot(db_session_factory, None)
     seen = {
         name: getattr(callback, "registered_guild_gate", False)
-        for name, callback in _every_command_callback(bot)
+        async for name, callback in _every_command_callback(bot)
     }
     assert seen, "found no commands"
     ungated = {name for name, gated in seen.items() if not gated}

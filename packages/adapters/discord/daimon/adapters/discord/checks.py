@@ -31,6 +31,9 @@ from discord.ext import commands
 
 P = ParamSpec("P")
 
+#: What an unregistered server, and one the allowed list refuses, is told.
+NOT_REGISTERED_NOTICE = "This server is not registered. Ask an operator to register it."
+
 _ADMIN_ONLY_MESSAGE = "That action needs a Daimon admin — ask one to do it."
 
 #: Discord's own name for the person a member is sent to when a change needs
@@ -159,8 +162,8 @@ async def resolve_tenant_for_interaction(
         row = await get_tenant(session, tenant_id)
     if row is None:
         return None
-    if not include_archived and AllowedWorkspaces.of(runtime.settings).refuses(
-        "discord", str(interaction.guild_id), archived=row.archived_at is not None
+    if not include_archived and AllowedWorkspaces.of(runtime.settings).refuses_row(
+        "discord", str(interaction.guild_id), row
     ):
         return None
     return tenant_id
@@ -188,7 +191,7 @@ def require_registered_guild(  # noqa: UP047  -- ParamSpec used for decorator ge
         tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
         if tenant_id is None:
             await interaction.response.send_message(
-                view=notice_card("This server is not registered. Ask an operator to register it."),
+                view=notice_card(NOT_REGISTERED_NOTICE),
                 ephemeral=True,
             )
             return

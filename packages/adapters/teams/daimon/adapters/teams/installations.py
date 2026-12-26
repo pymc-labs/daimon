@@ -122,6 +122,29 @@ class TeamInstalls:
         conversation_tenant = canonical_uuid(activity.conversation.tenant_id)
         return self._entra_tenant_id is not None and conversation_tenant == self._entra_tenant_id
 
+    async def refused_now(self) -> bool:
+        """Whether the list of allowed organisations refuses this organisation right now.
+
+        A listed organisation, or no list, never reads the database. Otherwise the row is
+        read afresh each time (a retire must take effect on the next event), and one that
+        cannot be read is refused.
+        """
+        organisation = self._entra_tenant_id or ""
+        if self._allowed.allows("teams", organisation):
+            return False
+        try:
+            row = await get_tenant_liveness(self._sessionmaker, self._tenant_id)
+        except SQLAlchemyError as err:
+            log.warning("teams.tenant.read_failed", error=type(err).__name__)
+            return True
+        return self._allowed.refuses_row("teams", organisation, row)
+
+    async def gate(self, ctx: ActivityContext[ActivityBase]) -> None:
+        """Middleware for every activity: stop one from a refused organisation, silently."""
+        if self.is_ours(ctx.activity) and await self.refused_now():
+            return
+        await ctx.next()
+
     async def observe(self, activity: ActivityBase) -> bool:
         """Record the activity's team or chat; True when a team was new to the table.
 
@@ -212,14 +235,8 @@ class TeamInstalls:
         or has no workspace row, and is not on the list. Then nothing is written.
         """
         try:
-            if not self._allowed.allows("teams", self._entra_tenant_id or ""):
-                tenant = await get_tenant_liveness(self._sessionmaker, self._tenant_id)
-                if (
-                    tenant is None
-                    or tenant.archived_at is not None
-                    or tenant.retired_at is not None
-                ):
-                    return self._refuse()
+            if await self.refused_now():
+                return self._refuse()
             restored = await set_provision_status(
                 self._sessionmaker,
                 tenant_id=self._tenant_id,
@@ -230,6 +247,10 @@ class TeamInstalls:
             return self._refuse()
         except SQLAlchemyError as err:
             log.warning("teams.tenant.restore_failed", error=type(err).__name__)
+            # A listed organisation goes on as before; one the list does not name is held
+            # back until the database can say it is live.
+            if not self._allowed.allows("teams", self._entra_tenant_id or ""):
+                return self._refuse()
             return not self._refused
         self._refused = False
         if restored:

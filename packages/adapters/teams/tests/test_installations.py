@@ -23,6 +23,7 @@ from daimon.core.stores.teams_installations import (
 from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.testing.factories import make_account
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -419,7 +420,7 @@ async def _refused_sees_nothing(
             service,
             make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID),
         )
-    assert not [r for r in api.activity_requests if "I'm daimon" in str(r.body)], "no welcome"
+    assert api.activity_requests == [], "nothing is sent: no welcome, no DENIED card, no reply"
     assert alerts == [], "no ops alert"
     async with factory() as session:
         assert await list_teams_installations(session, tenant_id=TENANT) == []
@@ -450,6 +451,48 @@ async def test_an_organisation_with_no_workspace_row_that_is_not_listed_gets_not
     await _refused_sees_nothing(factory, teams_api_fake, ops_alerts, monkeypatch)
     async with factory() as session:
         assert await get_tenant(session, TENANT) is None
+
+
+async def test_a_failed_read_of_an_unlisted_organisation_sends_no_welcome_and_no_alert(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await set_provision_status(factory, tenant_id=TENANT, archive=True)
+
+    async def unreadable(*_a: object, **_k: object) -> None:
+        raise OperationalError("select", {}, ConnectionError("pool gone"))
+
+    # patch-ok: a database that cannot be read is a failure only a stand-in can cause.
+    monkeypatch.setattr(adapter_installations, "get_tenant_liveness", unreadable)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+        await post_activity(
+            service, make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID)
+        )
+    assert teams_api_fake.activity_requests == []
+    assert ops_alerts == []
+
+
+async def test_a_retire_reaches_the_next_message_without_waiting_for_the_minute(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))  # live, unlisted: welcomed as before
+        assert len(teams_api_fake.activity_requests) == 1
+        await set_provision_status(factory, tenant_id=TENANT, archive=True)
+        await post_activity(
+            service, make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID)
+        )
+    assert len(teams_api_fake.activity_requests) == 1, "the second message is not answered"
+    assert await _archived(factory), "and the archive stays"
 
 
 async def test_a_live_organisation_that_is_not_listed_is_welcomed_and_recorded_as_before(

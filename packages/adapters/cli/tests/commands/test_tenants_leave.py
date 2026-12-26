@@ -49,6 +49,15 @@ def _out(console: Console) -> str:
 
 
 class _Discord:
+    """A stand-in for Discord's REST API.
+
+    The answers are DOCUMENTED, not observed: `DELETE /users/@me/guilds/{id}` answers 204
+    when the bot leaves and 404 for a server it is not in, and `GET /guilds/{id}` answers
+    with the server's `id` and `name`. A real 204 would remove the bot from a server, so it
+    is not observed. The safe probe is `DELETE /users/@me/guilds/<id the bot is not in>`,
+    which should answer 404; it has not been run.
+    """
+
     def __init__(self, leave_status: int = 204) -> None:
         self.requests: list[httpx.Request] = []
         self.leave_status = leave_status
