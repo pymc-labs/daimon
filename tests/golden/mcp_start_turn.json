@@ -50,7 +50,7 @@
               "mcp_servers": [],
               "metadata": {
                 "daimon_name": "test-agent",
-                "daimon_tenant": "00000000-0000-0000-0000-000000100005"
+                "daimon_tenant": "00000000-0000-0000-0000-000000100006"
               },
               "model": {
                 "id": "claude-sonnet-4-6",
@@ -127,7 +127,7 @@
               "id": "<id:2>",
               "metadata": {
                 "daimon_name": "production",
-                "daimon_tenant": "00000000-0000-0000-0000-000000100005"
+                "daimon_tenant": "00000000-0000-0000-0000-000000100006"
               },
               "name": "production",
               "type": "environment",
