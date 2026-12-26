@@ -241,6 +241,8 @@ The pool adds these limits:
 - **Restarts.** Stopping the manager removes every container and ends running
   replies as `restart`; waiting approvals survive. After a crash it
   keeps containers on its own image. A second manager refuses to start.
+  A timer or watch report that comes due while the harness is away or full
+  runs once it can.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
   sit outside the Postgres backup. Checkpoints restore a conversation only
   when its volume is gone. A waiting approval then ends its reply: the next

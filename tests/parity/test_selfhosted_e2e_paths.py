@@ -72,7 +72,10 @@ from daimon.testing.watch_fixtures import add_firing
 from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.fake_model_server import Usage, say
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from .drivers.discord_driver import DiscordDriver
 from .drivers.slack_driver import (
@@ -89,6 +92,7 @@ from .selfhosted_e2e import (
     PERSON,
     PROMPT,
     WORKSPACE,
+    CallNext,
     cost,
     replying,
     selfhosted_e2e,
@@ -533,6 +537,10 @@ class SelfHostedDiscord(DiscordDriver):
         await enqueue_wake(
             e2e.sessionmaker, request, available_at=datetime.now(UTC) - timedelta(seconds=1)
         )
+        return await self.poll_timers(monkeypatch)
+
+    async def poll_timers(self, monkeypatch: pytest.MonkeyPatch) -> str:
+        e2e = self.e2e
         member = MagicMock(spec=discord.Member)
         member.id, member.roles = MEMBER, []
         member.guild = MagicMock(owner_id=1)
@@ -611,6 +619,10 @@ class SelfHostedDiscord(DiscordDriver):
             )
             await enqueue_wake(db, fired, available_at=now - timedelta(seconds=1))
             add_firing(db, fired.idempotency_key, watch, [{"body": event}])
+        return await self.poll_watch_reports()
+
+    async def poll_watch_reports(self) -> str:
+        e2e = self.e2e
         runtime = self._make_runtime(e2e.sessionmaker, MARouter())
         runtime.settings.mcp_identity = McpIdentitySettings()
         runtime.settings.direct_message_policies = {}
@@ -645,6 +657,42 @@ async def test_a_timer_the_agent_set_gets_a_self_hosted_reply_when_due(
 
     assert "Time to stretch" in posted, posted
     await billed_once(discord_e2e, 100, 20)
+
+
+async def unavailable(request: Request, call_next: CallNext) -> Response:
+    return JSONResponse({"detail": "down"}, 503, headers={"Retry-After": "0"})
+
+
+async def due_again(e2e: E2E) -> None:
+    """The harness is back, and the wait of what it could not run is over."""
+    e2e.fault = None
+    async with e2e.sessionmaker.begin() as db:
+        await db.execute(text("UPDATE task_continuations SET available_at = now()"))
+
+
+async def test_a_timer_due_while_the_harness_is_away_runs_once_it_is_back(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    discord_e2e.pi.script(replying("Time to stretch"))
+    discord, discord_e2e.fault = SelfHostedDiscord(e2e=discord_e2e), unavailable
+    assert not await discord.channel_timer_comes_due(monkeypatch, "remind the room to stretch")
+    await due_again(discord_e2e)
+    assert "Time to stretch" in await discord.poll_timers(monkeypatch)
+
+
+async def test_a_report_due_while_the_harness_is_away_is_sent_once_it_is_back(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    await discord_e2e.start_harness()
+    discord = SelfHostedDiscord(e2e=discord_e2e)
+    discord_e2e.pi.script(replying("I will watch the deploy"))
+    await discord.mention("Watch it")
+    discord_e2e.pi.script(replying("The deploy finished"))
+    discord_e2e.fault = unavailable
+    assert not await discord.watch_reports_by_dm(monkeypatch, "deploy finished")
+    await due_again(discord_e2e)
+    assert "The deploy finished" in await discord.poll_watch_reports()
 
 
 async def test_a_watch_reports_a_self_hosted_reply_in_its_owners_dm(

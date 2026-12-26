@@ -33,7 +33,7 @@ from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.ceiling import ceiling_error
-from daimon.core.turn.errors import HARNESS_UNREACHABLE
+from daimon.core.turn.errors import HARNESS_BUSY, HARNESS_UNREACHABLE
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -1109,13 +1109,17 @@ class SelfHostedTurnIO(HostedTurnIO):
                 "upstream", retryable=True, native_code=HARNESS_UNREACHABLE
             ) from error
         except ProviderError as error:
-            # No room for the conversation's container is a full pool's own notice.
-            if self._input_started or not error.retryable or error.category != "upstream":
+            busy = error.category == "rate_limited"
+            if (
+                self._input_started
+                or not error.retryable
+                or not (busy or error.category == "upstream")
+            ):
                 raise
             raise ProviderError(
-                "upstream",
+                error.category,
                 retryable=True,
-                native_code=HARNESS_UNREACHABLE,
+                native_code=HARNESS_BUSY if busy else HARNESS_UNREACHABLE,
                 native_error_code=error.native_error_code,
             ) from error
 

@@ -38,6 +38,7 @@ from typing import Final, Literal
 
 import structlog
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.errors import TurnError
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.task_continuations import (
@@ -53,8 +54,10 @@ from daimon.core.stores.task_continuations import (
     settle_wake_row,
     start_wake_row,
 )
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.stores.watches import forget_delivery_session
+from daimon.core.turn.errors import HARNESS_BUSY, HARNESS_UNREACHABLE, AdmissionDenied
 from daimon.core.turn_origin import wake_turn
+from mux.errors import ProviderError
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -84,6 +87,7 @@ __all__ = [
     "poll_wakes_once",
     "release_wake",
     "retry_admission_denial",
+    "retry_unsent",
     "run_wake_poller",
     "settle_wake",
     "skip_thread_wakes",
@@ -408,8 +412,35 @@ def is_transient_denial(denied: AdmissionDenied) -> bool:
     """Whether a retry can clear this refusal."""
     return denied.reason == "membership_unavailable" or (
         denied.reason == "backend_unsupported"
-        and denied.cause in ("provider_busy", "provider_cooling")
+        and denied.cause in ("provider_busy", "provider_cooling", HARNESS_UNREACHABLE)
     )
+
+
+async def retry_unsent(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    claim: WakeClaim,
+    row: TaskContinuationRow,
+    error: Exception,
+    *,
+    now: Callable[[], datetime],
+) -> bool:
+    """Release a timer or a report whose turn ended before its harness was sent anything, else
+    False. Such a turn shows nobody its failure, unlike one with a card in a thread."""
+    cause = error.cause if isinstance(error, TurnError) else error
+    if not isinstance(cause, ProviderError) or cause.native_code not in (
+        HARNESS_BUSY,
+        HARNESS_UNREACHABLE,
+    ):
+        return False
+    async with sessionmaker.begin() as session:
+        if await release_wake_row(
+            session,
+            idempotency_key=claim.idempotency_key,
+            owner=claim.owner,
+            retry_at=busy_retry_at(row, now=now()),
+        ):
+            await forget_delivery_session(session, claim.idempotency_key)
+    return True
 
 
 async def retry_admission_denial(

@@ -179,6 +179,7 @@ async def test_a_refused_dm_timer_settles_skipped_and_never_retries(
     [
         AdmissionDenied(reason="backend_unsupported", cause="provider_busy"),
         AdmissionDenied(reason="backend_unsupported", cause="provider_cooling"),
+        AdmissionDenied(reason="backend_unsupported", cause="harness_unreachable"),
     ],
 )
 async def test_a_timer_with_a_temporary_refusal_is_offered_again(
