@@ -101,9 +101,8 @@ An agent has two kinds of memory store:
   for every person, channel, thread and DM. Its instructions keep it to team
   and agent knowledge such as conventions and project facts.
 - **Personal**: one per agent and person, mounted only on that person's own
-  sessions. Another person's session never has it mounted, so the separation
-  is the mount, not the prompt. Only the choice of which store a fact goes to
-  depends on the agent following its instructions.
+  sessions. The separation is the mount, not the prompt. Only the choice of
+  which store a fact goes to depends on the agent following its instructions.
 
 Personal stores are mounted on chat turns on every platform, on the hub's `ask`
 and `start_turn`, on a routine that reports to its owner's DM, and read-only on
@@ -145,18 +144,18 @@ People manage their own store in chat:
 
 In a place held for outside members or a shared channel, `/memory` shows the
 channel's own store, and `mine` and `forget-mine` touch nothing. A store that
-changed since the preview needs a new code, and memories written in between are
-kept. Nobody can see or clear anyone else's store. Deleted memories keep their
+changed since the preview needs a new code, and newer memories are kept. Nobody
+can see or clear anyone else's store. Deleted memories keep their
 MA version history for 30 days. Deleting an agent archives its stores, and
 account deletion deletes every personal store, archived ones included.
 
 Memory written before personal stores existed may still hold personal facts.
 `daimon memory personal-report` lists, per agent, how many shared entries look
-personal, redacted. Nothing is moved automatically.
+personal, redacted. It moves nothing.
 
 ### Turn memory off for a workspace
 
-Files that exist only in the old chat's workspace are lost. Save them first.
+Save files that exist only in the old chat's workspace: they are lost.
 Let turns and workflows finish, then stop Daimon services. A marked Claude
 chat starts fresh on its next reply. Relay turns already start fresh.
 
@@ -165,8 +164,8 @@ chat starts fresh on its next reply. Relay turns already start fresh.
 daimon sessions start-fresh --tenant "$TENANT" --dry-run
 ```
 
-Finish or cancel any reported resumable workflows, and if Claude agent chats
-with GitHub App vaults remain, wait 46 minutes after stopping.
+Finish or cancel any reported resumable workflows. If Claude agent chats with
+GitHub App vaults remain, wait 46 minutes after stopping.
 
 ```bash
 # Record each workspace setting before changing it.
