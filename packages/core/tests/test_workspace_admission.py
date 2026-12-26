@@ -59,13 +59,34 @@ def test_a_teams_directory_id_is_compared_in_canonical_form(
 
 
 @pytest.mark.parametrize(
-    ("name", "value"), [("discord", "my-server"), ("slack", "t0abc"), ("teams", "not-a-uuid")]
+    ("name", "value"),
+    [
+        ("discord", "my-server"),
+        ("discord", "0123456789012345678"),
+        ("discord", "0"),
+        ("slack", "t0abc"),
+        ("teams", "not-a-uuid"),
+    ],
 )
 def test_a_malformed_entry_stops_startup(
     monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
     with pytest.raises(ValidationError):
         _settings(monkeypatch, **{name: value})
+
+
+@pytest.mark.parametrize("name", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("value", ["[]", ",", " , ", "[ ]", ",,"])
+def test_a_list_with_no_entry_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    with pytest.raises(ValidationError, match="list at least one id, or unset the variable"):
+        _settings(monkeypatch, **{name: value})
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_a_blank_variable_is_not_set(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    assert AllowedWorkspaces.of(_settings(monkeypatch, discord=value)) == AllowedWorkspaces()
 
 
 async def test_a_new_workspace_that_is_not_listed_is_not_provisioned(

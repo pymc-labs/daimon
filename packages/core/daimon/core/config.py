@@ -771,15 +771,25 @@ class AllowedWorkspacesSettings(BaseModel):
     @field_validator("discord", "slack", "teams", mode="before")
     @classmethod
     def _split(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None  # a blank variable is not set, never "allow nobody"
         entries = _split_csv(value)
-        # A blank value (an empty variable) means not set, never "allow nobody".
-        return entries if entries else None
+        if not entries:
+            raise ValueError(
+                "DAIMON_ALLOWED_WORKSPACES: list at least one id, or unset the variable"
+            )
+        return entries
 
     @field_validator("discord")
     @classmethod
     def _check_discord(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
         for entry in value or ():
-            if not (entry.isascii() and entry.isdecimal()):
+            if not (
+                entry.isascii()
+                and entry.isdecimal()
+                and str(int(entry)) == entry
+                and int(entry) > 0
+            ):
                 raise ValueError(
                     f"DAIMON_ALLOWED_WORKSPACES__DISCORD: {entry!r} is not a Discord server id"
                 )
