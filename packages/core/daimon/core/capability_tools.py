@@ -143,6 +143,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "decide_connection_request",
             "share_agent",
             "unshare_agent",
+            "connection_messages",
             "set_connection_key",
             "sign_in_to_connection",
             "what_can_i_use",

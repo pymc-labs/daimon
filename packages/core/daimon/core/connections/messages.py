@@ -103,7 +103,11 @@ async def _admins(session: AsyncSession, tenant_id: uuid.UUID) -> list[uuid.UUID
     found = await publish_requests.list_admin_candidates(
         session, tenant_id=tenant_id, platform=platform, exclude=None
     )
-    return [a for a, _ in found if await may_decide_publish(session, tenant_id, a)]
+    return [
+        a
+        for a in dict.fromkeys(a for a, _ in found)
+        if await may_decide_publish(session, tenant_id, a)
+    ]
 
 
 async def overview(session: AsyncSession, actor: Actor) -> Overview | None:

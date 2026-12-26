@@ -12,6 +12,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import connection_messages as messages_tool
 from daimon.adapters.mcp.tools import connections as tool
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
@@ -26,7 +27,9 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores import workspace_members as members
-from daimon.core.stores.accounts import get_account
+from daimon.core.stores.accounts import get_account, set_role
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import Role as DomainRole
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.core.stores.tenants import get_tenant
@@ -499,3 +502,50 @@ async def test_the_record_names_the_agent_beside_the_person(
         "alone": ("helper", None),
         "removed": ("Deleted agent", None),
     }
+
+
+async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
+    scene: Scene,
+) -> None:
+    async with scene.runtime.session_factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=scene.tenant_id, enabled=True)
+        await set_role(session, scene.admin.account_id, DomainRole.ADMIN)
+        for who, user in ((scene.admin, "111"), (scene.member, "222")):
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id=user,
+                tenant=await get_tenant(session, scene.tenant_id),
+                account=await get_account(session, who.account_id),
+            )
+    messages = messages_tool.connection_messages_impl
+
+    async def ask(who: AuthIdentity, **change: Any) -> messages_tool.MessageSettings:
+        found: dict[str, Any] = {"kind": None, "on": None, "pick": (), "drop": ()}
+        return await messages(scene.runtime, who, **{**found, **change})
+
+    seen = await ask(scene.member)
+    assert seen.who_gets is None, "only an admin sees who gets what"
+    assert {g.kind: (g.on, g.can_switch) for g in seen.you_get} == {
+        "share": (False, False),
+        "review": (False, False),
+        "ownerless": (False, False),
+        "answers": (True, True),
+        "routines": (True, True),
+    }
+    off = await ask(scene.member, kind="answers", on=False)
+    assert off.done == "Answers to your requests: off."
+    assert [g.on for g in off.you_get if g.kind == "answers"] == [False]
+    with pytest.raises(ToolError, match="Only an admin"):
+        await ask(scene.member, kind="share", pick=("111",))
+    with pytest.raises(ToolError, match="Say which kind"):
+        await ask(scene.member, on=False)
+    with pytest.raises(ToolError, match="Only share requests"):
+        await ask(scene.admin, kind="answers", pick=("111",))
+
+    picked = await ask(scene.admin, kind="share", pick=("111",))
+    assert picked.done is not None and "gets share requests" in picked.done
+    assert picked.who_gets is not None
+    assert len(picked.who_gets[0].people) == 1 and not picked.who_gets[0].people[0].turned_off
+    dropped = await ask(scene.admin, kind="share", drop=("111",))
+    assert dropped.who_gets is not None and dropped.who_gets[0].people == []

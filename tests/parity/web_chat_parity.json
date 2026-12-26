@@ -58,6 +58,9 @@
   "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
    "exempt": "evals are web-only for now"
   },
+  "DELETE /api/integrations/connections/messages/{kind}/people/{account_id}": {
+   "tool": "connection_messages"
+  },
   "DELETE /api/integrations/connections/{connection_id}": {
    "tool": "remove_connection"
   },
@@ -599,6 +602,12 @@
     "slack": "daimon.adapters.slack.settings",
     "teams": "daimon.adapters.teams.settings"
    }
+  },
+  "PUT /api/integrations/connections/messages/{kind}": {
+   "tool": "connection_messages"
+  },
+  "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": {
+   "tool": "connection_messages"
   },
   "PUT /api/integrations/connections/{connection_id}/key": {
    "tool": "set_connection_key"
