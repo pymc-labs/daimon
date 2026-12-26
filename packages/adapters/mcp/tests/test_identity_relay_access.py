@@ -333,7 +333,11 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
     assert response.status_code == 200
     assert response.json()["result"] == ({"tools": []} if place == "marked" else _CATALOGUE)
     assert len(upstream.requests) == (0 if place == "marked" else 1)
-    assert lookups >= (2 if auth == "signed" else 3)
+    # A bearer turn looks for the room twice before the row is written. The row lands after
+    # the second `thread_sessions` read, so the third read is what finds a session's room. A
+    # bound turn's room is its turn row, read right after that same lookup's session read:
+    # the lookup that was already running can find it, and no third read is needed.
+    assert lookups >= (2 if auth == "signed" or place == "bound-turn" else 3)
 
 
 @pytest.mark.parametrize("disabled", ["spaces", "audience_hold"])
