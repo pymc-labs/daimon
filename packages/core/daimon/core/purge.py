@@ -155,7 +155,7 @@ from daimon.core.memory_resource import (
 )
 from daimon.core.mux_backend import platform_scope
 from daimon.core.mux_compat import delete_vault, list_vaults
-from daimon.core.provider_purge import delete_provider_session, savable
+from daimon.core.provider_purge import ProviderNotAnswering, delete_provider_session, savable
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import artifact_pages, erasure_capture, erasure_work
 from daimon.core.stores import dm_access as dm_access_store
@@ -1017,36 +1017,43 @@ async def _retry_account_session_delete_locked(
     if not upstream_error and failed == 0:
         async with sm() as session, session.begin():
             await privacy_deletes_store.set_sessions_gone(session, account_id=account_id)
-            await privacy_deletes_store.finish_work(session, account_id=account_id)
 
 
 async def retry_account_provider_delete(
     sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID, openai_project: str | None
-) -> None:
-    """Delete the OpenAI conversations saved for the account, and finish its work item once
-    nothing is left anywhere.
+) -> bool:
+    """Delete the OpenAI conversations saved for the account, each with its keys file. The
+    last one removed finishes the work item if nothing is left anywhere.
 
-    Each conversation goes on its own: one that fails or hangs stays saved for the next sweep,
-    and the others are still tried. Does nothing while another sweep holds this account's
-    OpenAI lock, a lock Anthropic's sweep never takes, so neither waits for the other.
+    A conversation that fails stays saved for the next sweep and the others are still tried.
+    False when OpenAI did not answer in time (the driver's deadline, its unknown outcome, the
+    keys file's or this sweep's time limit): the rest waits for the next pass, and so does
+    every other account's, so that Anthropic's work is not held back. Nothing is deleted
+    for the keys file while that is being cancelled. Does nothing while another sweep holds
+    this account's OpenAI lock, a lock Anthropic's sweep never takes, so neither waits for
+    the other.
     """
     async with sm() as lock_session, lock_session.begin():
         await allow_provider_transaction_idle(lock_session)
         if not await privacy_deletes_store.try_lock_account(
             lock_session, account_id=account_id, kind=_OPENAI_LOCK
         ):
-            return
+            return True
         async with sm() as session:
             work = await privacy_deletes_store.get_work(session, account_id=account_id)
         if work is None:
-            return
+            return True
         for item in work.openai_sessions:
             try:
                 async with asyncio.timeout(PROVIDER_DELETE_WAIT_S):
                     gone = await delete_provider_session(item, openai_project=openai_project)
-            except TimeoutError:
-                log.warning("purge.provider_session_timeout", account_id=str(account_id))
-                break  # a provider that hangs would hang the rest of them too
+            except (TimeoutError, ProviderNotAnswering) as error:
+                log.warning(
+                    "purge.provider_not_answering",
+                    account_id=str(account_id),
+                    reason=str(error) or "time limit",
+                )
+                return False
             except Exception:
                 log.exception("purge.provider_session_error", account_id=str(account_id))
                 continue
@@ -1055,8 +1062,7 @@ async def retry_account_provider_delete(
                     await privacy_deletes_store.remove_provider_session(
                         session, account_id=account_id, item=item
                     )
-        async with sm() as session, session.begin():
-            await privacy_deletes_store.finish_work(session, account_id=account_id)
+        return True
 
 
 async def sweep_privacy_session_deletes(
@@ -1078,14 +1084,21 @@ async def sweep_privacy_session_deletes(
     async with sm() as session:
         work = await privacy_deletes_store.list_work(session)
     for item in work:
+        if item.complete:  # stranded: no step finds anything to do, so none would finish it
+            async with sm() as session, session.begin():
+                await privacy_deletes_store.finish_work(session, account_id=item.account_id)
+    for item in work:
         if not item.openai_sessions:
             continue
         try:
-            await retry_account_provider_delete(
+            answering = await retry_account_provider_delete(
                 sm, account_id=item.account_id, openai_project=openai_project
             )
         except Exception:
             log.exception("purge.queued_provider_sessions_failed", account_id=str(item.account_id))
+            continue
+        if not answering:
+            break
     if not anthropic_configured(anthropic):
         return
     if unchecked := [item.account_id for item in work if not item.vaults_gone]:
@@ -1096,10 +1109,6 @@ async def sweep_privacy_session_deletes(
                 account_ids=unchecked,
                 legacy_anthropic=legacy_anthropic,
             )
-            # Conversations marked done by an earlier pass wait only for the vaults.
-            for account_id in (i.account_id for i in work if i.sessions_gone and not i.vaults_gone):
-                async with sm() as session, session.begin():
-                    await privacy_deletes_store.finish_work(session, account_id=account_id)
         except Exception:
             log.exception("purge.vault_sweep_failed")
     try:

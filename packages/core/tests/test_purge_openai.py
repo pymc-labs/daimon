@@ -14,7 +14,7 @@ import uuid
 
 import httpx
 import pytest
-from daimon.core import purge
+from daimon.core import provider_purge, purge
 from daimon.core._models import PrivacySessionDelete
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
@@ -33,6 +33,7 @@ from daimon.testing.mcp_sign_ins import SignInVaults
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.drivers.openai import deployment
+from mux.drivers.openai import sessions as sessions_module
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     MARouter,
@@ -59,12 +60,19 @@ class OpenAI:
         self.deletes = 0
         self.fail_deletes = 0
         self.hang_on: set[str] = set()
+        self.hang_files = False
+        self.fail_files = 0
         self.calls: list[tuple[str, str]] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         method, path = request.method, request.url.path
         self.calls.append((method, path))
         if match := re.fullmatch(r"/v1/files/(.+)", path):
+            if self.hang_files:
+                await asyncio.Event().wait()
+            if self.fail_files and method == "DELETE":
+                self.fail_files -= 1
+                return httpx.Response(500, json={"error": {"message": "down"}})
             if method == "GET":
                 return httpx.Response(
                     200, json={"id": match[1], "filename": ".env", "bytes": 9, "created_at": 0}
@@ -88,8 +96,13 @@ class OpenAI:
 
 
 class World:
-    def __init__(self, session: AsyncSession, sessions: async_sessionmaker[AsyncSession]) -> None:
-        self.session, self.sessions = session, sessions
+    def __init__(
+        self,
+        session: AsyncSession,
+        sessions: async_sessionmaker[AsyncSession],
+        ids: tuple[str, str] = ("s-1", "s-2"),
+    ) -> None:
+        self.session, self.sessions, self.ids = session, sessions, ids
         self.account_id = uuid.uuid4()
         self.tenant_id = uuid.uuid4()
 
@@ -102,10 +115,10 @@ class World:
         await self.session.commit()
         store = PostgresStateStore(self.sessions)
         channel = ChannelRef(tenant_id=str(self.tenant_id), platform="discord", channel_id="c")
-        for number, session_id in enumerate(("s-1", "s-2")):
+        for number, session_id in enumerate(self.ids):
             await store.put_binding(
                 ProviderBinding(
-                    id=f"binding-{number}",
+                    id=f"binding-{self.account_id}-{number}",
                     thread=ThreadRef(channel=channel, thread_id=f"thread-{number}"),
                     provider="openai",
                     profile="openai.persistent_workspace",
@@ -220,7 +233,7 @@ async def test_a_provider_that_hangs_does_not_hold_back_the_answer_or_anthropic(
     with capture_logs() as logs:
         async with asyncio.timeout(5):
             await sweep_privacy_session_deletes(vaults.client(), world.sessions)
-    assert "purge.provider_session_timeout" in [entry["event"] for entry in logs]
+    assert "purge.provider_not_answering" in [entry["event"] for entry in logs]
     assert not vaults.vaults, "Anthropic's part ran"
     assert await world.left_at_openai() == 2 and await world.queued()
     openai.hang_on = set()
@@ -440,4 +453,153 @@ async def test_the_previous_release_never_holds_a_row_for_ever_on_the_mark(
     assert await world.queued() and await world.left_at_openai() == 2
     openai.fail_deletes = 0
     await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert not await world.queued()
+
+
+async def _converse_and_delete(world: World) -> Anthropic:
+    anthropic = await _converse(world)
+    await world.delete(anthropic.client)
+    return anthropic
+
+
+async def test_a_row_that_is_already_complete_is_finished_by_the_sweep(world: World) -> None:
+    """One stranded by an earlier release or a crash: every step skips it otherwise."""
+    async with world.sessions.begin() as db:
+        db.add(
+            PrivacySessionDelete(
+                account_id=world.account_id,
+                tenant_ids=[str(world.tenant_id)],
+                pending_session_ids={"vaults": [], "conversations": [], "openai": []},
+            )
+        )
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert not await world.queued()
+
+
+async def test_a_failure_while_finishing_leaves_the_last_conversation_to_be_deleted_again(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    openai: OpenAI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real connections: a rollback must undo only its own transaction."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        world = World(db, sessions)
+        await world.open()
+        anthropic = await _converse_and_delete(world)
+        openai.fail_deletes = 99
+        await sweep_privacy_session_deletes(anthropic.client, sessions)  # marks Anthropic done
+        openai.fail_deletes = 0
+        original = privacy_session_deletes.finish_work
+        crashed = False
+
+        async def crash_once(*args: object, **kwargs: object) -> None:
+            nonlocal crashed
+            if not crashed:
+                crashed = True
+                raise RuntimeError("process died")
+            return await original(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(privacy_session_deletes, "finish_work", crash_once)
+        await sweep_privacy_session_deletes(anthropic.client, sessions)
+        assert crashed
+        await sweep_privacy_session_deletes(anthropic.client, sessions)
+        assert not await world.queued(), "the removal and the finish are one transaction"
+
+
+async def test_the_vaults_finishing_last_finish_the_row(world: World, openai: OpenAI) -> None:
+    """The request's vault step ends after a sweep marked the conversations done."""
+    vaults = _anthropic()
+    vaults.hold(world.account_id, _AGENT)
+    vaults.refusing = True
+    await world.delete(vaults.client())
+    await sweep_privacy_session_deletes(vaults.client(), world.sessions)
+    assert await world.queued() and await world.left_at_openai() == 0
+    vaults.refusing = False
+    await purge._delete_owed_vaults(  # pyright: ignore[reportPrivateUsage]
+        vaults.client(), world.sessions, account_ids=(world.account_id,), legacy_anthropic=None
+    )
+    assert not vaults.vaults and not await world.queued()
+
+
+async def test_an_openai_that_does_not_answer_stops_openai_for_the_pass_not_anthropic(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    openai: OpenAI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions_module, "_DELETE_TIMEOUT", 0.1)  # the driver's own deadline
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        first, second = World(db, sessions), World(db, sessions, ("s-3", "s-4"))
+        openai.sessions |= {"s-3", "s-4"}
+        await first.open()
+        await second.open()
+        openai.hang_on = {"s-1", "s-2", "s-3", "s-4"}
+        clients = [await _converse_and_delete(each) for each in (first, second)]
+        with capture_logs() as logs:
+            async with asyncio.timeout(10):
+                await sweep_privacy_session_deletes(clients[0].client, sessions)
+        reads = [call for call in openai.calls if call[0] == "GET" and "/sessions/" in call[1]]
+        assert len(reads) == 1, "one hung call ends OpenAI's work for every account this pass"
+        assert "purge.provider_not_answering" in [entry["event"] for entry in logs]
+        assert clients[0].deleted, "Anthropic's work started at once"
+        openai.hang_on = set()
+        await sweep_privacy_session_deletes(clients[0].client, sessions)
+        assert openai.sessions == set(), "the next pass tries again"
+
+
+async def test_a_cancelled_delete_makes_no_call_for_the_keys_file(
+    world: World, openai: OpenAI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(purge, "PROVIDER_DELETE_WAIT_S", 0.1)
+    await world.delete(_anthropic().client())
+    openai.hang_on, openai.hang_files = {"s-1", "s-2"}, True
+    async with asyncio.timeout(5):
+        await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert not [call for call in openai.calls if "/files/" in call[1]]
+
+
+async def test_a_keys_file_that_hangs_is_given_up_for_the_pass_and_kept_for_the_next(
+    world: World, openai: OpenAI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(provider_purge, "ENV_FILE_WAIT_S", 0.1)
+    await world.delete(_anthropic().client())
+    openai.hang_files = True
+    async with asyncio.timeout(5):
+        await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert await world.left_at_openai() >= 1, "the session is gone, the keys file is not"
+    openai.hang_files = False
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert ("DELETE", "/v1/files/keys-0") in openai.calls and (
+        "DELETE",
+        "/v1/files/keys-1",
+    ) in openai.calls
+    assert not await world.queued()
+
+
+async def test_a_session_deleted_with_its_keys_file_left_keeps_its_entry(
+    world: World, openai: OpenAI
+) -> None:
+    await world.delete(_anthropic().client())
+    openai.fail_files = 2
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert openai.sessions == set() and await world.left_at_openai() == 2
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert await world.left_at_openai() == 0 and not await world.queued()
+    assert [call for call in openai.calls if call == ("DELETE", "/v1/files/keys-0")]
+
+
+async def test_the_previous_release_finishes_a_row_that_is_complete(world: World) -> None:
+    """The mark must not hold a complete row on a rollback: it is an empty list."""
+    async with world.sessions.begin() as db:
+        db.add(
+            PrivacySessionDelete(
+                account_id=world.account_id,
+                tenant_ids=[str(world.tenant_id)],
+                pending_session_ids={"vaults": [], "conversations": [], "openai": []},
+            )
+        )
+    await _previous_release_finishes(world)
     assert not await world.queued()

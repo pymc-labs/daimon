@@ -45,6 +45,13 @@ class PrivacySessionDeleteRow:
         return self.pending_session_ids.get(_SESSIONS) == []
 
     @property
+    def complete(self) -> bool:
+        """Nothing is left anywhere: the row can go."""
+        return (
+            self.vaults_gone and self.sessions_gone and not any(self.pending_session_ids.values())
+        )
+
+    @property
     def vaults_gone(self) -> bool:
         """They were checked and none is left. A row of an older version has no mark."""
         return self.pending_session_ids.get(_VAULTS) == []
@@ -112,6 +119,7 @@ async def set_vaults_owed(session: AsyncSession, *, account_id: uuid.UUID, owed:
         return
     row.pending_session_ids = row.pending_session_ids | {_VAULTS: ["owed"] if owed else []}
     await session.flush()
+    await finish_work(session, account_id=account_id)
 
 
 async def add_provider_sessions(
@@ -134,13 +142,14 @@ async def add_provider_sessions(
 async def remove_provider_session(
     session: AsyncSession, *, account_id: uuid.UUID, item: ProviderSession
 ) -> None:
-    """Forget one OpenAI conversation: it is gone at the provider."""
+    """Forget one OpenAI conversation: it and its keys file are gone at the provider."""
     row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
     if row is None:
         return
     left = set(row.pending_session_ids.get(_OPENAI, [])) - {_session_entry(item)}
     row.pending_session_ids = row.pending_session_ids | {_OPENAI: sorted(left)}
     await session.flush()
+    await finish_work(session, account_id=account_id)
 
 
 async def set_sessions_gone(session: AsyncSession, *, account_id: uuid.UUID) -> None:
@@ -150,6 +159,7 @@ async def set_sessions_gone(session: AsyncSession, *, account_id: uuid.UUID) -> 
         return
     row.pending_session_ids = row.pending_session_ids | {_SESSIONS: []}
     await session.flush()
+    await finish_work(session, account_id=account_id)
 
 
 async def lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> None:
@@ -216,7 +226,10 @@ async def remove_pending(
 
 async def finish_work(session: AsyncSession, *, account_id: uuid.UUID) -> None:
     """Remove the row once its vaults are gone, its conversations were listed and deleted, and
-    nothing is pending. Before the listing nothing is pending, so the mark is what says so."""
+    nothing is pending. Before the listing nothing is pending, so the mark is what says so.
+
+    Whoever writes the last missing fact calls this in the same transaction: the three
+    writes above do, and so does the sweep for a row already complete."""
     row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
     if (
         row is not None

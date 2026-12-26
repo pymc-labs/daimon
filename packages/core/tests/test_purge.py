@@ -1916,10 +1916,14 @@ async def test_privacy_delete_recovers_after_upstream_success_crash(
     store = purge_module.privacy_deletes_store
     original = getattr(store, crash_at)
     crashed = False
+    # `finish_work` also runs with the vaults' write, before the sessions; crash the later one.
+    skip = 1 if crash_at == "finish_work" else 0
 
     async def crash_once(*args: Any, **kwargs: Any) -> Any:
-        nonlocal crashed
-        if not crashed:
+        nonlocal crashed, skip
+        if skip:
+            skip -= 1
+        elif not crashed:
             crashed = True
             raise RuntimeError("process died")
         return await original(*args, **kwargs)

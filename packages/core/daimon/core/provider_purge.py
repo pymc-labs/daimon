@@ -11,6 +11,7 @@ resolved waits, logged, for the key.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable, Iterable
 
@@ -126,11 +127,26 @@ def savable(sessions: Iterable[ProviderSession]) -> tuple[ProviderSession, ...]:
     return tuple(saved)
 
 
-async def delete_provider_session(item: ProviderSession, *, openai_project: str | None) -> bool:
-    """Delete one OpenAI conversation, and its keys file. True when it is gone at the provider.
+class ProviderNotAnswering(Exception):
+    """OpenAI did not answer in time: the rest of its work waits for the next pass."""
 
-    A conversation the provider no longer has is gone. False, and logged, when it is still
-    there or its key is not set: the work item keeps it for the next sweep.
+
+#: How long the keys file's delete may take. The session's own delete has the driver's 30 s.
+ENV_FILE_WAIT_S = 10.0
+# The driver's own answers when OpenAI does not answer: its deadline, and a delete it cannot
+# say the outcome of.
+_NOT_ANSWERING = frozenset({"session_delete_deadline", "session_delete_outcome_unknown"})
+
+
+async def delete_provider_session(item: ProviderSession, *, openai_project: str | None) -> bool:
+    """Delete one OpenAI conversation and its keys file. True when both are gone.
+
+    A conversation the provider no longer has is gone. False, and logged, when either is
+    still there or its key is not set: the work item keeps the entry, which names the keys
+    file, for the next sweep. The keys file is deleted after a normal end and after a handled
+    error, with a time limit of its own, and never while this is being cancelled.
+    Raises `ProviderNotAnswering` when OpenAI does not answer: the driver's deadline or
+    unknown outcome, or the keys file's time limit.
     """
     assert item.account_scope_id is not None
     opened = _driver(
@@ -145,10 +161,14 @@ async def delete_provider_session(item: ProviderSession, *, openai_project: str 
         return False
     scope, driver, ref = opened
     key = f"privacy-delete:{uuid.uuid5(item.tenant_id, item.session_id)}"
+    session_gone = True
     try:
         await driver.sessions.delete(scope, ref, key=key)
     except MuxError as error:
+        if isinstance(error, ProviderError) and error.native_code in _NOT_ANSWERING:
+            raise ProviderNotAnswering(error.native_code) from error
         if not (isinstance(error, ProviderError) and error.native_code == "404"):
+            session_gone = False
             log.warning(
                 "purge.provider_session_failed",
                 provider=item.provider,
@@ -156,8 +176,10 @@ async def delete_provider_session(item: ProviderSession, *, openai_project: str 
                 error=type(error).__name__,
                 causes=backend_refusal_causes(error),
             )
-            return False
-    finally:
-        # No keys stay at the provider, whether or not the session went.
-        await delete_env_file(scope, driver, ref, item.native_refs, key=key)
-    return True
+    # No keys stay at the provider, whether or not the session went.
+    try:
+        async with asyncio.timeout(ENV_FILE_WAIT_S):
+            file_gone = await delete_env_file(scope, driver, ref, item.native_refs, key=key)
+    except TimeoutError:
+        raise ProviderNotAnswering("keys file") from None
+    return session_gone and file_gone

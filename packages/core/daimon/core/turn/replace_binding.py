@@ -59,7 +59,7 @@ from mux.contracts.events import (
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
-from mux.errors import BindingConflict, MuxError, UnsupportedCapability
+from mux.errors import BindingConflict, MuxError, ProviderError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.store import ERA_REF, SESSION_REF, StateStore
 
@@ -506,20 +506,28 @@ async def delete_env_file(
     refs: Mapping[str, str],
     *,
     key: str,
-) -> None:
-    """Delete the keys file (`ENV_FILE_REF`) the session `ref` mounted, if any."""
-    if backend is not None and ref is not None and (file_id := refs.get(ENV_FILE_REF)):
-        try:
-            await backend.artifacts.delete(
-                scope, ref.model_copy(update={"id": file_id, "kind": "artifact"}), key=key + ":env"
-            )
-        except MuxError as error:
-            # Left at the provider; logged by category, never content.
-            log.warning(
-                "binding.env_file_kept",
-                error=type(error).__name__,
-                causes=backend_refusal_causes(error),
-            )
+) -> bool:
+    """Delete the keys file (`ENV_FILE_REF`) the session `ref` mounted, if any.
+
+    True when no such file is left: there was none, or it went, or the provider no longer
+    has it. False when it may still be there; logged by category, never content.
+    """
+    if backend is None or ref is None or not (file_id := refs.get(ENV_FILE_REF)):
+        return True
+    try:
+        await backend.artifacts.delete(
+            scope, ref.model_copy(update={"id": file_id, "kind": "artifact"}), key=key + ":env"
+        )
+    except MuxError as error:
+        if isinstance(error, ProviderError) and error.native_code == "404":
+            return True
+        log.warning(
+            "binding.env_file_kept",
+            error=type(error).__name__,
+            causes=backend_refusal_causes(error),
+        )
+        return False
+    return True
 
 
 async def _terminate(scope: Scope, old: OldSession, key: str) -> bool:
