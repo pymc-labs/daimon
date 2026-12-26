@@ -503,7 +503,7 @@ async def _live_decision(room, request, discord, entrance, asked=None):
         ("uncoded", "unavailable"),
         ("observation-invalidated", "unavailable"),
         ("observation-expired", "unavailable"),
-        ("history", "unavailable"),
+        ("bot-cannot-view", None),
         ("empty-internal", "membership"),
         ("marked-without-internal", "membership"),
         ("excluded-parent", None),
@@ -617,7 +617,7 @@ async def test_live_discord_private_admission(
         discord.server.members.remove(discord.member(identity.platform_user_id))
     if case == "asker-role":
         discord.member(identity.platform_user_id)["roles"].remove(TEAM)
-    if case == "history":
+    if case == "bot-cannot-view":
         discord.channel(GENERAL)["permission_overwrites"].append(
             {"id": BOT, "type": 1, "allow": "0", "deny": str(DISCORD_VIEW_CHANNEL)}
         )
@@ -638,7 +638,7 @@ async def test_live_discord_private_admission(
                 assert decision.document is not None
                 assert decision.scope.history.unlisted_threads == "closed"
                 history = decision.scope.history
-                if case == "excluded-parent":
+                if case in ("excluded-parent", "bot-cannot-view"):
                     assert history.rooms == ()
                     assert history.open_threads == ()
                     assert private._history_key(THREAD) in history.closed_threads
