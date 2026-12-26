@@ -13,7 +13,8 @@ from typing import cast
 
 import httpx2
 from agents.mcp import MCPServerStreamableHttp
-from mcp.types import CallToolResult
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, CallToolResult
 from mcp.types import Tool as MCPTool
 from mux.drivers.selfhosted.wire import CALL_META, DAIMON_UNREACHABLE, CallRef
 from pydantic import JsonValue, TypeAdapter
@@ -72,12 +73,21 @@ def bound_mcp_http_client(
     )
 
 
-def noting_refusals(refused: asyncio.Event) -> Callable[..., httpx2.AsyncClient]:
-    """`bound_mcp_http_client`, plus `refused` set when a response carries an error status."""
+def noting_refusals(refused: list[int]) -> Callable[..., httpx2.AsyncClient]:
+    """`bound_mcp_http_client`, plus each error status the server answers a tool call with
+    added to `refused`. Only a POST of a `tools/call` counts: the probes at connect time, a
+    stream the server will not open (405 to a GET) and a close (DELETE) say nothing about a call."""
 
     async def note(response: httpx2.Response) -> None:
-        if response.status_code >= 400:
-            refused.set()
+        request = response.request
+        if response.status_code < 400 or request.method != "POST":
+            return
+        try:
+            message = json.loads(request.content)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get("method") == "tools/call":  # pyright: ignore[reportUnknownMemberType]
+            refused.append(response.status_code)
 
     def make(
         headers: dict[str, str] | None = None,
@@ -299,12 +309,11 @@ class Mounted:
     """One MCP server, held open in a task of its own: its client cancels the task that opened it
     when the server refuses or drops a request, which must not read as someone stopping the turn."""
 
-    def __init__(
-        self, server: MCPServerStreamableHttp, refused: asyncio.Event | None = None
-    ) -> None:
+    def __init__(self, server: MCPServerStreamableHttp, refused: list[int] | None = None) -> None:
         self.server = server
-        # Set when the server's address answered a request with an error status.
-        self.refused = refused or asyncio.Event()
+        # The error statuses the server's address answered a tool call with, for the call
+        # that is running: it is emptied as each call starts.
+        self.refused = refused if refused is not None else []
         self.name = server.name
         self.listed: asyncio.Future[list[MCPTool]] = asyncio.get_running_loop().create_future()
         self.closing = asyncio.Event()
@@ -325,9 +334,6 @@ class Mounted:
             {self.listed, self.task}, timeout=MCP_OPEN_S, return_when=asyncio.FIRST_COMPLETED
         )
         if self.listed.done():
-            # What the connect-time probes drew (an older server may answer one with an error
-            # status and then fall back) says nothing about the calls that follow.
-            self.refused.clear()
             return self.listed.result()
         if not self.task.done():
             self.error = "timeout"
@@ -336,6 +342,7 @@ class Mounted:
 
     async def call(self, work: Coroutine[None, None, CallToolResult]) -> CallToolResult:
         """`work`, a call to this server, unless the server is lost first."""
+        self.refused.clear()
         calling = asyncio.create_task(work)
         try:
             await asyncio.wait({calling, self.task}, return_when=asyncio.FIRST_COMPLETED)
@@ -343,10 +350,17 @@ class Mounted:
             # The MCP client reports an error status as a bare protocol error and keeps the
             # connection, so the status is read off the response as it passes.
             failed = calling.done() and not calling.cancelled() and calling.exception()
-            if lost or (failed and (self.task.done() or self.refused.is_set())):
+            # The client closes its connection on some error statuses: later calls fail at once.
+            closed = isinstance(failed, MCPError) and failed.code == CONNECTION_CLOSED
+            if lost or (failed and (self.task.done() or closed)):
                 raise ToolErrorResult(
                     f"{self.name} stopped answering. This call may still have happened. "
                     "Its tools cannot be used for the rest of this reply."
+                )
+            if failed and self.refused:
+                raise ToolErrorResult(
+                    f"{self.name} refused this call (HTTP {self.refused[-1]}); it may still "
+                    "have happened. Its other calls may still work."
                 )
             return calling.result()
         finally:
@@ -398,7 +412,7 @@ async def harness_tools(
         )
         # A call has no limit but the turn's: one cut short still happens on its server.
         limit = context.request.limits.deadline_s
-        refused = asyncio.Event()
+        refused: list[int] = []
         mounts.append(
             Mounted(
                 MCPServerStreamableHttp(

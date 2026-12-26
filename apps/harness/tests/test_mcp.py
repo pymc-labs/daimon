@@ -164,7 +164,7 @@ async def test_a_connector_that_is_down_costs_its_tools_and_daimons_own_the_turn
 
 
 @asynccontextmanager
-async def breaking(answers: dict[str, int | None], home: Path) -> AsyncIterator[TurnContext]:
+async def breaking(answers: dict[str, int | str | None], home: Path) -> AsyncIterator[TurnContext]:
     """A turn with a connector whose method answers that status, or (None) never answers."""
 
     async def handle(request: Request) -> Response:
@@ -173,6 +173,11 @@ async def breaking(answers: dict[str, int | None], home: Path) -> AsyncIterator[
         status = answers.get(method, 200)
         if status is None:
             await asyncio.sleep(60)
+        if status in ("error", "refused"):
+            # A protocol error, answered with a 200 or (refused) with a 400.
+            error = {"code": -32602, "message": "use a date"}
+            body = {"jsonrpc": "2.0", "id": message["id"], "error": error}
+            return JSONResponse(body, status_code=400 if status == "refused" else 200)
         if status != 200 or "id" not in message:
             return Response(status_code=405 if request.method != "POST" else status or 200)
         tool = {"name": "find", "inputSchema": {"type": "object"}}
@@ -229,14 +234,58 @@ async def test_a_connector_that_never_lists_its_tools_costs_the_reply_only_those
 async def test_a_connector_lost_in_a_reply_makes_its_calls_errors_not_a_stop(
     status: int, tmp_path
 ) -> None:
-    answers: dict[str, int | None] = {}
+    answers: dict[str, int | str | None] = {}
     async with breaking(answers, tmp_path) as context, AsyncExitStack() as stack:
         found = {tool.name: tool for tool in await tools.harness_tools(context, stack)}
         assert "found" in (await found["notes__find"].invoke("call-1", {})).text
         answers["tools/call"] = status
         for call in ("call-2", "call-3"):
             output = await found["notes__find"].invoke(call, {})
-            assert output.is_error and "notes stopped answering" in output.text
+            assert output.is_error
+            # A 500 closes the client's connection, so the server is lost; a 401 leaves it open.
+            said = (
+                "notes stopped answering" if status == 500 else "notes refused this call (HTTP 401)"
+            )
+            assert said in output.text
+
+
+async def test_each_call_to_a_connector_is_read_on_its_own_answer(tmp_path) -> None:
+    answers: dict[str, int | str | None] = {}
+    async with breaking(answers, tmp_path) as context, AsyncExitStack() as stack:
+        found = {tool.name: tool for tool in await tools.harness_tools(context, stack)}
+        answers["tools/call"] = "refused"
+        refused = await found["notes__find"].invoke("call-1", {})
+        assert refused.is_error and "refused this call (HTTP 400)" in refused.text
+        assert "stopped answering" not in refused.text
+        answers.pop("tools/call")
+        assert "found" in (await found["notes__find"].invoke("call-2", {})).text
+        answers["tools/call"] = "error"
+        failed = await found["notes__find"].invoke("call-3", {})
+        assert failed.is_error
+        assert "refused" not in failed.text and "stopped answering" not in failed.text
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "body", "counts"),
+    [
+        ("POST", 500, b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}', True),
+        ("POST", 401, b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}', True),
+        ("POST", 404, b'{"jsonrpc":"2.0","id":1,"method":"server/discover"}', False),
+        ("POST", 400, b'{"jsonrpc":"2.0","id":1,"method":"initialize"}', False),
+        ("POST", 200, b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}', False),
+        ("GET", 405, b"", False),
+        ("DELETE", 405, b"", False),
+    ],
+)
+async def test_only_an_error_answer_to_a_tool_call_counts_as_a_refusal(
+    method: str, status: int, body: bytes, counts: bool
+) -> None:
+    refused: list[int] = []
+    client = tools.noting_refusals(refused)()
+    hook = client.event_hooks["response"][-1]
+    request = httpx2.Request(method, "http://notes.example/mcp", content=body)
+    await hook(httpx2.Response(status, request=request))
+    assert refused == ([status] if counts else [])
 
 
 async def test_stopping_the_reply_during_a_connector_call_still_stops_it(tmp_path) -> None:
