@@ -13,7 +13,6 @@ handle_credential_request_click (real Postgres + FakeSlackWebClient):
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,7 +21,6 @@ from daimon.adapters.slack.credential_requests import (
     CRED_CALLBACK_PREFIX,
     handle_credential_request_click,
 )
-from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
 )
@@ -39,7 +37,6 @@ from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .conftest import shown_text
 from .credential_helpers import (
     _CHANNEL_ID,
     _CHAT_UPDATE_URL,
@@ -269,16 +266,24 @@ async def test_repo_kind_refuses_non_admin_when_agent_cannot_be_resolved(
     assert ("POST", _EPHEMERAL_URL) in fake_slack_web_client.mock.requests
 
 
+@pytest.mark.parametrize(
+    ("kind", "minutes"),
+    [("env", -5), ("mcp", 30), ("mcp_oauth", 30), ("watch_credential", 30)],
+    ids=["late", "old token card", "old sign-in card", "old watch card"],
+)
 async def test_expired_click_flips_the_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    kind: str,
+    minutes: int,
 ) -> None:
     """Nothing sweeps expired requests, so the first late click is the only
-    chance to stop the card advertising a form that can no longer open."""
+    chance to stop the card advertising a form that can no longer open. A card
+    of a kind that is gone answers the same way, however young."""
     tenant_id, fernet_key = await _seed_team(db_session)
     token = await _seed_request(
-        db_session, tenant_id=tenant_id, kind="env", expires_in=timedelta(minutes=-5)
+        db_session, tenant_id=tenant_id, kind=kind, expires_in=timedelta(minutes=minutes)
     )
     await db_session.commit()
 
@@ -313,128 +318,3 @@ async def test_wrong_requester_click_never_edits_the_card(
     assert ("POST", _CHAT_UPDATE_URL) not in fake_slack_web_client.mock.requests, (
         "a bystander's click must not be able to change what the requester's card says"
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reserved", [False, True])
-async def test_mcp_oauth_click_sends_a_private_sign_in_link_instead_of_a_modal(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    reserved: bool,
-) -> None:
-    """Same contract as Discord: the request is spent, a flow is minted, and the
-    start link rides an ephemeral only the requester sees."""
-    from daimon.core.github_credentials import build_multifernet
-    from daimon.core.stores import mcp_oauth_flows as flows_store
-    from daimon.core.stores.credential_requests import peek_credential_request
-
-    tenant_id, fernet_key = await _seed_team(db_session)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp_oauth",
-        target="notion",
-        mcp_server_url="https://mcp.notion.com/mcp",
-    )
-    await db_session.commit()
-    runtime = _build_runtime(fernet_key, db_session_factory, mcp_configured=True)
-    runtime.settings.mcp.app_root_url = "https://d.example"
-    runtime = replace(
-        runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
-    )
-    if reserved:
-        door = DoorServer(
-            name="notion",
-            url="https://mcp.notion.com/mcp",
-            issuer="daimon",
-            audience="notion",
-            workspaces=["discord:1"],
-            door={"tools": []},
-        )
-        runtime.settings.mcp_identity = McpIdentitySettings(servers=[door])
-
-    await handle_credential_request_click(runtime, _click_payload(token))
-
-    opens = fake_slack_web_client.mock.requests.get(("POST", _VIEWS_OPEN_URL), [])
-    assert opens == [], "an OAuth request never opens a modal"
-    posts = fake_slack_web_client.mock.requests.get(("POST", _EPHEMERAL_URL), [])
-    assert len(posts) == 1, "the requester gets exactly one ephemeral"
-    if reserved:
-        assert "This connection isn’t ready yet. Nothing was changed." in str(
-            posts[0].kwargs["json"]
-        )
-        async with db_session_factory() as session:
-            spent = await peek_credential_request(session, token=token)
-            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
-        assert spent is not None and spent.used_at is None
-        assert flows == 0
-        return
-    payload = posts[0].kwargs["json"]
-    button = payload["blocks"][1]["elements"][0]
-    assert button["url"].startswith("https://d.example/oauth/mcp/start?state="), (
-        "the ephemeral carries the start link as a url button"
-    )
-    state = button["url"].rsplit("state=", 1)[1]
-    async with db_session_factory() as session:
-        flow = await flows_store.get_flow(session, state=state)
-        spent = await peek_credential_request(session, token=token)
-    assert flow is not None and flow.request_token == token
-    assert spent is not None and spent.used_at is not None, "the request is spent on the click"
-
-
-@pytest.mark.asyncio
-async def test_mcp_oauth_click_refuses_when_the_deployment_has_no_crypto_keys(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """Same predicate as the route mount: no crypto keys, no link, request kept."""
-    from daimon.core.stores.credential_requests import peek_credential_request
-
-    tenant_id, fernet_key = await _seed_team(db_session)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp_oauth",
-        target="notion",
-        mcp_server_url="https://mcp.notion.com/mcp",
-    )
-    await db_session.commit()
-    runtime = _build_runtime(fernet_key, db_session_factory, mcp_configured=True)
-    runtime.settings.mcp.app_root_url = "https://d.example"
-    runtime = replace(runtime, turn_deps=replace(runtime.turn_deps, fernet=None))
-
-    await handle_credential_request_click(runtime, _click_payload(token))
-
-    posts = fake_slack_web_client.mock.requests.get(("POST", _EPHEMERAL_URL), [])
-    assert len(posts) == 1 and "isn't set up yet" in shown_text(posts[0].kwargs["json"]), (
-        "the person learns the operator must finish setup"
-    )
-    async with db_session_factory() as session:
-        spent = await peek_credential_request(session, token=token)
-    assert spent is not None and spent.used_at is None, "the request survives for a later click"
-
-
-@pytest.mark.asyncio
-async def test_watch_key_click_never_opens_a_form_on_slack(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """Watches run in Discord only; a watch key row on Slack fails closed."""
-    tenant_id, fernet_key = await _seed_team(db_session)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="watch_credential",
-        target="tools.example.com",
-        mcp_server_url="https://tools.example.com/mcp",
-    )
-    await db_session.commit()
-    runtime = _build_runtime(fernet_key, db_session_factory)
-
-    await handle_credential_request_click(runtime, _click_payload(token))
-
-    assert ("POST", _VIEWS_OPEN_URL) not in fake_slack_web_client.mock.requests
-    assert _ephemeral_texts(fake_slack_web_client) == [NO_LONGER_VALID_MESSAGE]

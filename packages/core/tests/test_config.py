@@ -1548,6 +1548,8 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"requester_meta": True}, "registration"),
         ({"agent_chat_requester": True}, "registration"),
         ({"wake_tools": ["x"]}, "registration"),
+        ({"connection": True}, "registration"),
+        ({"answers_per_person": False}, "registration"),
         ({"routine_claims": True}, "registration"),
         *[
             pytest.param({"door": {"tools": [], field: value}}, field, id=f"{field}-{value!r}")
@@ -1958,7 +1960,7 @@ def test_deleting_empty_identity_preserves_ordinary_assignment_but_cannot_introd
     [
         ("distinct", ("receiver-a", "receiver-b")),
         ("no-root", ()),
-        ("no-agents", ("receiver-b",)),
+        ("no-agents", ("receiver-a", "receiver-b")),
         ("self", ("receiver-b",)),
         ("management", ("receiver-b",)),
         ("ordinary-upstream", ("receiver-b",)),
@@ -2123,7 +2125,6 @@ def test_a_door_with_personal_claims_names_the_agent_chat_requester(claims: bool
             id="false",
         ),
         pytest.param({"channel_scoped": True}, ("receiver-a", "receiver-b"), id="scoped"),
-        pytest.param({"agents": []}, ("receiver-b",), id="no-agents"),
         pytest.param(
             {"door": {"tools": [["replace", "write"]], "personal_claims": True}},
             ("receiver-a", "receiver-b"),
@@ -2159,6 +2160,17 @@ def test_personal_registration_requires_an_explicit_unscoped_read(
     assert tuple(item.key_url for item in personal_registrations(settings)) == (
         "https://app.example/personal/discord/mcp-identity/19/receiver-b",
     ), "only the receiver with an explicit unscoped read qualifies for personal access"
+
+
+def test_a_receiver_that_lists_no_agent_still_takes_personal_reads() -> None:
+    """Its connection asks the person's Spaces, the agent's setting and the room instead."""
+    from daimon.core.door_registration import personal_registrations
+
+    receiver = _personal_receiver("receiver-a", "https://first.example/mcp") | {"agents": []}
+    assert [
+        item.registration.name
+        for item in personal_registrations(_personal_registration_settings([receiver]))
+    ] == ["receiver-a"]
 
 
 def test_personal_registration_selects_one_exact_workspace_and_server() -> None:
@@ -2264,7 +2276,9 @@ def test_personal_addresses_cannot_collide_with_ordinary_connections(
             )
             ordinary_names = ("receiver-a", "receiver-b", "receiver-c")
         case "empty-agent":
-            servers.append(_personal_receiver("receiver-c", key_url, agents=[]))
+            door = {"tools": [["summary", "read"]]}
+            servers.append(_personal_receiver("receiver-c", key_url, agents=[], door=door))
+            ordinary_names = ("receiver-a", "receiver-b", "receiver-c")
         case "own":
             first["url"] = key_url
         case "relay" | "hub":

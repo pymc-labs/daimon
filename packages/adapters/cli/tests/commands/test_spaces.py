@@ -1800,7 +1800,6 @@ def _records_declaration() -> dict[str, object]:
         "url": "https://service.example/mcp",
         "issuer": "example",
         "audience": "records",
-        "agents": ["reader"],
         "workspaces": [f"discord:{GUILD}"],
         "channel_scoped": False,
         "door": {"tools": [["summary", "read"]]},
@@ -1914,7 +1913,6 @@ async def test_convert_usage_errors_precede_loading_configuration(
         ("ordinary-bearer", '"records" is an ordinary server. Choose a new signed receiver.'),
         ("no-public-url", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
         ("unsuitable-public-url", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
-        ("no-agents", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
         ("ordinary-upstream", 'The registered address for "records" conflicts with another connection.'),
         ("own-relay", 'The registered address for "records" conflicts with another connection.'),
         ("other-receiver", 'The registered address for "records" conflicts with another connection.'),
@@ -1936,12 +1934,11 @@ async def test_convert_refuses_ineligible_receivers_before_reading_input(
         case "ordinary-bearer":
             del records["door"], records["issuer"], records["audience"]
             records["auth"] = "bearer"
+            records["agents"] = ["reader"]
         case "no-public-url":
             public_url = None
         case "unsuitable-public-url":
             public_url += "?variant=1"
-        case "no-agents":
-            records["agents"] = []
         case "ordinary-upstream":
             servers.append(
                 {

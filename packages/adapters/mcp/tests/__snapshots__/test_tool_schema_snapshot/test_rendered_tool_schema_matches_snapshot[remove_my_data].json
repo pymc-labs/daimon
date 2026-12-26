@@ -1,7 +1,7 @@
 {
   "description": [
     "Remove your own, by ids from list_my_data or list_coding_keys: memory (agent_id), a",
-    "connected account (its kind, as listed), an mcp sign-in (agent_id, key) or a",
+    "connected account (its kind, as listed), a sign-in to a connection (key) or a",
     "coding_key (key; an admin adds agent_id for another person's)."
   ],
   "parameters": {
@@ -20,7 +20,7 @@
           "memory",
           "microsoft",
           "slack",
-          "mcp",
+          "connection",
           "coding_key"
         ],
         "type": "string"

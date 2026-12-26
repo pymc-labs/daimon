@@ -148,7 +148,7 @@ async def test_create_blank_agent_is_not_marked_managed(
         client: Any,
         spec: AgentSpec,
         *,
-        door_names: frozenset[str],
+        settings: object,
         tenant_id: uuid.UUID,
         dry_run: bool,
         account_id: uuid.UUID | None = None,

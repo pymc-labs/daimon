@@ -20,6 +20,7 @@ from pathlib import Path
 import anthropic as _anthropic
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
@@ -60,9 +61,9 @@ async def provision_configured_tenant(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
-    door_names: frozenset[str],
     entra_tenant_id: str,
     signup_credit: Decimal,
+    settings: Settings,
     admin_ids: Collection[str] | None,
 ) -> uuid.UUID | None:
     """Provision and reconcile the configured tenant. Returns its id unless archived.
@@ -78,7 +79,11 @@ async def provision_configured_tenant(
     if admin_ids is not None:
         await demote_former_admins(sessionmaker, tenant_id=tenant_id, admin_ids=admin_ids)
     await provision_tenant(
-        sessionmaker, platform="teams", workspace_id=entra_tenant_id, signup_credit=signup_credit
+        sessionmaker,
+        platform="teams",
+        workspace_id=entra_tenant_id,
+        signup_credit=signup_credit,
+        identity=settings.mcp_identity,
     )
     # A new row defaults to ready; it is not until the reconcile below passes.
     was_ready = existing is not None and existing.provision_status == "ready"
@@ -92,7 +97,7 @@ async def provision_configured_tenant(
             defaults_root,
             tenant_id=tenant_id,
             public_url=public_url,
-            door_names=door_names,
+            settings=settings,
         )
         if report.is_failure():
             reason = compose_failure_reason(report)

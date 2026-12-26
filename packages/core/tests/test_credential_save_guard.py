@@ -30,12 +30,12 @@ async def _request(db: async_sessionmaker[AsyncSession]) -> CredentialRequestRow
         return await store.create_credential_request(
             session,
             token=mint_request_token(),
-            kind="mcp",
+            kind="env",
             tenant_id=tenant.id,
             agent_id=uuid.uuid4(),
             account_id=account.id,
-            target="service",
-            mcp_server_url="https://example.com/mcp",
+            target="SERVICE_KEY",
+            mcp_server_url=None,
             requester_platform_user_id="requester",
             channel_id="parent",
             parent_channel_id="parent",
@@ -107,6 +107,10 @@ async def test_failed_save_finalizes_and_successful_retry_resumes_once(
     edit.assert_awaited_once()
     reason = edit.await_args.args[1]
     assert "Try again" in reason and "private-submitted-value" not in reason
+    if failure == "rejected":
+        assert reason == (
+            "That token was rejected: it cannot access the requested service. Try again."
+        )
     if failure == "cancelled":
         assert stopped.is_set(), "stop the old write before offering a retry"
     card = card_for_request(retry, state="requested", retry_reason=reason)

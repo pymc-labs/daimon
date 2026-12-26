@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import assert_never
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 from daimon.core._models import WriteProof
@@ -121,6 +121,8 @@ class Issue(_LiveEvent):
 class Claim(_LiveEvent):
     subject: Subject
     arguments: object
+    by_rule: bool = False
+    """An admin gave the tool full access: with no press on record, the claim writes its proof."""
 
 
 @dataclass(frozen=True)
@@ -1016,7 +1018,56 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
         )
     if done:
         return Result(Outcome.ALREADY_DONE)
+    if event.by_rule and not proof_unverified:
+        return await _allow_by_rule(session, subject, arguments, authority, facts, group)
     return Result(Outcome.PROOF_UNVERIFIED if proof_unverified else Outcome.UNCHANGED)
+
+
+async def _allow_by_rule(
+    session: AsyncSession,
+    subject: Subject,
+    arguments: ExactArguments,
+    authority: Live,
+    facts: _Facts,
+    group: Sequence[WriteProofRow],
+) -> Result:
+    """A proof written, allowed and claimed at once, with no card. The person's own "no" to the
+    same change, or its result, still stands."""
+    if any(row.status == "denied" for row in group):
+        return Result(Outcome.REFUSED)
+    if any(row.status == "done" for row in group):
+        return Result(Outcome.ALREADY_DONE)
+    expires = min(
+        subject.evidence.execution.recovery_deadline - timedelta(seconds=5),
+        authority.origin_expires_at,
+    )
+    if facts.now >= expires:
+        return Result(Outcome.REFUSED)
+    # No tool call stands behind it on record, so it cannot be taken for a card's decision.
+    decision = f"rule:{uuid4()}"
+    row = WriteProof(
+        id=proof_id(facts.tenant, facts.run, decision),
+        tenant_id=facts.tenant,
+        run_id=facts.run,
+        decision_id=decision,
+        account_id=subject.account_id,
+        platform_user_id=subject.platform_user_id,
+        agent_id=subject.agent_id,
+        server=subject.server,
+        tool=subject.tool,
+        arguments=arguments.ordered,
+        evidence=subject.evidence.model_dump(mode="json"),
+        card={"message_ids": [], "posted": False},
+        allowed_by="rule",
+        status="claimed",
+        created_at=facts.now,
+        answered_at=facts.now,
+        claimed_at=facts.now,
+        expires_at=expires,
+    )
+    session.add(row)
+    await session.flush()
+    return Result(Outcome.CLAIMED, WriteProofRow.model_validate(row))
 
 
 async def _settle(

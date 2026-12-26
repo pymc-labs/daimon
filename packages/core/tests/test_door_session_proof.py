@@ -128,16 +128,11 @@ async def test_a_credential_that_is_not_this_turns_own_is_refused(api, read_setu
     assert not read_setup.script.requests
 
 
-@pytest.mark.parametrize("change", ["agent", "workspace"])
-async def test_an_undeclared_agent_or_workspace_is_refused(api, read_setup, change):
+async def test_an_undeclared_workspace_is_refused(api, read_setup):
     setup = read_setup
     declared = setup.request["settings"]
     (server,) = declared.mcp_identity.doors
-    server = server.model_copy(
-        update={"agents": ("other",)}
-        if change == "agent"
-        else {"workspaces": frozenset({"discord:1"})}
-    )
+    server = server.model_copy(update={"workspaces": frozenset({"discord:1"})})
     settings = Settings.model_validate(
         declared.model_dump() | {"mcp_identity": {"servers": [server.model_dump()]}}
     )

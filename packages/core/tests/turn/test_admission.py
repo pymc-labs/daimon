@@ -21,7 +21,7 @@ from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.channel_budget_notice import BudgetNotice, drain_budget_notices
-from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.direct_messages import start_dm
 from daimon.core.errors import DaimonError
 from daimon.core.features.registry import DEFAULT
@@ -31,7 +31,7 @@ from daimon.core.features.tool_gate import SESSION_KEPT_TOOLS
 from daimon.core.ma_resolver import MAResolverMissError, ResolverCache, new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.stores import external_ids
+from daimon.core.stores import connection_moves, connections, external_ids
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, FundingMode, Role, TenantRow
@@ -53,14 +53,17 @@ from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
     list_response,
+    make_fake_ma_handler,
     skill_response,
 )
-from pydantic import PostgresDsn, SecretStr
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -772,6 +775,47 @@ async def test_a_first_message_is_answered_and_takes_the_links_held_for_its_send
     said = [line for line in logs if line["event"] == "identity.held_links_not_moved"]
     assert len(said) == int(move_fails)
     assert "held@example.com" not in str(logs), "the log names no email"
+
+
+async def test_a_turn_begins_on_the_agent_without_its_outside_server(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """A server someone still put in the definition is the agent's connection by its next turn."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await _tenant_config(session, tenant=tenant)
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+    state = FakeMAState()
+    agent = ma_agent(
+        id="ag_1",
+        name="daimon",
+        tenant_id=tenant.id,
+        mcp_servers=[{"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"}],
+    )
+    state.agents["ag_1"] = agent.model_dump(mode="json")
+    environment = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
+    router, fake = MARouter(), make_fake_ma_handler(state)
+    router.add_environment_list(environment)
+    router.add_environment(environment)
+    for method in ("GET", "POST"):
+        router.add(method, r"/v1/agents.*", lambda request, _: fake(request))
+    deps = plain_turn_deps(
+        build_fake_anthropic(router.dispatch),
+        committing_sessionmaker,
+        resolver_cache=new_resolver_cache(),
+        defaults_root=tmp_path,
+    )
+    mcp = McpSettings(public_url=HttpUrl("https://daimon.example.com/mcp"))
+    deps = replace(deps, settings=make_settings().model_copy(update={"mcp": mcp}))
+
+    admission = await admit_chat(deps, tenant, now=_NOW)
+
+    assert admission.agent.mcp_servers == [], "the turn no longer mounts it"
+    async with committing_sessionmaker() as session:
+        [row] = await connection_moves.list_moves(session, tenant_id=tenant.id, agent_id="ag_1")
+        [conn] = await connections.list_connections(session, tenant_id=tenant.id)
+    assert (row.name, row.connection_id) == ("docs", conn.id)
+    assert conn.url == "https://docs.example.com/mcp"
 
 
 async def test_admission_limits_follow_their_settings(

@@ -39,19 +39,13 @@ from .credential_helpers import _CHANNEL_ID, _MESSAGE_TS, _TEAM_ID, _USER_ID
 _FORM_TARGETS: dict[str, str] = {
     "env": "OPENAI_API_KEY",
     "env_file": ENV_FILE_TARGET,
-    "mcp": "my-server",
     "repo": build_skill_repo_target("https://github.com/owner/repo", "main", ""),
     "skill_repo": build_skill_repo_target("https://github.com/owner/skills", "main", "skills"),
 }
-_ALL_KINDS = ["env", "env_file", "mcp", "repo", "skill_repo"]
+_ALL_KINDS = ["env", "env_file", "repo", "skill_repo"]
 
 
-def _modal(
-    kind: str,
-    *,
-    target: str | None = None,
-    mcp_server_url: str | None = "https://mcp.example.com",
-) -> dict[str, Any]:
+def _modal(kind: str, *, target: str | None = None) -> dict[str, Any]:
     return build_credential_modal(
         kind=kind,  # type: ignore[arg-type]
         token="tok_test",
@@ -59,7 +53,6 @@ def _modal(
         message_ts=_MESSAGE_TS,
         target=target if target is not None else _FORM_TARGETS[kind],
         agent_name="tester",
-        mcp_server_url=mcp_server_url,
     )
 
 
@@ -99,9 +92,6 @@ def test_kinds_without_a_short_target_take_their_fixed_title() -> None:
         "the .env sentinel target is no title"
     )
     assert _modal("repo")["title"]["text"] == "Your GitHub token", "a repo URL is no title"
-    assert _modal("mcp", target="linear")["title"]["text"] == "linear token", (
-        "the server name names the token being asked for"
-    )
 
 
 def test_env_form_collects_the_value_itself() -> None:
@@ -144,11 +134,6 @@ def test_skill_repo_form_says_the_working_repo_is_untouched() -> None:
     assert "working repo does not change" in facts, (
         "the skill repo is the one thing this import binds"
     )
-
-
-def test_mcp_form_states_the_server_url_it_is_connecting() -> None:
-    facts = json.dumps(_blocks_of(_modal("mcp"), "context"))
-    assert "https://mcp.example.com" in facts, "the person sees which endpoint the token is for"
 
 
 def test_modal_metadata_carries_token_channel_and_message_ts() -> None:

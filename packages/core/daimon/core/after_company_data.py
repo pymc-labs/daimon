@@ -16,7 +16,6 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, unwrap_daimon_call
 
 AFTER_COMPANY_DATA_REFUSAL: Final = (
@@ -26,7 +25,8 @@ AFTER_COMPANY_DATA_REFUSAL: Final = (
 
 AFTER_COMPANY_DATA_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
     {
-        **{name: "reads company data as the same person" for name in COMPANY_DATA_TOOLS},
+        "what_can_i_use": "lists the person's connections; takes no words",
+        "find_tools": "searches that list inside Daimon; no server gets the words",
         "prepare_company_data_change": (
             "stores a change that only the person's own app can confirm; sends nothing"
         ),
@@ -57,12 +57,22 @@ AFTER_COMPANY_DATA_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+def connection_used(call: ToolCall) -> str | None:
+    """The connection a `use_tool` call names, or None for any other call. A read of one that is
+    kept to its Spaces brings more in and takes nothing out; any other may not run after a read."""
+    inner = unwrap_daimon_call(call, frozenset({DAIMON_SERVER_NAME}))
+    named = inner.input.get("connection")
+    used = inner.server_name == DAIMON_SERVER_NAME and inner.tool_name == "use_tool"
+    return named if used and isinstance(named, str) else None
+
+
 def after_company_data_refusal(call: ToolCall) -> str | None:
     """Why `call` may not run once the conversation has read company data, or None.
 
-    Every call to another server is refused, one that says it only reads too: its input
-    alone can carry the answer out. A `call_tool` proxy call is judged by the tool inside
-    it; one that names no tool stays `call_tool`, which is not on the list."""
+    Every call to another server is refused, one that says it only reads too, and so is every use
+    of a connection: its input alone can carry the answer out. Who calls this lets a
+    `connection_used` through that is kept to its Spaces. A `call_tool` proxy call is judged by
+    the tool inside it; one that names no tool stays `call_tool`, which is not on the list."""
     own = frozenset({DAIMON_SERVER_NAME})
     if (
         call.server_name in own

@@ -287,7 +287,7 @@ async def test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names(
 
 
 async def test_a_toolset_on_by_default_offers_its_unlisted_tools() -> None:
-    """A server attached with only `default_config` (as `mcp_attach` does) enables every tool:
+    """A toolset with only `default_config` enables every tool:
     its reads taint the agent's writes, and a spec may name its tools."""
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
     gmail: dict[str, Any] = {

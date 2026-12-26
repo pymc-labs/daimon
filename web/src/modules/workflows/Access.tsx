@@ -6,7 +6,8 @@ import { SettingRow } from "@/components/panel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { useCatalog, useDraft, useDraftEditor, usePatch } from "./api"
+import { Uses } from "@/components/Uses"
+import { useCatalog, useDraft, useDraftEditor, usePatch, useUses } from "./api"
 import { clone } from "./spec"
 import { ChoiceCards, EditStrip, Part } from "./tabparts"
 import type { Catalog, Person, Workflow } from "./types"
@@ -83,6 +84,7 @@ export function AccessTab({ wf }: { wf: Workflow }) {
   const { data: catalog } = useCatalog()
   const editor = useDraftEditor(wf, draft)
   const patch = usePatch(wf.id)
+  const { data: uses = [] } = useUses(wf.id)
   const spec = draft?.spec ?? wf.spec
   const edit = wf.can_edit
   const manage = wf.mine || wf.is_admin
@@ -113,6 +115,11 @@ export function AccessTab({ wf }: { wf: Workflow }) {
             <PeopleList title="Viewers" people={wf.viewers} options={[]} editable={false} onChange={() => {}} />
           </div>
         </Part>
+        {uses.length > 0 && (
+          <Part title="Connections">
+            <Uses uses={uses} base={`/api/workflows/${wf.id}/uses`} refresh={["workflows", wf.id, "uses"]} />
+          </Part>
+        )}
         <Part title="Limits">
           <div className="space-y-2.5">
             <SettingRow label="Home channel">

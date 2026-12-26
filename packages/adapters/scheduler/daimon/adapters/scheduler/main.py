@@ -22,7 +22,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import staged, workflows
+from daimon.adapters.scheduler import server_move, staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -40,6 +40,7 @@ from daimon.core.config import (
     env_admits,
     load_settings,
 )
+from daimon.core.connections.deps import build as build_connections
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -1800,7 +1801,7 @@ async def _run_loops(
     `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
     delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
-    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
+    (`staged.LOOPS`, and the move of agents' servers) runs on its own loop and is cancelled on stop.
     """
     async with (
         _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
@@ -2185,7 +2186,11 @@ async def run(
             else None,
             workflows.ProviderLaneTurn(dm_turn_deps),
         )
-        tool_client = McpToolClient(client, sm, settings, lane_turn.targets)
+        given = build_connections(
+            sessions=sm, client=client, fernet=push_resync_fernet, settings=settings
+        )
+        tool_client = McpToolClient(client, sm, settings, lane_turn.targets, given)
+        servers = server_move.ServerMove(given, due=datetime.now(UTC))
         workflow_engine = workflows.WorkflowEngine(
             sm,
             settings,
@@ -2197,6 +2202,7 @@ async def run(
                     tool_client,
                     collect_files=functools.partial(session_files, client),
                     skill_text=functools.partial(skill_text, client),
+                    targets=lane_turn.targets,
                 ),
                 "action": ActionStepExecutor(
                     sm,
@@ -2220,7 +2226,7 @@ async def run(
                 ),
                 **workflow_waits.executors(sm),
             },
-            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id),
+            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id, given),
             max_age=timedelta(seconds=scheduler_settings.max_age_s),
         )
 
@@ -2423,7 +2429,8 @@ async def run(
                     staged_loops=[
                         functools.partial(staged.run_staged_loop, loop, sm, settings)
                         for loop in staged.LOOPS
-                    ],
+                    ]
+                    + [functools.partial(server_move.move_servers, servers)],
                 )
             except _SchedulerLockLost:
                 return 1

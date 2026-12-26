@@ -1147,6 +1147,9 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "github_user_access": "github_user_access",
         "routine_tool_approvals": "routine_tool_approvals",
         "prompt_rewrite_backups": "prompt_rewrite_backups",
+        "connection_requests": "connection_requests",
+        "connection_shares": "connection_shares",
+        "connection_consents": "connection_consents",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1237,6 +1240,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "accounts.id FKs; workflows.erase_for_account",
         ),
         "company_data_calls": "account_id FK -> accounts.id, SET NULL: usage counts keep the row",
+        "connection_run_asks": "account_id FK -> accounts.id, SET NULL: a task and a connection id",
         "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
@@ -1445,6 +1449,12 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # (`spaces.record_decision`). It is the workspace's record and goes when the
             # workspace is retired (tenant_id ON DELETE CASCADE).
             "space_switch_decisions",
+            # A workspace's connections, with the tools and skills they list and the agents
+            # they were given to: the workspace's setup. The only account columns are who
+            # added, reviewed or gave one, ON DELETE SET NULL.
+            "connections",
+            "connection_tools",
+            "connection_skills",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

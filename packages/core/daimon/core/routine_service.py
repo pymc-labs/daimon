@@ -157,6 +157,8 @@ class RoutineCaller:
     fresh_subject: Callable[[], Awaitable[Subject]] | None = None
     """Reads the caller's roles from the platform right now; called only when the agent
     being saved is limited to roles, once the earlier checks have passed."""
+    on_web: bool = False
+    """Whether the call is made from the web app, where the owner sees what they change."""
 
     @property
     def user_id(self) -> str | None:
@@ -816,6 +818,7 @@ async def update_routine(
                 clear_destination=change.clear_destination,
                 channel_id=new_destination_channel_id,
                 edited_by=caller.user_id or "unknown",
+                by_owner_on_web=caller.on_web,
             )
         except StoreError as err:
             raise _store_refusal(err) from err

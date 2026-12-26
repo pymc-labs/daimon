@@ -50,7 +50,7 @@ def origin(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         return found[0] if found else None
 
     monkeypatch.setattr(_call_place, "get_session_turn_origin", lookup)
-    monkeypatch.setattr(_call_place, "_web_origin", lookup)
+    monkeypatch.setattr(_call_place, "web_origin", lookup)
     return found
 
 

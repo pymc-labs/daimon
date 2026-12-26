@@ -130,7 +130,7 @@ def test_render_change_confirmation_renders_model_changed() -> None:
     ), "model change copy should not depend on availability or detail"
 
 
-# --- C. instructions / skill / mcp -------------------------------------------
+# --- C. instructions / skill --------------------------------------------------
 
 
 def test_render_change_confirmation_renders_instructions_updated() -> None:
@@ -158,35 +158,6 @@ def test_render_change_confirmation_renders_skill_removed() -> None:
     assert render_change_confirmation(change) == (
         "Ada no longer has the pdf-tools skill.\nThe change applies from your next message here."
     ), "skill_removed copy should name the skill from detail"
-
-
-def test_render_change_confirmation_renders_mcp_connected() -> None:
-    change = ConfigurationChange(
-        target_name="Ada", kind="mcp", availability="next_message", detail="Toggl"
-    )
-    assert render_change_confirmation(change) == (
-        "Ada is connected to Toggl.\nIts tools are available from your next message here."
-    ), "mcp copy should name the service from detail"
-
-
-def test_render_change_confirmation_renders_mcp_removed() -> None:
-    change = ConfigurationChange(
-        target_name="Ada", kind="mcp_removed", availability="next_message", detail="Toggl"
-    )
-    assert render_change_confirmation(change) == (
-        "Ada is no longer connected to Toggl.\nThe change applies from your next message here."
-    ), "mcp_removed copy should name the service from detail"
-
-
-def test_render_change_confirmation_renders_mcp_preparation_failed_as_partial_connection() -> None:
-    change = ConfigurationChange(
-        target_name="Ada", kind="mcp", availability="preparation_failed", detail="Toggl"
-    )
-    assert render_change_confirmation(change) == (
-        "Toggl token saved for Ada.\n"
-        "The connection did not finish, so its tools are not available yet.\n"
-        "Ask me to connect Toggl again to retry."
-    ), "mcp preparation_failed is the one kind with its own partial-connection text"
 
 
 # --- D. repo / branch ---------------------------------------------------------
@@ -505,18 +476,6 @@ def test_render_change_confirmation_raises_when_skill_removed_missing_detail() -
         render_change_confirmation(change)
 
 
-def test_render_change_confirmation_raises_when_mcp_missing_detail() -> None:
-    change = ConfigurationChange(target_name="Ada", kind="mcp", availability="saved")
-    with pytest.raises(ValueError, match="requires detail"):
-        render_change_confirmation(change)
-
-
-def test_render_change_confirmation_raises_when_mcp_removed_missing_detail() -> None:
-    change = ConfigurationChange(target_name="Ada", kind="mcp_removed", availability="saved")
-    with pytest.raises(ValueError, match="requires detail"):
-        render_change_confirmation(change)
-
-
 def test_render_change_confirmation_raises_when_environment_missing_detail() -> None:
     change = ConfigurationChange(target_name="Ada", kind="environment", availability="saved")
     with pytest.raises(ValueError, match="requires detail"):
@@ -765,8 +724,6 @@ def _valid_matrix() -> list[ConfigurationChange]:
         "instructions": None,
         "skill": "pdf-tools",
         "skill_removed": "pdf-tools",
-        "mcp": "Toggl",
-        "mcp_removed": "Toggl",
         "environment": "prod",
     }
     for (kind, detail), availability in itertools.product(

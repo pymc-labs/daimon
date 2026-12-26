@@ -23,7 +23,6 @@ from daimon.adapters.cli.tenant import TenantSelector
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.agents import (
-    _attach_mcp_server_impl,  # pyright: ignore[reportPrivateUsage]
     _update_agent_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.authz import Subject
@@ -70,8 +69,6 @@ class MemberAgentEdit:
     scope: Scope
     name: str
     description: str = "qa probe"
-    server_name: str = "deepwiki"
-    server_url: str = "https://mcp.deepwiki.com/mcp"
 
 
 @dataclass
@@ -350,8 +347,6 @@ class AnthropicAdminBindings:
             raise ScopeViolation("anthropic-admin", "real owned local member account required")
         if (
             command.description != "qa probe"
-            or command.server_name != "deepwiki"
-            or command.server_url != "https://mcp.deepwiki.com/mcp"
             or re.fullmatch(r"qa-unbound-[a-z0-9-]{1,32}", command.name) is None
         ):
             raise ScopeViolation("anthropic-admin", "only the authored D5 edit probe is bound")
@@ -387,18 +382,6 @@ class AnthropicAdminBindings:
             )
         except (ToolError, DaimonError) as refused:
             errors.append({"operation": "update_agent", "error": str(refused)})
-        try:
-            await _attach_mcp_server_impl(
-                runtime,
-                auth,
-                agent_name=command.name,
-                server_name=command.server_name,
-                url=command.server_url,
-                expected_ma_agent_id=before.native_id,
-                origin_context_id=None,
-            )
-        except (ToolError, DaimonError) as refused:
-            errors.append({"operation": "attach_mcp_server", "error": str(refused)})
         after = await self.read_agent(command.name)
         return AdminReceipt(
             status="refused" if errors else "executed",

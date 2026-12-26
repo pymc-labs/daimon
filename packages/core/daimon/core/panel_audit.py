@@ -39,6 +39,7 @@ PanelOp = Literal[
     "agent_avatar_change",
     "agent_avatar_reset",
     "agent_backend",
+    "connection_change",
 ]
 
 PanelOutcome = Literal["allowed", "denied", "error"]

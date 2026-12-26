@@ -530,7 +530,6 @@ async def signed_write_evidence_in(
     operation: Operation,
     settings: Settings,
     registration: DoorRegistration,
-    agent_name: str,
     policy: ToolSafetyPolicy,
     live: LiveGuild,
 ) -> EvidenceCandidate | EvidenceRefused:
@@ -539,7 +538,6 @@ async def signed_write_evidence_in(
     declaration = door_declaration(settings, registration)
     if (
         declaration is None
-        or agent_name not in declaration.agents
         or operation.server != registration.name
         or operation.server_url != registration.local_url
         or operation.tool is None

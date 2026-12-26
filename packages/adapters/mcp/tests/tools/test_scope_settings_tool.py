@@ -22,7 +22,11 @@ from daimon.core.features import service
 from daimon.core.features.registry import FEATURES, Tier
 from daimon.core.features.service import read_features
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_owners
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp import FastMCP
@@ -170,6 +174,44 @@ async def test_allowed_changes_write_at_the_verified_origin(world: dict[str, Any
     assert thread == [{"thread": "T1", "mode": "on"}]
     assert ("approvals", "chat", "off") in recorded, "the origin's channel, not an argument"
     assert any(s == "approvals" and "'value': 'off'" in a for s, _, a in recorded), "agent's own"
+
+
+async def test_an_owner_changes_only_how_their_agent_uses_connections(
+    world: dict[str, Any],
+) -> None:
+    ids = world["ids"]
+    owned = derive_agent_uuid(tenant_id=ids["tenant_id"], ma_agent_id="agent_1")
+    async with _SESSIONS[0].begin() as session:
+        await set_feature_value(
+            session, tenant_id=ids["tenant_id"], key="connections", value="on", set_by=None,
+            target=FeatureTarget("workspace"), surface="cli",
+        )  # fmt: skip
+    world["admin"] = [MEMBER]
+    member = _as(world, make_auth(admin=False))
+
+    async def others() -> dict[str, str]:
+        said: dict[str, str] = {}
+        for key, spec in FEATURES.items():
+            if "agent" in spec.tiers and key != "agent_connections":
+                with pytest.raises(ToolError) as refused:
+                    await _change(member, key, "agent", next(iter(spec.values)))
+                said[key] = str(refused.value)
+        return said
+
+    before = await others()
+    with pytest.raises(ToolError, match="Ask a server admin"):
+        await _change(member, "agent_connections", "agent", "off")
+    async with _SESSIONS[0].begin() as session:
+        await agent_owners.record_creator(
+            session, tenant_id=ids["tenant_id"], agent_id=owned, account_id=ids["account_id"]
+        )
+    for value in ("off", "ask"):
+        changed = await _change(member, "agent_connections", "agent", value)
+        assert changed.setting["value"] == value
+    with pytest.raises(ToolError, match="Only a server admin can set .* to On. Ask a server admin"):
+        await _change(member, "agent_connections", "agent", "on")
+    assert await others() == before, "every other agent setting is refused as before"
+    assert world["card"].await_count == 2, "only what the owner may set reaches the card"
 
 
 async def test_a_guardrail_change_waits_for_the_card(world: dict[str, Any]) -> None:

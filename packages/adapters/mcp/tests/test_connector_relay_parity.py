@@ -103,8 +103,9 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import (
-    agent_mcp_credentials,
     agent_tool_rules,
+    connection_moves,
+    connections,
     credential_requests,
     mcp_oauth_flows,
 )
@@ -130,6 +131,8 @@ from daimon.core.turn.approvals import (
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_connections import moved_row
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
@@ -369,6 +372,7 @@ async def _make_rig(
     private: bool = False,
     platform: Literal["discord", "slack"] = "discord",
     place: tuple[str, str, str] = ("guild-1", "channel-1", "thread-1"),
+    record_platform: str | None = None,
 ) -> Rig:
     now = dt.datetime.now(dt.UTC)
     grant = f"grant-{uuid.uuid4()}"
@@ -383,7 +387,7 @@ async def _make_rig(
             session,
             tenant_id=tenant.id,
             account_id=account.id,
-            platform=platform,
+            platform=record_platform or platform,
             parent_channel_id=channel,
             thread_id="dm:private" if private else thread,
             responder_ma_agent_id=_MA_AGENT,
@@ -590,6 +594,23 @@ async def test_tools_list_is_cached_until_the_token_changes(rig: Rig) -> None:
     assert len(rig.upstream.raw_requests) == len(_UPSTREAM_WIRE)
     for sent, recorded in zip(rig.upstream.raw_requests, _UPSTREAM_WIRE, strict=True):
         compare_wire(sent, recorded)
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_web_chat_turn_reaches_its_connectors_and_asks_there(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], held: bool
+) -> None:
+    """The record says `web`, the credential the person's chat app. A held turn has no web chat."""
+    rig = await _make_rig(committing_sessionmaker, attended=True, record_platform="web")
+    claims = rig.claims(**({HOLD_CLAIM: {"channel_id": "channel-1"}} if held else {}))
+    listed = await rig.send("tools/list", claims=claims)
+    if held:
+        assert _result(listed)["tools"] == [], "a hold is for a chat channel, never the web"
+        return
+    assert [t["name"] for t in _result(listed)["tools"]] == ["read", "write"]
+    asked = _result(await rig.send("tools/call", {"name": "write", "arguments": {"text": "hi"}}))
+    assert rig.upstream.calls == [], "nothing runs before the press"
+    assert [card.platform for card in await _cards(rig)] == ["web"], f"asked in the chat: {asked}"
 
 
 async def test_an_unknown_tool_lists_once_more_then_refuses(rig: Rig) -> None:
@@ -1002,7 +1023,7 @@ async def _sign_in(
     *,
     agent_id: uuid.UUID | None = None,
     account_id: uuid.UUID | None = None,
-    state: Literal["finished", "unfinished", "disconnected"] = "finished",
+    finished: bool = True,
     url: str = _UP,
 ) -> None:
     """A sign-in at the connector, by another member unless `account_id` says who."""
@@ -1035,12 +1056,8 @@ async def _sign_in(
             resource=None,
             scope=None,
         )
-        if state != "unfinished":
-            await mcp_oauth_flows.mark_flow_completed(session, state=flow, now=now)
-        if state == "disconnected":
-            await mcp_oauth_flows.forget_account_sign_in(
-                session, tenant_id=rig.tenant_id, account_id=member, agent_id=agent, server_url=url
-            )
+        if finished:
+            await mark_flow_completed(session, state=flow, now=now)
 
 
 async def _credential_request(
@@ -1183,7 +1200,7 @@ async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
         ]  # fmt: skip
     elif known == "unread-key":
         async with rig.sessions.begin() as session:
-            await agent_mcp_credentials.upsert_credential(
+            await upsert_credential(
                 session,
                 tenant_id=rig.tenant_id,
                 agent_id=rig.agent_id,
@@ -1213,19 +1230,19 @@ async def test_another_workspaces_sign_in_says_nothing_about_this_one(
     assert _result(await rig.send("tools/list"))["tools"], "the server is asked without a key"
 
 
-@pytest.mark.parametrize("state", ["finished", "unfinished", "disconnected", None])
+@pytest.mark.parametrize("state", ["finished", "unfinished", None])
 async def test_the_relay_asks_without_a_key_where_claude_does(
-    rig: Rig, state: Literal["finished", "unfinished", "disconnected"] | None
+    rig: Rig, state: Literal["finished", "unfinished"] | None
 ) -> None:
     """One member's finished sign-in closes a server to everybody else, on Claude and on the
-    relay. One given up or disconnected does not, though its token may still be stored."""
+    relay. One given up does not, though its token may still be stored."""
     from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 
     async with rig.sessions.begin() as session:
         member = await make_account(session, tenant=rig.tenant)
     if state is not None:
-        await _sign_in(rig, account_id=member.id, state=state)
-    if state == "disconnected":
+        await _sign_in(rig, account_id=member.id, finished=state == "finished")
+    if state == "unfinished":
         await _seed_token(rig, make_fernet(), account_id=member.id, access="left-behind")
     rig.token[0] = None
     hidden = await resolve_hidden_mcp_server_names(
@@ -1466,6 +1483,7 @@ async def _seed_token(
     account_id: uuid.UUID | None,
     access: str,
     expires_in: dt.timedelta = dt.timedelta(hours=1),
+    holder: uuid.UUID | None = None,
 ) -> None:
     now = dt.datetime.now(dt.UTC)
     async with rig.sessions.begin() as session:
@@ -1473,7 +1491,7 @@ async def _seed_token(
             session,
             tenant_id=rig.tenant_id,
             account_id=account_id,
-            agent_id=rig.agent_id,
+            agent_id=holder or rig.agent_id,
             server_url=_UP,
             access_token_encrypted=encrypt_token(fernet, access),
             refresh_token_encrypted=encrypt_token(fernet, "rt-1"),
@@ -1519,6 +1537,46 @@ async def test_a_shared_threads_credential_hides_even_the_askers_personal_sign_i
     assert turn is not None and turn.shared, f"the signed asker marks a shared thread: {turn}"
     token = await relay_token(rig.sessions, fernet, turn, rig.connectors[_KEY])
     assert token is None, f"no personal sign-in reaches a shared thread: {token}"
+
+
+async def test_a_running_turn_keeps_a_server_that_became_a_connection(rig: Rig) -> None:
+    now = dt.datetime.now(dt.UTC)
+    toolset = {
+        "default_config": {"permission_policy": {"type": "always_ask"}},
+        "configs": [{"name": "read", "permission_policy": {"type": "always_allow"}}],
+    }
+    async with rig.sessions.begin() as session:
+        conn = await connections.create_connection(
+            session,
+            tenant_id=rig.tenant_id,
+            key=_KEY,
+            name=_KEY,
+            url=_UP,
+            sign_in="person",
+            signed_server=None,
+            added_by=None,
+            approve_until=now,
+        )
+        row = moved_row(
+            tenant_id=rig.tenant_id,
+            agent_id=_MA_AGENT,
+            name=_KEY,
+            url=_UP,
+            entry={"toolsets": [toolset]},
+            connection_id=conn.id,
+            moved_at=now + dt.timedelta(seconds=5),
+        )
+        await connection_moves.save(session, row)
+    rig.connectors = {}  # it left the definition
+    assert _result(await rig.send("tools/list"))["tools"], "the turn finishes with what it had"
+
+    fernet = make_fernet()
+    moved = replace(Connector(_KEY, _UP, "ask"), moved_to=(conn.id,))
+    await _seed_token(rig, fernet, account_id=None, access="agent-at")
+    assert await relay_token(rig.sessions, fernet, _turn(rig, None), moved) == "agent-at"
+    await _seed_token(rig, fernet, account_id=rig.account_id, access="person-at", holder=conn.id)
+    own = await relay_token(rig.sessions, fernet, _turn(rig, None), moved)
+    assert own == "person-at", "their sign-in is found where it went"
 
 
 async def test_concurrent_relay_calls_refresh_the_token_once(rig: Rig) -> None:

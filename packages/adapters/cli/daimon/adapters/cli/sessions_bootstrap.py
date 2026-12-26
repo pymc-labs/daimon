@@ -15,6 +15,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.adapters.cli.mux_compat import retrieve_environment
 from daimon.core.agent_record_ports import claude_cannot_run
+from daimon.core.config import Settings
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import (
@@ -116,7 +117,7 @@ async def resolve_agent_and_environment(
     defaults_root: Path,
     default: DeploymentDefault,
     cache: ResolverCache,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> tuple[BetaManagedAgentsAgent, BetaEnvironment]:
     """Resolve names via scoped config, then ids via ma_resolver, then re-retrieve
     full SDK objects (downstream callers consume BetaManagedAgentsAgent /
@@ -149,7 +150,7 @@ async def resolve_agent_and_environment(
                 defaults_root,
                 tenant_id=tenant_id,
                 public_url=None,
-                door_names=door_names,
+                settings=settings,
             ),
             cache=cache,
             records=session_factory,
@@ -173,7 +174,7 @@ async def resolve_agent_and_environment(
                 defaults_root,
                 tenant_id=tenant_id,
                 public_url=None,
-                door_names=door_names,
+                settings=settings,
             ),
             cache=cache,
             records=session_factory,

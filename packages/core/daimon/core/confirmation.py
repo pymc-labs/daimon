@@ -48,6 +48,7 @@ from daimon.core.server_skills.gate import may_run
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
     PUBLISH_TOOLS,
@@ -79,6 +80,9 @@ __all__ = [
     "ConfirmationPrompt",
     "ToolRuleCardReference",
     "ServerSkillUpdateCard",
+    "ConnectionCard",
+    "exact_json",
+    "card_words",
     "PendingConfirmations",
     "no_confirmation_surface",
     "prompt_for_tool_call",
@@ -248,6 +252,69 @@ def _update_lines(update: ServerSkillUpdateCard) -> tuple[str, ...]:
     return tuple(lines)
 
 
+@dataclass(frozen=True)
+class ConnectionCard:
+    """What a card about connections says of Daimon's own facts, read from the database and
+    never from the call: `title` asks, `note` says all that the press sets off or whose access
+    is used, `denied` is the answered card's line. `values` is for a call whose own values
+    matter too: they are added when the card is made."""
+
+    title: str
+    note: str
+    denied: str
+    values: bool = False
+
+
+#: The most a change's values may take on its card, as `exact_json` writes them. They fit both
+#: one Discord message and Details even where every character is escaped.
+CHANGE_VALUES_LIMIT: Final[int] = 3300
+_CHANGE_LINES: Final[int] = 4
+_CHANGE_LINE_WIDTH: Final[int] = 200
+_SENSITIVE_WORDS: Final[tuple[str, ...]] = ("token", "secret", "password")
+
+
+def card_words(value: object, *, limit: int) -> str:
+    """A value a person or a model wrote, as one short plain line where nothing in it works and
+    a character nobody would see is written out."""
+    line = _BREAKS.sub(" ", str(value)).strip(" ")
+    shown = (_code(ch) if _hidden(line, at) else ch for at, ch in enumerate(line))
+    text = _inert(_short("".join(shown), limit=limit))
+    # A leading mark (`#`, `>`, `-`) would start a heading, a quote or a list.
+    return text if not text or text[0].isalnum() else f"\u200b{text}"
+
+
+def _inert(text: str) -> str:
+    """`text` with no link, mention or Discord tag that works: an invisible space breaks each."""
+    return re.sub(r"(?<=:)(?=//)|(?<=[<@])", "\u200b", text)
+
+
+def exact_json(value: object, *, indent: int | None = 2) -> str:
+    """`value` as JSON a person can check: a character they could not see is written out."""
+    text = json.dumps(value, indent=indent, ensure_ascii=False, default=str)
+    return "".join(ch if ch == "\n" or is_plain(ch) else _code(ch) for ch in text)
+
+
+def _code(char: str) -> str:
+    return json.dumps(char)[1:-1]
+
+
+def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
+    """A change's first plain values, one line each. What is left out is said, and Details
+    holds all of it."""
+    lines: list[str] = []
+    cut = False
+    for key, value in arguments.items():
+        hidden = any(word in key.lower() for word in _SENSITIVE_WORDS)
+        if hidden or not isinstance(value, str | int | float) or len(lines) == _CHANGE_LINES:
+            cut = True
+            continue
+        label = key.replace("_", " ")
+        shown = card_words(value, limit=_CHANGE_LINE_WIDTH)
+        cut = cut or shown != card_words(value, limit=CHANGE_VALUES_LIMIT)
+        lines.append(f"{card_words(label[:1].upper() + label[1:], limit=40)}: {shown}")
+    return (*lines, *(("See Details for the rest.",) if cut else ()))
+
+
 def _short(value: object, *, limit: int = 80) -> str:
     text = str(value)
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -257,17 +324,37 @@ def is_control_or_format(char: str) -> bool:
     return unicodedata.category(char) in {"Cc", "Cf"}
 
 
-def _plain(text: str) -> str:
-    """`text` without control, invisible (such as direction override) or line-break characters."""
-    return "".join(
-        ch
-        for ch in text
-        if not is_control_or_format(ch) and unicodedata.category(ch) not in {"Zl", "Zp"}
+#: What draws nothing and is no control, format or space character: the rest of Unicode's
+#: default-ignorable ones, and letters that are blank.
+_BLANK: Final[re.Pattern[str]] = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+#: A run of these is one space on a card's line.
+_BREAKS: Final[re.Pattern[str]] = re.compile("[ \t\n\r\v\f\x85\u2028\u2029]+")
+#: Asks for the emoji form of the symbol before it.
+_EMOJI_FORM: Final = "\ufe0f"
+
+
+def _hidden(text: str, at: int) -> bool:
+    """Whether nobody would see the character at `at`, or would take it for a plain space."""
+    char = text[at]
+    if char == _EMOJI_FORM and at and unicodedata.category(text[at - 1])[0] == "S":
+        return _hidden(text, at - 1)
+    return (
+        is_control_or_format(char)
+        or (char != " " and unicodedata.category(char)[0] == "Z")
+        or _BLANK.match(char) is not None
     )
 
 
+def _plain(text: str) -> str:
+    """`text` without the characters nobody would see (such as a direction override)."""
+    return "".join(ch for at, ch in enumerate(text) if not _hidden(text, at))
+
+
 def is_plain(text: str) -> bool:
-    """Whether `text` holds no control, invisible or line-break characters."""
+    """Whether every character of `text` can be seen, or is a plain space."""
     return _plain(text) == text
 
 
@@ -551,12 +638,14 @@ def prompt_for_tool_call(
     timeout: timedelta = CONFIRMATION_TIMEOUT,
     trusted_servers: frozenset[str] = frozenset({DAIMON_SERVER_NAME}),
     server_skill_update: ServerSkillUpdateCard | None = None,
+    connection_card: ConnectionCard | None = None,
     page_publish: PagePublishDecision | None = None,
 ) -> ConfirmationPrompt:
     """The card for one gated write, with short product-facing details.
 
     `server_skill_update` is what `approve_server_skill_update` shows, read from the
-    mirror; without it that call gets the generic card."""
+    mirror; without it that call gets the generic card. `connection_card` is the same for
+    `CONNECTION_CARD_TOOLS`, which get no card at all without it."""
     own_server = call.server_name in trusted_servers
     publishing = call.tool_name in PUBLISH_TOOLS and own_server
     data = call.input
@@ -815,6 +904,20 @@ def prompt_for_tool_call(
             ("Its files and allowed tools change for every agent that uses it.", *lines)
         )
         detail_lines = (f"Skill: {skill}", *lines)
+    elif call.tool_name in CONNECTION_CARD_TOOLS and own_server:
+        if connection_card is None:
+            raise ValueError("a card about connections needs what Daimon knows of them")
+        title, denied_action = connection_card.title, connection_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = connection_card.note, (connection_card.note,)
+        if connection_card.values:
+            sent = cast("Mapping[str, object]", data.get("arguments") or {})
+            consequence = "\n".join((connection_card.note, *_change_lines(sent)))
+            detail_lines = (
+                connection_card.note,
+                f"Tool: {_inert(exact_json(data.get('tool')))}",
+                f"Values: {_inert(exact_json(sent))}",
+            )
     elif call.tool_name == "create_watch" and own_server:
         action = "Create watch"
         title = "Create this watch?"

@@ -57,6 +57,8 @@ from daimon.core.caller_proof import (
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
+from daimon.core.connections.agent_use import own_turn
+from daimon.core.connections.moved import over_https, still_served
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -500,14 +502,8 @@ class ConnectorRelay:
                 return Response(status_code=403)
             if request.method != "POST" or not declared:
                 return Response(status_code=401 if access is None else 403)
-        relay_off = False
-        if turn is not None or provider_turn:
-            platform = turn.platform if turn is not None else claims.get("platform")
-            relay_off = not isinstance(platform, str) or not deployment_on(
-                self._settings, FEATURE, platform
-            )
-            if relay_off and (not provider_turn or request.method != "POST"):
-                return Response(status_code=404)
+        if self._switched_off(turn, claims) and (not provider_turn or request.method != "POST"):
+            return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
         parsed = await _read_message(request)
@@ -529,7 +525,34 @@ class ConnectorRelay:
                     )
                 },
             )
-        hosted_request = provider_turn and "id" in message
+        return await self.answer(key, claims, message, raw_body)
+
+    def _switched_off(self, turn: RelayTurn | None, claims: Mapping[str, object]) -> bool:
+        """Whether the relay's feature is off for a turn it serves."""
+        if turn is None and claims.get("no_confirmation_surface") is not True:
+            return False
+        platform = turn.platform if turn is not None else claims.get("platform")
+        return not isinstance(platform, str) or not deployment_on(self._settings, FEATURE, platform)
+
+    async def answer(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+        *,
+        connection: bool = False,
+        by_rule: bool = False,
+    ) -> Response:
+        """Answer one message of a verified turn. `connection` is a call through the declared
+        server's connection, whose own gate has let it through; `by_rule` a change that gate
+        lets run without a card."""
+        method = str(message["method"])
+        turn, credential = relay_turn(claims), session_credential(claims)
+        if connection and credential is not None:
+            credential = replace(credential, connection=True, by_rule=by_rule)
+        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
+        hosted_request = claims.get("no_confirmation_surface") is True and "id" in message
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (
             hosted_request
@@ -539,7 +562,16 @@ class ConnectorRelay:
             return unsupported
         progress = _RelayProgress()
         pending = self._handle_message(
-            key, claims, turn, credential, message, raw_body, declared, relay_off, progress
+            key,
+            claims,
+            turn,
+            credential,
+            message,
+            raw_body,
+            declared,
+            self._switched_off(turn, claims),
+            progress,
+            connection,
         )
         who = turn or _chat_turn(claims)
         with self._recorded(key, who, claims, message) if declared else nullcontext():
@@ -686,6 +718,7 @@ class ConnectorRelay:
         declared: bool,
         relay_off: bool,
         progress: _RelayProgress,
+        connection: bool,
     ) -> Response:
         method = str(message["method"])
         request_id = message.get("id")
@@ -753,7 +786,8 @@ class ConnectorRelay:
                     connectors, saved = loaded
                 else:
                     connectors = await self._turn_connectors(turn, origin)
-                connector = connectors.get(key)
+                # Through the connection, a server of the agent's own never takes the call.
+                connector = None if connection else connectors.get(key)
         progress.lookup = None
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
@@ -803,6 +837,7 @@ class ConnectorRelay:
                     turn.token_jti,
                     turn.expires_at,
                     asker,
+                    connection,
                 )
                 return await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
@@ -1057,12 +1092,14 @@ class ConnectorRelay:
     async def _origin(
         self, turn: RelayTurn, *, include_hosted_receivers: bool
     ) -> TurnOriginRow | None:
+        """The turn's record. A web app turn's says `web`, the credential its person's chat
+        app (`_call_place.web_origin`)."""
         async with self._sessionmaker() as session:
             origin = await get_session_origin(
                 session,
                 tenant_id=turn.tenant_id,
                 account_id=turn.requester,
-                platform=turn.platform,
+                platform=None,
                 chat_session_id=turn.chat_session_id,
                 now=self._clock(),
                 include_hosted_receivers=include_hosted_receivers,
@@ -1072,7 +1109,8 @@ class ConnectorRelay:
             != turn.agent_id
         ):
             return None
-        return origin
+        on_web = origin.platform == "web" and not turn.held
+        return origin if on_web or origin.platform == turn.platform else None
 
     async def _turn_connectors(
         self, turn: RelayTurn, origin: TurnOriginRow
@@ -1080,10 +1118,18 @@ class ConnectorRelay:
         owner = (turn.tenant_id, turn.agent_id, turn.carded)
         cached = self._connectors.get(owner)
         if cached is not None and self._monotonic() - cached[0] <= CACHE_TTL_S:
-            return cached[1]
-        found = await self._load(turn, origin)
-        self._connectors[owner] = (self._monotonic(), found)
-        return found
+            found = cached[1]
+        else:
+            found = await self._load(turn, origin)
+            self._connectors[owner] = (self._monotonic(), found)
+        async with self._sessionmaker() as session:
+            return await still_served(
+                session,
+                found,
+                tenant_id=turn.tenant_id,
+                agent_id=origin.responder_ma_agent_id,
+                since=origin.created_at,
+            )
 
     async def _upstream_tools(self, turn: RelayTurn, connector: Connector, reach: _Reach) -> Tools:
         cached = self._tools.get(turn.tenant_id, turn.requester, connector.url, reach.listed_for)
@@ -1197,11 +1243,15 @@ class ConnectorRelay:
         *,
         asked: dict[str, str | None] | None,
     ) -> dict[str, JsonValue]:
-        if not deployment_on(self._settings, "host_call_gate", turn.platform):
+        if not all(
+            deployment_on(self._settings, "host_call_gate", platform)
+            for platform in (turn.platform, origin.platform)
+        ):
             return _tool_text(REFUSED_TEXT)
         async with self._sessionmaker() as session:
             # Only the person who asked presses: read who that is, never a claim.
             person = await get_account_with_tenant(session, account_id=turn.requester)
+            own = await own_turn(session, origin, now=self._clock())
         if person is None or person.tenant_id != turn.tenant_id or not person.platform_user_id:
             return _tool_text(REFUSED_TEXT)
         now = self._clock()
@@ -1227,6 +1277,7 @@ class ConnectorRelay:
                     "server_key": connector.key,
                     "args": args,
                     "admin": False,
+                    host_calls.OWN_TURN: own,
                     **({ASKED: asked} if asked is not None else {}),
                 },
                 expires_at=now + timedelta(seconds=timeout),
@@ -1303,16 +1354,22 @@ async def relay_token(
     """The requester's own token, or on a shared thread only an agent-wide one."""
     from daimon.core.mcp_oauth.connector_tokens import connector_access_token
 
-    return await connector_access_token(
-        sessionmaker,
-        tenant_id=turn.tenant_id,
-        agent_id=turn.agent_id,
-        server_url=connector.url,
-        requester_account_id=turn.requester,
-        hide_personal=turn.shared,
-        fernet=fernet,
-        http_factory=http_factory,
-    )
+    # A moved server's sign-ins are at its connections, over https; its key is where it was.
+    held = [(each, over_https(connector.url)) for each in connector.moved_to]
+    for holder, url in (*held, (turn.agent_id, connector.url)):
+        token = await connector_access_token(
+            sessionmaker,
+            tenant_id=turn.tenant_id,
+            agent_id=holder,
+            server_url=url,
+            requester_account_id=turn.requester,
+            hide_personal=turn.shared,
+            fernet=fernet,
+            http_factory=http_factory,
+        )
+        if token is not None:
+            return token
+    return None
 
 
 def is_github_connector(url: str, public_url: str) -> bool:

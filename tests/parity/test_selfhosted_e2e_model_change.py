@@ -116,7 +116,7 @@ async def _scribe(
             tenant_id=e2e.tenant_id,
             source_name=name,
             new_name="scribe-copy",
-            public_url=e2e.deps.public_url,
+            settings=e2e.settings,
             subject=Subject(is_admin=True),
             default_agent_name=None,
         )

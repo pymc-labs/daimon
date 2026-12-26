@@ -150,13 +150,12 @@ OpenAI and Gemini memory shows as needing setup.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
-- **Connectors.** The agent's own connectors run through Daimon with a
-  credential for that reply only, and the provider never sees a sign-in. Each tool keeps the
-  agent's permission. Sign-ins and pasted tokens keep working after a switch,
-  except one made before this release for an agent on Claude, which needs one
-  last Reconnect. `github` reaches the agent's repositories with App tokens for
+- **Servers.** [Connections](connections.md) work as on Claude, except that company data is only read. A server in the
+  agent's definition, such as `github` or an operator's, runs through Daimon with a
+  credential for that reply only; the provider never sees a sign-in. Each tool keeps the
+  agent's permission. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too.
-  The provider receives what the connectors return, their briefing included;
+  The provider receives what the servers return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
@@ -165,9 +164,9 @@ OpenAI and Gemini memory shows as needing setup.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved
   call runs once. An unattended reply runs only what its rules allow. An agent's
-  `ask` and channel tool rules use the same card, and a built-in tool a channel
-  or thread switches off leaves the reply. Turn the card off with the
-  `host_call_gate` feature; OpenAI and Gemini then refuse an `ask` rule's call.
+  `ask` and channel tool rules, and its [connections'](connections.md) first
+  question and changes, use the same card, and a built-in tool a channel or thread switches off
+  leaves the reply. Turn the card off with the `host_call_gate` feature; OpenAI and Gemini then refuse those calls.
   Self-hosted still asks.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).

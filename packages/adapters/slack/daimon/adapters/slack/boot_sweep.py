@@ -57,6 +57,7 @@ from daimon.adapters.slack.card_recovery import CardLookupStatus, find_turn_card
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
@@ -97,7 +98,7 @@ async def run_boot_sweep(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> None:
     """Reconcile every registered, unarchived Slack tenant, bounded-concurrent.
 
@@ -120,7 +121,7 @@ async def run_boot_sweep(
                 defaults_root=defaults_root,
                 deployment_default=deployment_default,
                 public_url=public_url,
-                door_names=door_names,
+                settings=settings,
                 tenant_id=tenant_id,
                 was_ready=was_ready,
             )
@@ -136,7 +137,7 @@ async def _seed_tenant_defaults(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
-    door_names: frozenset[str],
+    settings: Settings | None,
     tenant_id: uuid.UUID,
     was_ready: bool,
 ) -> None:
@@ -161,7 +162,7 @@ async def _seed_tenant_defaults(
             defaults_root,
             tenant_id=tenant_id,
             public_url=public_url,
-            door_names=door_names,
+            settings=settings,
         )
         seed_ok = not report.is_failure()
         roster_failure_reason: str | None = None

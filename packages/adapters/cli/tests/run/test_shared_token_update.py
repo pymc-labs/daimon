@@ -13,7 +13,7 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.cli.run import command
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY, save_agent_mcp_credential
+from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY
 from daimon.core.config import CryptoSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.github_credentials import build_multifernet
@@ -23,6 +23,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.testing.drivers.anthropic.ma import MARouter, sse_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import HttpUrl, SecretStr

@@ -46,7 +46,6 @@ from daimon.adapters.mcp.tools.agents import (
 )
 from daimon.adapters.mcp.tools.credential_requests import (
     _request_agent_key_impl,  # pyright: ignore[reportPrivateUsage]
-    _request_mcp_token_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.slack.agent_setup.actions import (
     handle_agent_setup_action,
@@ -74,7 +73,6 @@ from daimon.adapters.slack.credential_requests import (
     handle_credential_request_click,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
 )
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -231,8 +229,7 @@ _FILE_BLOCK = "credential__file"
 _UPLOADED_FILE_ID = "F_PARITY_ENV"
 _DOWNLOAD_URL = "https://files.slack.com/parity/.env"
 
-#: The daimon-mcp settings the MCP form demands before it will consume a
-#: request. Fixed here: the scenarios are about the card, never about an
+#: The daimon-mcp settings of the runtime a submission runs against. Fixed here: the scenarios are about the card, never about an
 #: unconfigured deployment.
 _MCP_PUBLIC_URL = "https://mcp.example.com/mcp"
 _MCP_JWT_SECRET = "x" * 32
@@ -600,8 +597,7 @@ class SlackDriver:
         """The bot-process runtime the click and the submit run against.
 
         Deliberately not `_make_runtime`: a credential submission needs the
-        daimon-mcp settings the MCP form checks before it consumes anything,
-        and a turn needs neither of them.
+        daimon-mcp settings and a turn does not.
         """
         settings = mock_settings()
         settings.outbound = OutboundSettings()
@@ -656,7 +652,6 @@ class SlackDriver:
         kind: CardKind,
         target: str,
         agent_name: str,
-        mcp_server_url: str | None = None,
         branch: str | None = None,
         pending_task: str | None = None,
     ) -> str:
@@ -729,20 +724,6 @@ class SlackDriver:
                     agent_name=agent_name,
                     key=None,
                     purpose="a parity scenario",
-                    channel_id=channel_id,
-                    pending_task=pending_task,
-                    origin_context_id=str(origin.id),
-                    expected_ma_agent_id=agent_id,
-                )
-            elif kind == "mcp":
-                if mcp_server_url is None:
-                    raise ValueError("kind='mcp' needs its server url")
-                await _request_mcp_token_impl(
-                    runtime,
-                    auth,
-                    agent_name=agent_name,
-                    server_name=target,
-                    url=mcp_server_url,
                     channel_id=channel_id,
                     pending_task=pending_task,
                     origin_context_id=str(origin.id),
@@ -851,17 +832,6 @@ class SlackDriver:
                     message_ts=_POSTED_MESSAGE_TS,
                     token=token,
                     file_id=decision.file_id or _UPLOADED_FILE_ID,
-                    dispatch_continuations=_no_dispatch,
-                )
-            elif decision.kind == "mcp":
-                await run_mcp_credential_submission(
-                    runtime,
-                    team_id=workspace_id,
-                    user_id=user_id,
-                    channel_id=channel_id,
-                    message_ts=_POSTED_MESSAGE_TS,
-                    token=token,
-                    value=decision.value,
                     dispatch_continuations=_no_dispatch,
                 )
             else:

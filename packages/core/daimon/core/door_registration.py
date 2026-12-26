@@ -1,4 +1,25 @@
-"""Registration identity and exact receiver addresses."""
+"""Registration identity and exact receiver addresses.
+
+**Goes with the next release.** Until connections, a session had a data server attached at
+`for_session`'s address. None gets one now, and one from before drops it at its next update. Until
+then these answer it, and nothing else needs them:
+
+- the address: `connector_relay`'s route for a data server and `verify_receiver_token`
+  (`ConnectorRelay.answer` stays, a call by connection goes through it), and in `door_relay`
+  `at_its_level`, `list_for_session` and every branch for a credential without `connection`, with
+  `door_selection.listed_session_tools`, `door_hosted.listed_hosted_reads` and
+  `connections.calls.refusal(attached=)`;
+- its cards: `slot` of `turn.run.decide_generated`, and `attached_pause` and `door_posture` of
+  `turn.approvals`;
+- its checks: `door_comparison.installed_door_registration`, `door_selection.door_pair` and what
+  asks them when a call did not come by connection (`door_decision`, `door_routine`, `door_issue`,
+  `door_hosted`);
+- its record and credential: the `declared_receivers`, `receiver_vault_id`, `receiver_only` and
+  `door_mount` of a `SessionSnapshot`, and the receiver slots of `mcp_vault`. First make a session
+  that still records `declared_receivers` update, or its next turn calls an address that is gone;
+- the setting `agents` of a data server, in `registration_digest` too, once
+  `connections.move.keep_data_servers` has kept the server for those agents.
+"""
 
 from __future__ import annotations
 
@@ -58,7 +79,8 @@ class DoorRegistration:
 
 
 def registration_digest(door: DoorServer) -> str:
-    """Bind read authority while preserving the original default registration."""
+    """Bind read authority while preserving the original default registration. `agents` decides
+    nothing now, and stays in these bytes so an update closes no approval in flight."""
     fields = door.model_dump(mode="json")
     for key in ("agents", "workspaces"):
         fields[key] = sorted(fields[key])
@@ -119,7 +141,7 @@ def eligible_door_registrations(settings: Settings) -> tuple[DoorRegistration, .
         *(relay_url(str(root), server.name) for server in servers),
     )
     eligible: list[DoorRegistration] = []
-    for declaration, registration in registrations:
+    for _, registration in registrations:
         local, upstream = registration.local_url, registration.upstream_url
         other_addresses = [
             address
@@ -127,14 +149,10 @@ def eligible_door_registrations(settings: Settings) -> tuple[DoorRegistration, .
             if other != registration
             for address in (other.local_url, other.upstream_url)
         ]
-        if (
-            same_receiver_endpoint(local, upstream) is False
-            and all(
-                same_receiver_endpoint(address, other) is False
-                for address in (local, upstream)
-                for other in (*ordinary, *other_addresses)
-            )
-            and declaration.agents
+        if same_receiver_endpoint(local, upstream) is False and all(
+            same_receiver_endpoint(address, other) is False
+            for address in (local, upstream)
+            for other in (*ordinary, *other_addresses)
         ):
             eligible.append(registration)
     return tuple(eligible)
@@ -263,7 +281,6 @@ def _personal_workspace(door: DoorServer) -> str | None:
     if (
         door.door.personal_claims is not True
         or door.channel_scoped is not False
-        or not door.agents
         or not any(kind == "read" for _, kind in door.door.tools)
         or door.workspaces is None
         or len(door.workspaces) != 1
@@ -286,20 +303,9 @@ def _personal_addresses(candidate: PersonalRegistration) -> tuple[str, ...]:
     return candidate.key_url, candidate.hub_url
 
 
-def agent_reads_company_data(
-    settings: Settings, *, workspace_id: str | None, agent_name: str
-) -> bool:
-    """Whether a person asking this agent in this workspace may read company data as
-    themselves: a server that takes personal reads there names the agent."""
-    names = {
-        target.registration.name
-        for target in personal_registrations(settings)
-        if target.workspace_id == workspace_id
-    }
-    return any(
-        door.name in names and agent_name in (door.agents or ())
-        for door in settings.mcp_identity.doors
-    )
+def takes_personal_reads(settings: Settings, *, workspace_id: str | None) -> bool:
+    """Whether a person of this workspace may read company data as themselves from an app."""
+    return any(t.workspace_id == workspace_id for t in personal_registrations(settings))
 
 
 def personal_registrations(

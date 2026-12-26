@@ -41,6 +41,7 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.db import build_test_engine
+from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
@@ -205,9 +206,15 @@ def make_channel_activity(**kwargs: Any) -> dict[str, object]:
 
 
 def make_invoke(
-    name: str, value: dict[str, object], *, user: str = AAD_OBJECT_ID, chat: str = CONVERSATION_ID
+    name: str,
+    value: dict[str, object],
+    *,
+    user: str = AAD_OBJECT_ID,
+    chat: str = CONVERSATION_ID,
+    kind: Literal["personal", "channel", "groupChat"] = "personal",
 ) -> dict[str, object]:
-    """An inbound invoke from a personal chat, sent from the card message `m-7`."""
+    """An inbound invoke, sent from the card message `m-7`."""
+    channel = {"channel": {"id": chat.split(";", 1)[0]}, "team": {"id": "19:team@thread.tacv2"}}
     return {
         "type": "invoke",
         "name": name,
@@ -216,7 +223,8 @@ def make_invoke(
         "serviceUrl": SERVICE_URL,
         "from": {"id": f"29:{user}", "aadObjectId": user, "name": USER_NAME},
         "recipient": {"id": BOT_ACCOUNT_ID, "name": "daimon"},
-        "conversation": {"id": chat, "conversationType": "personal", "tenantId": ENTRA_TENANT_ID},
+        "conversation": {"id": chat, "conversationType": kind, "tenantId": ENTRA_TENANT_ID},
+        "channelData": channel if kind == "channel" else {},
         "replyToId": "m-7",
         "value": value,
     }
@@ -287,7 +295,9 @@ class TeamsApiFake:
     requests: list[SentRequest] = dataclasses.field(default_factory=list[SentRequest])
     posted: int = 0
     channels: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
-    """Every team's standard channels, by id, as its conversation listing names them."""
+    """Every team's channels, by id, as its conversation listing names them."""
+    kinds: dict[str, str | None] = dataclasses.field(default_factory=dict[str, str | None])
+    """The kind of each of `channels` that is not a standard one."""
     names: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     """Roster names by Entra object id; a member lookup answers with the person's name."""
     absent: set[str] = dataclasses.field(default_factory=set[str])
@@ -314,7 +324,10 @@ class TeamsApiFake:
         )
         team = re.search(r"/v3/teams/([^/]+)$", httpx.URL(context.url).path)
         if context.method == "GET" and httpx.URL(context.url).path.endswith("/conversations"):
-            listed = [{"id": c, "name": n, "type": "standard"} for c, n in self.channels.items()]
+            listed = [
+                {"id": c, "name": n, "type": self.kinds.get(c, "standard")}
+                for c, n in self.channels.items()
+            ]
             if "/v3/teams/" in context.url:
                 return httpx.Response(200, json={"conversations": listed}, request=request)
         if context.method == "GET" and team:
