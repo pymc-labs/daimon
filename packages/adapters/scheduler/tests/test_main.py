@@ -3245,6 +3245,48 @@ async def test_run_loops_ends_when_a_tick_crashes() -> None:
     assert pass_cancelled.is_set(), "the usage pass in flight is cancelled"
 
 
+async def test_a_lost_lock_cancels_a_pass_in_flight_once() -> None:
+    """A second cancel lands while the first one's connection closes, and that connection
+    never goes back to the pool."""
+    stop, lost, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cancels = 0
+
+    async def lose_the_lock() -> None:
+        await started.wait()
+        lost.set()
+        stop.set()
+
+    async def pass_in_flight() -> None:
+        nonlocal cancels
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancels += 1
+            try:
+                for _ in range(20):  # what it still does, such as closing a connection
+                    await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                cancels += 1
+            raise
+
+    async with asyncio.timeout(5):
+        with pytest.raises(scheduler_main._SchedulerLockLost):  # pyright: ignore[reportPrivateUsage]
+            await _run_loops(
+                tick=lose_the_lock,
+                housekeeping=unittest.mock.AsyncMock(),
+                github_sessions=unittest.mock.AsyncMock(),
+                usage_sweep=None,
+                compute_sweep=unittest.mock.AsyncMock(),
+                compute_task_poll=unittest.mock.AsyncMock(),
+                privacy_sweep=pass_in_flight,
+                interval_s=0.01,
+                stop_event=stop,
+                lock_loss_event=lost,
+            )
+    assert cancels == 1
+
+
 @pytest.mark.parametrize("slow", ["housekeeping", "github_sessions"])
 async def test_run_loops_keeps_ticking_while_a_background_pass_is_in_flight(slow: str) -> None:
     """Slow housekeeping or GitHub session upkeep never holds up routine claims or the
