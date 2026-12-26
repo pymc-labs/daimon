@@ -45,6 +45,7 @@ __all__ = [
     "CLEANUP_EXHAUSTED",
     "DAIMON_UNREACHABLE",
     "DATA_MODELS",
+    "DURABILITY_UNAVAILABLE",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
     "MODEL_FORBIDDEN",
@@ -137,6 +138,9 @@ PROTOCOL = "daimon-harness/0"
 # Error kind for a conversation sealed because its tools could not be stopped.
 # It is never retryable; the person starts a new conversation.
 CLEANUP_EXHAUSTED = "cleanup_exhausted"
+# Error kind for a conversation whose history the harness cannot read or write. Other refusals of
+# one conversation clear by themselves, or with the harness that wrote its newer checkpoint.
+DURABILITY_UNAVAILABLE = "durability_unavailable"
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"

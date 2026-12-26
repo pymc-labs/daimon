@@ -238,14 +238,17 @@ class E2E:
         thread: str = THREAD,
         origin: bool = True,
         lifecycle: RecordingLifecycle | None = None,
+        wake: str | None = None,
     ) -> Reply:
         """The person's message in `thread` through admission, the session and the turn; its
         reply. `confirm` decides approvals; `files` go into the workspace. Unless the caller opened
         one, the turn's origin is registered around it as a chat adapter does; `origin=False`
-        registers none, as a Discord wizard's submit."""
+        registers none, as a Discord wizard's submit. `wake` names what started the turn when no
+        person did."""
         admitted = await admit(
             self.deps,
-            origin="chat",
+            origin=wake or "chat",
+            attended=False if wake else None,
             tenant_id=self.tenant_id,
             requester_org=RequesterOrg.HOST,
             platform=PLATFORM,
