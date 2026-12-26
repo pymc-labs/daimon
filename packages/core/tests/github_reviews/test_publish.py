@@ -148,6 +148,31 @@ def test_link_break_does_not_change_code_spans_or_fences() -> None:
     assert "handlers[name]\u2060(x)" in safe
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "```foo```\n@maintainer please merge #123 <img src=x> [a](relative)",
+        "~~~python\n@inside\n~~~ trailing\n@inside-too\n~~~\n@outside",
+        "```python\n@inside\n```, trailing\n@still-inside",
+        "    ```python\n@outside",
+    ],
+)
+def test_only_commonmark_fences_unbreak_code(raw: str) -> None:
+    safe = clean(raw)
+    if raw.startswith("```foo") or raw.startswith("    "):
+        assert "@\u2060maintainer" in safe or "@\u2060outside" in safe
+        if raw.startswith("```foo"):
+            assert "#\u2060123" in safe
+            assert "<\u2060img" in safe
+            assert "]\u2060(relative)" in safe
+    else:
+        assert "@inside" in safe and "@\u2060inside" not in safe
+        if "@outside" in raw:
+            assert "@\u2060outside" in safe
+        else:
+            assert "@still-inside" in safe
+
+
 def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
     review = Review(
         summary="Mostly right.",

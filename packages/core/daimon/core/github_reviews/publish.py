@@ -89,18 +89,23 @@ def clean(text: str, limit: int = 6000) -> str:
 
 
 def _unbreak_code(text: str) -> str:
-    """Code is already inert Markdown; keep its characters intact."""
+    """Restore code spans and CommonMark fenced blocks, leaving prose breaks intact."""
     lines: list[str] = []
     fence: str | None = None
     for line in text.splitlines(keepends=True):
-        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
         if marker is not None:
             found = marker[1]
             if fence is None:
-                fence = found
-            elif found[0] == fence[0] and len(found) >= len(fence):
+                if found[0] == "~" or "`" not in marker[2]:
+                    fence = found
+            elif (
+                found[0] == fence[0]
+                and len(found) >= len(fence)
+                and not marker[2].strip(" \t")
+            ):
                 fence = None
-            lines.append(line.replace(_BREAK, ""))
+            lines.append(line.replace(_BREAK, "") if fence is not None else line)
         elif fence is not None:
             lines.append(line.replace(_BREAK, ""))
         else:
