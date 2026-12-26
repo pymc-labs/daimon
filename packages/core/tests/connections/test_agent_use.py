@@ -649,6 +649,12 @@ async def test_a_private_chat_names_what_waits_and_a_room_does_not(world: World)
     assert many.closing == (
         f"These wait for their yes: c0, c1, c2, c3, c4 and 3 more. {rule.ASK_FOR_ONE}"
     )
+    first, last = waiting[0], waiting[-1]
+    off = replace(first, connection=first.connection.model_copy(update={"paused": True}))
+    assert replace(use, lacking=(off, last)).closing == (
+        f"These wait for their yes: c7. {rule.ASK_FOR_ONE}"
+    ), "a yes opens no paused one"
+    assert replace(use, usable=(), lacking=(off,)).closing is None, "they have one, only paused"
     await world.allow()
     assert (await world.ready()).closing is None, "nothing waits"
 

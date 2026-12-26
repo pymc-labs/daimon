@@ -11,6 +11,7 @@ from pathlib import Path
 
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.features.registry import FEATURES
+from daimon.core.features.tool_gate import CONNECTION_KEYS
 from daimon.core.stores.domain import CHAT_PLATFORMS
 
 from .test_web_chat_parity import (
@@ -20,8 +21,8 @@ from .test_web_chat_parity import (
 
 
 def test_the_feature_and_every_chat_tool_of_it_cover_every_chat_platform() -> None:
-    assert FEATURES["connections"].platforms == frozenset(CHAT_PLATFORMS)
-    assert FEATURES["agent_connections"].platforms == frozenset(CHAT_PLATFORMS)
+    for key in CONNECTION_KEYS:
+        assert FEATURES[key].platforms == {*CHAT_PLATFORMS, "web"}, "and the web app's chat"
     served = _tools()
     for name in sorted(CAPABILITY_TOOLS["connections"]):
         assert served[name] == set(CHAT_PLATFORMS), f"{name} is served on {sorted(served[name])}"

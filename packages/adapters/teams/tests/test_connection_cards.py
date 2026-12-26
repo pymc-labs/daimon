@@ -20,7 +20,7 @@ from daimon.adapters.teams.connection_cards import BUSY, WORKING
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings
-from daimon.core.connections import connect, inbox, requests
+from daimon.core.connections import connect, inbox, requests, run_cards
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.chat_cards import request_cards
 from daimon.core.connections.model import Actor, Deps, Person
@@ -32,7 +32,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.posted_controls import card_for_request
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG, build_adaptive_card
-from daimon.core.stores import agent_owners
+from daimon.core.stores import agent_owners, message_choices
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
@@ -563,6 +563,20 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
     assert "You won't get these any more" in stopped["value"], "shown to the presser alone"
     async with scene.deps.upstream.sessions() as session:
         assert len(await queue.list_open(session, tenant_id=TENANT)) == 1, "the card still decides"
+    publish = card.model_copy(
+        update={"buttons": (*card.buttons[:-1], run_cards.stop_button(TENANT, "publish"))}
+    )
+    await card_sender(scene.deps.upstream.sessions, chats, tenant_id=TENANT)(TENANT, ADMIN, publish)
+    buttons = {
+        a["title"]: a
+        for a in _actions(_card_of(scene.teams.activity_requests[-1].body))
+        if "verb" in a
+    }
+    await decide("admin", "Stop these")
+    async with scene.deps.upstream.sessions() as session:
+        assert await message_choices.is_off(
+            session, account_id=scene.accounts[ADMIN], kind="publish"
+        )
     decided = await decide("admin", decline)
     assert decided["type"].endswith("card.adaptive"), "the decided card replaces the pressed one"
     assert "already decided" in (await decide("admin", approve))["value"]

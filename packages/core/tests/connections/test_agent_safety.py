@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from daimon.core._models import PlatformChannelName, TurnOrigin
 from daimon.core.authz import Subject
@@ -27,7 +28,7 @@ from daimon.core.connections.agent_safety import (
 )
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.decide import Via, decide_call
-from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.model import ADMIN_ONLY, Offered, Reach, Refused
 from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, Level
@@ -315,6 +316,12 @@ def test_no_setting_skips_a_card_about_connections() -> None:
     assert not CONNECTION_CARD_TOOLS & APPROVAL_SKIPPABLE_TOOLS, "none can be skipped"
 
 
+def test_only_a_card_that_says_it_all_folds_its_details() -> None:
+    """In the web app, any other card shows what the call holds at once."""
+    assert _prompt(_change(title="Late"), CARD).fold_details
+    assert not _prompt(_call("start_long_job", goal="Tidy the files"), None).fold_details
+
+
 @pytest.mark.parametrize("tool", sorted(CONNECTION_CARD_TOOLS))
 @pytest.mark.parametrize(
     ("lookup", "says"),
@@ -345,6 +352,7 @@ async def test_a_call_with_no_card_is_denied_and_nobody_is_asked(
 async def _origin(world: World, **fields: Any) -> TurnOriginRow:
     now = datetime.now(UTC)
     given: dict[str, Any] = {
+        "platform": "discord",
         "parent_channel_id": "D1",
         "thread_id": "D1",
         "sender_foreign": False,
@@ -356,7 +364,7 @@ async def _origin(world: World, **fields: Any) -> TurnOriginRow:
     human = fields.get("attended", True)
     async with world.sessions.begin() as session:
         made = await create_origin(
-            session, tenant_id=world.tenant.id, account_id=world.asker.id, platform="discord",
+            session, tenant_id=world.tenant.id, account_id=world.asker.id,
             responder_ma_agent_id=AGENT, responder_name="Analyst",
             configuration_target_ma_agent_id=None, configuration_target_name=None,
             role=Role.USER, expires_at=now.replace(year=now.year + 1), now=now, **(given | fields),
@@ -385,6 +393,53 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
     assert await card(origin.id, held="C9") == agent_use.OUTSIDERS, "outsiders read it"
     unattended = await _origin(asking, attended=False, chat_session_id="grant-2")
     assert await card(unattended.id) == agent_use.YOUR_OWN, "nobody is there to press"
+
+
+@pytest.mark.parametrize(
+    ("permissions", "status", "admin"),
+    [("8", 200, True), ("0", 200, False), ("8", 503, False)],
+    ids=["admin", "member", "discord_down"],
+)
+async def test_an_admin_stays_one_in_a_web_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    permissions: str,
+    status: int,
+    admin: bool,
+) -> None:
+    """Claim 1: the web app admits everybody as a member, so the card asks the workspace itself."""
+    async with committing_sessionmaker.begin() as s:
+        tenant = await make_tenant(s, workspace_id="4000")
+        asker = await make_account(s, tenant=tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="10", tenant=tenant, account=asker
+        )
+    world = World(committing_sessionmaker, tenant, asker, {})
+    await world.set("connections", "on")
+    answers: dict[str, object] = {
+        "/api/v10/guilds/4000/members/10": {"user": {"id": "10"}, "roles": ["4101"]},
+        "/api/v10/guilds/4000": {"id": "4000", "owner_id": "99"},
+        "/api/v10/guilds/4000/roles": [
+            {"id": "4000", "permissions": "0"},
+            {"id": "4101", "permissions": permissions},
+        ],
+    }
+
+    async def discord(_transport: object, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=answers[request.url.path], request=request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", discord)
+    origin = await _origin(world, platform="web")
+    lookup = connection_card_lookup(
+        world.sessions, make_settings(), origin_id=origin.id, tenant_id=tenant.id,
+        platform="web", held=None, client=None, admin=False,
+    )  # fmt: skip
+    card = await lookup(_call("pick_message_admins", kind="share", people=["me"]))
+    if admin:
+        assert isinstance(card, ConnectionCard), card
+        assert "the person with the user id 10" in card.note, 'and "me" is the person asking'
+    else:
+        assert card == ADMIN_ONLY
 
 
 # --- The tool behind the call ---------------------------------------------------------
