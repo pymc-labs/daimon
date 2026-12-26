@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import uuid
 from collections import Counter
@@ -42,6 +43,7 @@ from daimon.core._models import (
     UserSkill,
 )
 from daimon.core.config import Settings, load_settings
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.db_transient import sqlstate
 from daimon.core.defaults.provisioning import (
     archive_tenant,
@@ -954,7 +956,9 @@ async def test_review_cleanup_missing_key_uses_a_counted_error(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv(DEFAULT_KEY_ENV["gemini"], "sample-key")
+    monkeypatch.delenv(DEFAULT_KEY_ENV["gemini"], raising=False)
+    assert DEFAULT_KEY_ENV["gemini"] not in os.environ
     async with ScriptedTransport(router=MARouter()).client() as client, httpx.AsyncClient() as http:
         delete = tenant_retirement.deleters(client, settings, http, uuid.uuid4())
         with pytest.raises(ProviderError) as caught:
