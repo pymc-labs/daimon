@@ -64,6 +64,7 @@ from daimon.core.permissions import (
     home_of,
     needs_executing_agent,
 )
+from daimon.core.platform_words import inside_meaning
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
@@ -98,11 +99,16 @@ _RUNS_IN_SEND_MSG = (
 _UNREADABLE_MSG = (
     "the access settings here could not be read, so daimon won't read or post channels"
 )
-_INSIDE_MSG = (
-    "this channel's readers are limited to conversations inside it: it can only be read from a "
-    "conversation there. If you are answering in that channel, pass your "
-    "origin_context_id; otherwise tell the caller. Do not retry."
-)
+
+
+def _inside_msg(platform: str) -> str:
+    return (
+        f"this channel's readers are limited to conversations inside it. "
+        f"{inside_meaning(platform)}. If you are answering in that channel, pass your "
+        "origin_context_id; otherwise tell the caller. Do not retry."
+    )
+
+
 _HELD_READ_MSG = (
     "this conversation is in a channel kept to its own agents, so nothing outside it is "
     "read here. Tell the caller. Do not retry."
@@ -804,7 +810,7 @@ class ChannelReadPolicy:
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
             raise ChannelReadRefused(_OWN_AGENTS_MSG)
-        raise ChannelReadRefused(_INSIDE_MSG)
+        raise ChannelReadRefused(_inside_msg(self.origin.platform if self.origin else ""))
 
 
 # What an impl reads with when no dispatcher loaded a policy (direct test calls).

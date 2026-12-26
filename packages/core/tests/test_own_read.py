@@ -28,6 +28,11 @@ EXCLUDED = TenantAccessPolicy(
 EXCLUDED_PARENT = TenantAccessPolicy(
     channel_rules={OTHER: ChannelRule(readers="inside")}, excluded_room_ids=(OTHER,)
 )
+AUTOMATIC_EXCLUDED = attach_automatic_rules(
+    TenantAccessPolicy(excluded_room_ids=(ROOM,)),
+    {ROOM: ChannelRule(readers="inside")},
+    unknown_narrow=False,
+)
 BY_HAND_AND_AUTOMATIC = attach_automatic_rules(
     BY_HAND, {ROOM: ChannelRule(readers="inside")}, unknown_narrow=False
 )
@@ -94,7 +99,20 @@ ROWS = [
         place=Place(channel_id=THREAD, parent_unresolved=True),
         evidence=_seen(THREAD),
     ),
-    Row("an excluded room", False, policy=EXCLUDED),
+    Row("an excluded room limited by hand", False, policy=EXCLUDED),
+    Row("an excluded room the facts limited: read live today", True, policy=AUTOMATIC_EXCLUDED),
+    Row(
+        "a job, an excluded room the facts limited: read live today",
+        True,
+        policy=AUTOMATIC_EXCLUDED,
+        evidence=_seen(ROOM, attended=False),
+    ),
+    Row(
+        "a job, an excluded room limited by hand",
+        False,
+        policy=EXCLUDED,
+        evidence=_seen(ROOM, attended=False),
+    ),
     Row(
         "a thread under an excluded room",
         False,

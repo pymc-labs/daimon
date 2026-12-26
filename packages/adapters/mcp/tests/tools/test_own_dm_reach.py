@@ -548,6 +548,7 @@ async def test_a_room_limited_by_hand_stays_shut_to_a_person_who_cannot_open_it(
     payload = await _call(_app(sessionmaker), who, "read_channel", {"channel_id": _LIMITED})
 
     assert payload.get("isError") and "sealed words" not in _text(payload)
+    assert room.fetched == [], "nothing of the room was fetched"
     assert not await _latched(sessionmaker, who)
 
 
@@ -1052,3 +1053,34 @@ async def test_a_helper_of_a_latched_turn_is_latched_too(
     assert await caller_reach_latched(runtime, helper_auth)
     with pytest.raises(ToolError, match="only into the caller's own direct messages"):
         await require_channel_writable(runtime, helper_auth, channel_id=_OPEN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attended", [True, False], ids=["person", "job"])
+@pytest.mark.parametrize(
+    ("by_hand", "reads"), [(False, True), (True, False)], ids=["room-facts", "by-hand"]
+)
+async def test_an_excluded_room_is_read_live_only_where_it_was_before(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    attended: bool,
+    by_hand: bool,
+    reads: bool,
+) -> None:
+    """Excluding a room never took away a live read: the room facts' limit is still lifted
+    for a chat and a job; a limit set by hand is lifted for no excluded room."""
+    policy = TenantAccessPolicy(
+        excluded_room_ids=_LIMITED_ROOMS,
+        channel_rules={r: ChannelRule(readers="inside") for r in _LIMITED_ROOMS} if by_hand else {},
+    )
+    who = await _caller(
+        db_session, reach=True, attended=attended, policy=policy, narrow=not by_hand
+    )
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+
+    payload = await _call(_app(sessionmaker), who, "read_channel", {"channel_id": _LIMITED})
+
+    assert bool(payload.get("isError")) is not reads, f"got {payload!r}"
+    assert (_LIMITED in room.fetched) is reads

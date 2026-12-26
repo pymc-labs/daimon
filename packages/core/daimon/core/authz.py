@@ -728,10 +728,10 @@ def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
 
     Needs the adapter's evidence for this exact target on Discord, and a person (never an
     agent key or a client) whose turn the caller verified. The caller built the evidence
-    only for a turn whose origin holds the capability. A room kept to its own agents, and
-    an excluded room or one under an excluded room, stay shut. A person's own attended chat
-    reads any limited room it can open, whoever set the limit; a job reads only a limit
-    the room facts made. Everything else is refused as before.
+    only for a turn whose origin holds the capability. A room kept to its own agents stays
+    shut. A limit the room facts made is lifted for a chat and a job alike, excluded or not,
+    as before. A limit an admin set by hand is lifted only for a person's own attended chat,
+    and not for an excluded room or one under an excluded room.
     """
     evidence = req.own_dm_read
     place = _placed(policy, req.place)
@@ -742,8 +742,10 @@ def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
         and place.channel_id is not None
         and place.channel_id in evidence.checked
         and not place.permissions.keeps_content
-        and not any(i in policy.excluded_room_ids for i in ids)
-        and (evidence.attended or all(channel_rule(policy, i).readers == "any" for i in ids))
+        and (
+            all(channel_rule(policy, i).readers == "any" for i in ids)
+            or (evidence.attended and not any(i in policy.excluded_room_ids for i in ids))
+        )
         and req.subject.platform_user_id is not None
         and not req.subject.via_agent_key
         and not req.subject.client

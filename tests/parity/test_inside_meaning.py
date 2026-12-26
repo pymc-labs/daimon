@@ -7,6 +7,9 @@ import inspect
 import pytest
 from daimon.adapters.discord.agent_setup.permissions_view import EXPLAINER as DISCORD_NOTE
 from daimon.adapters.mcp.tools import channel_rules as rule_tool
+from daimon.adapters.mcp.tools._channel_policy import (
+    _inside_msg,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.slack.agent_setup.panel_views import PERMISSIONS_NOTE as SLACK_NOTE
 from daimon.adapters.teams.channel_settings_card import PERMISSIONS_NOTE as TEAMS_NOTE
 from daimon.core.access_policy import ChannelRule
@@ -39,8 +42,12 @@ def test_each_panel_says_what_its_platform_does(note: str, platform: str) -> Non
     )
 
 
-def test_the_tool_text_the_model_repeats_says_the_same() -> None:
-    source = " ".join(inspect.getsource(rule_tool).split())
-    assert inside_meaning(None).replace("Daimon repeats", "Daimon repeats") in source.replace(
-        "``", ""
-    )
+def test_the_tool_text_the_model_repeats_says_the_same_without_naming_a_platform() -> None:
+    source = " ".join(inspect.getsource(rule_tool).split()).replace("``", "")
+    assert "Daimon repeats this channel only inside it, and where the platform has them" in source
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+def test_a_refused_read_says_what_its_platform_does(platform: str) -> None:
+    assert inside_meaning(platform) in _inside_msg(platform)
+    assert "Do not retry" in _inside_msg(platform)

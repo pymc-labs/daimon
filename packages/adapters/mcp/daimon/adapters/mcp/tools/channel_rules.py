@@ -303,7 +303,8 @@ def register_channel_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         admin. Leave one out to keep it.
 
         ``readers``: ``any``; ``inside``, Daimon repeats this channel only inside it,
-        and on Discord also in a private chat to a person who can open it; or ``own``,
+        and where the platform has them, in a private chat to a person who can open it
+        (the result says whether this one does); or ``own``,
         which also keeps it to its own agents: only they run and show there, and they
         run and show nowhere else. ``writers``: ``any``; ``own`` (only with readers
         ``own``); or ``none``, nothing posts there, daimon included.

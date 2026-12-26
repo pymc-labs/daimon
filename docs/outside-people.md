@@ -142,9 +142,10 @@ Live reads check your access each time. Copied history follows Daimon's stored v
 of the server, so a person who loses a room loses its copy within 60 seconds. A room
 the bot cannot read is left out of the copy, and the rest stays.
 
-Rooms kept to their own agents (`readers: own`), excluded rooms, and threads under an
-excluded room stay shut. So does the copied history of a private thread, which needs
-membership for a live read. Watches, timers, helpers, agent keys, clients and Slack
+Rooms kept to their own agents (`readers: own`) stay shut. An excluded room, or a thread
+under one, is never copied into history, and a limit set by hand is not lifted for it.
+A narrow room that is also excluded is read live as before. The copied history of a
+private thread stays shut; a live read of one needs membership. Watches, timers, helpers, agent keys, clients and Slack
 get no exception.
 
 <!-- knowledge: web -->

@@ -567,6 +567,11 @@ def test_a_persons_own_chat_reads_pinned_and_hand_limited_rooms_it_can_open_and_
     assert {key(ACME_ROOM), key(GLOBEX_ROOM)} <= set(chat), "pinned, and the person can open both"
     assert key(SMALL) not in ask(facts, "ben", reach=True, attended=True).chat_rooms, "cannot open"
     assert key(SMALL) in ask(facts, "alice", reach=True, attended=True).chat_rooms
+    # Alice is a guest of both pinned Spaces, not a member: she can open the rooms, so she
+    # reads them, and the Space her chat gets is still the team's.
+    guest_of_pinned = ask(facts, "alice", reach=True, attended=True)
+    assert {key(ACME_ROOM), key(GLOBEX_ROOM)} <= set(guest_of_pinned.chat_rooms)
+    assert guest_of_pinned.spaces == ("team",)
     # Nothing new: a job, a call without reach, the comparison a room makes, an excluded room.
     for call in (
         Call(DM, "dual", reach=True),

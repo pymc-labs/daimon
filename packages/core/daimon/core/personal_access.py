@@ -1074,7 +1074,11 @@ def private_history(
 
     if not bot_reads():
         return "unavailable"
-    unread = {room for room in history.rooms if not bot_reads(room)}
+    unread: set[str] = (
+        set()
+        if bot_reads(*history.rooms)
+        else {room for room in history.rooms if not bot_reads(room)}
+    )
     shut = tuple(t for t in history.open_threads if raw_parents.get(t) in unread)
     history = PlacementHistory(
         tuple(room for room in history.rooms if room not in unread),
