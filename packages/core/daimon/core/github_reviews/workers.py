@@ -182,24 +182,6 @@ class NeonWorker:
             raise NotStarted("the deployment has no Gemini key")
         assert isinstance(transport, EnvironmentTransport)
         try:
-            try:
-                await transport.get(run_id)
-            except ProviderError as error:
-                if error.category != "not_found":
-                    raise
-                return Answer(
-                    "failed",
-                    "",
-                    RunCost(
-                        step=order.step,
-                        provider="gemini",
-                        model=MODEL,
-                        native_id=run_id,
-                        outcome="failed",
-                        cost_usd=order.max_usd,
-                        cost_estimated=True,
-                    ),
-                )
             return await self._follow(transport, order, environment, run_id, time.monotonic())
         except asyncio.CancelledError:
             raise
@@ -256,6 +238,10 @@ class NeonWorker:
                 try:
                     run = await transport.get(run_id)
                 except ProviderError as error:
+                    if error.category == "not_found":
+                        # The provider confirms the saved id is gone; settle its reserved cost.
+                        run = {"status": "failed"}
+                        break
                     if not error.retryable:
                         raise
                     log.warning(

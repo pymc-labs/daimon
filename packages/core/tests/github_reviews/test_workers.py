@@ -171,6 +171,21 @@ async def test_a_neon_worker_reattaches_without_creating_a_second_run(
     assert not google.requests, "the existing provider run supplied the answer"
 
 
+async def test_a_retryable_first_resume_read_keeps_the_live_run(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.reads["run-1"] = [
+        ProviderError("overloaded", retryable=True),
+        run("completed", usage=USAGE, steps=SAID),
+    ]
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+        await order(sm), "environment-1", "run-1"
+    )
+    assert (answer.outcome, answer.cost.native_id) == ("done", "run-1")
+    assert not google.cancelled and not google.requests
+
+
 async def test_a_gone_provider_run_is_estimated_without_starting_another(
     committing_sessionmaker: Sessions,
 ) -> None:
