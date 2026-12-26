@@ -626,6 +626,7 @@ async def _read(
     named, channel = await _yeses(sessions, turn, room, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
+    theirs_alone = changers is not None and changers <= {person.account_id}
     on = on and features.get("agent_connections").value == "on"
     have = await reached(sessions, person, now=now)
     reaches = _called(have.reaches, rows, own)
@@ -644,8 +645,9 @@ async def _read(
             on
             or reach.connection.id in named
             or not asks_first(reach, shared_by_changers=reach.connection.id in theirs)
-            # Nobody can press a card in a person's own app, and what is read stays there.
-            or (reach.connection.kept_to_spaces and turn.where == "app")
+            # Nobody can press a card in a person's own app. The agent reads there without one
+            # unless another person who is no admin can change it, or nobody can say who can.
+            or (reach.connection.kept_to_spaces and turn.where == "app" and theirs_alone)
         )
     ]
     known = {reach.connection.id for reach in usable}

@@ -7,7 +7,7 @@ import asyncio
 import dataclasses
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -948,7 +948,12 @@ async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Instal
     assert row.stopped == ["Agent One"], "nobody is asked for it, so nobody could allow it"
 
 
-async def _declare(install: Install, *others: Install, agent: str = "agent_1") -> None:
+async def _declare(
+    install: Install,
+    *others: Install,
+    agent: str = "agent_1",
+    changes: Sequence[str] = ("book",),
+) -> None:
     """The operator's servers: two packs and a data server, which list agents as they did, and a
     data server for each other workspace."""
 
@@ -957,10 +962,11 @@ async def _declare(install: Install, *others: Install, agent: str = "agent_1") -
         here = {"audience": name, "workspaces": [f"discord:{install.tenant.external_id}"]}
         return {**at, **here, "agents": [agent], **fields}
 
+    tools: list[JsonValue] = [["summary", "read"], *([name, "write"] for name in changes)]
     servers = [
         signed("pack", agent, connection=True),
         signed("labs", "agent_9", connection=True),
-        signed("ledger", "agent_1", door={"tools": [["summary", "read"], ["book", "write"]]}),
+        signed("ledger", "agent_1", door={"tools": tools}),
     ]
     for each in others:
         there = [f"discord:{each.tenant.external_id}"]
@@ -1029,6 +1035,30 @@ async def test_company_data_works_before_the_first_sweep(install: Install) -> No
         assert await connection_moves.unopened(session) == [], "nor once an app listed them"
     assert await install.levels(ledger) == {"summary": "full", "book": "ask"}
     assert install.servers("agent_1") == before, "nothing moved"
+
+
+@pytest.mark.parametrize("safety", [True, False])
+async def test_a_declared_change_asks_first_whatever_tool_safety_says(
+    install: Install, safety: bool
+) -> None:
+    """Neither a name that reads like a read nor tool safety off lets a change run alone."""
+    async with install.sessions.begin() as session:
+        await connection_moves.hold(session, tenant_id=install.tenant_id)
+    await _declare(install, changes=("book", "get_booked"))
+    settings = install.deps.settings
+    tool_safety = settings.tool_safety.model_copy(update={"enabled": safety})
+    settings = settings.model_copy(update={"tool_safety": tool_safety})
+    install.deps = dataclasses.replace(install.deps, settings=settings)
+    install.agent("agent_1", name="docs", url=URL)
+
+    await move_sweep.open_data_servers(install.deps)
+
+    async with install.sessions.begin() as session:
+        rows = await store.list_connections(session, tenant_id=install.tenant_id)
+        [ledger] = [conn for conn in rows if conn.signed_server == "ledger"]
+        listed = [{"name": name} for name in ("summary", "book", "get_booked")]
+        await review.note_listing(session, ledger, listed, now=install.now)
+    assert await install.levels(ledger) == {"summary": "full", "book": "ask", "get_booked": "ask"}
 
 
 @pytest.mark.parametrize("troubled", [0, 1])

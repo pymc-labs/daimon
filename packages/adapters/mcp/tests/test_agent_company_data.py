@@ -43,10 +43,11 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import connections
+from daimon.core.stores import agent_owners, connections
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.company_data_changes import set_switch
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.session_settle_state import has_read_company_data
@@ -507,6 +508,30 @@ async def test_the_declarations_list_of_agents_does_not_count(chat: Setup) -> No
     bearer = await chat.token()
     for server in ("company", "other"):
         assert await chat.read(bearer, server=server) == (False, "9 clicks")
+
+
+async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat: Setup) -> None:
+    """No card asks the person in their own app, so a member who can change the agent must not
+    get their data by it. Their own agent, and one only admins change, read as before."""
+    bearer = await chat.token()
+    ids = {"tenant_id": chat.room.tenant_id, "agent_id": chat.agent}
+    async with chat.room.sessions.begin() as db:
+        await agent_owners.record_creator(db, **ids, account_id=chat.person.account_id)
+    assert await chat.read(bearer) == (False, "9 clicks"), "the person's own agent"
+    async with chat.room.sessions.begin() as db:
+        tenant = await get_tenant(db, chat.room.tenant_id)
+        assert tenant is not None
+        principal = await make_platform_principal(
+            db, platform="discord", external_id="730000000000005003", tenant=tenant
+        )
+        await agent_owners.add_co_owner(
+            db, **ids, account_id=principal.account_id, added_by_account_id=None
+        )
+    refused, said = await chat.read(bearer)
+    assert refused and "9 clicks" not in said, "a member can change it"
+    async with chat.room.sessions.begin() as db:
+        await set_role(db, principal.account_id, Role.ADMIN)
+    assert await chat.read(bearer) == (False, "9 clicks"), "an admin can"
 
 
 async def test_listed_reads_include_inputs_and_a_change_waits_for_its_own_tools(
