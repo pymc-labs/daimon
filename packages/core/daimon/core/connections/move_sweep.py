@@ -268,7 +268,7 @@ async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> bool | None:
                 await keep_data_servers(deps, tenant_id, agents)
                 if held:
                     waiting[str(tenant_id)] = sum(
-                        bool(outside_servers(agent, deps.settings)) for agent in agents
+                        bool(outside_servers(agent, tenant_id, deps.settings)) for agent in agents
                     )
                     continue
                 left = await _move_all(deps, tenant_id, agents, pace_s=pace_s)
@@ -299,7 +299,7 @@ async def _move_all(
     """Move the agents of one workspace; how many failed or wait."""
     left = 0
     for agent in agents:
-        if not outside_servers(agent, deps.settings):
+        if not outside_servers(agent, tenant_id, deps.settings):
             continue
         try:
             await move_agent(deps, tenant_id, str(agent.id))
@@ -366,7 +366,7 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
             one(tenant_id, str(agent.id))
             for tenant_id, agents in by_tenant.items()
             for agent in agents
-            if outside_servers(agent, deps.settings)
+            if outside_servers(agent, tenant_id, deps.settings)
         )
     )
     return [each for planned in found for each in planned]

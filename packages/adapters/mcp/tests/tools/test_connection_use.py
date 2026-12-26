@@ -755,7 +755,7 @@ async def test_neither_runs_through_the_proxy(scene: Scene, provider: Provider, 
     await scene.turns.turn()
     await _claude_session(scene, gated=True)
     await scene.allow()
-    with pytest.raises(ToolError, match=f"Call {name} directly"):
+    with pytest.raises(ToolError, match=f"{name} can't run through call_tool"):
         await scene.call(name, CHANGE, identity=scene.identity(provider), proxy=True)
     assert scene.posted == [] and scene.server.called == [], "no card and no call"
 

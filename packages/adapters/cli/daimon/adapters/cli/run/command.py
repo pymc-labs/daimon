@@ -181,6 +181,9 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                         public_url=public_url,
                         workspace=None,
                         agent_name=snapshot.agent.name,
+                        agent_id=derive_agent_uuid(
+                            tenant_id=tenant_id, ma_agent_id=snapshot.agent.id
+                        ),
                         own_reads=False,
                     ),
                 ),

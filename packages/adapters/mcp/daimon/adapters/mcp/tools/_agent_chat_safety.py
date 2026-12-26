@@ -60,6 +60,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_PRIVATE_DM,
 )
 from daimon.core.headless_runner import unattended_ceiling_s
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues, session_relay_token
 from daimon.core.stores import session_settle_state
 from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS, ToolCall
@@ -474,6 +475,9 @@ def _annotations_for(
             public_url=_public_url(runtime),
             workspace=f"{auth.platform}:{auth.external_id}",
             agent_name=session.agent.name,
+            # The session's own agent: `auth.agent_id` is the calling key's, or none for a
+            # signed-in person, and a server's list is read for the agent that will call it.
+            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=session.agent.id),
         ),
         relay_token=session_relay_token(
             runtime.client,

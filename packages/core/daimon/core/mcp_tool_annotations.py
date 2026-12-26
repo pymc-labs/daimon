@@ -225,6 +225,7 @@ def relay_catalogues(
     public_url: str | None,
     workspace: str | None,
     agent_name: str,
+    agent_id: uuid.UUID | None = None,
     own_reads: bool = True,
     _ordinary: tuple[SignedIdentityServer, ...] | None = None,
 ) -> RelayCatalogues:
@@ -232,7 +233,9 @@ def relay_catalogues(
     server: its upstream URL with its bearer key (none when no key is set). A signed
     server: the relay URL itself, as only the relay signs callers (`RelayRead.SESSION`).
     A server the relay would refuse this workspace (`<platform>:<id>`) or agent is left
-    out, as the relay route applies the same allowlists; its name is still recorded."""
+    out, as the relay route applies the same allowlists (`signed_server_access`: an entry is the
+    agent's name or its id, and with no `agent_id` only a name can match); its name is still
+    recorded."""
     ordinary = _ordinary if _ordinary is not None else identity.ordinary_servers
     names = frozenset(server.name for server in ordinary) | identity.door_names
     if public_url is None:
@@ -253,7 +256,7 @@ def relay_catalogues(
             canonical_mcp_url(base + server.name): entry(server)
             for server in ordinary
             if (server.workspaces is None or workspace in server.workspaces)
-            and (not server.agents or agent_name in server.agents)
+            and (not server.agents or server.lists_agent(name=agent_name, agent_id=agent_id))
         },
     )
 
@@ -265,6 +268,7 @@ async def tenant_relay_catalogues(
     sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     agent_name: str,
+    agent_id: uuid.UUID | None = None,
 ) -> RelayCatalogues:
     """`relay_catalogues` for a tenant's workspace, read only when a relay server exists."""
     ordinary = identity.ordinary_servers
@@ -280,6 +284,7 @@ async def tenant_relay_catalogues(
         public_url=public_url,
         workspace=workspace,
         agent_name=agent_name,
+        agent_id=agent_id,
         _ordinary=ordinary,
     )
 

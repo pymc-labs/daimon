@@ -120,7 +120,7 @@ async def before_turn(
     """The agent a turn begins on: moved first where its definition still holds an outside server
     and the move was started. The server is not asked, so a slow one holds up no turn. What cannot
     be moved now stays as it is and the turn goes on."""
-    if settings is None or not outside_servers(agent, settings):
+    if settings is None or not outside_servers(agent, tenant_id, settings):
         return agent
     agent_id = str(agent.id)
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)

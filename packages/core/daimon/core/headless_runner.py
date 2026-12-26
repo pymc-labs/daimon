@@ -82,6 +82,7 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
@@ -874,7 +875,6 @@ async def run_turn_impl(
             and origin == "routine"
             and session_factory is not None
         ):
-            from daimon.core.ma_identity import derive_agent_uuid
             from daimon.core.repo_memory import turn_memory_prefix
 
             # Headless executions create a fresh session, so each needs its first block.
@@ -1036,6 +1036,8 @@ async def run_turn_impl(
                 sessionmaker=session_factory,
                 tenant_id=tenant_id,
                 agent_name=session.agent.name,
+                agent_id=agent_uuid
+                or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
             )
             if session_factory is not None
             # No database to read the workspace from: only entries open to every one.
@@ -1044,6 +1046,8 @@ async def run_turn_impl(
                 public_url=public_url,
                 workspace=None,
                 agent_name=session.agent.name,
+                agent_id=agent_uuid
+                or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
                 own_reads=False,
             ),
             relay_token=session_relay_token(

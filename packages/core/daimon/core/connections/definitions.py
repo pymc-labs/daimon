@@ -19,15 +19,15 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import free_key
 from daimon.core.connector_relay import Connector, connectors_of, harness_connectors
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
 from daimon.core.defaults.rename_agents import agent_scope
 from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED
 from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.mcp_identity import relay_base, relay_url
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.mux_compat import retrieve_agent, update_agent
-from daimon.core.stores.agent_avatars import normalize_agent_name
+from daimon.core.signed_server_access import names_builtin
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.ids import Revision
@@ -62,7 +62,10 @@ def is_record(agent_id: str) -> bool:
 
 
 def outside_servers(
-    agent: BetaManagedAgentsAgent, settings: Settings, record: AgentSpec | None = None
+    agent: BetaManagedAgentsAgent,
+    tenant_id: uuid.UUID,
+    settings: Settings,
+    record: AgentSpec | None = None,
 ) -> list[Server]:
     """The servers that move out of the agent's definition; `record` is its record where Daimon
     keeps it. None where Daimon has no public address, as nothing could reach a connection there."""
@@ -72,7 +75,7 @@ def outside_servers(
     found: list[Server] = []
     for server in agent.mcp_servers:
         name, url = str(server.name), str(server.url)
-        ours = _declared(agent, name, url, settings, str(public))
+        ours = _declared(agent, tenant_id, name, url, settings, str(public))
         if ours is None and (
             definition_may_hold(url, settings) or _reserved(name, url, settings, str(public))
         ):
@@ -129,22 +132,24 @@ def _toolset(connector: Connector) -> dict[str, Any]:
 
 
 def _declared(
-    agent: BetaManagedAgentsAgent, name: str, url: str, settings: Settings, public_url: str
+    agent: BetaManagedAgentsAgent,
+    tenant_id: uuid.UUID,
+    name: str,
+    url: str,
+    settings: Settings,
+    public_url: str,
 ) -> str | None:
     """The operator's server that is a connection and that this agent can use through the relay
     now. One whose declaration does not list the agent gives it nothing, and stays."""
-    built_in = agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true" and _is_built_in(agent.name)
+    seeded = agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
     for server in declared.servers(settings.mcp_identity):
         if server.name != name or not same_ascii_mcp_url(url, relay_url(public_url, name)):
             continue
-        listed = not server.agents or agent.name in server.agents
-        if listed or (built_in and any(map(_is_built_in, server.agents))):
+        listed = not server.agents or server.lists_agent(name=agent.name, agent_id=agent_id)
+        if listed or (seeded and names_builtin(agent.name, server)):
             return name
     return None
-
-
-def _is_built_in(name: str) -> bool:
-    return normalize_agent_name(name) in BUILTIN_AGENT_NAMES
 
 
 def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
@@ -183,10 +188,10 @@ async def read(
 async def _servers(
     deps: CallDeps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
 ) -> list[Server]:
-    servers = outside_servers(agent, deps.settings)
+    servers = outside_servers(agent, tenant_id, deps.settings)
     if servers and is_record(str(agent.id)):
         record = await _record(deps, tenant_id, str(agent.id))
-        servers = outside_servers(agent, deps.settings, record)
+        servers = outside_servers(agent, tenant_id, deps.settings, record)
     return servers
 
 

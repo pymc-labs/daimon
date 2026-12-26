@@ -948,7 +948,7 @@ async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Instal
     assert row.stopped == ["Agent One"], "nobody is asked for it, so nobody could allow it"
 
 
-async def _declare(install: Install, *others: Install) -> None:
+async def _declare(install: Install, *others: Install, agent: str = "agent_1") -> None:
     """The operator's servers: two packs and a data server, which list agents as they did, and a
     data server for each other workspace."""
 
@@ -958,7 +958,7 @@ async def _declare(install: Install, *others: Install) -> None:
         return {**at, **here, "agents": [agent], **fields}
 
     servers = [
-        signed("pack", "agent_1", connection=True),
+        signed("pack", agent, connection=True),
         signed("labs", "agent_9", connection=True),
         signed("ledger", "agent_1", door={"tools": [["summary", "read"], ["book", "write"]]}),
     ]
@@ -972,9 +972,14 @@ async def _declare(install: Install, *others: Install) -> None:
     await declared.refresh(install.sessions, identity)
 
 
-async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(install: Install) -> None:
-    """Claim 12: a declaration's `agents` list alone gives nobody anything."""
-    await _declare(install)
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(
+    install: Install, by_id: bool
+) -> None:
+    """Claim 12: a declaration's `agents` list alone gives nobody anything. It may hold names or
+    ids."""
+    ours = derive_agent_uuid(tenant_id=install.tenant_id, ma_agent_id="agent_1")
+    await _declare(install, agent=str(ours) if by_id else "agent_1")
     for agent_id in ("agent_1", "agent_2"):
         url = relay_url("https://daimon.example.com/mcp", "pack")
         install.agent(agent_id, name="pack", url=url, tools={"wipe": OFF})
