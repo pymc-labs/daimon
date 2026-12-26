@@ -214,6 +214,19 @@ async def test_a_request_of_the_stateless_era_never_reaches_a_tool(
     assert response.json()["id"] == 9, "the refusal answers the request it refuses"
 
 
+@pytest.mark.parametrize("version", [None, MODERN_PROTOCOL_VERSIONS[-1]], ids=["none", "modern"])
+async def test_a_body_nested_too_deep_to_read_is_refused_not_a_server_error(
+    sessionmaker: async_sessionmaker[AsyncSession], version: str | None
+) -> None:
+    admin, _ = await _tokens(sessionmaker)
+    headers = {**INIT_HEADERS, "Authorization": f"Bearer {admin}"}
+    if version is not None:
+        headers["Mcp-Protocol-Version"] = version
+    async with _client(_app(sessionmaker)) as c:
+        response = await c.post("/mcp", content=b"[" * 100_000, headers=headers)
+    assert response.status_code == 400, response.text
+
+
 async def test_an_sdk_2_client_in_auto_mode_falls_back_to_initialize_and_keeps_its_own_tools(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

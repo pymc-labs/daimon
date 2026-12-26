@@ -63,6 +63,14 @@ def _modern_body(decoded: object) -> tuple[str, object] | None:
     return str(cast("dict[str, object]", meta)[PROTOCOL_VERSION_META_KEY]), message.get("id")
 
 
+def _decoded(body: bytes) -> object:
+    """The body's JSON; None when it is not JSON, or nests deeper than Python reads."""
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+
+
 class HandshakeEraOnlyMiddleware:
     def __init__(self, app: ASGIApp, *, path: str) -> None:
         self.app = app
@@ -98,10 +106,7 @@ class HandshakeEraOnlyMiddleware:
             ):
                 break
         if size <= _MAX_BODY:
-            try:
-                decoded = json.loads(b"".join(m.get("body", b"") for m in messages))
-            except ValueError:
-                decoded = None
+            decoded = _decoded(b"".join(m.get("body", b"") for m in messages))
             if (found := _modern_body(decoded)) is not None:
                 await _refusal(*found)(scope, receive, send)
                 return
@@ -125,8 +130,5 @@ async def _request_id(receive: Receive) -> object:
             or len(body) > _MAX_BODY
         ):
             break
-    try:
-        decoded = json.loads(body)
-    except ValueError:
-        return None
+    decoded = _decoded(body)
     return cast("dict[str, object]", decoded).get("id") if isinstance(decoded, dict) else None
