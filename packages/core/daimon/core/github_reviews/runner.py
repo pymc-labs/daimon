@@ -206,9 +206,8 @@ class ReviewRunner:
                 payload=payload,
                 result_state=result_state,
                 now=self.clock(),
+                findings=[dict(finding) for finding in findings] if findings is not None else None,
             )
-            if saved and findings is not None:
-                await store.note(db, ask.id, findings=findings)
         if saved:
             await self._quietly(ask, self._deliver(ask))
 
@@ -307,7 +306,7 @@ class ReviewRunner:
                 now=self.clock(),
                 note=note,
                 result_url=url,
-                owner=self.owner,
+                owner=self.owner if ask.state == "running" else None,
             )
             ended = await store.get(db, ask.id)
         if ended is not None:
@@ -487,11 +486,18 @@ class ReviewRunner:
             return
         made = await client.comment(ask.pr_number, text)
         async with self.sm.begin() as db:
-            await store.note(db, ask.id, status_comment_id=made)
+            await store.note(
+                db,
+                ask.id,
+                owner=self.owner if current is not None and current.state == "running" else None,
+                status_comment_id=made,
+            )
 
     async def _holds(self, ask: GithubAskRow, environment: str, run_id: str | None) -> None:
         async with self.sm.begin() as db:
-            await store.note(db, ask.id, environment_id=environment, run_id=run_id)
+            await store.note(
+                db, ask.id, owner=self.owner, environment_id=environment, run_id=run_id
+            )
 
     async def _working(self, ask: GithubAskRow, sha: str) -> None:
         what = "review" if ask.kind == "review" else "answer"
@@ -530,7 +536,13 @@ class ReviewRunner:
             )
             return await self._finish(ask, "failed", note="head kept moving")
         async with self.sm.begin() as db:
-            await store.note(db, ask.id, head_sha=material.pr.head_sha, ran_code=material.trusted)
+            await store.note(
+                db,
+                ask.id,
+                owner=self.owner,
+                head_sha=material.pr.head_sha,
+                ran_code=material.trusted,
+            )
         deadline = self.clock() + timedelta(minutes=self.settings.github_reviews.max_minutes)
         if ask.kind == "review":
             await self._review(ask, client, material, stop, deadline)
@@ -720,7 +732,7 @@ class ReviewRunner:
                 "earlier": [finding.model_dump() for finding in earlier],
             }
             async with self.sm.begin() as db:
-                await store.note(db, ask.id, run_context=context)
+                await store.note(db, ask.id, owner=self.owner, run_context=context)
             files = material.archive
         else:
             if context is None:
@@ -804,7 +816,7 @@ class ReviewRunner:
             )
             context = {"sha": sha, "prompt": prompt}
             async with self.sm.begin() as db:
-                await store.note(db, ask.id, run_context=context)
+                await store.note(db, ask.id, owner=self.owner, run_context=context)
             files = material.archive
         else:
             if context is None:

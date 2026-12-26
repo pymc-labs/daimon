@@ -201,6 +201,7 @@ async def save_delivery(
     payload: dict[str, Any],
     result_state: State,
     now: datetime,
+    findings: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Keep the complete publication payload before any GitHub write."""
     result = await session.execute(
@@ -219,6 +220,7 @@ async def save_delivery(
             reserved_usd=Decimal(0),
             lease_owner=None,
             lease_expires_at=None,
+            findings=findings if findings is not None else GithubAsk.findings,
         )
     )
     return bool(cast(CursorResult[Any], result).rowcount)
@@ -333,9 +335,21 @@ async def heartbeat(
     ).scalar_one_or_none()
 
 
-async def note(session: AsyncSession, ask_id: uuid.UUID, **values: object) -> None:
+async def note(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID | None = None, **values: object
+) -> bool:
     """Save facts learned while an ask runs: its commit, its status comment, its findings."""
-    await session.execute(update(GithubAsk).where(GithubAsk.id == ask_id).values(**values))
+    state = (
+        (GithubAsk.state == "running") & (GithubAsk.lease_owner == owner)
+        if owner is not None
+        else (GithubAsk.state == "queued")
+        & GithubAsk.lease_owner.is_(None)
+        & GithubAsk.run_id.is_(None)
+    )
+    result = await session.execute(
+        update(GithubAsk).where(GithubAsk.id == ask_id, state).values(**values)
+    )
+    return bool(cast(CursorResult[Any], result).rowcount)
 
 
 async def record_run(
@@ -494,8 +508,17 @@ async def finish(
         update(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
-            (GithubAsk.state == "queued")
-            | ((GithubAsk.state == "running") & (GithubAsk.lease_owner == owner))
+            (
+                (GithubAsk.state == "queued")
+                & GithubAsk.lease_owner.is_(None)
+                & GithubAsk.run_id.is_(None)
+                & (owner is None)
+            )
+            | (
+                (GithubAsk.state == "running")
+                & (GithubAsk.lease_owner == owner)
+                & (owner is not None)
+            )
             | ((GithubAsk.state == "delivering") & delivering),
         )
         .values(

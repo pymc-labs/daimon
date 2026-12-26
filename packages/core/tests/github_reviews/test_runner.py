@@ -261,7 +261,7 @@ async def test_an_estimate_keeps_tokens_unknown_and_reaches_the_workspace(world:
             ),
             GithubAskRow,
         )
-        await store.note(db, ask_id, run_id="unknown")
+        await store.note(db, ask_id, owner=owner, run_id="unknown")
         assert await store.record_run(
             db,
             ask_id,
@@ -632,6 +632,7 @@ async def test_turning_reviews_off_stops_and_settles_a_waiting_run(world: World)
 
     worker = Stopped([])
     await world.drain(world.runner(worker))
+    await world.drain(world.runner(worker))  # saved notice may finish on the next sweep
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("stopped", Decimal("0.30"))
     assert len(worker.resumed) == 1
@@ -779,7 +780,7 @@ async def test_a_lost_owner_cannot_settle_a_late_result(world: World) -> None:
         )
     assert isinstance(claimed, GithubAskRow)
     async with world.sm.begin() as db:
-        await store.note(db, ask_id, run_id="late")
+        await store.note(db, ask_id, owner=owner, run_id="late")
     async with world.sm.begin() as db:
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     async with world.sm.begin() as db:
@@ -839,6 +840,37 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
     assert not world.github.reviews
 
 
+async def test_a_lost_owner_cannot_change_or_end_a_requeued_run(world: World) -> None:
+    ask_id = await world.ask()
+    old = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=old,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        await store.note(db, ask_id, owner=old, run_id="saved")
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+        changed = await store.note(db, ask_id, head_sha="wrong")
+        ended = await store.finish(db, ask_id, owner=old, state="failed", now=world.now)
+    row = await world.row(ask_id)
+    assert not changed and not ended
+    assert row.state == "queued" and row.head_sha is None and row.run_id == "saved"
+    new = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert await store.claim_resume(db, ask_id, owner=new, now=world.now)
+        assert not await store.note(db, ask_id, owner=old, head_sha="still wrong")
+        assert not await store.finish(db, ask_id, owner=old, state="failed", now=world.now)
+    assert (await world.row(ask_id)).state == "running"
+
+
 async def test_a_measured_run_replaces_an_estimate(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
@@ -855,7 +887,7 @@ async def test_a_measured_run_replaces_an_estimate(world: World) -> None:
             ),
             GithubAskRow,
         )
-        await store.note(db, ask_id, run_id="measured")
+        await store.note(db, ask_id, owner=owner, run_id="measured")
         await store.charge_reserve(db, ask_id, owner=owner)
     async with world.sm.begin() as db:
         assert await store.record_run(
@@ -944,11 +976,12 @@ async def test_one_review_at_a_time_on_a_pull_request(world: World) -> None:
 
 async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
     ask_id = await world.ask()
+    owner = uuid.uuid4()
     async with world.sm.begin() as db:
         await store.claim(
             db,
             ask_id,
-            owner=uuid.uuid4(),
+            owner=owner,
             now=world.now,
             max_usd=Decimal(5),
             monthly_usd=Decimal(150),
@@ -957,6 +990,7 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
         await store.note(
             db,
             ask_id,
+            owner=owner,
             environment_id="e",
             run_id="r",
             head_sha=SHA,
@@ -985,12 +1019,13 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
 
 async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None:
     ask_id = await world.ask()
+    owner = uuid.uuid4()
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
                 db,
                 ask_id,
-                owner=uuid.uuid4(),
+                owner=owner,
                 now=world.now,
                 max_usd=Decimal(5),
                 monthly_usd=Decimal(150),
@@ -998,7 +1033,7 @@ async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None
             ),
             GithubAskRow,
         )
-        await store.note(db, ask_id, environment_id="e")
+        await store.note(db, ask_id, owner=owner, environment_id="e")
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert (await world.row(ask_id)).cleanup_pending
     model = Model([], clear_ok=False)
