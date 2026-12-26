@@ -1,1 +1,0 @@
-- **A Slack approval card can be answered the moment it appears.** A press in the instant after the card was posted, before Daimon had finished noting it, was told the card was no longer waiting, and the request then waited until the card expired. The press now answers the request.

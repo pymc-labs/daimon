@@ -250,6 +250,8 @@ class SlackConfirmationCards:
                     parse="none",
                 )
                 ts = str(response.get("ts") or "")  # pyright: ignore[reportUnknownMemberType]
+                if record_post is not None and ts:
+                    await record_post(ts)
                 parent_thread_ts = (
                     thread_ts
                     if thread_ts and thread_ts != ts and not channel.startswith("D")
@@ -266,15 +268,6 @@ class SlackConfirmationCards:
                     rule_subject=rule_subject,
                 )
                 posted_cards.append(posted)
-                # The card is on screen and can be pressed now: a press during the
-                # record below must find it, or the turn would wait out its expiry.
-                self._controls.cards[token] = posted
-                if record_post is not None and ts:
-                    try:
-                        await record_post(ts)
-                    except BaseException:
-                        self._controls.cards.pop(token, None)
-                        raise
                 return posted
 
             async def retire(posted: _PostedCard, state: ConfirmationCardState) -> None:
