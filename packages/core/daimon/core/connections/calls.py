@@ -96,8 +96,9 @@ AGENT_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 300.0)
 LISTING_RETRY_S: Final = 30.0
 
 
-#: Whose listing failed: the connection, and the person where each signs in as themselves.
-type Asker = tuple[uuid.UUID, uuid.UUID | None]
+#: Whose listing failed: the connection, and the person where each signs in as themselves; and
+#: which, as a server may answer for its tools and not for its skills and knowledge.
+type Asker = tuple[uuid.UUID, uuid.UUID | None, Literal["tools", "reads"]]
 
 
 class ListingFailures:
@@ -552,7 +553,7 @@ async def _listed(
     cached = deps.tools.get(conn.tenant_id, requester, where, stamp)
     if cached is not None:
         return cached
-    asker = (conn.id, requester)
+    asker = (conn.id, requester, "tools")
     if not patient and deps.failed.recent(asker):
         raise no_answer(conn)
     limits = INTERACTIVE_LIMITS if patient else LISTING_LIMITS
@@ -784,18 +785,45 @@ __all__ = [
 
 
 async def reading_channel(
-    deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack
+    deps: CallDeps,
+    caller: Caller,
+    reach: Reach,
+    stack: AsyncExitStack,
+    *,
+    limits: Limits = INTERACTIVE_LIMITS,
 ) -> Channel:
     """Open the plain-http channel of a connection, once the gate lets the caller read it."""
     conn = let_in(reach).connection
     opened = await open_channel(
-        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller)
+        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller), limits=limits
     )
     if opened is None:
         raise Stop("no_such_tool", f"{conn.name} has only tools.")
     if isinstance(opened, Channel):
         return opened
     raise unreached(opened)
+
+
+async def listing[T](
+    deps: CallDeps, caller: Caller, reach: Reach, work: Callable[[Channel], Awaitable[T]]
+) -> T:
+    """`work` over the channel of a connection, asked as quickly as its tools are listed, and not
+    again for a while after its server was down. Ends as `Stop`."""
+    user = _access(caller)
+    own = user.account_id if user is not None and reach.own_account else None
+    asker: Asker = (reach.connection.id, own, "reads")
+    if deps.failed.recent(asker):
+        raise no_answer(reach.connection)
+    try:
+        async with AsyncExitStack() as stack:
+            channel = await reading_channel(deps, caller, reach, stack, limits=LISTING_LIMITS)
+            done = await work(channel)
+    except Stop as stop:
+        if stop.code == "failed" and stop.again:
+            deps.failed.note(asker)
+        raise
+    deps.failed.clear(asker)
+    return done
 
 
 async def reading[T](conn: ConnectionRow, work: Awaitable[T]) -> T:

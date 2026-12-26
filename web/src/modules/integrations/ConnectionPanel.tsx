@@ -41,10 +41,11 @@ function Body({ c }: { c: Connection }) {
   const pause = useWrite(() => api.post(path(c, c.paused ? "/resume" : "/pause")), () => toast(c.paused ? "Resumed" : "Paused"))
   const remove = useWrite(() => api.del(path(c)), () => { open(null); toast("Connection removed") })
   const gone = c.status === "withdrawn"
+  const note = c.sign_in === "person" && !c.signed_in ? null : c.note
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead
-        icon={<Plug className="size-5" />} title={c.name} subtitle={c.host} tags={<StatusPill status={c.status} />}
+        icon={<Plug className="size-5" />} title={c.name} subtitle={c.host} tags={note && c.status === "ready" ? undefined : <StatusPill status={c.status} />}
         actions={!gone && (c.paused ? c.can.resume : c.can.edit) && (
           <Button variant="outline" size="sm" disabled={pause.isPending} onClick={() => pause.mutate()}>
             {c.paused ? <><Play />Resume</> : <><Pause />Pause</>}
@@ -55,8 +56,8 @@ function Body({ c }: { c: Connection }) {
           onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "People and agents can no longer use it.", action: "Remove", destructive: true })) remove.mutate() },
         }] : undefined}
       />
-      {c.note && !(c.sign_in === "person" && !c.signed_in) && (
-        <div role="status" className="flex items-center gap-2 border-t bg-warning/5 px-5 py-2.5 text-sm text-warning"><TriangleAlert className="size-4 shrink-0" />{c.note}</div>
+      {note && (
+        <div role="status" className="flex items-center gap-2 border-t bg-warning/5 px-5 py-2.5 text-sm text-warning"><TriangleAlert className="size-4 shrink-0" />{note}</div>
       )}
       {gone ? (
         <div role="status" className="flex items-center gap-2 border-t px-5 py-2.5 text-sm text-muted-foreground">{c.name} is not set up any more. Ask whoever runs Daimon.</div>
