@@ -1,4 +1,4 @@
-import { Check, CircleAlert, KeyRound, ShieldCheck, ShieldQuestion, ShieldX, UserRound, type LucideIcon } from "lucide-react"
+import { Check, ChevronRight, CircleAlert, KeyRound, ShieldCheck, ShieldQuestion, ShieldX, UserRound, type LucideIcon } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -43,19 +43,27 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{card.title}</div>
           {card.consequence && <p className="mt-0.5 whitespace-pre-line text-sm text-muted-foreground">{card.consequence}</p>}
-          <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
-            {card.details.map((d) => {
-              const i = d.indexOf(": ")
-              // A longer text, such as a call's values, has no label of its own.
-              if (i < 0 || d.includes("\n")) return <div key={d} className="whitespace-pre-wrap break-words leading-5">{d}</div>
-              return (
-                <div key={d} className="flex gap-3">
-                  <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
-                  <dd className="min-w-0 whitespace-pre-wrap break-words leading-5">{d.slice(i + 2)}</dd>
-                </div>
-              )
-            })}
-          </dl>
+          {card.details.length > 0 && (
+            // Behind Details, as in chat; open only where the card says nothing else.
+            <details open={!card.consequence} className="group mt-2">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />Details
+              </summary>
+              <dl className="mt-2 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
+                {card.details.map((d) => {
+                  const i = d.indexOf(": ")
+                  // A longer text, such as a call's values, has no label of its own.
+                  if (i < 0 || d.includes("\n")) return <div key={d} className="whitespace-pre-wrap break-words leading-5">{d}</div>
+                  return (
+                    <div key={d} className="flex gap-3">
+                      <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
+                      <dd className="min-w-0 whitespace-pre-wrap break-words leading-5">{d.slice(i + 2)}</dd>
+                    </div>
+                  )
+                })}
+              </dl>
+            </details>
+          )}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button size="sm" disabled={busy} onClick={() => onAnswer({ answer: "approve" })}>{card.always_allowed ? "Approve once" : "Approve"}</Button>
             {card.always_allowed && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAnswer({ answer: "always" })}>Always allow</Button>}

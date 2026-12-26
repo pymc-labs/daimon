@@ -33,4 +33,12 @@ describe("approval card", () => {
     expect(screen.getByText("Ana's own access.")).toBeInTheDocument()
     expect(screen.getByText((_, e) => e?.textContent === values)).toHaveClass("whitespace-pre-wrap")
   })
+
+  it("keeps the inputs behind Details where the card already says what happens", async () => {
+    view({ id: "hcc:2", kind: "approval", state: "pending", title: "Echo on Tracker?", consequence: "Text: hello", always_allowed: false, details: ['Tool "echo"', 'Values: {"text": "hello"}'] })
+    expect(screen.getByText("Text: hello")).toBeVisible()
+    expect(screen.getByText('Tool "echo"')).not.toBeVisible()
+    await userEvent.click(screen.getByText("Details"))
+    expect(screen.getByText('Tool "echo"')).toBeVisible()
+  })
 })
