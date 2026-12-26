@@ -40,8 +40,8 @@ async def look(
         for _ in range(3):
             await client.beta.sessions.create(agent=agent.id, environment_id=place.id)
         first = await _page(client, agent.id, 1, None)
-        middle = await _page(client, agent.id, 1, first["next_page"])
-        last = await _page(client, agent.id, 1, middle["next_page"])
+        middle = await _page(client, agent.id, 1, first.get("next_page"))
+        last = await _page(client, agent.id, 1, middle.get("next_page"))
         only = await _page(client, agent.id, 3, None)
         return {
             f"keys of {which}": sorted(body)
