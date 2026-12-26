@@ -253,6 +253,8 @@ class SlackTurnLifecycle(OutputGate):
         self._last_flush: float = 0.0
         self._terminal: bool = False
         self._notice_shown = False
+        # A repair that could not update the card: it still shows the live card.
+        self._unrepaired = False
         # Opt-out answers per mentioned person, so a streamed card asks once per
         # new mention rather than on every flush.
         self._opted_out: dict[str, bool] = {}
@@ -763,7 +765,7 @@ class SlackTurnLifecycle(OutputGate):
     @property
     def ended(self) -> bool:
         """Whether this turn's card was given its last words, so nothing may replace them."""
-        return self._terminal or self.final_ts is not None
+        return (self._terminal and not self._unrepaired) or self.final_ts is not None
 
     @property
     def told(self) -> bool:
@@ -781,6 +783,7 @@ class SlackTurnLifecycle(OutputGate):
         else:
             self._terminal = True
             await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        self._unrepaired = False
         self._notice_shown = True
 
     async def _repair_terminal_flush(self, text: str) -> None:
@@ -796,11 +799,16 @@ class SlackTurnLifecycle(OutputGate):
         """
         if self._status_ts is None:
             return
-        # The error card is the card's last words: no render may bring the live one back.
+        # No render may bring the live card back, whether or not this repair lands.
         self._terminal = True
-        with contextlib.suppress(*_SLACK_SEND_ERRORS):
+        try:
             # The status_ts guard above pins _post_or_update to its update branch.
             await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        except _SLACK_SEND_ERRORS:
+            # Not final: the card still shows the live card, so the turn's starter may
+            # still end it in place (`end_unstarted`).
+            self._unrepaired = True
+        else:
             self._notice_shown = True
 
     async def on_terminal_success(self, state: TurnState) -> None:

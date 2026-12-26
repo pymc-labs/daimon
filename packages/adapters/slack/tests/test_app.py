@@ -1608,6 +1608,111 @@ async def test_terminal_render_followed_by_raise_still_retires_card_intent(
     assert intents == [], "a successfully rendered terminal card must retire its intent"
 
 
+async def test_a_card_repaired_after_a_failure_retires_its_intent_when_the_turn_raises(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """A failure before the terminal flush is repaired to the error notice; the notice is the
+    card's last words, so the intent is retired when the turn then raises."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    team_id = "T_CARD_REPAIRED_THEN_RAISE"
+    tenant = await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
+    thread_ts = "9000000001.000091"
+    app, _ = make_orchestrate_app(db_session_factory)
+    event = {
+        "type": "app_mention",
+        "ts": thread_ts,
+        "event_ts": thread_ts,
+        "channel": "C_TEST",
+        "user": "U_CARD_REPAIRED_THEN_RAISE",
+        "text": "<@U_BOT> hello",
+    }
+    admission = MagicMock()
+    # What the turn controls read: on the default provider, no move (M03).
+    admission.backend_revision = None
+    admission.backend_follow = None
+    # A real admission names the channel it was admitted in; the pin card reads it.
+    admission.origin_channel_id = "C_TEST"
+    admission.turn_ceiling_s = TURN_CEILING_S
+    admission.agent.model.id = "claude-haiku-5-5"
+    admission.account_id = tenant.account_id
+    admission.agent.id = "agent_test_id"
+    admission.agent.name = "test-agent"
+    admission.display_name = lambda fallback: fallback
+    admission.agent.model.id = "claude-sonnet-4-6"
+    admission.config.thread_binding_kind = "standard"
+    admission.config.agent_name = "test-agent"
+    admission.config.configuration_target_ma_agent_id = None
+    admission.config.configuration_target_name = None
+    # Hand-built admission: no grant to decide a channel read on.
+    admission.grant = None
+    prepared = SimpleNamespace(
+        ma_session_id="session-repaired-then-raise",
+        mapping_id=None,
+        watermark=None,
+        reused=False,
+        continuity=ContinuityOutcome(),
+        session_ref=None,
+    )
+
+    @asynccontextmanager
+    async def fake_origin(*_args: Any, **_kwargs: Any) -> Any:
+        yield None
+
+    async def terminal_then_raise(*_args: Any, lifecycle: Any, **_kwargs: Any) -> None:
+        # Usage totals that cannot be priced: fails before the terminal flush, so the card
+        # is repaired to the error notice instead.
+        await lifecycle.on_terminal_failure(
+            TurnState(usage_totals=None),  # type: ignore[arg-type]
+            RuntimeError("upstream blew up"),
+        )
+        raise TurnError(kind="upstream", message="the turn failed after its card was repaired")
+
+    with (
+        patch(
+            "daimon.adapters.slack.app.resolve_requester",
+            new_callable=AsyncMock,
+            return_value=_host_requester(team_id),
+        ),
+        patch("daimon.adapters.slack.app.admit", new_callable=AsyncMock, return_value=admission),
+        patch(
+            "daimon.adapters.slack.app.bind_session", new_callable=AsyncMock, return_value=prepared
+        ),
+        patch("daimon.adapters.slack.app.turn_origin", new=fake_origin),
+        patch("daimon.adapters.slack.app.render_turn_origin", return_value=""),
+        patch(
+            "daimon.adapters.slack.app.build_context_xml",
+            new_callable=AsyncMock,
+            return_value="hello",
+        ),
+        patch(
+            "daimon.adapters.slack.attachments.download_as_image_blocks",
+            new_callable=AsyncMock,
+            return_value=([], []),
+        ),
+        patch(
+            "daimon.adapters.slack.app.run_prepared_turn",
+            new_callable=AsyncMock,
+            side_effect=terminal_then_raise,
+        ),
+        pytest.raises(TurnError, match="after its card was repaired"),
+    ):
+        await app._run_thread_turn(  # pyright: ignore[reportPrivateUsage]
+            event,
+            channel="C_TEST",
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant.tenant_id,
+            thread_id=thread_ts,
+            team_id=team_id,
+        )
+
+    async with db_session_factory() as session:
+        intents = await list_recoverable_turn_card_intents(session, platform="slack")
+    assert intents == [], "a card repaired to its notice must retire its intent"
+
+
 async def test_cancelled_initial_card_post_keeps_prepared_intent(
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
