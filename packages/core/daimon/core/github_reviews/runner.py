@@ -114,6 +114,8 @@ class ReviewRunner:
     closing: bool = False
     _running: dict[uuid.UUID, asyncio.Event] = field(default_factory=dict[uuid.UUID, asyncio.Event])
     """The asks this process works on, each with what stops it."""
+    _claim_locks: dict[uuid.UUID, asyncio.Lock] = field(default_factory=dict[uuid.UUID, asyncio.Lock])
+    """Serialize this process's heartbeat and delivery claim for a running ask."""
     _spending: set[uuid.UUID] = field(default_factory=set[uuid.UUID])
     """Asks with a model run whose cost is not saved yet."""
     _clients: dict[tuple[int, str], RepoClient] = field(
@@ -212,8 +214,13 @@ class ReviewRunner:
 
     async def _deliver(self, ask: GithubAskRow) -> None:
         """Lease the saved post, make one GitHub attempt, then settle separately."""
-        async with self.sm.begin() as db:
-            saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
+        lock = self._claim_locks.get(ask.id)
+        if lock is None:
+            async with self.sm.begin() as db:
+                saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
+        else:
+            async with lock, self.sm.begin() as db:
+                saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
         if saved is None or saved.delivery_payload is None:
             return
         if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
@@ -438,6 +445,7 @@ class ReviewRunner:
         resume: bool,
     ) -> None:
         self._running[ask.id] = stop
+        lock = self._claim_locks.setdefault(ask.id, asyncio.Lock())
         kept = self.clock()
         work = asyncio.create_task(
             self._resume(ask, client, stop) if resume else self._work(ask, client, stop)
@@ -449,7 +457,7 @@ class ReviewRunner:
                     break
                 now = self.clock()
                 try:
-                    async with self.sm.begin() as db:
+                    async with lock, self.sm.begin() as db:
                         asked = await store.heartbeat(db, ask.id, owner=self.owner, now=now)
                 except (SQLAlchemyError, OSError):
                     if now - kept >= store.LEASE:
@@ -474,6 +482,7 @@ class ReviewRunner:
             if not work.done():
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
+            self._claim_locks.pop(ask.id, None)
 
     async def _say(self, ask: GithubAskRow, text: str) -> None:
         """Write the ask's one status comment, or edit it once it is there."""
