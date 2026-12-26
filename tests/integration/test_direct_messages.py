@@ -1647,7 +1647,10 @@ async def test_signed_dm_execution_cannot_be_borrowed_by_concurrent_headless_or_
         assert ("private source content" in rendered) is allowed, rendered
         if authentication_refused:
             assert not allowed
-            assert result["error"]["code"] == -32602, rendered
+            # FastMCP 3 answered a refused binding as invalid params (-32602); FastMCP 4 sends
+            # the error with code 0. A refusal either way: an error, with the reason, no result.
+            assert "result" not in result, rendered
+            assert result["error"]["message"] == "malformed execution binding", rendered
         elif not allowed:
             assert "ask me there" in rendered, rendered
 
