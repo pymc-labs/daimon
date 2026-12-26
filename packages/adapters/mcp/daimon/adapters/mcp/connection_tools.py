@@ -35,8 +35,8 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 CONNECTION_TOOLS: Final = CONNECTION_USE_TOOLS
-READS: Final = ToolAnnotations(readOnlyHint=True)
-CHANGES: Final = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+READS: Final = ToolAnnotations(read_only_hint=True)
+CHANGES: Final = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 HUB_INSTRUCTION: Final = (
     "If you have connections, what_can_i_use shows them; a connection's tool you do not see "
