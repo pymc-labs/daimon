@@ -44,6 +44,7 @@ from daimon.core.stores.task_continuations import get_continuation, list_pending
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.turn.admission import AdmissionDenied
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.errors import SHELL_UNATTENDED
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
@@ -1050,6 +1051,49 @@ async def test_continuation_preterminal_failure_keeps_posted_intent_recoverable(
         intents = await list_recoverable_turn_card_intents(session, platform="slack")
     assert len(intents) == 1 and intents[0].id == intent_id
     assert intents[0].status == "posted" and intents[0].message_id is not None
+
+
+@pytest.mark.parametrize(
+    ("denied", "words"),
+    [
+        (
+            AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED),
+            "This agent's model can't start a reply by itself.  Ask for it here,",
+        ),
+        (AdmissionDenied(reason="writers_none"), "Something went wrong on our side."),
+    ],
+    ids=["timer_on_openai", "any_other_refusal"],
+)
+async def test_queued_work_refused_after_its_card_ends_that_card(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    denied: AdmissionDenied,
+    words: str,
+) -> None:
+    """A turn refused once its card is up replaces "Working on it…" with the error, in the
+    same message, and still raises so the work is settled."""
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> RunOutcome:
+        raise denied
+
+    _, intent_id, error = await _run_continuation_with_card_intent(
+        db_session,
+        db_session_factory,
+        fake_slack_web_client,
+        workspace_id="T_CONT_CARD_REFUSED",
+        run_action=refuse,
+    )
+    assert error is denied
+    sent = [
+        (url.path, request.kwargs["json"])
+        for (_, url), requests in fake_slack_web_client.mock.requests.items()
+        if url.path in ("/api/chat.postMessage", "/api/chat.update")
+        for request in requests
+    ]
+    assert [path for path, _ in sent] == ["/api/chat.postMessage", "/api/chat.update"], sent
+    assert shown_text(sent[-1][1]).startswith(words)
+    assert intent_id is None, "a card that shows its ending is not swept at the next start"
 
 
 async def test_continuation_terminal_render_then_raise_retires_intent(
