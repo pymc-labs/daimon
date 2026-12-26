@@ -140,8 +140,11 @@ async def main() -> None:
         # for ever by the compose file, which starts this service for every deployment.
         log.info("discord adapter disabled", reason="no bot token")
         health_port = int(os.environ.get("DAIMON_DISCORD__HEALTH_PORT", "8081"))
+        stopped = asyncio.Event()
+        # As a container's first process it ignores a SIGTERM it does not handle.
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
         async with await start_liveness_responder(health_port):
-            await asyncio.Event().wait()
+            await stopped.wait()
         return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.

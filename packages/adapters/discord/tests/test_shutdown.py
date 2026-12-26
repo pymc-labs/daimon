@@ -618,5 +618,9 @@ async def test_without_a_bot_token_the_process_stays_up_instead_of_exiting(
     monkeypatch.setenv("DAIMON_DISCORD__HEALTH_PORT", "0")
     monkeypatch.setattr(entry, "load_settings", lambda: SimpleNamespace(discord=None))
 
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(entry.main(), timeout=0.3)
+    running = asyncio.create_task(entry.main())
+    await asyncio.sleep(0.3)
+    assert not running.done()
+    assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL, "a stop would wait for a kill"
+    signal.raise_signal(signal.SIGTERM)
+    await asyncio.wait_for(running, timeout=5)
