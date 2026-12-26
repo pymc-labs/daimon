@@ -40,6 +40,7 @@ import datetime as dt
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -59,6 +60,7 @@ from daimon.adapters.slack.card_recovery import (
     find_turn_card_by_key,
     is_transient_slack_error,
     read_turn_card,
+    retry_after_of,
 )
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -97,7 +99,7 @@ _CARD_RECOVERY_MAX_ATTEMPTS = 3
 # Everything a chat.update can raise. Mirrors lifecycle.py's _SLACK_SEND_ERRORS
 # exactly -- no error-code branching, the same posture the rest of the Slack
 # adapter takes on every send.
-_SLACK_UPDATE_ERRORS = (SlackApiError, aiohttp.ClientError, TimeoutError)
+_SLACK_UPDATE_ERRORS = (SlackApiError, SlackRequestError, aiohttp.ClientError, TimeoutError)
 
 
 async def run_boot_sweep(
@@ -503,7 +505,7 @@ async def _record_card_intent_message(
         return False
 
 
-async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None:
+async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> list[OrphanRetry]:
     """Lay to rest every Slack turn whose render loop died with the previous
     process, editing its frozen status card in place and clearing its marker.
 
@@ -556,9 +558,10 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
     take a while when many cards need edits. The entrypoint starts this task
     before ``client.connect()``, and mention/continuation turn admission waits
     for it to finish, so this process cannot register a new active marker in
-    the snapshot window. A transient sweep failure is retried with capped
-    backoff by ``SlackApp``; admission stays gated until a complete pass
-    succeeds.
+    the snapshot window. A database failure is retried with capped backoff by
+    ``SlackApp``, and admission stays gated until a complete pass succeeds.
+    A card Slack could not be asked about (a rate limit, an outage) does not
+    hold admission: its row is returned for ``retry_orphaned_turns``.
 
     The compare-and-clear remains useful if another process updates the row
     after this sweep's snapshot: a marker written since the read survives.
@@ -568,9 +571,27 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
     async with runtime.sessionmaker() as session:
         orphans = await list_orphaned_turns(session, platform="slack")
     if not orphans:
-        return
+        return []
     log.info("slack.turn.orphans_found", count=len(orphans))
+    return await _sweep_rows(runtime, orphans, now=now)
 
+
+@dataclass(frozen=True)
+class OrphanRetry:
+    """An orphaned turn whose card Slack could not be asked about yet, and how long to wait."""
+
+    row: ThreadSessionRow
+    after_seconds: float
+
+
+#: Bounded background retry of those rows: how many passes, and the least wait before one.
+_ORPHAN_RETRY_PASSES = 5
+_ORPHAN_RETRY_MIN_WAIT_SECONDS = 30.0
+
+
+async def _sweep_rows(
+    runtime: SlackRuntime, orphans: Sequence[ThreadSessionRow], *, now: datetime
+) -> list[OrphanRetry]:
     tenants = await list_tenants_by_platform(runtime.sessionmaker, platform="slack")
     team_id_by_tenant = {t.id: t.external_id for t in tenants}
 
@@ -578,7 +599,7 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
     for row in orphans:
         by_tenant.setdefault(row.tenant_id, []).append(row)
 
-    retry_rows = 0
+    retries: list[OrphanRetry] = []
     for tenant_id, rows in by_tenant.items():
         client: AsyncWebClient | None = None
         team_id = team_id_by_tenant.get(tenant_id)
@@ -599,59 +620,99 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
             log.info(
                 "slack.turn.orphan_tenant_unreachable", tenant_id=str(tenant_id), rows=len(rows)
             )
+        else:
+            # The SDK's own wait on a 429 would sit inside this sweep. Surface it, so the
+            # row goes to the background retry with Slack's `Retry-After`. The client's
+            # connection is the process's shared one: it is never closed here.
+            client.retry_handlers = [
+                handler
+                for handler in client.retry_handlers
+                if not isinstance(handler, AsyncRateLimitErrorRetryHandler)
+            ]
+        for row in rows:
+            wait = await _retire_orphan_row(runtime, client, row, now=now)
+            if wait is not None:
+                retries.append(OrphanRetry(row, wait))
+    return retries
 
+
+async def retry_orphaned_turns(
+    runtime: SlackRuntime,
+    pending: Sequence[OrphanRetry],
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    now: Callable[[], datetime] = lambda: datetime.now(dt.UTC),
+) -> None:
+    """Look again, a few times, at the cards Slack could not be asked about at boot.
+
+    Waits at least as long as Slack's `Retry-After` for each pass. A row whose marker is no
+    longer the one the sweep saw belongs to a new live turn and is left alone.
+    """
+    for _ in range(_ORPHAN_RETRY_PASSES):
+        if not pending:
+            return
+        await sleep(max(_ORPHAN_RETRY_MIN_WAIT_SECONDS, *(item.after_seconds for item in pending)))
+        async with runtime.sessionmaker() as session:
+            marked = {
+                (row.id, row.active_turn_message_id)
+                for row in await list_orphaned_turns(session, platform="slack")
+            }
+        still = [
+            item.row for item in pending if (item.row.id, item.row.active_turn_message_id) in marked
+        ]
         try:
-            for row in rows:
-                if not await _retire_orphan_row(runtime, client, row, now=now):
-                    retry_rows += 1
-        finally:
-            if client is not None and client.session is not None:
-                await client.session.close()
-    if retry_rows:
-        # Slack could not say what the card shows right now. Those markers stay,
-        # and the caller's retry looks again before any new turn is admitted.
-        raise OrphanCardUnreadable(retry_rows)
-
-
-class OrphanCardUnreadable(Exception):
-    """Slack could not be asked about some cards, so their markers were kept."""
+            pending = await _sweep_rows(runtime, still, now=now())
+        except (SQLAlchemyError, *_SLACK_UPDATE_ERRORS):
+            log.warning("slack.turn.orphan_retry_failed", exc_info=True)
+            pending = [OrphanRetry(row, 0.0) for row in still]
+    if pending:
+        log.warning("slack.turn.orphan_retry_gave_up", rows=len(pending))
 
 
 async def _retire_orphan_row(
     runtime: SlackRuntime, client: AsyncWebClient | None, row: ThreadSessionRow, *, now: datetime
-) -> bool:
-    """Settle one orphaned turn; False when its card could not be read or edited yet.
+) -> float | None:
+    """Settle one orphaned turn; seconds to wait when Slack could not be asked yet, else None.
 
     The card is read first. A card that already holds an answer or a notice is
     left as it is. A working card gets the finished answer if the provider has
-    it, and the cut-off notice if not. Only a cut-off turn is interrupted.
+    it, and the cut-off notice if not. Only a cut-off turn is interrupted. A card that
+    is gone, or that Slack will not let us read, is never written to: the marker is
+    cleared and the turn interrupted.
     """
     message_id = row.active_turn_message_id
     if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
-        return True
+        return None
     channel_id = row.active_turn_channel_id
     card = CardRead.GONE
     if client is not None and channel_id is not None:
-        card = await read_turn_card(
+        reading = await read_turn_card(
             client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
         )
+        card = reading.state
         if card is CardRead.UNKNOWN:
             log.warning("slack.turn.orphan_card_unreadable", thread_id=row.thread_id)
-            return False
-    if card is CardRead.GONE:
+            return reading.retry_after_seconds or 0.0
+    if card in (CardRead.GONE, CardRead.UNREADABLE):
         decision = OrphanCardDecision("cut_off")
+        writable = False
     else:
         async with runtime.sessionmaker() as session:
             decision = await decide_orphan_card(
                 session, runtime.anthropic, row, card_is_working=card is CardRead.WORKING
             )
-    if client is not None and channel_id is not None and decision.action != "leave":
+        writable = client is not None and channel_id is not None
+    if writable and client is not None and channel_id is not None and decision.action != "leave":
         try:
-            if decision.action == "deliver" and decision.text:
-                await _put_answer_on_card(
+            if (
+                decision.action == "deliver"
+                and decision.text
+                and not await _put_answer_on_card(
                     client, channel_id, row.thread_id, message_id, decision.text
                 )
-            else:
+            ):
+                decision = OrphanCardDecision("cut_off")
+            if decision.action == "cut_off":
                 await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                     channel=channel_id,
                     ts=message_id,
@@ -676,7 +737,7 @@ async def _retire_orphan_row(
         except _SLACK_UPDATE_ERRORS as err:
             log.warning("slack.turn.orphan_retire_failed", thread_id=row.thread_id, error=str(err))
             if is_transient_slack_error(err):
-                return False
+                return retry_after_of(err) or 0.0
             # The edit was refused for good: the card cannot say anything more.
             decision = OrphanCardDecision("cut_off")
     cleared = await retire_orphan_marker(
@@ -688,16 +749,19 @@ async def _retire_orphan_row(
     )
     if not cleared:
         log.info("slack.turn.orphan_marker_moved", thread_id=row.thread_id, message_id=message_id)
-    return True
+    return None
 
 
 async def _put_answer_on_card(
     client: AsyncWebClient, channel: str, thread_ts: str, card_ts: str, text: str
-) -> None:
-    """The finished answer replaces the working card; any overflow follows in the thread."""
+) -> bool:
+    """The finished answer replaces the working card; any overflow follows in the thread.
+
+    False, with nothing sent, when the text leaves nothing to show.
+    """
     deliveries = await render_slack_tables(text, enabled=False, ping_people=False)
-    if not deliveries:
-        raise SlackRequestError("the recovered answer is empty")
+    if not text.strip() or not deliveries:
+        return False
     first, block = deliveries[0]
     await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
         channel=channel,
@@ -709,3 +773,4 @@ async def _put_answer_on_card(
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
             channel=channel, thread_ts=thread_ts, blocks=[overflow], text=notification_text(chunk)
         )
+    return True

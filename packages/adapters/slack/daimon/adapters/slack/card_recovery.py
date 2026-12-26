@@ -218,8 +218,23 @@ class CardRead(enum.StrEnum):
 
     WORKING = "working"
     FINISHED = "finished"
+    #: Slack answered and the card is not there: deleted, or its thread is gone.
     GONE = "gone"
+    #: Slack refused the read for good (a missing scope, a channel the app left). The
+    #: card may well be there, so nothing may be written to it.
+    UNREADABLE = "unreadable"
+    #: A rate limit, an outage or a timeout: ask again later.
     UNKNOWN = "unknown"
+
+
+@dataclasses.dataclass(frozen=True)
+class CardReading:
+    state: CardRead
+    retry_after_seconds: float | None = None
+
+
+#: The errors `conversations.replies` gives when the thread or its channel is no longer there.
+_THREAD_GONE = frozenset({"thread_not_found", "message_not_found"})
 
 
 def is_transient_slack_error(error: BaseException) -> bool:
@@ -228,6 +243,17 @@ def is_transient_slack_error(error: BaseException) -> bool:
         status = cast(_SlackErrorResponse, error.response).status_code  # pyright: ignore[reportUnknownMemberType]
         return status == 429 or status >= 500
     return isinstance(error, SlackRequestError | aiohttp.ClientError | TimeoutError)
+
+
+def retry_after_of(error: BaseException) -> float | None:
+    """Slack's `Retry-After`, in seconds, when the error carries one."""
+    if not isinstance(error, SlackApiError):
+        return None
+    headers = cast(_SlackErrorResponse, error.response).headers  # pyright: ignore[reportUnknownMemberType]
+    try:
+        return float(headers.get("Retry-After", ""))
+    except ValueError:
+        return None
 
 
 def _has_cancel_button(message: dict[str, object]) -> bool:
@@ -248,13 +274,15 @@ def _has_cancel_button(message: dict[str, object]) -> bool:
 
 async def read_turn_card(
     client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
-) -> CardRead:
-    """Read the one message a turn marker names: still working, finished, gone or unknown.
+) -> CardReading:
+    """Read the one message a turn marker names: working, finished, gone, unreadable or unknown.
 
-    A card with a Cancel button is still working. Any other card holds an answer
-    or a notice. A refusal from Slack, such as a deleted message or a channel the
-    app left, means the card is gone. A rate limit, an outage or a timeout says
-    nothing about the card: the result is `UNKNOWN`, and the caller tries again.
+    Asked of Slack as the thread with `oldest` and `latest` both the card's own time:
+    Slack answers with the thread's first message, then the card if it is still there
+    (`probes/manual/slack_reply_read.py`). A card with a Cancel button is still working;
+    any other card holds an answer or a notice. Only a card that is not in the answer is
+    gone. A refusal that is not about the thread (a missing scope) leaves the card
+    unreadable, and a rate limit, an outage or a timeout leaves it unknown.
     """
     try:
         async with asyncio.timeout(_PAGE_TIMEOUT_SECONDS):
@@ -267,12 +295,16 @@ async def read_turn_card(
                 limit=1,
             )
     except (SlackApiError, SlackRequestError, aiohttp.ClientError, TimeoutError) as error:
-        return CardRead.UNKNOWN if is_transient_slack_error(error) else CardRead.GONE
+        if is_transient_slack_error(error):
+            return CardReading(CardRead.UNKNOWN, retry_after_of(error))
+        code = cast(Mapping[str, object], error.response).get("error")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return CardReading(CardRead.GONE if code in _THREAD_GONE else CardRead.UNREADABLE)
     messages = cast(Mapping[str, object], response).get("messages")
     if not isinstance(messages, list):
-        return CardRead.UNKNOWN
+        return CardReading(CardRead.UNKNOWN)
     for raw_message in cast(list[object], messages):
         message = _as_mapping(raw_message)
         if message is not None and message.get("ts") == message_ts:
-            return CardRead.WORKING if _has_cancel_button(message) else CardRead.FINISHED
-    return CardRead.GONE
+            working = _has_cancel_button(message)
+            return CardReading(CardRead.WORKING if working else CardRead.FINISHED)
+    return CardReading(CardRead.GONE)

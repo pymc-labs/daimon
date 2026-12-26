@@ -78,6 +78,7 @@ from daimon.adapters.slack.blockkit import (
 from daimon.adapters.slack.boot_sweep import (
     recover_slack_card_intents,
     retire_orphaned_turns,
+    retry_orphaned_turns,
     snapshot_slack_card_intents,
 )
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
@@ -583,6 +584,7 @@ class SlackApp:
         # Drain flag — set on SIGTERM; blocks new mention handling.
         self.draining: bool = False
         self._orphan_recovery_task: asyncio.Task[None] | None = None
+        self._orphan_retry_task: asyncio.Task[None] | None = None
         self._card_recovery_task: asyncio.Task[None] | None = None
 
     @property
@@ -1085,7 +1087,12 @@ class SlackApp:
         delay_s = _ORPHAN_RECOVERY_RETRY_DELAY_S
         while True:
             try:
-                await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                retries = await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                if retries:
+                    # Admission opens now; these cards are looked at again in the background.
+                    self._orphan_retry_task = self._spawn(
+                        retry_orphaned_turns(self.runtime, retries)
+                    )
                 intents = await snapshot_slack_card_intents(self.runtime.sessionmaker)
                 if intents:
                     self._card_recovery_task = self._spawn(
@@ -3502,12 +3509,13 @@ class SlackApp:
                     )
             # A turn the shutdown drain cancelled keeps its marker: the next
             # process reads the card and the provider's result through it.
-            with contextlib.suppress(SQLAlchemyError):
-                await release_turn_markers(
-                    self.runtime.sessionmaker,
-                    self.runtime.turn_deps.running_turns,
-                    dict.fromkeys(_marker_mapping_ids),
-                )
+            for _marker_id in _marker_mapping_ids:
+                with contextlib.suppress(SQLAlchemyError):
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {_marker_id: None},
+                    )
 
     def _reply_people_cap(self, admission: Admission, attended: bool = True) -> int | None:
         """People an automatic reply may ping besides its author; None leaves it uncapped."""
@@ -4171,8 +4179,9 @@ class SlackApp:
         # Whatever still runs now is cancelled with the process. Each such turn
         # keeps its marker, so the next start finds its card and its result.
         self.runtime.turn_deps.running_turns.begin_shutdown()
-        if self._card_recovery_task is not None and not self._card_recovery_task.done():
-            self._card_recovery_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._card_recovery_task
+        for background in (self._card_recovery_task, self._orphan_retry_task):
+            if background is not None and not background.done():
+                background.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await background
         await client.close()

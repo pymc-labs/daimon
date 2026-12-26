@@ -70,7 +70,6 @@ PORT_ALLOWED = {
     "core/daimon/core/workspace_move_copy.py": "copies Anthropic resources between workspaces",
     "adapters/cli/daimon/adapters/cli/mux_compat.py": "wrappers take records",
     "adapters/mcp/daimon/adapters/mcp/resource_ports.py": SESSIONS,
-    "adapters/discord/daimon/adapters/discord/startup_replay.py": SESSIONS,
 }
 
 
