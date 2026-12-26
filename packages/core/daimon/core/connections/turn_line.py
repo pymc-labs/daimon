@@ -37,7 +37,8 @@ _WAITING_WIDTH = 600
 def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = None) -> str:
     """The line, empty where nothing can be used now. `only` is what a workflow step's tool list
     leaves. Past `_NAMES` it counts the rest and says where they are. An agent alone with its
-    person also reads what waits for their yes, so one they name is never missing."""
+    person also reads what waits for their yes (`AgentUse.waiting`), so it does not take one they
+    name for one they lack."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable

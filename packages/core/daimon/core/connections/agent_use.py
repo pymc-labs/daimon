@@ -535,22 +535,27 @@ class AgentUse:
         wait for a yes, or that there is nothing to use yet; a run too reads that something of
         its owner's waits, by name only where nobody else reads the answer."""
         private = self.room.kind == "private"
-        if self.closed == IN_A_RUN and self.lacking:
+        if self.closed == IN_A_RUN and self._open_to_a_yes:
             return f"{IN_A_RUN} {self._waiting if private else ONE_WAITS} {THEY_ARE_ASKED}"
         if not private or self.closed not in (None, ASK_FIRST):
             return self.closed
-        return self.waiting or (None if self.usable or self.spaces_unread else OFFER_ONE)
+        some = self.usable or self.lacking or self.spaces_unread
+        return self.waiting or (None if some else OFFER_ONE)
 
     @property
     def waiting(self) -> str | None:
         """What waits for a yes and how to ask for it, for an agent alone with its person."""
-        if self.room.kind != "private" or self.closed not in (None, ASK_FIRST) or not self.lacking:
-            return None
-        return f"{self._waiting} {ASK_FOR_ONE}"
+        alone = self.room.kind == "private" and self.closed in (None, ASK_FIRST)
+        return f"{self._waiting} {ASK_FOR_ONE}" if alone and self._open_to_a_yes else None
+
+    @property
+    def _open_to_a_yes(self) -> tuple[Reach, ...]:
+        """What a yes would open now: a paused one stays shut."""
+        return tuple(reach for reach in self.lacking if not reach.connection.paused)
 
     @property
     def _waiting(self) -> str:
-        names = [reach.handle for reach in self.lacking]
+        names = [reach.handle for reach in self._open_to_a_yes]
         rest = len(names) - _NAMED_AT_MOST
         more = f" and {rest} more" if rest > 0 else ""
         return WAITING.format(names=", ".join(names[:_NAMED_AT_MOST]) + more)
