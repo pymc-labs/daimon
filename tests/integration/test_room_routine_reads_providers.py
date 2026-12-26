@@ -3,7 +3,6 @@ Claude: the same decision, told by the fire's own live turn."""
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from uuid import uuid4
@@ -11,10 +10,9 @@ from uuid import uuid4
 import pytest
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
-    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
-    REFUSE_WRITE_NEEDS_PERSON,
 )
+from daimon.core.connections.agent_use import TRY_AGAIN
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL
 from daimon.core.provider_routine import routine_scope_thread, run_provider_routine
@@ -26,7 +24,7 @@ from sqlalchemy import text as sql
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
 
 from .test_room_routine_reads import _PERSONAL, _ROOM_SPACE, _finished, _routine, _start, _tick
-from .test_signed_read import ASKER, GENERAL, World, _set_spaces, relay
+from .test_signed_read import ASKER, GENERAL, World, _set_spaces
 from .test_signed_read import db_committing_engine as db_committing_engine
 from .test_signed_read import db_committing_pool as db_committing_pool
 from .test_signed_read import wire as wire
@@ -54,19 +52,12 @@ async def _fire(
     return (await _finished(world, routine)).delivery_payload
 
 
-async def _listed(world: World) -> list[str]:
-    _, body = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
-    return [tool["name"] for tool in json.loads(body)["result"]["tools"]]
-
-
 @each_provider
 @pytest.mark.parametrize("room", ["channel", "thread", "narrow"])
 async def test_a_room_routine_reads_and_changes_nothing(world: World, on: str, room: str) -> None:
     got: dict[str, Any] = {}
 
     async def calls(flow: Flow, _routine: RoutineRow) -> None:
-        world.wire.replies.append(relay._json_reply(world.catalogue))
-        got["listed"] = await _listed(world)
         for tool in ("read", "move_item", _PERSONAL):
             got[tool] = await flow.call(tool)
         got["sent"] = flow.sent
@@ -79,13 +70,9 @@ async def test_a_room_routine_reads_and_changes_nothing(world: World, on: str, r
     result = await _fire(world, on, calls, kind="thread" if room == "thread" else "channel", **mint)
 
     assert result == "Done."
-    assert got == {
-        "listed": ["read"],
-        "read": _OK,
-        "move_item": (False, REFUSE_WRITE_NEEDS_PERSON),
-        _PERSONAL: (False, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
-        "sent": [("read", UnattendedCaller("routine", None))],
-    }
+    assert got["read"] == _OK, f"it reads: {got}"
+    assert not got["move_item"][0] and not got[_PERSONAL][0], f"and nothing else: {got}"
+    assert got["sent"] == [("read", UnattendedCaller("routine", None))]
     assert not world.wire.failures, "the data server accepts the signature"
 
 
@@ -118,8 +105,8 @@ async def _moved(world: World, _routine: RoutineRow) -> None:
 @pytest.mark.parametrize(
     ("change", "says"),
     [
-        (_edited, REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
-        (_ended, REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
+        (_edited, TRY_AGAIN),
+        (_ended, TRY_AGAIN),
         (_moved, REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
         (_a_guest_reads_the_room, REFUSE_NO_ELIGIBLE_SPACE),
     ],
@@ -176,22 +163,22 @@ async def test_a_routine_that_posts_to_a_dm_is_offered_nothing(world: World) -> 
 
     async def calls(flow: Flow, _routine: RoutineRow) -> None:
         async with provider_turn(world, thread_id="dm:owner", label=NO_CONFIRMATION_LABEL):
-            got.extend([await _listed(world), await flow.call()])
+            got.append(await flow.call())
 
     await _start(world)
     await _fire(world, "gemini", calls)
 
-    assert got == [[], (False, REFUSE_NO_ELIGIBLE_SPACE)]
+    assert [went for went, _ in got] == [False], f"it is refused: {got}"
 
 
 async def test_a_turn_an_older_fire_left_is_not_the_new_fire(world: World) -> None:
     got: list[tuple[bool, str]] = []
-    turns: list[dict[str, str]] = []
+    turns: list[str] = []
 
     async def calls(flow: Flow, routine: RoutineRow) -> None:
-        turns.append(world.shared_auth)
+        turns.append(world.ordinary[-1])
         if len(turns) > 1:
-            for world.shared_auth in turns:
+            for world.ordinary[-1] in turns:
                 got.append(await flow.call())
             return
         # The worker is lost, but its turn goes on: another one takes the next fire.

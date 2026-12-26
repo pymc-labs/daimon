@@ -35,7 +35,13 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
-from daimon.core.stores import agent_tool_rules, workflow_publish_requests, workflow_runs, workflows
+from daimon.core.stores import (
+    agent_tool_rules,
+    connection_moves,
+    workflow_publish_requests,
+    workflow_runs,
+    workflows,
+)
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.tenants import get_tenant
@@ -168,6 +174,20 @@ def _step(**fields: Any) -> dict[str, Any]:
     } | fields
 
 
+async def _name_it(world: World, agent: str, name: str) -> None:
+    """The agent had the server attached by this name, which it goes on using."""
+    async with world.sessions.begin() as db:
+        await connection_moves.save(
+            db,
+            connection_moves.MoveRow(
+                tenant_id=world.room.tenant_id, agent_id=agent, name=name, agent_name="reader",
+                url=world.connected.url, entry=None, safety={}, connection_id=world.connected.id,
+                own_connection_id=None, moved_at=datetime.now(UTC),
+            ),
+        )  # fmt: skip
+    world.connected = world.connected.model_copy(update={"key": name})
+
+
 async def _flow(
     world: World,
     *,
@@ -177,6 +197,7 @@ async def _flow(
     declared: dict[str, Any] | None = None,
     provider: ProviderLaneTurn | None = None,
     agent: str = AGENT,
+    older_name: str | None = None,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -193,6 +214,8 @@ async def _flow(
     settings.features["workflows"] = "on"
     await _set_spaces(world.room, _SPACE)
     await world.connect(agents=(agent,))
+    if older_name is not None:
+        await _name_it(world, agent, older_name)
     tenant_id, owner = world.room.tenant_id, world.admission.account_id
     spec = {
         "schema": "daimon.workflow/v1",
@@ -200,7 +223,7 @@ async def _flow(
         "start": "a",
         "nodes": nodes or {"a": _step(**step), "end": {"kind": "finish"}},
     }
-    tools = {"reader": [f"tools/{name}" for name in known]}
+    tools = {"reader": [f"{older_name or 'tools'}/{name}" for name in known]}
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
         assert tenant is not None, "the room's workspace exists"
@@ -283,9 +306,9 @@ async def _flow(
     return made
 
 
-def _use(event_id: str, tool: str, arguments: dict[str, Any]) -> Any:
+def _use(event_id: str, tool: str, arguments: dict[str, Any], name: str = "tools") -> Any:
     """The agent's call of a tool of the data server, by its connection."""
-    sent = {"connection": "tools", "tool": tool, "arguments": arguments}
+    sent = {"connection": name, "tool": tool, "arguments": arguments}
     return make_mcp_tool_use(
         event_id=event_id, name="use_tool", mcp_server_name="daimon-mcp", input=sent
     )
@@ -308,7 +331,7 @@ def _script(
         world.transport.state.stream_scripts[session.id] = [
             session_turn_sse(
                 *first,
-                _use(f"ask{n}", tool, arguments),
+                _use(f"ask{n}", tool, arguments, world.connected.key),
                 make_status_idle(
                     event_id=f"pause{n}", stop_reason=make_requires_action(event_ids=[f"ask{n}"])
                 ),
@@ -372,6 +395,26 @@ async def test_step_without_a_live_scope_only_reads(world: World, case: str) -> 
     who = ObserverCaller("run", None) if case == "test run" else _RUN
     assert [went for went, _ in got] == [True, False], f"it reads and never writes: {got}"
     assert flow.sent == [("read", who)], "the read is signed as this kind of run"
+
+
+async def test_a_step_uses_an_older_name_of_the_server(world: World) -> None:
+    scope = _SCOPE | {"tool": "old/move_item"}
+    listed = ["old/read", "old/move_item"]
+    flow = await _flow(world, older_name="old", tools=listed, writes_to=[scope])
+    got: list[bool] = []
+
+    async def calls() -> None:
+        for tool, arguments in (
+            ("read", {}),
+            ("move_item", _ARGS),
+            ("move_item", _ARGS | {"board": "other"}),
+        ):
+            got.append((await flow.call(tool, arguments))[0])
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got == [True, True, False], "it reads and makes only its scoped change"
 
 
 async def test_the_sessions_own_rules_refuse_a_write_its_step_only_allows(world: World) -> None:

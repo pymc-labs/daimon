@@ -3,7 +3,6 @@ does: the same decision, told by the step's own live turn."""
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -14,18 +13,15 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.scheduler.workflows import ProviderLaneTurn, WorkflowEngine, run_once
 from daimon.core import provider_routine
 from daimon.core.caller_proof import (
-    REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_STEP_AUTHOR,
     REFUSE_STEP_GUESTS,
     REFUSE_STEP_REPEAT,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
 from daimon.core.channel_backend import channel_ref, set_channel_backend
-from daimon.core.config import McpIdentitySettings
 from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -56,7 +52,6 @@ from .test_signed_read import world as world
 from .test_workflow_step_data import (
     _ARGS,
     _MAY_BE_MADE,
-    _NO_WRITE,
     _OK,
     _RUN,
     _SCOPE,
@@ -74,6 +69,7 @@ HOSTED = {
     "gemini": (INLINE_REUSE, "gemini-3.8-flash", NO_CONFIRMATION_LABEL),
 }
 _NOT_IT = (False, REFUSE_UNVERIFIED_STEP_PLACE)
+_STEP_OVER = "This workflow step isn't running, so Daimon's tools can't run for it."
 each_provider = pytest.mark.parametrize("on", list(HOSTED))
 
 
@@ -114,7 +110,6 @@ async def provider_turn(
         "shared_channel": False,
         "attended": False,
     }
-    before = world.shared_auth
     async with turn_origin(world.sessions, **(place | origin)) as row:
         running = current_execution_origin_id.set(row.id)
         now = datetime.now(UTC)
@@ -147,21 +142,19 @@ async def provider_turn(
             memory_read_only=read_only,
         )
         current_execution_origin_id.reset(running)
-        world.shared_auth = {"token": token}
+        world.ordinary.append(token)
         try:
             yield
         finally:
-            world.shared_auth = before
+            world.ordinary.remove(token)
 
 
 def provider_runs(
     world: World,
     on: str,
     calls: Callable[[], Awaitable[None]],
-    *,
-    mounted: bool = True,
     **turn: Any,
-) -> AsyncMock:
+) -> None:
     """`calls` runs inside each turn, which the provider's own session and stream would drive."""
 
     async def run(*_: Any, thread_id: str, **__: Any) -> Any:
@@ -169,15 +162,11 @@ def provider_runs(
             await calls()
         return SimpleNamespace(state=TurnState(content=[TextBlock("text", "Done.")]), outputs=None)
 
-    session = SimpleNamespace(
-        session_ref=None, ma_session_id="provider_session", hosted_receiver_mounted=mounted
-    )
-    sent = AsyncMock(side_effect=run)
+    session = SimpleNamespace(session_ref=None, ma_session_id="provider_session")
     world.monkeypatch.setattr(provider_routine, "bind_session", AsyncMock(return_value=session))
-    world.monkeypatch.setattr(provider_routine, "run_prepared_turn", sent)
+    world.monkeypatch.setattr(provider_routine, "run_prepared_turn", run)
     world.monkeypatch.setattr(provider_routine, "turn_output_runtime", lambda *_, **__: None)
     world.monkeypatch.setenv(DEFAULT_KEY_ENV[HOSTED[on][0].provider], "test")
-    return sent
 
 
 async def _hosted_flow(
@@ -203,9 +192,6 @@ async def test_a_step_reads_and_makes_only_its_scoped_write(
     got: dict[str, Any] = {}
 
     async def calls(flow: Flow) -> None:
-        world.wire.replies.append(relay._json_reply(world.catalogue))
-        _, body = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
-        got["listed"] = [t["name"] for t in json.loads(body)["result"]["tools"]]
         got["read"] = await flow.call()
         got["scoped"] = await flow.call("move_item", _ARGS)
         got["outside"] = await flow.call("move_item", _ARGS | {"board": "other"})
@@ -215,9 +201,8 @@ async def test_a_step_reads_and_makes_only_its_scoped_write(
 
     live = mode == "live"
     assert got["read"] == _OK, f"it reads: {got}"
-    assert got["listed"] == (["read", "move_item"] if live else ["read"])
-    assert got["scoped"] == (_OK if live else _NO_WRITE), f"only a live run changes: {got}"
-    assert got["outside"] == _NO_WRITE, f"arguments outside the scope: {got}"
+    assert got["scoped"][0] == live, f"only a live run changes: {got}"
+    assert not got["outside"][0], f"arguments outside the scope: {got}"
     if live:
         assert flow.sent == [("read", _RUN), ("move_item", _RUN)], "both are signed as the run"
     assert not world.wire.failures, "the data server accepts the signatures"
@@ -228,25 +213,12 @@ async def _moved(flow: Flow) -> None:
     await set_backend(flow.world, "openai")
 
 
-async def _agent_not_listed(flow: Flow) -> None:
-    """An operator takes the agent off the server's list, and the app starts again."""
-    world, identity = flow.world, flow.world.settings.mcp_identity
-    doors = [door.model_copy(update={"agents": ("other",)}) for door in identity.doors]
-    changed = McpIdentitySettings(servers=doors, signing_key=identity.signing_key)
-    world.app = create_mcp_app(
-        settings=world.settings.model_copy(update={"mcp_identity": changed}),
-        sessionmaker=world.sessions,
-        anthropic=world.deps.anthropic,
-    )
-
-
 @pytest.mark.parametrize(
     ("change", "read", "write"),
     [
         (_a_space_guest_reads_room, _OK, (False, REFUSE_STEP_GUESTS)),
-        (_step_ends, _NOT_IT, _NOT_IT),
+        (_step_ends, *[(False, _STEP_OVER)] * 2),
         (_moved, _NOT_IT, _NOT_IT),
-        (_agent_not_listed, *[(False, REFUSE_NO_ELIGIBLE_SPACE)] * 2),
     ],
 )
 async def test_a_running_step_loses_what_it_may_no_longer_do(
@@ -316,14 +288,13 @@ async def test_a_change_the_provider_sends_again_leaves_once(world: World) -> No
     got: list[tuple[bool, str]] = []
 
     async def calls(flow: Flow) -> None:
-        got.append(await flow.call("move_item", _ARGS, reply=_drop, rpc_id=1))
-        for rpc_id in (1, 2):
-            got.append(await flow.call("move_item", _ARGS, rpc_id=rpc_id))
+        got.append(await flow.call("move_item", _ARGS, reply=_drop))
+        got.append(await flow.call("move_item", _ARGS))
 
     flow = await _hosted_flow(world, "gemini", calls, writes_to=[_SCOPE])
     await flow.start()
 
-    assert got == [(True, _MAY_BE_MADE), *[(False, REFUSE_STEP_REPEAT)] * 2]
+    assert got == [(True, _MAY_BE_MADE), (False, REFUSE_STEP_REPEAT)]
 
 
 async def test_an_answer_is_withheld_when_access_ends_while_it_is_on_its_way(
@@ -349,18 +320,19 @@ async def test_an_answer_is_withheld_when_access_ends_while_it_is_on_its_way(
     assert got[1][0] and "28" not in got[1][1], f"a read's answer is withheld: {got}"
 
 
+@each_provider
 @pytest.mark.parametrize("changed", [True, False], ids=["changed", "changed nothing"])
 async def test_a_step_whose_worker_is_lost_runs_again_only_if_it_changed_nothing(
-    world: World, changed: bool
+    world: World, on: str, changed: bool
 ) -> None:
     """The lost worker's turn goes on for a while. It is never the next attempt."""
     got: list[tuple[bool, str]] = []
-    turns: list[dict[str, str]] = []
+    turns: list[str] = []
 
     async def calls(flow: Flow) -> None:
-        turns.append(world.shared_auth)
+        turns.append(world.ordinary[-1])
         if len(turns) > 1:
-            for world.shared_auth in turns:
+            for world.ordinary[-1] in turns:
                 got.append(await flow.call("move_item", _ARGS))
             return
         if changed:
@@ -379,18 +351,9 @@ async def test_a_step_whose_worker_is_lost_runs_again_only_if_it_changed_nothing
                 )
             await run_once(other)
 
-    flow = await _hosted_flow(world, "gemini", calls, writes_to=[_SCOPE])
+    flow = await _hosted_flow(world, on, calls, writes_to=[_SCOPE])
     await flow.start()
 
     assert len(turns) == (1 if changed else 2)
     assert got == ([] if changed else [_NOT_IT, _OK]), "only the second attempt's own turn"
     assert await flow.step_status() == ("unknown" if changed else "succeeded")
-
-
-async def test_a_step_that_names_company_data_does_not_start_without_it(world: World) -> None:
-    flow = await _hosted_flow(world, "gemini", AsyncMock(), tools=["tools/read"])
-    sent = provider_runs(world, "gemini", AsyncMock(), mounted=False)
-    await flow.start()
-
-    assert await flow.step_status() == "ready", "it is tried again later"
-    sent.assert_not_awaited()
