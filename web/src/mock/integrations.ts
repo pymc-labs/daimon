@@ -3,7 +3,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type {
   AgentShares, ApiToken, Asked, Audience, AudienceOptions, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
-  Decision, Github, Level, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
+  Decision, Github, Level, MessageSettings, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
 } from "@/modules/integrations/types"
 import { forbidden, wait } from "./util"
 import { AGENTS, connectionsMode, me, PEOPLE } from "./world"
@@ -292,7 +292,63 @@ const asked: Record<string, Asked> = {
   key: { headline: "Connect Notion?", facts: ["mcp.notion.com"], buttons: ANSWERS, needs: "key", chat: null },
 }
 
+/** The private messages: who admins picked for each admin kind, and who turned a kind off. */
+const KINDS = [
+  { kind: "share", label: "Share requests" }, { kind: "review", label: "New and changed tools" }, { kind: "ownerless", label: "Tasks with no owner" },
+  { kind: "answers", label: "Answers to your requests" }, { kind: "routines", label: "Your routines, watches and workflows" },
+] as const
+const picked: Record<string, string[]> = { share: ["p_maya"], review: ["p_maya", "p_jonas"], ownerless: [] }
+const turnedOff = new Set(["p_jonas:review"])
+const admins = () => PEOPLE.filter((p) => p.role === "owner" || p.role === "admin")
+const messageSettings = (): MessageSettings => {
+  const id = me()!.id
+  return {
+    available: true,
+    mine: KINDS.map((k) => {
+      const shown = !picked[k.kind] || picked[k.kind]!.includes(id)
+      return { ...k, on: shown && !turnedOff.has(`${id}:${k.kind}`), shown }
+    }),
+    who: writer() ? KINDS.filter((k) => picked[k.kind]).map((k) => ({
+      ...k, people: picked[k.kind]!.map((p) => ({ id: p, name: PEOPLE.find((x) => x.id === p)!.name, off: turnedOff.has(`${p}:${k.kind}`) })),
+    })) : null,
+  }
+}
+
 export const connectionsHandlers: HttpHandler[] = [
+  http.get(`${BASE}/messages`, async () => {
+    await wait()
+    return off() ? forbidden() : HttpResponse.json(messageSettings())
+  }),
+  http.put(`${BASE}/messages/:kind`, async ({ params, request }) => {
+    await wait(200)
+    if (off()) return forbidden()
+    const { on } = (await request.json()) as { on: boolean }
+    const key = `${me()!.id}:${String(params.kind)}`
+    if (on) turnedOff.delete(key)
+    else turnedOff.add(key)
+    if (on && writer() && picked[String(params.kind)] && !picked[String(params.kind)]!.includes(me()!.id)) picked[String(params.kind)]!.push(me()!.id)
+    return HttpResponse.json(messageSettings())
+  }),
+  http.get(`${BASE}/messages/:kind/admins`, async ({ params, request }) => {
+    await wait(120)
+    if (off() || !writer()) return forbidden(ADMIN_ONLY)
+    const needle = (new URL(request.url).searchParams.get("q") ?? "").toLowerCase()
+    return HttpResponse.json(admins().filter((p) => !picked[String(params.kind)]?.includes(p.id) && p.name.toLowerCase().includes(needle)).map((p) => ({ id: p.id, name: p.name })))
+  }),
+  http.put(`${BASE}/messages/:kind/people/:id`, async ({ params }) => {
+    await wait(200)
+    if (off() || !writer()) return forbidden(ADMIN_ONLY)
+    const list = picked[String(params.kind)]
+    if (list && !list.includes(String(params.id))) list.push(String(params.id))
+    return HttpResponse.json(messageSettings())
+  }),
+  http.delete(`${BASE}/messages/:kind/people/:id`, async ({ params }) => {
+    await wait(200)
+    if (off() || !writer()) return forbidden(ADMIN_ONLY)
+    const list = picked[String(params.kind)]
+    if (list) picked[String(params.kind)] = list.filter((p) => p !== params.id)
+    return HttpResponse.json(messageSettings())
+  }),
   http.get(`${BASE}/asked/:id`, async ({ params }) => {
     await wait()
     const a = asked[String(params.id)]
