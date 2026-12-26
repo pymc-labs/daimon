@@ -20,7 +20,7 @@ they forward to a server that may speak the revision itself.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import cast
 
 from daimon.adapters.mcp.middleware.session_header import forwarded
 from starlette.responses import Response
@@ -51,15 +51,16 @@ def _refusal(requested: str, request_id: object) -> Response:
     )
 
 
-def _modern_body(decoded: Any) -> tuple[str, object] | None:  # noqa: ANN401 - decoded JSON
+def _modern_body(decoded: object) -> tuple[str, object] | None:
     """(the revision, the request's id) when the body names the stateless revision."""
     if not isinstance(decoded, dict):
         return None
-    params = decoded.get("params")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    meta = params.get("_meta") if isinstance(params, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    message = cast("dict[str, object]", decoded)
+    params = message.get("params")
+    meta = cast("dict[str, object]", params).get("_meta") if isinstance(params, dict) else None
     if not isinstance(meta, dict) or PROTOCOL_VERSION_META_KEY not in meta:
         return None
-    return str(meta[PROTOCOL_VERSION_META_KEY]), decoded.get("id")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+    return str(cast("dict[str, object]", meta)[PROTOCOL_VERSION_META_KEY]), message.get("id")
 
 
 class HandshakeEraOnlyMiddleware:
@@ -128,4 +129,4 @@ async def _request_id(receive: Receive) -> object:
         decoded = json.loads(body)
     except ValueError:
         return None
-    return decoded.get("id") if isinstance(decoded, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    return cast("dict[str, object]", decoded).get("id") if isinstance(decoded, dict) else None
