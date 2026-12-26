@@ -250,8 +250,6 @@ class SlackConfirmationCards:
                     parse="none",
                 )
                 ts = str(response.get("ts") or "")  # pyright: ignore[reportUnknownMemberType]
-                if record_post is not None and ts:
-                    await record_post(ts)
                 parent_thread_ts = (
                     thread_ts
                     if thread_ts and thread_ts != ts and not channel.startswith("D")
@@ -292,7 +290,14 @@ class SlackConfirmationCards:
                     attachments=notice_attachments(STILL_WAITING_MESSAGE, neutral=True),
                 )
 
-            result = await self._controls.confirm(prompt, post=post, retire=retire, remind=remind)
+            async def note_post(posted: _PostedCard) -> None:
+                # Our own record of the post: the card can already be pressed.
+                if record_post is not None and posted.ts:
+                    await record_post(posted.ts)
+
+            result = await self._controls.confirm(
+                prompt, post=post, retire=retire, remind=remind, after_post=note_post
+            )
             if result == "approved" and posted_cards:
                 answered_posted = posted_cards[0]
 

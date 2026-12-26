@@ -639,6 +639,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         stream = live.streams.running(thread.id)
         if stream is None:
             raise HTTPException(status_code=409, detail=live.cards.missing_message(card_id))
+        await live.cards.ready(card_id)  # a card still being saved ends its own segment first
         after = stream.last_id  # the answer's reply follows the card
 
         async def reload_subject(user_id: str, db: AsyncSession | None) -> Subject:

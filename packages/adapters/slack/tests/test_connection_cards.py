@@ -537,11 +537,20 @@ async def _press_the_card_in_a_private_chat(
     assert title in shown_text(card), shown_text(card)
     [buttons] = [b for a in card["attachments"] for b in a["blocks"] if b["type"] == "actions"]
     press = {"action_id": buttons["elements"][answer]["action_id"]}
-    presses = asyncio.create_task(_press_twice(scene, chat, press))
-    if release is not None:
+    if release is None:
+        await _press_twice(scene, chat, press)
+    else:  # both presses are made while Slack's answer to the post is held back
+        admin, person = (
+            asyncio.create_task(scene.runtime.confirmations.handle_click(click))
+            for click in (
+                scene.click(ADMIN, press, channel="D_MEMBER"),
+                scene.click(MEMBER, press, channel="D_MEMBER"),
+            )
+        )
         await asyncio.sleep(0.05)
+        assert not (admin.done() or person.done()), "the presses wait for the card"
         release.set()
-    await asyncio.wait_for(presses, 30)
+        await asyncio.wait_for(asyncio.gather(admin, person), 30)
     await asyncio.wait_for(asking, 30)
     assert chat.rooms.answers() == [result], "the person's press is the answer"
 

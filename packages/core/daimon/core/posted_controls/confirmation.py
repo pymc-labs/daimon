@@ -25,6 +25,7 @@ __all__ = [
     "ConfirmationHow",
     "NOT_YOURS_MESSAGE",
     "NO_LONGER_PENDING_MESSAGE",
+    "NOT_READY_MESSAGE",
     "EXPIRED_MESSAGE",
     "build_confirmation_blocks",
     "build_confirmation_card",
@@ -44,6 +45,7 @@ CONFIRMATION_ACTION_PATTERN: Final[re.Pattern[str]] = re.compile(
 NOT_YOURS_MESSAGE: Final[str] = "Only {requester} can approve or deny this request."
 NO_LONGER_PENDING_MESSAGE: Final[str] = "This request was already answered."
 EXPIRED_MESSAGE: Final[str] = "This request expired."
+NOT_READY_MESSAGE: Final[str] = "This card was not ready yet. Press the button again."
 #: The footer of a card nobody clicked before it expired. A card's expiry is capped
 #: just before its turn's end, so a turn that ends first also reads this way.
 ENDED_UNANSWERED_FOOTER: Final[str] = (

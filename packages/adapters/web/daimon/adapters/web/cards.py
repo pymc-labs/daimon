@@ -110,6 +110,10 @@ class WebCards:
 
         return confirm
 
+    async def ready(self, card_id: str) -> None:
+        """Until a card whose post is under way is posted and saved (or failed)."""
+        await self._controls.card(card_id)
+
     def missing_message(self, card_id: str) -> str:
         return self._controls.missing_message(card_id)
 

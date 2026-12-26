@@ -10,6 +10,7 @@ from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, pro
 from daimon.core.posted_controls import lifecycle
 from daimon.core.posted_controls.confirmation import (
     ENDED_UNANSWERED_FOOTER,
+    NOT_READY_MESSAGE,
     build_confirmation_card,
 )
 from daimon.core.posted_controls.lifecycle import (
@@ -175,6 +176,77 @@ async def test_a_cancelled_post_leaves_no_wait_behind():
 
     asking = asyncio.create_task(controls.confirm(_prompt(30), post=post, retire=_retire))
     await asyncio.wait_for(shown.wait(), 1)
+    asking.cancel()
+    await asyncio.gather(asking, return_exceptions=True)
+    assert controls.pending._pending == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_press_that_outwaits_a_slow_post_is_told_to_press_again_and_the_card_stays():
+    controls = PostedConfirmations[_Card](post_wait_s=0.05)
+    prompt = _prompt(30)
+    shown, release, tokens = asyncio.Event(), asyncio.Event(), []
+
+    async def post(token: str) -> _Card:
+        tokens.append(token)
+        shown.set()
+        await release.wait()
+        return _Card(prompt)
+
+    asking = asyncio.create_task(controls.confirm(prompt, post=post, retire=_retire))
+    await asyncio.wait_for(shown.wait(), 1)
+    (token,) = tokens
+    assert await controls.card(token) is None
+    assert controls.missing_message(token) == NOT_READY_MESSAGE
+    release.set()
+    posted = await controls.card(token)
+    assert posted is not None, "the card is usable once it is posted"
+    assert controls.claim(token, "U1", "approved") is None
+    assert await asyncio.wait_for(asking, 1) == "approved"
+
+
+async def test_a_press_while_the_post_is_recorded_answers_and_a_cancel_there_retires_the_card():
+    """`after_post` runs with the card registered, inside the block that retires it."""
+    controls = PostedConfirmations[_Card]()
+    prompt, retired = _prompt(30), []
+    recording, tokens = asyncio.Event(), []
+
+    async def post(token: str) -> _Card:
+        tokens.append(token)
+        return _Card(prompt)
+
+    async def record(_card: _Card) -> None:
+        recording.set()
+        await asyncio.Event().wait()
+
+    async def retire(_card: _Card, state: str) -> None:
+        retired.append(state)
+
+    asking = asyncio.create_task(
+        controls.confirm(prompt, post=post, retire=retire, after_post=record)
+    )
+    await asyncio.wait_for(recording.wait(), 1)
+    (token,) = tokens
+    assert await controls.card(token) is not None, "the card can be pressed while recorded"
+    asking.cancel()
+    await asyncio.gather(asking, return_exceptions=True)
+    assert retired == ["stopped"]
+    assert controls.pending._pending == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancel_while_waiting_to_remind_leaves_no_wait_behind(monkeypatch):
+    monkeypatch.setattr(lifecycle, "REMIND_AFTER_S", 30)
+    monkeypatch.setattr(lifecycle, "REMIND_MIN_LEFT_S", 1)
+    controls = PostedConfirmations[_Card]()
+    prompt = _prompt(300)
+
+    async def post(_token: str) -> _Card:
+        return _Card(prompt)
+
+    async def remind() -> None:
+        return None
+
+    asking = asyncio.create_task(controls.confirm(prompt, post=post, retire=_retire, remind=remind))
+    await asyncio.sleep(0.02)
     asking.cancel()
     await asyncio.gather(asking, return_exceptions=True)
     assert controls.pending._pending == {}  # pyright: ignore[reportPrivateUsage]

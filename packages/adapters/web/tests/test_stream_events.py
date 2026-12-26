@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
 
+from daimon.adapters.web.cards import WebCards
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.adapters.web.stream import TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, view_of
+from daimon.core.authz import Subject
+from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.stores.domain import WebApprovalCard, WebMessageBlocks, WebMessageRow, WebStep
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 
@@ -155,3 +159,63 @@ def test_a_later_segment_shows_only_what_follows() -> None:
     content = [_tool("complete"), TextBlock(kind="text", text="Before. After.")]
     view = view_of(content, durations_ms={}, hidden={"t1"}, shown_text="Before.")
     assert (view.text, view.steps) == ("After.", ())
+
+
+async def test_a_press_while_the_card_is_being_saved_streams_what_follows_the_card() -> None:
+    """The card shows before its save ends; an answer then must not stream the card's own
+    `done` as if it were the reply."""
+    stream = TurnStream(uuid.uuid4())
+    held, saving = asyncio.Event(), asyncio.Event()
+    row = WebMessageRow(
+        id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        thread_id=uuid.uuid4(),
+        role="assistant",
+        content="",
+        blocks=WebMessageBlocks(),
+        turn_id=None,
+        status="done",
+        cost_usd=None,
+        duration_ms=None,
+        feedback=None,
+        seq=0,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    async def save(reply_id: uuid.UUID, *_: object) -> WebMessageRow:
+        saving.set()
+        await held.wait()
+        return row.model_copy(update={"id": reply_id})
+
+    lifecycle = WebTurnLifecycle(stream, save, clock=lambda: 0.0)  # pyright: ignore[reportArgumentType]
+    cards = WebCards(sessionmaker=MagicMock())
+    hook = cards.hook(thread_id=uuid.uuid4(), lifecycle=lambda: lifecycle, subject=Subject())
+    prompt = ConfirmationPrompt(
+        title="Post it?",
+        consequence="It will be visible.",
+        detail_lines=(),
+        requester_platform_user_id="U1",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    asking = asyncio.create_task(hook(prompt))
+    await asyncio.wait_for(saving.wait(), 1)
+    card_id = next(e["card"]["id"] for _, e in stream._events if e["type"] == "card")  # pyright: ignore[reportPrivateUsage]
+    ready = asyncio.create_task(cards.ready(card_id))
+    await asyncio.sleep(0.02)
+    assert not ready.done(), "the press waits for the card's save"
+    held.set()
+    await asyncio.wait_for(ready, 1)
+    after = stream.last_id
+    assert (
+        await cards.answer(
+            thread_id=next(iter(cards._controls.cards.values())).thread_id,  # pyright: ignore[reportPrivateUsage]
+            card_id=card_id,
+            clicker="U1",
+            choice="deny",
+        )
+        is None
+    )
+    assert await asyncio.wait_for(asking, 1) == "denied"
+    lifecycle.next_segment()
+    await stream.publish({"type": "done", "message": {"content": "reply"}})  # pyright: ignore[reportArgumentType]
+    assert [e["message"]["content"] async for _, e in stream.segment(after)] == ["reply"]

@@ -254,7 +254,8 @@ class TeamsConfirmationCards:
         self._sender = sender
         self._feed = feed
         self._direct = direct
-        self._controls = PostedConfirmations[_PostedCard]()
+        # A press is answered inside Teams' 5 s invoke window.
+        self._controls = PostedConfirmations[_PostedCard](post_wait_s=3.0)
         self._always_tasks: set[asyncio.Task[None]] = set()
 
     def hook(
