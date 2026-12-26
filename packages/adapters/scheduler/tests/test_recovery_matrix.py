@@ -3521,10 +3521,10 @@ SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
         "::test_a_stale_turn_and_its_follow_up_go_on_with_no_reader",
     ),
     "_sweep_github_reviews": (
-        "its model runs end and their cost is saved; the review or answer waits again, and the "
-        "next scheduler starts it with the money that is left",
+        "its provider run stays available by id; the next scheduler resumes it and delivers "
+        "the saved result without starting a second model pass",
         "packages/core/tests/github_reviews/test_runner.py"
-        "::test_a_restart_ends_the_run_and_the_next_process_starts_it_again",
+        "::test_a_restart_reattaches_the_existing_provider_run",
     ),
     "_sweep_long_jobs": (
         "the job keeps its lease; once it lapses, the next scheduler resumes the same worker "
