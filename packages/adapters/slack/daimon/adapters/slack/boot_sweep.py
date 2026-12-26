@@ -53,9 +53,16 @@ from daimon.adapters.slack.blockkit import (
     notice_update_fields,
     to_interrupted_blocks,
 )
-from daimon.adapters.slack.card_recovery import CardLookupStatus, find_turn_card_by_key
+from daimon.adapters.slack.card_recovery import (
+    CardLookupStatus,
+    CardRead,
+    find_turn_card_by_key,
+    is_transient_slack_error,
+    read_turn_card,
+)
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.adapters.slack.tables import render_slack_tables
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
@@ -63,6 +70,7 @@ from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.errors import DaimonError
 from daimon.core.scope import DeploymentDefault
+from daimon.core.slack_mrkdwn import notification_text
 from daimon.core.stores.domain import ThreadSessionRow, TurnCardIntentRow
 from daimon.core.stores.tenants import list_tenants_by_platform, set_provision_status
 from daimon.core.stores.thread_sessions import list_orphaned_turns
@@ -72,7 +80,8 @@ from daimon.core.stores.turn_card_intents import (
     retire_turn_card_intent,
 )
 from daimon.core.turn.bookkeeping import reconcile_found_card, retire_orphan_marker
-from slack_sdk.errors import SlackApiError
+from daimon.core.turn.orphan_card import OrphanCardDecision, decide_orphan_card
+from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.exc import SQLAlchemyError
@@ -569,6 +578,7 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
     for row in orphans:
         by_tenant.setdefault(row.tenant_id, []).append(row)
 
+    retry_rows = 0
     for tenant_id, rows in by_tenant.items():
         client: AsyncWebClient | None = None
         team_id = team_id_by_tenant.get(tenant_id)
@@ -590,47 +600,112 @@ async def retire_orphaned_turns(runtime: SlackRuntime, *, now: datetime) -> None
                 "slack.turn.orphan_tenant_unreachable", tenant_id=str(tenant_id), rows=len(rows)
             )
 
-        for row in rows:
-            message_id = row.active_turn_message_id
-            if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
-                # list_orphaned_turns only ever returns rows whose
-                # active_turn_message_id IS NOT NULL -- this narrows the Pydantic
-                # model's str | None honestly rather than asserting or casting
-                # past it. A row with no marker is not an orphan, so skipping it
-                # here leaks nothing.
-                continue
-            channel_id = row.active_turn_channel_id
-            if client is not None and channel_id is not None:
-                try:
-                    await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                        channel=channel_id,
-                        ts=message_id,
-                        **notice_update_fields(INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()),
-                    )
-                    log.info(
-                        "slack.turn.orphan_retired",
-                        thread_id=row.thread_id,
-                        channel_id=row.active_turn_channel_id,
-                        status_ts=row.active_turn_message_id,
-                        # How long the user stared at a spinner -- after a
-                        # crash this is the only surviving trace, since the
-                        # turn's own logs died with its container.
-                        frozen_for_s=(
-                            (now - row.active_turn_started_at).total_seconds()
-                            if row.active_turn_started_at is not None
-                            else None
-                        ),
-                    )
-                except _SLACK_UPDATE_ERRORS as err:
-                    log.warning(
-                        "slack.turn.orphan_retire_failed", thread_id=row.thread_id, error=str(err)
-                    )
-            cleared = await retire_orphan_marker(
-                runtime.sessionmaker, runtime.anthropic, row, platform="slack"
+        try:
+            for row in rows:
+                if not await _retire_orphan_row(runtime, client, row, now=now):
+                    retry_rows += 1
+        finally:
+            if client is not None and client.session is not None:
+                await client.session.close()
+    if retry_rows:
+        # Slack could not say what the card shows right now. Those markers stay,
+        # and the caller's retry looks again before any new turn is admitted.
+        raise OrphanCardUnreadable(retry_rows)
+
+
+class OrphanCardUnreadable(Exception):
+    """Slack could not be asked about some cards, so their markers were kept."""
+
+
+async def _retire_orphan_row(
+    runtime: SlackRuntime, client: AsyncWebClient | None, row: ThreadSessionRow, *, now: datetime
+) -> bool:
+    """Settle one orphaned turn; False when its card could not be read or edited yet.
+
+    The card is read first. A card that already holds an answer or a notice is
+    left as it is. A working card gets the finished answer if the provider has
+    it, and the cut-off notice if not. Only a cut-off turn is interrupted.
+    """
+    message_id = row.active_turn_message_id
+    if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
+        return True
+    channel_id = row.active_turn_channel_id
+    card = CardRead.GONE
+    if client is not None and channel_id is not None:
+        card = await read_turn_card(
+            client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
+        )
+        if card is CardRead.UNKNOWN:
+            log.warning("slack.turn.orphan_card_unreadable", thread_id=row.thread_id)
+            return False
+    if card is CardRead.GONE:
+        decision = OrphanCardDecision("cut_off")
+    else:
+        async with runtime.sessionmaker() as session:
+            decision = await decide_orphan_card(
+                session, runtime.anthropic, row, card_is_working=card is CardRead.WORKING
             )
-            if not cleared:
-                log.info(
-                    "slack.turn.orphan_marker_moved",
-                    thread_id=row.thread_id,
-                    message_id=message_id,
+    if client is not None and channel_id is not None and decision.action != "leave":
+        try:
+            if decision.action == "deliver" and decision.text:
+                await _put_answer_on_card(
+                    client, channel_id, row.thread_id, message_id, decision.text
                 )
+            else:
+                await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+                    channel=channel_id,
+                    ts=message_id,
+                    **notice_update_fields(INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()),
+                )
+            log.info(
+                "slack.turn.orphan_resumed"
+                if decision.action == "deliver"
+                else "slack.turn.orphan_retired",
+                thread_id=row.thread_id,
+                channel_id=channel_id,
+                status_ts=message_id,
+                # How long the user stared at a spinner -- after a
+                # crash this is the only surviving trace, since the
+                # turn's own logs died with its container.
+                frozen_for_s=(
+                    (now - row.active_turn_started_at).total_seconds()
+                    if row.active_turn_started_at is not None
+                    else None
+                ),
+            )
+        except _SLACK_UPDATE_ERRORS as err:
+            log.warning("slack.turn.orphan_retire_failed", thread_id=row.thread_id, error=str(err))
+            if is_transient_slack_error(err):
+                return False
+            # The edit was refused for good: the card cannot say anything more.
+            decision = OrphanCardDecision("cut_off")
+    cleared = await retire_orphan_marker(
+        runtime.sessionmaker,
+        runtime.anthropic,
+        row,
+        platform="slack",
+        interrupt=decision.interrupts_session,
+    )
+    if not cleared:
+        log.info("slack.turn.orphan_marker_moved", thread_id=row.thread_id, message_id=message_id)
+    return True
+
+
+async def _put_answer_on_card(
+    client: AsyncWebClient, channel: str, thread_ts: str, card_ts: str, text: str
+) -> None:
+    """The finished answer replaces the working card; any overflow follows in the thread."""
+    deliveries = await render_slack_tables(text, enabled=False, ping_people=False)
+    if not deliveries:
+        raise SlackRequestError("the recovered answer is empty")
+    first, block = deliveries[0]
+    await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+        channel=channel,
+        ts=card_ts,
+        blocks=[block],
+        text=notification_text(first),
+    )
+    for chunk, overflow in deliveries[1:]:
+        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel, thread_ts=thread_ts, blocks=[overflow], text=notification_text(chunk)
+        )

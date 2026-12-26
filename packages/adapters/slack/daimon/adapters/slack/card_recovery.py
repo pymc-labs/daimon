@@ -211,3 +211,68 @@ async def find_turn_card_by_key(
             return CardLookup(CardLookupStatus.INDETERMINATE, reason="scan_limit")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
+
+
+class CardRead(enum.StrEnum):
+    """What one look at a turn's own card found."""
+
+    WORKING = "working"
+    FINISHED = "finished"
+    GONE = "gone"
+    UNKNOWN = "unknown"
+
+
+def is_transient_slack_error(error: BaseException) -> bool:
+    """Whether the same call may succeed later: a rate limit, a Slack outage, the network."""
+    if isinstance(error, SlackApiError):
+        status = cast(_SlackErrorResponse, error.response).status_code  # pyright: ignore[reportUnknownMemberType]
+        return status == 429 or status >= 500
+    return isinstance(error, SlackRequestError | aiohttp.ClientError | TimeoutError)
+
+
+def _has_cancel_button(message: dict[str, object]) -> bool:
+    blocks = message.get("blocks")
+    if not isinstance(blocks, list):
+        return False
+    for raw_block in cast(list[object], blocks):
+        block = _as_mapping(raw_block)
+        elements = block.get("elements") if block is not None else None
+        if block is None or block.get("type") != "actions" or not isinstance(elements, list):
+            continue
+        for raw_element in cast(list[object], elements):
+            element = _as_mapping(raw_element)
+            if element is not None and element.get("action_id") == "cancel_turn":
+                return True
+    return False
+
+
+async def read_turn_card(
+    client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
+) -> CardRead:
+    """Read the one message a turn marker names: still working, finished, gone or unknown.
+
+    A card with a Cancel button is still working. Any other card holds an answer
+    or a notice. A refusal from Slack, such as a deleted message or a channel the
+    app left, means the card is gone. A rate limit, an outage or a timeout says
+    nothing about the card: the result is `UNKNOWN`, and the caller tries again.
+    """
+    try:
+        async with asyncio.timeout(_PAGE_TIMEOUT_SECONDS):
+            response = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel,
+                ts=thread_ts,
+                oldest=message_ts,
+                latest=message_ts,
+                inclusive=True,
+                limit=1,
+            )
+    except (SlackApiError, SlackRequestError, aiohttp.ClientError, TimeoutError) as error:
+        return CardRead.UNKNOWN if is_transient_slack_error(error) else CardRead.GONE
+    messages = cast(Mapping[str, object], response).get("messages")
+    if not isinstance(messages, list):
+        return CardRead.UNKNOWN
+    for raw_message in cast(list[object], messages):
+        message = _as_mapping(raw_message)
+        if message is not None and message.get("ts") == message_ts:
+            return CardRead.WORKING if _has_cancel_button(message) else CardRead.FINISHED
+    return CardRead.GONE

@@ -1,7 +1,14 @@
-"""Recover completed provider text without sending or billing another turn."""
+"""What a restart does with the card of a turn that died with its process.
+
+Discord and Slack both ask `decide_orphan_card` for one of three answers: leave
+the card alone, put the finished answer on it, or mark it cut off. Neither
+sends or bills another turn.
+"""
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 import anthropic
 import httpx
@@ -15,12 +22,14 @@ from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.mux_compat import legacy_call
 from daimon.core.session_ports_compat import session_scope
 from daimon.core.stores.domain import ThreadSessionRow
+from daimon.core.stores.thread_sessions import thread_had_receiver
 from daimon.core.turn.driver import current_turn_events
 from daimon.core.turn.io import TurnConnectionLost, turn_io
 from daimon.core.turn.reducers import apply
 from daimon.core.turn.state import TurnState, extract_final_response
 from mux.drivers.anthropic import SessionReads
 from mux.errors import MuxError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 ORPHAN_RESULT_READ_TIMEOUT_S = 5.0
@@ -35,7 +44,7 @@ async def completed_orphan_text(
             scope = session_scope(
                 tenant_id=row.tenant_id,
                 account_id=row.account_id,
-                call_site="discord:completed_orphan_text",
+                call_site=f"{row.platform}:completed_orphan_text",
             )
             backend = managed_agents(
                 anthropic_client,
@@ -97,3 +106,41 @@ async def completed_orphan_text(
             causes=backend_refusal_causes(err),
         )
         return None
+
+
+@dataclass(frozen=True)
+class OrphanCardDecision:
+    """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so."""
+
+    action: Literal["leave", "deliver", "cut_off"]
+    text: str | None = None
+
+    @property
+    def interrupts_session(self) -> bool:
+        """Only a cut-off turn may still be running at the provider."""
+        return self.action == "cut_off"
+
+
+async def decide_orphan_card(
+    session: AsyncSession,
+    anthropic_client: AsyncAnthropic,
+    row: ThreadSessionRow,
+    *,
+    card_is_working: bool,
+) -> OrphanCardDecision:
+    """Read the card and the finished text first; then finish, mark cut off, or leave alone.
+
+    A card that is not showing work already holds its answer or its own notice,
+    so it is never overwritten. A working card gets the finished answer when the
+    provider holds one, and the cut-off notice otherwise. The people a signed
+    read was checked for are lost with the process, so no answer that could hold
+    one is posted.
+    """
+    if not card_is_working:
+        return OrphanCardDecision("leave")
+    if await thread_had_receiver(
+        session, tenant_id=row.tenant_id, platform=row.platform, thread_id=row.thread_id
+    ):
+        return OrphanCardDecision("cut_off")
+    text = await completed_orphan_text(anthropic_client, row)
+    return OrphanCardDecision("deliver", text) if text else OrphanCardDecision("cut_off")

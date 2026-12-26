@@ -720,7 +720,7 @@ async def test_a_hung_interrupt_does_not_hold_the_sweep(
     from daimon.core.constants import MA_MAX_RETRIES
 
     monkeypatch.setattr(ma, "ORPHAN_INTERRUPT_TIMEOUT_S", 0.05, raising=False)
-    monkeypatch.setattr("daimon.adapters.discord.startup_replay.ORPHAN_RESULT_READ_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("daimon.core.turn.orphan_card.ORPHAN_RESULT_READ_TIMEOUT_S", 0.05)
     hung_id = await _make_orphan(db_session, ma_session_id="sesn_hung")
 
     calls: list[str] = []

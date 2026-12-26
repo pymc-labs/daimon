@@ -337,6 +337,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
+from daimon.core.turn.bookkeeping import release_turn_markers
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
@@ -3499,11 +3500,14 @@ class SlackApp:
                         "slack.turn_card_intent.retire_failed",
                         intent_id=str(card_intent.id),
                     )
-            for _marker_id in _marker_mapping_ids:
-                with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=_marker_id)
-                        await _clear_session.commit()
+            # A turn the shutdown drain cancelled keeps its marker: the next
+            # process reads the card and the provider's result through it.
+            with contextlib.suppress(SQLAlchemyError):
+                await release_turn_markers(
+                    self.runtime.sessionmaker,
+                    self.runtime.turn_deps.running_turns,
+                    dict.fromkeys(_marker_mapping_ids),
+                )
 
     def _reply_people_cap(self, admission: Admission, attended: bool = True) -> int | None:
         """People an automatic reply may ping besides its author; None leaves it uncapped."""
@@ -4005,9 +4009,11 @@ class SlackApp:
                     )
             if follow_prepared.mapping_id is not None:
                 with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=follow_prepared.mapping_id)
-                        await _clear_session.commit()
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {follow_prepared.mapping_id: None},
+                    )
 
     async def _dispatch_continuations(
         self,
@@ -4162,6 +4168,9 @@ class SlackApp:
             remaining_threads=len(self._processing),
             remaining_mentions=len(self._mention_tasks) + self._mention_acks_pending,
         )
+        # Whatever still runs now is cancelled with the process. Each such turn
+        # keeps its marker, so the next start finds its card and its result.
+        self.runtime.turn_deps.running_turns.begin_shutdown()
         if self._card_recovery_task is not None and not self._card_recovery_task.done():
             self._card_recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

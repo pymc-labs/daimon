@@ -7620,3 +7620,69 @@ async def test_a_model_search_from_an_unverified_asker_or_another_select_lists_n
     assert answer == {"options": []}
     thread.assert_not_awaited()
     panel.assert_not_awaited()
+
+
+async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """The next process reads the card and the provider's result through the marker."""
+    from daimon.core.stores.identity import get_or_create_platform_principal
+
+    team_id = "T_DRAIN_CANCEL"
+    thread_ts = "9000000046.000001"
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    await provision_workspace(
+        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
+    )
+    async with db_session_factory() as s:
+        await get_or_create_platform_principal(
+            s, tenant_id=tenant_id, platform="slack", external_id="U_DRAIN"
+        )
+        await s.commit()
+    app, _ = make_orchestrate_app(db_session_factory)
+
+    async def _cancelled_by_the_drain(**_kwargs: Any) -> TurnState:
+        app.runtime.turn_deps.running_turns.begin_shutdown()
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(10)
+        raise AssertionError("unreachable")
+
+    event: dict[str, Any] = {
+        "type": "app_mention",
+        "ts": thread_ts,
+        "event_ts": thread_ts,
+        "channel": "C_TEST",
+        "user": "U_DRAIN",
+        "text": "<@U_BOT> hello",
+    }
+    session = ma_session(
+        id="sess-drain-001",
+        agent=ma_session_agent(id="agent_test_id"),
+        environment_id="env_test_id",
+    )
+    with (
+        patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock) as agent,
+        patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock) as env,
+        patch("daimon.core.turn.prepare.create_session", new_callable=AsyncMock) as create,
+        patch("daimon.core.turn.run.run_turn", new_callable=AsyncMock) as run,
+    ):
+        agent.return_value = "agent_test_id"
+        env.return_value = "env_test_id"
+        create.return_value = session
+        run.side_effect = _cancelled_by_the_drain
+        with pytest.raises(asyncio.CancelledError):
+            await app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+                event,
+                team_id=team_id,
+                channel="C_TEST",
+                event_ts=thread_ts,
+                web_client=fake_slack_web_client.client,
+                tenant_id=tenant_id,
+            )
+
+    orphans = await list_orphaned_turns(db_session, platform="slack")
+    assert [o.thread_id for o in orphans] == [thread_ts]
