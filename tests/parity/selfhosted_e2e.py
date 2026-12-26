@@ -15,7 +15,7 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -372,13 +372,23 @@ async def selfhosted_e2e(
     platform: Platform = PLATFORM,
     workspace_id: str = WORKSPACE,
     person: str = PERSON,
+    claude: Callable[[uuid.UUID, str], Any] | None = None,
 ) -> AsyncIterator[E2E]:
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
     set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
-    is the member's id on `platform`."""
+    is the member's id on `platform`. `claude` makes the client for a team with an agent of
+    Claude's, from the team and Daimon's address; without it nothing may reach Claude."""
     with _reserved_port() as mcp_port, _reserved_port() as harness_port:
         async with _on_ports(
-            sm, tmp_path, monkeypatch, platform, workspace_id, person, mcp_port, harness_port
+            sm,
+            tmp_path,
+            monkeypatch,
+            platform,
+            workspace_id,
+            person,
+            mcp_port,
+            harness_port,
+            claude,
         ) as kit:
             yield kit
 
@@ -393,6 +403,7 @@ async def _on_ports(
     person: str,
     mcp_port: int,
     harness_port: int,
+    claude: Callable[[uuid.UUID, str], Any] | None,
 ) -> AsyncIterator[E2E]:
     database_url = os.environ["DAIMON_DATABASE__TEST_URL"]
     mcp = McpSettings.model_validate(
@@ -482,10 +493,13 @@ async def _on_ports(
             provider="selfhosted",
             model=MODEL,
         )
-    no_anthropic = cast("AsyncAnthropic", _NoAnthropic())
+    anthropic = cast(
+        "AsyncAnthropic",
+        claude(tenant.id, str(mcp.public_url)) if claude is not None else _NoAnthropic(),
+    )
     deps = replace(
         deps_for(None, sm, leg=MUX_LEG),
-        anthropic=no_anthropic,
+        anthropic=anthropic,
         public_url=str(mcp.public_url),
         mcp=mcp,
         markup=MARKUP,
@@ -500,7 +514,7 @@ async def _on_ports(
         mcp=mcp,
         _env_file=None,  # pyright: ignore[reportCallIssue] -- BaseSettings admission argument
     )
-    mcp_app = create_mcp_app(settings=settings, sessionmaker=sm, anthropic=no_anthropic)
+    mcp_app = create_mcp_app(settings=settings, sessionmaker=sm, anthropic=anthropic)
     async with AsyncExitStack() as stack:
         gateway_url = await stack.enter_async_context(serve_app(gateway))
         providers.write_text(PROVIDERS.format(url=gateway_url))
