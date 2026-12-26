@@ -31,7 +31,6 @@ from daimon.adapters.mcp.tools.agent_company_data import (
     NEW_CONVERSATION,
     NOT_A_PERSON,
 )
-from daimon.core._models import AgentOwner
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.company_data_calls import CallLog
@@ -69,7 +68,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
-from sqlalchemy import text, update
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -543,12 +542,13 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
     assert await refused_with_a_next_step(), "a conversation begun since has no stamp"
     chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
 
-    async def give_to(owner: uuid.UUID | None) -> None:
+    async def give_to(owner: uuid.UUID) -> None:
         async with chat.room.sessions.begin() as db:
-            row = update(AgentOwner).where(AgentOwner.agent_id == chat.agent)
-            await db.execute(row.values(owner_account_id=owner))
+            await agent_owners.set_owner(db, **ids, owner_account_id=owner, source="created")
 
-    await give_to(None)
+    async with chat.room.sessions.begin() as db:
+        # What erasing the owner's account leaves.
+        await db.execute(text("UPDATE agent_owner SET owner_account_id = NULL"))
     assert await refused_with_a_next_step(), "nobody can say who can change it"
     assert "tools/call" not in chat.seen
 
