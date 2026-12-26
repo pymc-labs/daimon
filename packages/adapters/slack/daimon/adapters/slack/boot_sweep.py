@@ -36,12 +36,14 @@ call into one another.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 
 import aiohttp
@@ -71,17 +73,22 @@ from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.errors import DaimonError
+from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.scope import DeploymentDefault
 from daimon.core.slack_mrkdwn import notification_text
 from daimon.core.stores.domain import ThreadSessionRow, TurnCardIntentRow
 from daimon.core.stores.tenants import list_tenants_by_platform, set_provision_status
-from daimon.core.stores.thread_sessions import list_orphaned_turns
+from daimon.core.stores.thread_sessions import (
+    clear_active_turn_if_message_id,
+    list_orphaned_turns,
+    mark_dead,
+)
 from daimon.core.stores.turn_card_intents import (
     list_recoverable_turn_card_intents,
     record_turn_card_message,
     retire_turn_card_intent,
 )
-from daimon.core.turn.bookkeeping import reconcile_found_card, retire_orphan_marker
+from daimon.core.turn.bookkeeping import orphan_scope, reconcile_found_card, retire_orphan_marker
 from daimon.core.turn.orphan_card import OrphanCardDecision, decide_orphan_card
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -92,8 +99,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger()
 
 _SWEEP_CONCURRENCY = 2
-#: The whole orphan sweep is held to this; turn admission waits for it.
+#: The whole orphan sweep ends here; turn admission waits for it.
 _SWEEP_BUDGET_SECONDS = 20.0
+#: Rows settled at once across workspaces, and the limit for stopping sessions afterwards.
+_ORPHAN_SWEEP_ROWS = 6
+_STOP_SESSIONS_SECONDS = 30.0
 _SLACK_ATTEMPTS = 3
 _SLACK_RETRY_PAUSE_SECONDS = 1.0
 _CARD_RECOVERY_WINDOW_SECONDS = 360.0
@@ -515,7 +525,7 @@ async def retire_orphaned_turns(
     now: datetime,
     budget_seconds: float = _SWEEP_BUDGET_SECONDS,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> None:
+) -> list[ThreadSessionRow]:
     """Lay to rest every Slack turn whose render loop died with the previous
     process, editing its frozen status card in place and clearing its marker.
 
@@ -570,9 +580,11 @@ async def retire_orphaned_turns(
     for it to finish, so this process cannot register a new active marker in
     the snapshot window. A database failure is retried with capped backoff by
     ``SlackApp``, and admission stays gated until a complete pass succeeds.
-    The sweep has one time budget. A card Slack cannot be asked about (a rate
-    limit, an outage) is asked again a few times while it lasts, then treated
-    as unreadable.
+    The whole sweep ends at one time budget. A card Slack cannot be asked about
+    (a rate limit, an outage) is asked again a few times while it lasts, then
+    treated as unreadable. Rows still open when time is up have only their marker
+    cleared, and their sessions are marked dead so that the next turn starts a fresh
+    one; the rows returned are those whose sessions the caller should still try to stop.
 
     The compare-and-clear remains useful if another process updates the row
     after this sweep's snapshot: a marker written since the read survives.
@@ -582,10 +594,21 @@ async def retire_orphaned_turns(
     async with runtime.sessionmaker() as session:
         orphans = await list_orphaned_turns(session, platform="slack")
     if not orphans:
-        return
+        return []
     log.info("slack.turn.orphans_found", count=len(orphans))
-    budget = _Budget(asyncio.get_running_loop().time() + budget_seconds, sleep)
+    deadline = asyncio.get_running_loop().time() + budget_seconds
+    sweep = _Sweep(deadline, sleep)
+    try:
+        async with asyncio.timeout_at(deadline):
+            await _sweep_rows(runtime, orphans, now=now, sweep=sweep)
+    except TimeoutError:
+        log.warning("slack.turn.orphan_sweep_out_of_time", open_rows=len(orphans) - len(sweep.done))
+    return await _clear_open_rows(runtime, [r for r in orphans if r.id not in sweep.done], sweep)
 
+
+async def _sweep_rows(
+    runtime: SlackRuntime, orphans: Sequence[ThreadSessionRow], *, now: datetime, sweep: _Sweep
+) -> None:
     tenants = await list_tenants_by_platform(runtime.sessionmaker, platform="slack")
     team_id_by_tenant = {t.id: t.external_id for t in tenants}
 
@@ -593,13 +616,15 @@ async def retire_orphaned_turns(
     for row in orphans:
         by_tenant.setdefault(row.tenant_id, []).append(row)
 
-    gate = asyncio.Semaphore(_SWEEP_CONCURRENCY)
+    gate = asyncio.Semaphore(_ORPHAN_SWEEP_ROWS)
+    turns = {tenant_id: asyncio.Lock() for tenant_id in by_tenant}
 
     async def settle(client: AsyncWebClient | None, row: ThreadSessionRow) -> None:
-        async with gate:
-            await _retire_orphan_row(runtime, client, row, now=now, budget=budget)
+        # One row at a time in a workspace, so a hung one holds a single place.
+        async with turns[row.tenant_id], gate:
+            await _retire_orphan_row(runtime, client, row, now=now, sweep=sweep)
 
-    jobs: list[Awaitable[None]] = []
+    clients: dict[uuid.UUID, AsyncWebClient | None] = {}
     for tenant_id, rows in by_tenant.items():
         client: AsyncWebClient | None = None
         team_id = team_id_by_tenant.get(tenant_id)
@@ -628,61 +653,96 @@ async def retire_orphaned_turns(
                 for h in client.retry_handlers
                 if not isinstance(h, AsyncRateLimitErrorRetryHandler)
             ]
-        jobs.extend(settle(client, row) for row in rows)
-    await asyncio.gather(*jobs)
+        clients[tenant_id] = client
+    # Workspaces take turns, so no one waits behind another's rows.
+    ordered = [row for group in zip_longest(*by_tenant.values()) for row in group if row]
+    await asyncio.gather(*(settle(clients[row.tenant_id], row) for row in ordered))
 
 
-class _Budget:
-    """The time left to the whole sweep: every wait and every Slack call is held to it."""
+async def _clear_open_rows(
+    runtime: SlackRuntime, rows: Sequence[ThreadSessionRow], sweep: _Sweep
+) -> list[ThreadSessionRow]:
+    """Out of time: clear the markers in one transaction; the sessions are not left in use.
+
+    A session whose turn may still run is marked dead, as for one that cannot be stopped,
+    so the next turn in the thread starts a fresh one instead of sending into the old.
+    Those rows are returned, for `stop_orphan_sessions`.
+    """
+    to_stop: list[ThreadSessionRow] = []
+    async with runtime.sessionmaker.begin() as session:
+        for row in rows:
+            if row.active_turn_message_id is None:  # pragma: no cover - never listed
+                continue
+            if not await clear_active_turn_if_message_id(
+                session, id=row.id, expected_message_id=row.active_turn_message_id
+            ):
+                continue
+            if row.id not in sweep.idle:
+                await mark_dead(session, id=row.id)
+                to_stop.append(row)
+    return to_stop
+
+
+async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessionRow]) -> None:
+    """Best-effort `user.interrupt` for sessions the sweep had no time for, with its own limit."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(_STOP_SESSIONS_SECONDS):
+            await asyncio.gather(
+                *(
+                    interrupt_orphaned_session(
+                        runtime.anthropic,
+                        session_id=row.ma_session_id,
+                        scope=orphan_scope(row, platform="slack"),
+                    )
+                    for row in rows
+                )
+            )
+
+
+class _Sweep:
+    """One sweep's deadline, and which rows it finished or found idle."""
 
     def __init__(self, deadline: float, sleep: Callable[[float], Awaitable[None]]) -> None:
         self._deadline = deadline
         self._sleep = sleep
-
-    def left(self) -> float:
-        return max(0.0, self._deadline - asyncio.get_running_loop().time())
+        self.done: set[uuid.UUID] = set()
+        self.idle: set[uuid.UUID] = set()
 
     async def pause(self, seconds: float) -> bool:
-        """Wait `seconds` if they fit in what is left; False, without waiting, if not."""
-        if seconds > self.left():
+        """Wait `seconds` if they fit in the time left; False, without waiting, if not."""
+        if seconds > self._deadline - asyncio.get_running_loop().time():
             return False
         await self._sleep(seconds)
         return True
 
 
 async def _read_card(
-    client: AsyncWebClient, row: ThreadSessionRow, channel_id: str, message_id: str, budget: _Budget
+    client: AsyncWebClient, row: ThreadSessionRow, channel_id: str, message_id: str, sweep: _Sweep
 ) -> CardRead:
-    """Read the card, asking again a few times while the budget lasts; else UNREADABLE."""
+    """Read the card, asking again a few times while time lasts; else UNREADABLE."""
     for attempt in range(_SLACK_ATTEMPTS):
-        try:
-            async with asyncio.timeout(budget.left()):
-                reading = await read_turn_card(
-                    client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
-                )
-        except TimeoutError:
-            break
+        reading = await read_turn_card(
+            client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
+        )
         if reading.state is not CardRead.UNKNOWN:
             return reading.state
         log.warning("slack.turn.orphan_card_unreadable", thread_id=row.thread_id, attempt=attempt)
         wait = max(_SLACK_RETRY_PAUSE_SECONDS, reading.retry_after_seconds or 0.0)
-        if attempt == _SLACK_ATTEMPTS - 1 or not await budget.pause(wait):
+        if attempt == _SLACK_ATTEMPTS - 1 or not await sweep.pause(wait):
             break
     return CardRead.UNREADABLE
 
 
-async def _retrying(budget: _Budget, send: Callable[[], Awaitable[object]]) -> None:
-    """Send, asking again after a rate limit or an outage while the budget lasts."""
+async def _retrying(sweep: _Sweep, send: Callable[[], Awaitable[object]]) -> None:
+    """Send, asking again after a rate limit or an outage while time lasts."""
     for attempt in range(_SLACK_ATTEMPTS):
         try:
-            async with asyncio.timeout(budget.left()):
-                await send()
+            await send()
             return
         except _SLACK_UPDATE_ERRORS as err:
             if not is_transient_slack_error(err) or attempt == _SLACK_ATTEMPTS - 1:
                 raise
-            wait = max(_SLACK_RETRY_PAUSE_SECONDS, retry_after_of(err) or 0.0)
-            if not await budget.pause(wait):
+            if not await sweep.pause(max(_SLACK_RETRY_PAUSE_SECONDS, retry_after_of(err) or 0.0)):
                 raise
 
 
@@ -692,15 +752,16 @@ async def _retire_orphan_row(
     row: ThreadSessionRow,
     *,
     now: datetime,
-    budget: _Budget,
+    sweep: _Sweep,
 ) -> None:
     """Settle one orphaned turn.
 
     The card is read first. A card that already holds an answer or a notice is
     left as it is. A working card gets the finished answer if the provider has
-    it, and the cut-off notice if not. Only a cut-off turn is interrupted. A card that
-    is gone, or that Slack will not (or, within the budget, cannot) let us read, is
-    never written to: the marker is cleared and the turn interrupted.
+    it, and the cut-off notice if not. Whether the session is interrupted is decided
+    before any write and does not change after one: only a turn that did not finish is
+    interrupted. A card that is gone, or that Slack will not (or, in time, cannot) let us
+    read, is never written to.
     """
     message_id = row.active_turn_message_id
     if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
@@ -708,31 +769,37 @@ async def _retire_orphan_row(
     channel_id = row.active_turn_channel_id
     card = CardRead.GONE
     if client is not None and channel_id is not None:
-        card = await _read_card(client, row, channel_id, message_id, budget)
+        card = await _read_card(client, row, channel_id, message_id, sweep)
     if card in (CardRead.GONE, CardRead.UNREADABLE):
         decision = OrphanCardDecision("cut_off")
-        writable = False
     else:
         async with runtime.sessionmaker() as session:
             decision = await decide_orphan_card(
                 session, runtime.anthropic, row, card_is_working=card is CardRead.WORKING
             )
-        writable = client is not None and channel_id is not None
+    interrupt = decision.interrupts_session
+    if not interrupt:
+        sweep.idle.add(row.id)
+    writable = card in (CardRead.WORKING, CardRead.FINISHED)
     if writable and client is not None and channel_id is not None and decision.action != "leave":
         try:
             if (
                 decision.action == "deliver"
                 and decision.text
                 and not await _put_answer_on_card(
-                    client, channel_id, row.thread_id, message_id, decision.text, budget
+                    client, channel_id, row.thread_id, message_id, decision.text, sweep
                 )
             ):
                 decision = OrphanCardDecision("cut_off")
             if decision.action == "cut_off":
-                await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel_id,
-                    ts=message_id,
-                    **notice_update_fields(INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()),
+                await _retrying(
+                    sweep,
+                    partial(
+                        client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel_id,
+                        ts=message_id,
+                        **notice_update_fields(INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()),
+                    ),
                 )
             log.info(
                 "slack.turn.orphan_resumed"
@@ -751,16 +818,12 @@ async def _retire_orphan_row(
                 ),
             )
         except _SLACK_UPDATE_ERRORS as err:
-            # The card cannot be edited, now or within the budget: it says nothing more.
+            # The card cannot be edited, now or in time: it says nothing more.
             log.warning("slack.turn.orphan_retire_failed", thread_id=row.thread_id, error=str(err))
-            decision = OrphanCardDecision("cut_off")
     cleared = await retire_orphan_marker(
-        runtime.sessionmaker,
-        runtime.anthropic,
-        row,
-        platform="slack",
-        interrupt=decision.interrupts_session,
+        runtime.sessionmaker, runtime.anthropic, row, platform="slack", interrupt=interrupt
     )
+    sweep.done.add(row.id)
     if not cleared:
         log.info("slack.turn.orphan_marker_moved", thread_id=row.thread_id, message_id=message_id)
 
@@ -771,7 +834,7 @@ async def _put_answer_on_card(
     thread_ts: str,
     card_ts: str,
     text: str,
-    budget: _Budget,
+    sweep: _Sweep,
 ) -> bool:
     """The finished answer replaces the working card; any overflow follows in the thread.
 
@@ -783,7 +846,7 @@ async def _put_answer_on_card(
         return False
     first, block = deliveries[0]
     await _retrying(
-        budget,
+        sweep,
         partial(  # pyright: ignore[reportUnknownVariableType]
             client.chat_update,  # pyright: ignore[reportUnknownMemberType]
             channel=channel,
@@ -795,7 +858,7 @@ async def _put_answer_on_card(
     for chunk, overflow in deliveries[1:]:
         try:
             await _retrying(
-                budget,
+                sweep,
                 partial(  # pyright: ignore[reportUnknownVariableType]
                     client.chat_postMessage,  # pyright: ignore[reportUnknownMemberType]
                     channel=channel,

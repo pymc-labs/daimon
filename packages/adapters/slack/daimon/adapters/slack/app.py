@@ -79,6 +79,7 @@ from daimon.adapters.slack.boot_sweep import (
     recover_slack_card_intents,
     retire_orphaned_turns,
     snapshot_slack_card_intents,
+    stop_orphan_sessions,
 )
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
@@ -1085,7 +1086,9 @@ class SlackApp:
         delay_s = _ORPHAN_RECOVERY_RETRY_DELAY_S
         while True:
             try:
-                await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                unstopped = await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                if unstopped:
+                    self._spawn(stop_orphan_sessions(self.runtime, unstopped))
                 intents = await snapshot_slack_card_intents(self.runtime.sessionmaker)
                 if intents:
                     self._card_recovery_task = self._spawn(

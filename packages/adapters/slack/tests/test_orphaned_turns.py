@@ -26,7 +26,7 @@ import pytest
 import yarl
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.blockkit import ERROR_COLOR
-from daimon.adapters.slack.boot_sweep import retire_orphaned_turns
+from daimon.adapters.slack.boot_sweep import retire_orphaned_turns, stop_orphan_sessions
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet, encrypt_token
@@ -750,44 +750,88 @@ async def test_a_wait_longer_than_the_budget_is_not_taken(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
-async def test_one_workspace_that_does_not_answer_does_not_use_up_the_time_of_another(
-    db_session: AsyncSession,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
+async def _hung_workspace(
+    mock: Any, db: async_sessionmaker[AsyncSession], fernet_key: str, *, rows: int
 ) -> None:
+    """`rows` orphans in one workspace whose card reads never come back, and one healthy workspace."""
     from aioresponses import CallbackResult
 
-    fernet_key = Fernet.generate_key().decode()
-    await _seed_orphan(committing_sessionmaker, fernet_key, team_id="T_SLOW", message_id="12.1")
-    await _seed_orphan(
-        committing_sessionmaker,
-        fernet_key,
-        team_id="T_QUICK",
-        thread_id="2000.1",
-        message_id="12.2",
-    )
-    mock = fake_slack_web_client.mock
+    for n in range(rows):
+        await _seed_orphan(
+            db, fernet_key, team_id="T_HUNG", thread_id=f"{3000 + n}.1", message_id=f"12.{n}"
+        )
+    await _seed_orphan(db, fernet_key, team_id="T_QUICK", thread_id="2000.1", message_id="13.1")
     mock.clear()
 
-    async def slow(url: Any, **_kwargs: Any) -> CallbackResult:
+    async def hung(url: Any, **_kwargs: Any) -> CallbackResult:
         await asyncio.sleep(60)
         return CallbackResult(payload={"ok": True, "messages": []})  # pragma: no cover
 
-    # The slow workspace asks about thread 1000.1; the other one about 2000.1.
     mock.get(  # pyright: ignore[reportUnknownMemberType]
-        re.compile(r".*conversations\.replies.*ts=1000\.1.*"), callback=slow, repeat=True
+        re.compile(r".*conversations\.replies.*ts=3\d\d\d\.1.*"), callback=hung, repeat=True
     )
-    _show_card(mock, "12.2", working=True, thread_ts="2000.1")
+    _show_card(mock, "13.1", working=True, thread_ts="2000.1")
     mock.post(str(_UPDATE_URL), payload=CHAT_OK_PAYLOAD, repeat=True)  # pyright: ignore[reportUnknownMemberType]
-    provider, _interrupts = _answered_session("sesn_test", answer="Recovered answer")
+
+
+@pytest.mark.parametrize("rows", [2, 12])
+async def test_hung_rows_in_one_workspace_do_not_delay_another_and_the_sweep_ends_at_its_budget(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    rows: int,
+) -> None:
+    from sqlalchemy import text
+
+    fernet_key = Fernet.generate_key().decode()
+    await _hung_workspace(
+        fake_slack_web_client.mock, committing_sessionmaker, fernet_key, rows=rows
+    )
+    provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
     runtime = build_slack_runtime(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
+    started = asyncio.get_running_loop().time()
 
-    await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
+    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
 
+    assert asyncio.get_running_loop().time() - started < 2, "the sweep ends at its budget"
     updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
-    assert [u.kwargs["json"]["ts"] for u in updates] == ["12.2"]
+    assert [u.kwargs["json"]["ts"] for u in updates] == ["13.1"], "the healthy workspace finished"
+    assert await list_orphaned_turns(db_session, platform="slack") == [], "every marker is cleared"
+    assert len(unstopped) == rows, "the hung rows' sessions are left for the background stop"
+    dead = (
+        await db_session.execute(
+            text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
+        )
+    ).scalar_one()
+    assert dead == rows, "a session that may still run is not reused by the next turn"
+    assert interrupts.sent == [], "the sweep itself stops nothing once time is up"
+    await stop_orphan_sessions(runtime, unstopped)
+    assert len(interrupts.sent) == rows
+
+
+async def test_a_finished_answer_that_cannot_be_put_on_the_card_is_not_interrupted(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(db_session_factory, fernet_key, team_id="T_NOPUT", message_id="14.1")
+    mock = fake_slack_web_client.mock
+    mock.clear()
+    _show_card(mock, "14.1", working=True)
+    mock.post(  # pyright: ignore[reportUnknownMemberType]
+        str(_UPDATE_URL), payload={"ok": False, "error": "message_not_found"}, repeat=True
+    )
+    provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    assert interrupts.sent == [], "the turn had finished; a failed edit does not change that"
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
@@ -922,11 +966,11 @@ async def test_an_answer_with_nothing_to_show_sends_nothing_and_does_not_raise(
     fake_slack_web_client: Any,
 ) -> None:
     from daimon.adapters.slack.boot_sweep import (
-        _Budget,  # pyright: ignore[reportPrivateUsage]
         _put_answer_on_card,  # pyright: ignore[reportPrivateUsage]
+        _Sweep,  # pyright: ignore[reportPrivateUsage]
     )
 
-    budget = _Budget(asyncio.get_running_loop().time() + 5, asyncio.sleep)
+    budget = _Sweep(asyncio.get_running_loop().time() + 5, asyncio.sleep)
     shown = await _put_answer_on_card(
         fake_slack_web_client.client, "C_TEST", "1.1", "1.2", "", budget
     )

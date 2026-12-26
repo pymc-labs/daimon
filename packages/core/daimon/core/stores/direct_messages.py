@@ -150,45 +150,6 @@ async def get_conversation(
     return None if row is None else DirectMessageRow.model_validate(row)
 
 
-async def list_recent_private_chats(
-    session: AsyncSession, *, platform: str, cutoff: datetime, limit: int
-) -> list[tuple[DirectMessageRow, str]]:
-    """Chats, with their workspace's platform id, of unarchived workspaces changed since `cutoff`.
-
-    A chat of an archived workspace is left out before `limit` applies, so it never takes
-    the place of a live one.
-    """
-    rows = await session.execute(
-        select(DirectMessageConversation, Tenant.external_id)
-        .join(Tenant, Tenant.id == DirectMessageConversation.tenant_id)
-        .where(
-            DirectMessageConversation.platform == platform,
-            DirectMessageConversation.updated_at >= cutoff,
-            Tenant.archived_at.is_(None),
-        )
-        .order_by(DirectMessageConversation.updated_at.desc())
-        .limit(limit)
-    )
-    return [(DirectMessageRow.model_validate(row), external_id) for row, external_id in rows]
-
-
-async def note_handled_message(
-    session: AsyncSession, *, platform: str, route_key: str, external_user_id: str, message_id: str
-) -> None:
-    """Record a message another path answered (a workflow's question) as handled in its chat.
-
-    It then counts with the claimed ones: a catch-up after a restart skips it. A chat that
-    does not exist has nothing to record.
-    """
-    row = await session.get(
-        DirectMessageConversation, (platform, route_key, external_user_id), with_for_update=True
-    )
-    if row is None or message_id in row.recent_message_ids:
-        return
-    row.recent_message_ids = [*row.recent_message_ids, message_id][-50:]
-    await session.flush()
-
-
 async def get_conversation_in_scope(
     session: AsyncSession, *, tenant_id: uuid.UUID, scope_id: str
 ) -> DirectMessageRow | None:

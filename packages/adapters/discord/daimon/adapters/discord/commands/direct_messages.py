@@ -103,7 +103,6 @@ from daimon.core.stores.direct_messages import (
     dm_enabled,
     get_conversation,
     get_dm_agent_name,
-    note_handled_message,
 )
 from daimon.core.stores.domain import Role, TaskContinuationRow, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
@@ -1277,15 +1276,7 @@ class DirectMessageCog(commands.Cog):
         self._bursts.stop()
 
     @commands.Cog.listener()
-    async def on_message(
-        self, message: discord.Message, *, replay_of: DirectMessageRow | None = None
-    ) -> None:
-        """Answer a private message.
-
-        `replay_of` is the conversation a catch-up after a restart read the message
-        from. Such a message is answered only in that same conversation, and never
-        opens one: it is dropped if the chat has since gone, been moved or been switched.
-        """
+    async def on_message(self, message: discord.Message) -> None:
         if (
             self._unloaded
             or self.bot.draining
@@ -1301,15 +1292,6 @@ class DirectMessageCog(commands.Cog):
             for g in message.author.mutual_guilds
         )
         if await claim_message(self.bot.runtime, message, tenants):
-            # Answered here, so a catch-up after a restart must not answer it again.
-            async with self.bot.runtime.sessionmaker.begin() as session:
-                await note_handled_message(
-                    session,
-                    platform="discord",
-                    route_key=str(message.channel.id),
-                    external_user_id=str(message.author.id),
-                    message_id=str(message.id),
-                )
             return
         if pending is None:
             pending = self._open_pick(key)
@@ -1339,13 +1321,8 @@ class DirectMessageCog(commands.Cog):
                 if pending is None:
                     async with self._lock(key):
                         found = await self._conversation(message)
-                        if replay_of is not None and (
-                            found is None or found.scope_id != replay_of.scope_id
-                        ):
-                            self._suppress(message, "replay_conversation_changed")
-                            found = None
                         fresh = found is None
-                        if fresh and replay_of is None and self._open_pick(key) is None:
+                        if fresh and self._open_pick(key) is None:
                             opened = await self._open(message)
                             if isinstance(opened, _PendingSelection):
                                 pending = burst_key = opened

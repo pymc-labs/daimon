@@ -207,7 +207,6 @@ from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
-from daimon.core.stores.direct_messages import DirectMessageRow, list_recent_private_chats
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -844,11 +843,6 @@ async def requester_membership(guild: discord.Guild, external_user_id: str) -> M
 
 # Existing continuation callers retain the same live member lookup.
 _requester_role = requester_role
-
-
-#: How many recently active private chats are read from the database before the ones this
-#: installation does not serve are dropped and the cap applies.
-_PRIVATE_CHAT_SCAN_ROWS = 1000
 
 
 class DaimonBot(commands.Bot):
@@ -2976,67 +2970,6 @@ class DaimonBot(commands.Bot):
                         channel_id=channel_id,
                         error_type=type(err).__name__,
                     )
-        await self._replay_private_chats(cutoff)
-
-    async def _replay_private_chats(self, cutoff: datetime) -> None:
-        """Replay the recent private chats a restart could have made miss a message.
-
-        Only chats that were active inside the window, at most as many as one server
-        gets, and only after the newest message a chat already holds. A message goes
-        through the private-message cog as a live one does, so its checks apply, but only
-        into the conversation it was read from: it never opens one.
-        """
-        from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-
-        settings = self.runtime.settings.discord
-        cog = self.get_cog("DirectMessageCog")
-        if settings is None or not isinstance(cog, DirectMessageCog):
-            return
-        async with self.runtime.sessionmaker() as session:
-            found = await list_recent_private_chats(
-                session, platform="discord", cutoff=cutoff, limit=_PRIVATE_CHAT_SCAN_ROWS
-            )
-        # Only the workspaces this installation serves count towards the cap.
-        chats = [row for row, workspace in found if self._allows_guild(int(workspace))]
-        for chat in chats[: settings.startup_replay_channels_per_guild]:
-            # Continue from the newest message the conversation handled; one that has
-            # handled none has nothing to continue from.
-            handled = [int(i) for i in chat.recent_message_ids if i.isdecimal()]
-            if not handled:
-                continue
-            floor = max(discord.utils.time_snowflake(cutoff), *handled)
-            try:
-                async with asyncio.timeout(30):
-                    channel = self.get_channel(int(chat.route_key)) or await self.fetch_channel(
-                        int(chat.route_key)
-                    )
-                    if not isinstance(channel, discord.DMChannel):
-                        continue
-                    messages = [
-                        message
-                        async for message in channel.history(
-                            after=discord.Object(id=floor),
-                            oldest_first=True,
-                            limit=settings.startup_replay_messages_per_channel,
-                        )
-                        if str(message.author.id) == chat.external_user_id
-                        and not message.author.bot
-                        and str(message.id) not in chat.recent_message_ids
-                    ]
-
-                async def dispatch(chat: DirectMessageRow, messages: list[discord.Message]) -> None:
-                    for message in messages:
-                        await cog.on_message(message, replay_of=chat)
-
-                self._spawn(dispatch(chat, messages))
-                log.info("startup_replay.private_chat_scanned", messages=len(messages))
-            except (
-                discord.HTTPException,
-                discord.ClientException,
-                TimeoutError,
-                ValueError,
-            ) as err:
-                log.warning("startup_replay.private_chat_failed", error_type=type(err).__name__)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         """Async two-phase provisioning: provision (pending) → immediate welcome →
