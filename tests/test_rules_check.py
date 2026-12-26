@@ -23,8 +23,8 @@ sys.modules["rules_check"] = check
 _spec.loader.exec_module(check)
 
 RULE = "Do not patch our own code in a test."
-CLEAN = '{"findings": []}'
 LOOK = ("search", {"repo": "o/r", "pattern": "^o.e"})
+CLEAN = ("report", {"findings": []})
 
 
 def _commit(root: Path, files: dict[str, str]) -> None:
@@ -124,34 +124,46 @@ def test_a_hotfix_may_cover_a_symptom_when_it_names_the_follow_up() -> None:
     assert "Why." in usual[1]["content"] and "hint" not in usual[1]["content"]
 
 
-def test_the_model_looks_things_up_then_answers(repo: Path) -> None:
-    (rows, spent, model), sent = _run(repo, [_choice(None, LOOK), _choice(f"Done.\n{CLEAN}")])
-    assert rows == [] and model == "deepseek/some-checkpoint"
+def test_the_model_looks_things_up_then_reports(repo: Path) -> None:
+    row = {"rule": RULE, "file": "a.py"}
+    report = _choice(None, ("report", {"findings": [row]}))
+    (rows, spent, model), sent = _run(repo, [_choice(None, LOOK), report])
+    assert rows == [row] and model == "deepseek/some-checkpoint"
     told = {"role": "tool", "tool_call_id": "c0", "content": "a.py:1:one"}
     assert sent[1]["messages"][-1] == told
     assert (spent["rounds"], spent["cached"], spent["microusd"]) == (2, 8, 20_000)
 
 
 @pytest.mark.parametrize("limits", [{"max_usd": 0.01}, {"max_rounds": 1}, {"max_s": 0}])
-def test_a_limit_ends_the_looking_with_an_answer(repo: Path, limits: dict[str, float]) -> None:
-    _, sent = _run(repo, [_choice(None, LOOK), _choice(CLEAN)], **limits)
-    assert [body["tool_choice"] for body in sent] == ["auto", "none"]
-    assert sent[1]["messages"][-1]["content"] == check.AGAIN
+def test_a_limit_ends_the_looking(repo: Path, limits: dict[str, float]) -> None:
+    look, clean = _choice(None, LOOK), _choice(None, CLEAN)
+    (rows, _, _), sent = _run(repo, [look, look, clean], **limits)
+    assert rows == [] and sent[2]["messages"][-1]["content"] == check.REPORT_NOW
+    with pytest.raises(check.NoAnswer):
+        _run(repo, [look] * 9, **limits)
 
 
 def test_an_answer_cut_off_by_thinking_is_asked_again_with_less(repo: Path) -> None:
-    _, sent = _run(repo, [_choice("", end="length"), _choice(CLEAN)])
-    assert [body["reasoning"]["effort"] for body in sent] == ["medium", "low"]
+    _, sent = _run(repo, [_choice("", end="length"), _choice(None, CLEAN)])
+    assert [body["reasoning"]["effort"] for body in sent] == ["high", "low"]
 
 
-@pytest.mark.parametrize("text", [None, "All good.", '{"findings": ["text"]}', '{"other": 1}'])
-def test_an_unreadable_answer_is_asked_for_once_more_and_never_counts_as_clean(
-    repo: Path, text: str | None
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _choice(None),
+        _choice("All good."),
+        _choice(None, ("report", {"findings": ["text"]})),
+        _choice(None, ("report", {"other": 1})),
+    ],
+)
+def test_no_usable_report_is_asked_for_again_and_never_counts_as_clean(
+    repo: Path, answer: Any
 ) -> None:
-    (rows, _, _), sent = _run(repo, [_choice(text), _choice(CLEAN)])
-    assert rows == [] and sent[1]["tool_choice"] == "none"
+    (rows, _, _), _ = _run(repo, [answer, _choice(None, CLEAN)])
+    assert rows == []
     with pytest.raises(check.NoAnswer):
-        _run(repo, [_choice(text), _choice(text)])
+        _run(repo, [answer] * 9, max_rounds=2)
 
 
 def test_the_tools_read_committed_files_and_nothing_else(repo: Path) -> None:
