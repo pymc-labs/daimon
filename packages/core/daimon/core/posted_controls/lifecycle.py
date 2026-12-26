@@ -7,6 +7,7 @@ on its live view. Their timeout and cancellation policies intentionally differ.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -281,10 +282,8 @@ class PostedConfirmations[Card: PromptCard]:
         goes on as for any other press. An unknown token, or a post that failed, is None; so is
         a post still going after the wait, and `missing_message` then says to press again."""
         if (posting := self._posting.get(token)) is not None:
-            try:
+            with contextlib.suppress(TimeoutError):  # the post may end as the wait does
                 await asyncio.wait_for(posting.wait(), timeout=self._post_wait_s)
-            except TimeoutError:
-                return None
         return self.cards.get(token)
 
     def missing_message(self, token: str) -> str:

@@ -204,6 +204,25 @@ async def test_a_press_that_outwaits_a_slow_post_is_told_to_press_again_and_the_
     assert await asyncio.wait_for(asking, 1) == "approved"
 
 
+async def test_a_press_whose_wait_ends_as_the_post_does_gets_the_card():
+    controls = PostedConfirmations[_Card](post_wait_s=0)
+    prompt, release, tokens = _prompt(30), asyncio.Event(), []
+
+    async def post(token: str) -> _Card:
+        tokens.append(token)
+        await release.wait()
+        return _Card(prompt)
+
+    asking = asyncio.create_task(controls.confirm(prompt, post=post, retire=_retire))
+    await asyncio.sleep(0)
+    (token,) = tokens
+    pressed = asyncio.create_task(controls.card(token))
+    release.set()
+    assert await asyncio.wait_for(pressed, 1) is not None
+    assert controls.claim(token, "U1", "approved") is None
+    assert await asyncio.wait_for(asking, 1) == "approved"
+
+
 async def test_a_press_while_the_post_is_recorded_answers_and_a_cancel_there_retires_the_card():
     """`after_post` runs with the card registered, inside the block that retires it."""
     controls = PostedConfirmations[_Card]()
