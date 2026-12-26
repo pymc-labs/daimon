@@ -1708,6 +1708,41 @@ async def test_an_approval_tool_sent_through_call_tool_is_refused_without_a_card
     assert prompts == []
 
 
+async def test_an_approval_tool_whose_feature_is_off_is_said_to_be_off_not_listed() -> None:
+    """The tool is not listed when its feature is Off here, so "call it directly" misleads."""
+    from daimon.core.features.registry import FEATURES
+    from daimon.core.features.tool_gate import gated_tools
+
+    fa = FakeAnthropic()
+    _script(
+        fa,
+        ("tu_pub", DAIMON_SERVER_NAME, "call_tool"),
+        inputs={"tu_pub": _proxied("publish_report", title="Q3")},
+    )
+
+    async def _no_card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        raise AssertionError("no card for a tool that is off")
+
+    await run_turn_on_leg(
+        fa,
+        user_message="publish",
+        tool_confirmation=chat_tool_confirmation(
+            ToolSafetyPolicy(enabled=True, agent_rules=True),
+            requester_platform_user_id="U1",
+            confirm=_no_card,
+            trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+            daimon_rules=True,
+            hidden_tools=gated_tools(["report_publish"]),
+        ),
+    )
+
+    [sent] = _confirmations(fa)
+    message = str(sent["deny_message"])
+    assert sent["result"] == "deny"
+    assert f"{FEATURES['report_publish'].name} is turned off here" in message
+    assert "directly" not in message and "Nothing was done" in message
+
+
 async def test_an_unattended_turn_gates_before_its_message_and_each_confirmation() -> None:
     """Review B, finding 1: one boundary for every unattended send."""
     from daimon.core.turn.driver import unattended_sends

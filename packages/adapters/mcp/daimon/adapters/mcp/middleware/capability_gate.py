@@ -40,7 +40,7 @@ from daimon.core.door_registration import personal_registrations
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
-from daimon.core.features.surface import ask_to_turn_on
+from daimon.core.features.surface import turned_off_text
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
     MERGED_TOOL_FEATURES,
@@ -87,10 +87,7 @@ UNSET_REASON: Final = "capability_unset"
 
 
 def _refusal(tool: str, key: str) -> str:
-    return (
-        f"{FEATURES[key].name} is turned off here, so {tool} can't run. Nothing was done. "
-        f"{ask_to_turn_on(FEATURES[key])}"
-    )
+    return turned_off_text(tool, FEATURES[key])
 
 
 def _unset_refusal(tool: str, key: str) -> str:

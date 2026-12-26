@@ -105,6 +105,15 @@ def ask_to_turn_on(spec: FeatureSpec) -> str:
     return "Ask an admin or an owner to turn it on."
 
 
+def turned_off_text(tool: str, spec: FeatureSpec) -> str:
+    """The refusal for `tool` while its feature `spec` is Off here; one wording for the
+    server's gate and the turn's approval check."""
+    return (
+        f"{spec.name} is turned off here, so {tool} can't run. Nothing was done. "
+        f"{ask_to_turn_on(spec)}"
+    )
+
+
 def unavailable_text(spec: FeatureSpec, reason: str) -> str:
     if reason == "depends_on":
         needs = ", ".join(FEATURES[key].name for key in spec.depends_on if key in FEATURES)

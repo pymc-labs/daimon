@@ -51,6 +51,8 @@ from daimon.core.door_approval import (
     WRITE_ALREADY_DONE,
     WRITE_CHECK_FIRST,
 )
+from daimon.core.features.registry import FEATURES
+from daimon.core.features.tool_gate import server_gate_key
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
@@ -463,20 +465,32 @@ def _skips_daimon_rules(
 
 
 def _proxied_approval_refusal(
-    call: ToolCall, sent_as: str, *, attended: bool
+    call: ToolCall, sent_as: str, *, attended: bool, hidden_tools: frozenset[str] = frozenset()
 ) -> ToolConfirmationResult | None:
     """A tool that waits for the person's Approve, sent through `call_tool`.
 
     The server refuses it too (`proxy_refusal`); a card here would approve
-    nothing, so the model is told at once to call it directly.
+    nothing, so the model is told at once to call it directly. A tool that a feature
+    turned Off here (`hidden_tools`) is not listed, so it is told that instead.
     """
     if call.tool_name == sent_as or (message := proxy_refusal(call.tool_name)) is None:
         return None
+    off = call.tool_name in hidden_tools
+    if off:
+        # Imported here: the feature surface reaches the agent writers, which reach this module.
+        from daimon.core.features.surface import turned_off_text
+
+        key = server_gate_key(call.tool_name)
+        message = (
+            turned_off_text(call.tool_name, FEATURES[key])
+            if key is not None
+            else f"{call.tool_name} isn't available here. Nothing was done."
+        )
     log.info(
         "tool_safety.decided",
         tool=call.key,
         outcome="deny",
-        reason="proxied_approval_tool",
+        reason="feature_off" if off else "proxied_approval_tool",
         attended=attended,
         via=sent_as,
     )
@@ -1181,6 +1195,7 @@ def unattended_decider(
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
     routine_approval: Callable[[ToolCall], Awaitable[bool]] | None = None,
+    hidden_tools: frozenset[str] = frozenset(),
 ) -> ToolCallDecider:
     """Decider for runs nobody is watching: reads run, writes are refused
     unless the operator allowed them there. `owner_tools` run as their owner's
@@ -1192,7 +1207,11 @@ def unattended_decider(
             return _unseen_refusal(call)
         sent_as = call.tool_name
         call = unwrap_daimon_call(call, trusted_servers)
-        if (refusal := _proxied_approval_refusal(call, sent_as, attended=False)) is not None:
+        if (
+            refusal := _proxied_approval_refusal(
+                call, sent_as, attended=False, hidden_tools=hidden_tools
+            )
+        ) is not None:
             return refusal
         rule, read_error = await rule_for(
             policy,
@@ -1272,6 +1291,7 @@ def interactive_decider(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     page_publish_for: PagePublishLookup | None = None,
+    hidden_tools: frozenset[str] = frozenset(),
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1288,7 +1308,11 @@ def interactive_decider(
             return _unseen_refusal(call)
         sent_as = call.tool_name
         call = unwrap_daimon_call(call, trusted_servers)
-        if (refusal := _proxied_approval_refusal(call, sent_as, attended=True)) is not None:
+        if (
+            refusal := _proxied_approval_refusal(
+                call, sent_as, attended=True, hidden_tools=hidden_tools
+            )
+        ) is not None:
             return refusal
         rule, read_error = await rule_for(
             policy, call, rules_for, skip=_skips_daimon_rules(call, trusted_servers, daimon_rules)
@@ -1482,6 +1506,7 @@ def chat_tool_confirmation(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     page_publish_for: PagePublishLookup | None = None,
+    hidden_tools: frozenset[str] = frozenset(),
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1512,6 +1537,7 @@ def chat_tool_confirmation(
             server_urls=server_urls,
             skill_update_for=skill_update_for,
             page_publish_for=page_publish_for,
+            hidden_tools=hidden_tools,
         )
         if attended
         else unattended_decider(
@@ -1521,6 +1547,7 @@ def chat_tool_confirmation(
             rules_for=rules_for,
             annotations_for=annotations_for,
             daimon_rules=daimon_rules,
+            hidden_tools=hidden_tools,
         )
     )
     if not policy.enabled and not provider_permissions:
