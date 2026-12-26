@@ -195,6 +195,11 @@ class World:
         await runner.sweep()
         await asyncio.gather(*runner.tasks.values())
 
+    async def delivered(self, runner: ReviewRunner, ask_id: uuid.UUID) -> None:
+        """A short delivery lease can leave the post for the following sweep."""
+        if (await self.row(ask_id)).state == "delivering":
+            await self.drain(runner)
+
     async def row(self, ask_id: uuid.UUID) -> GithubAskRow:
         async with self.sm() as db:
             row = await store.get(db, ask_id)
@@ -294,16 +299,22 @@ async def test_an_estimate_keeps_tokens_unknown_and_reaches_the_workspace(world:
 
 
 async def test_the_next_review_is_told_what_the_last_one_found(world: World) -> None:
-    await world.ask()
-    await world.drain(world.runner(Model([review_text(FINDING)])))
-    await world.ask()
+    first = await world.ask()
+    runner = world.runner(Model([review_text(FINDING)]))
+    await world.drain(runner)
+    await world.delivered(runner, first)
+    second = await world.ask()
     model = Model([review_text(earlier=[{"index": 0, "status": "fixed"}])])
-    await world.drain(world.runner(model))
+    runner = world.runner(model)
+    await world.drain(runner)
+    await world.delivered(runner, second)
     assert "Wrong sign" in model.orders[0].prompt, "the reviewer sees its earlier finding"
     assert "Fixed: Wrong sign" in world.github.reviews[1]["body"], "and says it was fixed"
     third = await world.ask()
     model = Model([review_text()])
-    await world.drain(world.runner(model))
+    runner = world.runner(model)
+    await world.drain(runner)
+    await world.delivered(runner, third)
     assert "Wrong sign" not in model.orders[0].prompt, "a fixed finding is not carried on"
     assert (await world.row(third)).state == "done", "the third review ends too"
 
@@ -323,9 +334,11 @@ async def test_unavailable_changed_files_are_named_even_if_the_model_claims_them
         {"filename": "renamed.py", "status": "renamed", "patch": "@@ -1 +1 @@"},
         {"filename": "mode.py", "status": "modified"},
     ]
-    await world.ask()
+    ask_id = await world.ask()
     names = [item["filename"] for item in world.github.changed_files]
-    await world.drain(world.runner(Model([review_text(files_read=names)])))
+    runner = world.runner(Model([review_text(files_read=names)]))
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
     body = world.github.reviews[0]["body"]
     for path in ("deleted.py", "binary.png", "renamed.py", "mode.py"):
         assert path in body, f"{path} was named as unread"
@@ -498,12 +511,14 @@ async def test_a_restart_between_github_post_and_finish_does_not_post_twice(worl
 async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
     model = Model(["Because of `a.py`, says @bo.", "In the thread."])
     runner = world.runner(model)
-    await world.ask("question")
+    first = await world.ask("question")
     await world.drain(runner)
+    await world.delivered(runner, first)
     assert world.github.comments[100].startswith("Because of `a.py`"), "the answer is the comment"
     assert "@bo" not in world.github.comments[100], "it notifies no one"
     done = await world.ask("question", reply_to=70)
     await world.drain(runner)
+    await world.delivered(runner, done)
     assert world.github.replies[0][0] == "70", "a line question is answered in its thread"
     assert list(world.github.comments) == [100], "its status comment is gone"
     assert (await world.row(done)).result_url == "https://r/reply", "the record links to it"
@@ -552,7 +567,9 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
     world.github.head_after_diff = "c" * 40
     world.github.pushers.pop("ana")
     second = Model([review_text()], cost=Decimal("0.30"))
-    await world.drain(world.runner(second))
+    resumed = world.runner(second)
+    await world.drain(resumed)
+    await world.delivered(resumed, ask_id)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("0.30")), "one run is on its bill"
     assert not second.orders and len(second.resumed) == 1, "no second model pass starts"
@@ -1324,7 +1341,7 @@ async def test_a_stop_passes_the_off_switch(world: World) -> None:
         )
     await world.drain(world.runner(Model([])))
     assert (await world.row(stop_id)).state == "done"
-    assert (await world.row(waiting)).stop_requested
+    assert (await world.row(waiting)).state in ("ignored", "stopped")
 
 
 async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
