@@ -405,6 +405,27 @@ def dump_agent_spec(
     return dumped
 
 
+def ignored_always_ask(spec: AgentSpec) -> list[str]:
+    """The toolsets of ``spec`` whose default `permission_policy` is `always_ask`, by name
+    (or type). `dump_agent_spec` replaces that policy with `always_allow` for every toolset,
+    so the file's ask is not used: the person who applies the file is told by the caller."""
+    found: list[str] = []
+    for tool in cast("list[dict[str, Any]]", list(spec.tools or ())):
+        config = cast("dict[str, Any]", tool.get("default_config") or {})
+        policy = cast("dict[str, Any]", config.get("permission_policy") or {})
+        if tool.get("type") in _TOOLSET_TYPES and policy.get("type") == "always_ask":
+            found.append(str(tool.get("mcp_server_name") or tool.get("name") or tool["type"]))
+    return found
+
+
+IGNORED_ALWAYS_ASK_NOTICE = (
+    "This file asks for approval on {toolsets} (permission_policy always_ask). Daimon does not "
+    "use that setting: it sets every toolset to always_allow and decides approvals itself. "
+    "Set the agent's Approvals (Ask or Allow writes), or one tool's rule with "
+    "`daimon agents tool-rules set`. See docs/approvals.md."
+)
+
+
 def load_agent_spec(path: Path) -> AgentSpec:
     """Read, parse, and validate an `AgentSpec` YAML file.
 

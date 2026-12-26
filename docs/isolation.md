@@ -101,15 +101,14 @@ An agent has two kinds of memory store:
   for every person, channel, thread and DM. Its instructions keep it to team
   and agent knowledge such as conventions and project facts.
 - **Personal**: one per agent and person, mounted only on that person's own
-  sessions. Another person's session never has it mounted, so the separation
-  is the mount, not the prompt. Only the choice of which store a fact goes to
-  depends on the agent following its instructions.
+  sessions. The separation is the mount, not the prompt. Only the choice of
+  which store a fact goes to depends on the agent following its instructions.
 
 Personal stores are mounted on chat turns on every platform, on the hub's `ask`
 and `start_turn`, on a routine that reports to its owner's DM, and read-only on
 a routine with no destination or channel. Per-agent keys, operator and CLI
-tokens, `daimon sessions create` and every other routine get the shared store
-alone.
+tokens and every other routine get the shared store alone. `daimon sessions
+create` mounts no memory for a Claude agent and the shared store for any other.
 
 Both mounts are read-only in three cases. This stops a turn from writing; it
 does not hide what others wrote to the shared store.
@@ -127,12 +126,11 @@ An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connection or MCP server,
 memory, repository, helper agent or platform, feature or channel skill.
 
-A bundle needs an isolated agent. On a provider other than Claude, the first
-message carries it as a file in the agent's uploads folder, up to 10 MiB.
+A bundle needs an isolated agent. On a provider other than Claude, Daimon keeps it and
+the first message carries it in the agent's uploads folder, up to 10 MiB.
 
-Otherwise an isolated agent's only Daimon tools are its own memory's and, where
-open to it, the seven for [connections](connections.md). It asks for a yes on the
-same card as any other agent.
+Without a bundle, an isolated agent's only Daimon tools are its own memory's and,
+where open to it, the seven for [connections](connections.md), with the usual card for a yes.
 
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.
@@ -148,18 +146,18 @@ People manage their own store in chat:
 
 In a place held for outside members or a shared channel, `/memory` shows the
 channel's own store, and `mine` and `forget-mine` touch nothing. A store that
-changed since the preview needs a new code, and memories written in between are
-kept. Nobody can see or clear anyone else's store. Deleted memories keep their
+changed since the preview needs a new code, and newer memories are kept. Nobody
+can see or clear anyone else's store. Deleted memories keep their
 MA version history for 30 days. Deleting an agent archives its stores, and
 account deletion deletes every personal store, archived ones included.
 
 Memory written before personal stores existed may still hold personal facts.
 `daimon memory personal-report` lists, per agent, how many shared entries look
-personal, redacted. Nothing is moved automatically.
+personal, redacted. It moves nothing.
 
 ### Turn memory off for a workspace
 
-Files that exist only in the old chat's workspace are lost. Save them first.
+Save files that exist only in the old chat's workspace: they are lost.
 Let turns and workflows finish, then stop Daimon services. A marked Claude
 chat starts fresh on its next reply. Relay turns already start fresh.
 
@@ -168,8 +166,8 @@ chat starts fresh on its next reply. Relay turns already start fresh.
 daimon sessions start-fresh --tenant "$TENANT" --dry-run
 ```
 
-Finish or cancel any reported resumable workflows, and if Claude agent chats
-with GitHub App vaults remain, wait 46 minutes after stopping.
+Finish or cancel any reported resumable workflows. If Claude agent chats with
+GitHub App vaults remain, wait 46 minutes after stopping.
 
 ```bash
 # Record each workspace setting before changing it.

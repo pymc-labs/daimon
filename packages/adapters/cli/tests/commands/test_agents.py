@@ -1438,6 +1438,49 @@ async def test_agents_create_stamps_spec_hash_guidance_and_guild_account(
     )
 
 
+async def test_agents_create_tells_the_person_that_always_ask_is_not_used(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A file's always_ask is replaced by always_allow; the person who applies it is told."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+        await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
+        tenant_id = tenant.id
+    created: list[dict[str, object]] = []
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        created.append(json.loads(req.content))
+        return httpx.Response(
+            200, json=_agent_json(agent_id="ag_new", name="asking-agent", tenant_id=tenant_id)
+        )
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([]))
+    router.add("POST", r"/v1/agents", on_create)
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, highlight=False, width=200)
+    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(
+        "name: asking-agent\nmodel: claude-sonnet-4-6\nsystem: hello\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: example\n"
+        "    default_config:\n      permission_policy:\n        type: always_ask\n"
+    )
+
+    await agents_create(rt=rt, console=console, path=spec_path)
+
+    said = " ".join(buffer.getvalue().split())
+    assert "asks for approval on example" in said
+    assert "Approvals" in said and "daimon agents tool-rules set" in said
+    [toolset] = [
+        t for t in cast(list[dict[str, object]], created[0]["tools"]) if t["type"] == "mcp_toolset"
+    ]
+    assert cast(dict[str, object], toolset["default_config"])["permission_policy"] == {
+        "type": "always_allow"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Task 2: agents_fork — three-merge sequence + destination collision guard
 # ---------------------------------------------------------------------------

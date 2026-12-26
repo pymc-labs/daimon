@@ -19,11 +19,16 @@ import pytest
 from daimon.core.agent_guidance import (
     CREDENTIAL_GUIDANCE_BLOCK,
     NEW_TOOLS_GUIDANCE_BLOCK,
+    NO_MEMORY_GUIDANCE_BLOCK,
+    NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
     SAFETY_BLOCK,
     apply_credential_guidance,
     has_new_own_tools_in,
     without_credential_guidance,
 )
+from daimon.core.features.model_input import MEMORY_KEYS, memory_applies
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.own_tools import REPLACED_OWN_TOOLS
 
 
@@ -566,13 +571,12 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
         sent.append(payload)
         return agent
 
-    async def features(*_args: object, **_kwargs: object) -> dict[str, object]:
-        return {}
+    async def features(*_args: object, **_kwargs: object) -> FeatureSnapshot:
+        return _agent_features(guidance=True, memory=True)
 
     monkeypatch.setattr(agent_editing, "update_agent_with_version_retry", retry)
     monkeypatch.setattr(agent_editing, "ma_update_agent", update)
     monkeypatch.setattr(agent_editing, "resolve_agent_features", features)
-    monkeypatch.setattr(agent_editing, "guidance_applies", lambda **_: True)
     actor = agent_editing.AgentActor(
         tenant_id=uuid.uuid4(),
         account_id=uuid.uuid4(),
@@ -593,11 +597,83 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
     assert payload["system"] == apply_credential_guidance("My own instructions", new_tools=after)
 
 
+def _agent_features(*, guidance: bool, memory: bool) -> FeatureSnapshot:
+    """A snapshot as `resolve_agent_features` gives: the guidance and the three memory keys."""
+    on = {"guidance": guidance, **{key: memory for key in MEMORY_KEYS}}
+    return FeatureSnapshot(
+        FeaturePlace(uuid.uuid4(), ""),
+        0,
+        {key: ResolvedFeature(key, "on" if value else "off", "agent") for key, value in on.items()},
+    )
+
+
+_MEMORY_PATH = "/mnt/memory"
+# The text of an agent with memory on, as shipped before the memory wording was chosen per
+# agent: its prompt, and so its spec hash, must not move.
+_SHIPPED_SHA256 = {
+    "old tools": "396201107a0f81a9dbc16b66e62005bd49b96e51a2d62c22507980d8c2f149b9",
+    "new tools": "0149b04e88d2c0f83c56bc64505588bec6921eb970e6a2a6b022c6b1e161948b",
+}
+
+
+def test_an_agent_with_memory_keeps_its_exact_guidance_text() -> None:
+    sha = {
+        "old tools": hashlib.sha256(CREDENTIAL_GUIDANCE_BLOCK.encode()).hexdigest(),
+        "new tools": hashlib.sha256(NEW_TOOLS_GUIDANCE_BLOCK.encode()).hexdigest(),
+    }
+    assert sha == _SHIPPED_SHA256
+    for new_tools in (False, True):
+        with_memory = apply_credential_guidance("Mine", new_tools=new_tools, memory=True)
+        assert with_memory == apply_credential_guidance("Mine", new_tools=new_tools)
+        assert _MEMORY_PATH in with_memory
+
+
+@pytest.mark.parametrize("new_tools", [False, True])
+def test_an_agent_without_memory_is_not_told_about_a_memory_store(new_tools: bool) -> None:
+    without = apply_credential_guidance("Mine", new_tools=new_tools, memory=False)
+    assert _MEMORY_PATH not in without and "memory store" not in without
+    # Only that clause differs: the rest of the block is the memory-on text.
+    block = NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK if new_tools else NO_MEMORY_GUIDANCE_BLOCK
+    assert block in without
+    assert "your keys and mounted files (/mnt/session/uploads)" not in without
+    assert "Your keys and mounted files (/mnt/session/uploads) are not in" in without
+    assert apply_credential_guidance(without, new_tools=new_tools, memory=False) == without
+
+
+def test_switching_memory_on_or_off_rewrites_the_block_the_next_time_it_is_written() -> None:
+    """The block is the agent's: it follows memory when the agent is next saved, reconciled
+    or backfilled, and a prompt written either way converges, never stacks."""
+    off = apply_credential_guidance("Mine", memory=False)
+    on = apply_credential_guidance(off, memory=True)
+    assert on == apply_credential_guidance("Mine")
+    assert apply_credential_guidance(on, memory=False) == off
+    assert off.count("<!-- daimon:credential-guidance") == 1, "never stacked"
+
+
+@pytest.mark.parametrize(
+    ("keys", "applies"),
+    [
+        ({"memory_shared"}, True),
+        ({"memory_personal"}, True),
+        ({"memory_channel"}, True),
+        (set[str](), False),
+    ],
+)
+def test_memory_applies_when_any_store_can_be_mounted(keys: set[str], applies: bool) -> None:
+    found = {
+        key: ResolvedFeature(key, "on" if key in keys else "off", "agent") for key in MEMORY_KEYS
+    }
+    snapshot = FeatureSnapshot(FeaturePlace(uuid.uuid4(), ""), 0, found)
+    assert memory_applies(snapshot) is applies
+
+
 def test_guidance_blocks_contain_no_em_or_en_dashes() -> None:
     """Guidance text avoids em/en dashes so the system prompt does not prime them."""
     for name, block in (
         ("CREDENTIAL_GUIDANCE_BLOCK", CREDENTIAL_GUIDANCE_BLOCK),
         ("NEW_TOOLS_GUIDANCE_BLOCK", NEW_TOOLS_GUIDANCE_BLOCK),
+        ("NO_MEMORY_GUIDANCE_BLOCK", NO_MEMORY_GUIDANCE_BLOCK),
+        ("NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK", NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK),
         ("SAFETY_BLOCK", SAFETY_BLOCK),
     ):
         assert "—" not in block, f"{name} must not contain em dashes"

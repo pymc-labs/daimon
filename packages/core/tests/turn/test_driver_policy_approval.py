@@ -1572,7 +1572,9 @@ async def test_an_approval_tool_sent_through_call_tool_is_refused_without_a_card
     )
 
     [sent] = _confirmations(fa)
-    assert sent["result"] == "deny" and "Call publish_report directly" in str(sent["deny_message"])
+    assert sent["result"] == "deny" and "publish_report can't run through call_tool" in str(
+        sent["deny_message"]
+    )
     assert prompts == []
 
 

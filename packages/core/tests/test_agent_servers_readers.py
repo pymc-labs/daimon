@@ -51,6 +51,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "connector_relay",
                 "continuity/watch_turn",
                 "evals/runner/tools",
+                "headless_runner",
                 "mcp_personal_servers",
                 "session_preparation_stages",
                 "session_snapshot",
@@ -70,6 +71,8 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         ),
         MCP + "tools/_session_gate.py",
         MCP + "tools/agent_chat.py",
+        "adapters/cli/daimon/adapters/cli/commands/sessions.py",
+        "adapters/cli/daimon/adapters/cli/run/command.py",
     ),
     "looks for Daimon's own or the operator's servers, which stay in the definition": (
         *(
@@ -85,6 +88,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         ),
         MCP + "tools/task_continuity.py",
         "adapters/cli/daimon/adapters/cli/commands/agents.py",
+        "adapters/cli/daimon/adapters/cli/commands/mcp_signed_pairs.py",
         *(
             f"adapters/cli/daimon/adapters/cli/commands/cutover/{name}.py"
             for name in ("swap", "swap_apply", "swap_report", "swap_spaces")
@@ -97,6 +101,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         CORE + "spaces.py",
         "adapters/cli/daimon/adapters/cli/commands/spaces.py",
     ),
+    "the servers an operator's sign-in client is for": (CORE + "mcp_oauth/connector_tokens.py",),
     "the recorded servers of an eval case": (MCP + "eval_mcp.py",),
     "`AgentDetails.mcp_servers`, which shows the definition alone": (
         CORE + "here_card.py",

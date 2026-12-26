@@ -91,13 +91,24 @@ def _prompt_hashes() -> tuple[str, str, str]:
     from daimon.core.agent_guidance import (
         CREDENTIAL_GUIDANCE_BLOCK,
         NEW_TOOLS_GUIDANCE_BLOCK,
+        NO_MEMORY_GUIDANCE_BLOCK,
+        NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
         SAFETY_BLOCK,
     )
     from daimon.core.turn_origin import ROUTINE_WEB_SENTENCE
 
     return (
         _sha256(SAFETY_BLOCK),
-        _sha256(CREDENTIAL_GUIDANCE_BLOCK + "\0" + NEW_TOOLS_GUIDANCE_BLOCK),
+        _sha256(
+            "\0".join(
+                [
+                    CREDENTIAL_GUIDANCE_BLOCK,
+                    NEW_TOOLS_GUIDANCE_BLOCK,
+                    NO_MEMORY_GUIDANCE_BLOCK,
+                    NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
+                ]
+            )
+        ),
         _sha256("\0".join([*sample_controls(), ROUTINE_WEB_SENTENCE])),
     )
 

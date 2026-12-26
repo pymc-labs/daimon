@@ -71,7 +71,12 @@ from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
-from daimon.core.specs import load_agent_spec
+from daimon.core.specs import (
+    IGNORED_ALWAYS_ASK_NOTICE,
+    AgentSpec,
+    ignored_always_ask,
+    load_agent_spec,
+)
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
 from daimon.core.stores.identity import get_or_create_cli_principal
@@ -685,6 +690,12 @@ def agents_create_command(
     run_cli(_with_defaults(), console=console)
 
 
+def _tell_ignored_always_ask(console: Console, spec: AgentSpec) -> None:
+    """Say so when the file asks for approval at a toolset: Daimon does not use that setting."""
+    if toolsets := ignored_always_ask(spec):
+        console.print(IGNORED_ALWAYS_ASK_NOTICE.format(toolsets=", ".join(toolsets)))
+
+
 async def agents_create(
     *,
     rt: CliRuntime,
@@ -695,6 +706,7 @@ async def agents_create(
     yes: bool = False,
 ) -> None:
     spec = load_agent_spec(path)
+    _tell_ignored_always_ask(console, spec)
     if model is not None and model.provider == DEFAULT_BACKEND:
         spec.model = resolve_model(model.id)
     async with rt.sessionmaker() as session, session.begin():
@@ -820,6 +832,7 @@ async def agents_update(
     yes: bool = False,
 ) -> None:
     spec = load_agent_spec(path)
+    _tell_ignored_always_ask(console, spec)
     if spec.name != name:
         raise SpecError(
             f"cannot rename {name!r} -> {spec.name!r} via update; agent names are identity. "

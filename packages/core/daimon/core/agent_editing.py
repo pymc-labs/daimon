@@ -56,10 +56,12 @@ from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError
 from daimon.core.features.model_input import (
+    MEMORY_KEYS,
     TOOLSET_TYPE,
     agent_builtins,
     builtin_enabled,
     guidance_applies,
+    memory_applies,
     with_builtin,
 )
 from daimon.core.features.snapshot import resolve_agent_features
@@ -473,7 +475,7 @@ async def write_agent_patch(
             None,
             tenant_id=actor.tenant_id,
             agent_id=agent.id,
-            keys=("guidance",),
+            keys=("guidance", *MEMORY_KEYS),
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
         body["system"] = apply_credential_guidance(
@@ -481,6 +483,7 @@ async def write_agent_patch(
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
             new_tools=after,
+            memory=memory_applies(features),
         )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:

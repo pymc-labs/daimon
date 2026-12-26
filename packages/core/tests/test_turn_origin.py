@@ -481,6 +481,27 @@ def test_a_late_loss_keeps_the_loss_the_controls_already_name() -> None:
     assert state["lost"] == ["earlier hand-off details", "checkout", "hand-off summary"]
 
 
+@pytest.mark.parametrize(
+    "session_state", ["replaced", ["lost"], {"lost": "checkout"}, {"lost": None}]
+)
+def test_a_late_loss_survives_controls_with_a_session_state_of_another_shape(
+    session_state: object,
+) -> None:
+    from daimon.core.turn_origin import with_session_loss
+
+    message = (
+        "<turn_controls>\n"
+        + json.dumps({"session_state": session_state})
+        + "\n</turn_controls>\nhi"
+    )
+
+    told = with_session_loss(message, SessionState(state="replaced"), ["hand-off summary"])
+
+    state = _controls(told)["session_state"]
+    assert isinstance(state, dict)
+    assert state["lost"] == ["hand-off summary"]
+
+
 def test_rendering_the_same_facts_twice_produces_the_same_bytes() -> None:
     state = SessionState(state="updated", applied=("TOGGL_TOKEN",))
     notice = HandoffNotice(

@@ -3379,7 +3379,7 @@ class SlackApp:
                             ),
                         ),
                     )
-                    intent_terminal = lifecycle_holder[0].final_ts is not None
+                    intent_terminal = lifecycle_holder[0].told
             finally:
                 # Leak-policy bookkeeping only — a delete failure must not mask the
                 # turn's own outcome; stale rows age out via the reader-side TTL.
@@ -3483,7 +3483,8 @@ class SlackApp:
             # so one failed clear cannot skip the other row.
             if lifecycle.status_ts is not None:
                 self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
-            intent_terminal = intent_terminal or lifecycle_holder[0].final_ts is not None
+            # A card whose notice was shown is as final as one with an answer.
+            intent_terminal = intent_terminal or lifecycle_holder[0].told
             if intent_terminal and lifecycle_holder[0].status_ts is not None:
                 try:
                     async with self.runtime.sessionmaker() as intent_session:
@@ -3988,7 +3989,7 @@ class SlackApp:
             final_lifecycle = lifecycle_holder[0]
             if final_lifecycle.status_ts is not None:
                 self._deregister_cancel(final_lifecycle.status_ts, team_id=team_id, channel=channel)
-            if final_lifecycle.final_ts is not None and final_lifecycle.status_ts is not None:
+            if final_lifecycle.told and final_lifecycle.status_ts is not None:
                 try:
                     async with self.runtime.sessionmaker() as intent_session:
                         await retire_turn_card_intent(
