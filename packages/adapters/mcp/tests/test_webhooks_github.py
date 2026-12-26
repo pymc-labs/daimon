@@ -31,12 +31,14 @@ from daimon.core.config import (
 from daimon.core.github_installation_reconcile import (
     drain_github_installation_reconciliations,
 )
-from daimon.core.stores import github_app_installations as install_store
 from daimon.core.stores import (
+    feature_values,
     github_asks,
     github_installation_reconciliation,
     github_push_resync,
 )
+from daimon.core.stores import github_app_installations as install_store
+from daimon.core.stores.domain import FeatureTarget
 from daimon.testing.factories import make_tenant
 from daimon.testing.github_reviews import comment_event
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -846,3 +848,29 @@ async def test_a_tagged_comment_is_saved_once_for_the_scheduler(
         asks = await github_asks.queued(session, limit=10)
     assert len(asks) == saved, f"{repo} should save {saved} ask(s)"
     assert all(a.tenant_id == tenant.id and a.kind == "review" for a in asks), "for the workspace"
+
+
+async def test_a_tagged_comment_obeys_the_workspace_review_switch(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await feature_values.set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
+        )
+    app = _build_app(
+        sessionmaker,
+        reviews=GithubReviewsSettings(workspace_id=tenant.id, owners=("acme",)),
+    )
+    response = await _post_github(
+        app, payload_dict=comment_event(repo="acme/model"), event="issue_comment"
+    )
+    assert response.status_code == 200
+    async with sessionmaker() as session:
+        assert await github_asks.queued(session, limit=10) == []

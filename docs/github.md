@@ -150,6 +150,9 @@ never runs it.
    to the GitHub organizations or accounts whose repositories may ask.
 4. Restart the MCP server and the scheduler.
 
+Reviews are on for the named owners after setup. An admin can turn off **Pull request
+reviews** for the deployment or paying workspace. Queued asks stop when it is off.
+
 ### Limit and track the cost
 
 Each request has a cost limit set by

@@ -1204,6 +1204,7 @@ def create_mcp_app(
                 sessionmaker=effective_sessionmaker,
                 github_settings=github_cfg,
                 reviews=effective_settings.github_reviews,
+                settings=effective_settings,
             ),
             methods=["POST"],
         )

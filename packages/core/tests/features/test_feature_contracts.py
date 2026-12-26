@@ -144,6 +144,7 @@ _NARROWED: dict[str, str] = {
     "routine_sandbox_tools": "an admin's opt-in for routine runs, so a workspace, agent or routine",
     "routine_result_header": "read when a routine posts, which has no thread; the routine sets its own",
     "github_follow_org": "an admin's choice for one agent, read by the GitHub repo refresh",
+    "github_reviews": "a deployment or workspace choice; a GitHub ask has no agent or chat thread",
     "github_user_access": _STAGED,
     "model_reactions": "a workspace or agent display choice, read when the turn starts",
     "tool_server_names": "a workspace or agent display choice, read when the turn starts",

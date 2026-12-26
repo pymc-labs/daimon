@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from daimon.core.billing import BillingConfig
-from daimon.core.config import GithubAppSettings, GithubReviewsSettings
+from daimon.core.config import GithubAppSettings, GithubReviewsSettings, Settings
 from daimon.core.github_app_auth import verify_signature
 from daimon.core.github_repo_auth import normalize_owner_repo
+from daimon.core.github_reviews.access import reviews_on
 from daimon.core.github_reviews.asks import EVENTS as COMMENT_EVENTS
 from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.ops_alerts import alert_ops
@@ -85,6 +86,7 @@ def build_github_webhook(
     sessionmaker: async_sessionmaker[AsyncSession],
     github_settings: GithubAppSettings,
     reviews: GithubReviewsSettings,
+    settings: Settings,
 ) -> Callable[[Request], Awaitable[Response]]:
     """Construct a GitHub App webhook handler with collaborators bound. SC-3.
 
@@ -218,6 +220,7 @@ def build_github_webhook(
                 delivery_id=delivery_id,
                 slug=github_settings.app_slug,
                 reviews=reviews,
+                settings=settings,
             )
 
         log.info(
@@ -238,6 +241,7 @@ async def _handle_comment(
     delivery_id: str,
     slug: str | None,
     reviews: GithubReviewsSettings,
+    settings: Settings,
 ) -> Response:
     """Save a review, question or stop asked in a pull request comment, once per comment.
 
@@ -246,6 +250,8 @@ async def _handle_comment(
     if ask is None or reviews.workspace_id is None or not reviews.takes(ask.repo_full_name):
         return Response(status_code=200)
     async with sessionmaker.begin() as session:
+        if not await reviews_on(session, settings, reviews.workspace_id):
+            return Response(status_code=200)
         added = await github_asks.add(
             session, tenant_id=reviews.workspace_id, values=row_values(ask)
         )

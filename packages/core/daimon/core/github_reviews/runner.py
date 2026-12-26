@@ -19,6 +19,7 @@ import httpx
 import structlog
 from daimon.core.config import Settings
 from daimon.core.github_reviews import prompts, publish
+from daimon.core.github_reviews.access import reviews_on
 from daimon.core.github_reviews.client import (
     LineRefused,
     PullRequest,
@@ -249,13 +250,13 @@ class ReviewRunner:
                         if error.response.status_code != 422:
                             raise
                         # GitHub may also refuse the old commit after a force push.
-                        unanchored = dict(fallback)
+                        unanchored = dict(cast(dict[str, object], fallback))
                         unanchored.pop("commit_id", None)
                         url = await client.post_review(ask.pr_number, unanchored, mark=mark)
                 except httpx.HTTPStatusError as error:
                     if error.response.status_code != 422:
                         raise
-                    unanchored = dict(fallback)
+                    unanchored = dict(cast(dict[str, object], fallback))
                     unanchored.pop("commit_id", None)
                     url = await client.post_review(ask.pr_number, unanchored, mark=mark)
             elif saved.delivery_kind == "answer":
@@ -376,6 +377,10 @@ class ReviewRunner:
             await self._finish(ask, "failed", note=why)
 
     async def _take(self, ask: GithubAskRow) -> None:
+        async with self.sm() as db:
+            enabled = await reviews_on(db, self.settings, ask.tenant_id)
+        if not enabled:
+            return await self._finish(ask, "ignored", note="reviews are off")
         client = self._client(ask)
         # Asked of GitHub each time: the right to push may be gone since the comment.
         if not await client.can_push(user_id=ask.asker_id, login=ask.asker_login):

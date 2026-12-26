@@ -1582,6 +1582,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
     ),
+    _capability(
+        "github_reviews",
+        "Pull request reviews",
+        "People who can push may ask for a review or answer on a pull request. Off stops new asks "
+        "and queued asks. The operator must set the paying workspace and allowed owners first.",
+        page="github.md#review-pull-requests",
+        tiers=("deployment", "workspace"),
+        binds="turn",
+        authority=_SERVER_ADMIN,
+    ),
     _staged(
         "github_user_access",
         "Personal GitHub access",

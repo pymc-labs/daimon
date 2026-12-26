@@ -35,10 +35,11 @@ from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
 from daimon.core.retention import rules
+from daimon.core.stores import feature_values, github_links
 from daimon.core.stores import github_asks as store
-from daimon.core.stores import github_links
 from daimon.core.stores import retention as retention_store
 from daimon.core.stores import tenant_retirement as retirement_store
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub
@@ -739,6 +740,7 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
 
     model = Late([review_text()])
     runner = world.runner(model)
+    runner.heartbeat_s = 1.0  # keep the heartbeat from racing the deliberate lease takeover
     await runner.sweep()
     while (await world.row(ask_id)).run_id != "late":
         await asyncio.sleep(0.01)
@@ -1006,6 +1008,24 @@ async def test_old_finished_asks_without_an_account_are_retained_only_for_a_year
     async with world.sm() as db:
         assert removed == 1 and await store.get(db, old) is None
     assert await world.row(recent) is not None
+
+
+async def test_a_queued_review_obeys_the_workspace_feature_when_it_runs(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        await feature_values.set_feature_value(
+            db,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
+        )
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert (await world.row(ask_id)).state == "ignored"
+    assert not model.orders and not world.github.reviews
 
 
 async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
