@@ -288,15 +288,18 @@ async def open_channel(
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
+    plan: Plan | None = None,
     turn: AgentTurn | None = None,
     limits: Limits = INTERACTIVE_LIMITS,
 ) -> Channel | NeedsSignIn | Refused | None:
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
     address, pinning, credential and signing, but no tool session is opened. None for a
     server reached through a `Sender`, which has only tools."""
-    plan = await plan_upstream(deps, user, conn, turn=turn)
-    if isinstance(plan, NeedsSignIn | Refused):
-        return plan
+    if plan is None:
+        planned = await plan_upstream(deps, user, conn, turn=turn)
+        if isinstance(planned, NeedsSignIn | Refused):
+            return planned
+        plan = planned
     try:
         match plan:
             case _Sent():

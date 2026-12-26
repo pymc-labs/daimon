@@ -58,6 +58,7 @@ from daimon.core.connections.sign_in import how_to_sign_in
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
+    Plan,
     UpstreamDeps,
     fingerprint,
     open_channel,
@@ -65,7 +66,7 @@ from daimon.core.connections.upstream import (
     plan_upstream,
     signed_out,
 )
-from daimon.core.connector_relay import ToolsCache
+from daimon.core.connector_relay import ToolsCache, token_fingerprint
 from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
@@ -96,9 +97,15 @@ AGENT_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 300.0)
 LISTING_RETRY_S: Final = 30.0
 
 
-#: Whose listing failed: the connection, and the person where each signs in as themselves; and
-#: which, as a server may answer for its tools and not for its skills and knowledge.
-type Asker = tuple[uuid.UUID, uuid.UUID | None, Literal["tools", "reads"]]
+#: What a server lists. It may answer for one and not for another.
+type Listing = Literal["tools", "skills", "knowledge"]
+type Asker = tuple[uuid.UUID, str, Listing]
+
+
+def _asker(conn: ConnectionRow, plan: Plan, what: Listing) -> Asker:
+    """Which listing fails or answers: of which connection, with which credential, as another
+    person or a new key may well be answered."""
+    return conn.id, token_fingerprint(fingerprint(plan)), what
 
 
 class ListingFailures:
@@ -117,7 +124,9 @@ class ListingFailures:
         return until is not None
 
     def note(self, asker: Asker) -> None:
-        self._until[asker] = self._clock() + LISTING_RETRY_S
+        now = self._clock()
+        self._until = {key: until for key, until in self._until.items() if until > now}
+        self._until[asker] = now + LISTING_RETRY_S
 
     def clear(self, asker: Asker) -> None:
         self._until.pop(asker, None)
@@ -553,7 +562,7 @@ async def _listed(
     cached = deps.tools.get(conn.tenant_id, requester, where, stamp)
     if cached is not None:
         return cached
-    asker = (conn.id, requester, "tools")
+    asker = _asker(conn, plan, "tools")
     if not patient and deps.failed.recent(asker):
         raise no_answer(conn)
     limits = INTERACTIVE_LIMITS if patient else LISTING_LIMITS
@@ -790,12 +799,19 @@ async def reading_channel(
     reach: Reach,
     stack: AsyncExitStack,
     *,
+    plan: Plan | None = None,
     limits: Limits = INTERACTIVE_LIMITS,
 ) -> Channel:
     """Open the plain-http channel of a connection, once the gate lets the caller read it."""
     conn = let_in(reach).connection
     opened = await open_channel(
-        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller), limits=limits
+        deps.upstream,
+        _access(caller),
+        conn,
+        stack=stack,
+        plan=plan,
+        turn=_turn(caller),
+        limits=limits,
     )
     if opened is None:
         raise Stop("no_such_tool", f"{conn.name} has only tools.")
@@ -805,18 +821,26 @@ async def reading_channel(
 
 
 async def listing[T](
-    deps: CallDeps, caller: Caller, reach: Reach, work: Callable[[Channel], Awaitable[T]]
+    deps: CallDeps,
+    caller: Caller,
+    reach: Reach,
+    what: Listing,
+    work: Callable[[Channel], Awaitable[T]],
 ) -> T:
     """`work` over the channel of a connection, asked as quickly as its tools are listed, and not
     again for a while after its server was down. Ends as `Stop`."""
-    user = _access(caller)
-    own = user.account_id if user is not None and reach.own_account else None
-    asker: Asker = (reach.connection.id, own, "reads")
+    conn = reach.connection
+    plan = await plan_upstream(deps.upstream, _access(caller), conn, turn=_turn(caller))
+    if isinstance(plan, NeedsSignIn | Refused):
+        raise unreached(plan)
+    asker = _asker(conn, plan, what)
     if deps.failed.recent(asker):
         raise no_answer(reach.connection)
     try:
         async with AsyncExitStack() as stack:
-            channel = await reading_channel(deps, caller, reach, stack, limits=LISTING_LIMITS)
+            channel = await reading_channel(
+                deps, caller, reach, stack, plan=plan, limits=LISTING_LIMITS
+            )
             done = await work(channel)
     except Stop as stop:
         if stop.code == "failed" and stop.again:

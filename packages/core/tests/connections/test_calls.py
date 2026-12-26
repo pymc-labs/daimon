@@ -839,6 +839,35 @@ async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked
     assert scene.server.methods.count("tools/list") == 3, "asked again once the wait was over"
 
 
+async def test_knowledge_that_failed_does_not_hide_the_skills_of_the_same_server(
+    scene: Scene,
+) -> None:
+    await scene.build()
+    reach = await scene.reach(scene.adder)
+    scene.server.answers["resources/list"] = httpx.Response(503)
+
+    assert isinstance(await list_knowledge(scene.deps, scene.adder, reach), Refused)
+    assert not isinstance(await list_skills(scene.deps, scene.adder, reach), Refused)
+
+
+async def test_a_new_key_is_tried_at_once_though_a_listing_just_failed(scene: Scene) -> None:
+    await scene.build(sign_in="key")
+    await scene.with_shared_key()
+    scene.server.answers["tools/list"] = httpx.Response(503)
+    listed = await list_tools(scene.deps, scene.adder, await scene.reach(scene.adder))
+    assert isinstance(listed, Refused)
+
+    del scene.server.answers["tools/list"]
+    key = encrypt_token(scene.deps.upstream.fernet, "new-key")
+    async with scene.sessions.begin() as session:
+        await store.set_key(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, ciphertext=key
+        )
+    listed = await list_tools(scene.deps, scene.adder, await scene.reach(scene.adder))
+    assert not isinstance(listed, Refused), "the failure was the old key's"
+    assert scene.server.keys[-1] == "Bearer new-key"
+
+
 @pytest.mark.parametrize("listing", [list_skills, list_knowledge])
 async def test_skills_and_knowledge_of_a_dead_server_hold_up_a_listing_no_longer_than_its_tools(
     scene: Scene, listing: Callable[..., Awaitable[object]]

@@ -111,7 +111,9 @@ async def list_skills(
     """The skills of one connection the caller may read now."""
 
     async def work() -> list[SkillEntry]:
-        raw = await listing(deps, caller, reach, lambda c: _skills_raw(c, reach.connection))
+        raw = await listing(
+            deps, caller, reach, "skills", lambda c: _skills_raw(c, reach.connection)
+        )
         return await _visible(deps, reach, _entries(raw))
 
     return await _shown(reach, work)
@@ -203,7 +205,7 @@ async def list_knowledge(
         listed = await reading(conn, fetch_resource_listing(channel.http, channel.endpoint))
         return [(name, uri) for name, uri in listed if not uri.startswith(skills)]
 
-    return await _shown(reach, lambda: listing(deps, caller, reach, work))
+    return await _shown(reach, lambda: listing(deps, caller, reach, "knowledge", work))
 
 
 async def read_knowledge(
