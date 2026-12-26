@@ -88,6 +88,23 @@ daimon usage settle-backlog --internal <tenant-uuid> --apply
 
 Applying twice does not debit a row twice. Keep the command's receipt with the deployment's billing records.
 
+## Stripe top-ups
+
+Daimon credits a top-up when Stripe calls `<MCP root>/webhooks/stripe`, signed with the secret in `STRIPE_WEBHOOK_SECRET`. Enable these events on that endpoint: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `charge.refunded` and `charge.dispute.created`.
+
+Daimon credits a session only when Stripe reports it paid. A delayed payment method, such as a bank debit, completes the session before the money arrives; the credit follows when `checkout.session.async_payment_succeeded` arrives. A failed delayed payment is never credited.
+
+Enable `checkout.session.async_payment_succeeded` before you deploy this behaviour. Without it, or after a rollback to a release that ignores it, a delayed payment is taken and stays uncredited. Then do one of these, never both, because a credit by hand does not stop the event from crediting again:
+
+- Enable the event, run a release that reads it, and resend it from Stripe. This is the better way: a later refund still finds the credit.
+- Credit it by hand:
+
+```bash
+daimon tenants credit <platform> <workspace-id> <usd> --note "<Stripe payment id>"
+```
+
+A delayed payment that an older release already credited, and that then fails, keeps its credit. Daimon logs `stripe.webhook.async_payment_failed` with the payment id. No command takes a credit back, and there is nothing to refund at Stripe.
+
 ## Long jobs
 
 [Long jobs](long-jobs.md) charge the job owner and pass the balance and allowance checks. Their own limit is checked during the run. A job that reaches its limit stops with `over_budget`.
