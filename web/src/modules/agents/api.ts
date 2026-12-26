@@ -100,7 +100,7 @@ export function useServerToken(agentId: string, key: string) {
   const path = `/api/agents/${agentId}/mcp/${encodeURIComponent(key)}/token`
   return {
     save: useMutation({ mutationFn: (token: string) => api.put(path, { token }), onSuccess: done, onError: fail }),
-    remove: useMutation({ mutationFn: () => api.del(path), onSuccess: done, onError: fail }),
+    remove: useMutation({ mutationFn: () => api.del<{ notice: string | null }>(path), onSuccess: (r) => { toast.success(r.notice ?? "Token removed"); done() }, onError: fail }),
   }
 }
 

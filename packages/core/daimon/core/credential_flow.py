@@ -18,7 +18,9 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import MultiFernet
+from daimon.core.agent_mcp_credentials import shared_token_refusal
 from daimon.core.agent_pins import FormPinRefused
+from daimon.core.config import Settings
 from daimon.core.continuity.messages import ChangeAvailability, ConfigurationChange
 from daimon.core.credential_requests import (
     CredentialRequestOutcome,
@@ -278,6 +280,18 @@ class McpConnectConfig:
     public_url: str
     #: The connector; passed in so a platform module's name for it stays patchable.
     connect: McpTokenConnector
+
+
+def token_form_refusal(row: CredentialRequestRow, settings: Settings) -> str | None:
+    """Why a token form is refused when it is sent, before it is spent: the form can be older
+    than the rule, or than the server's name or address (`shared_token_refusal`)."""
+    public_url = settings.mcp.public_url
+    return shared_token_refusal(
+        server_name=row.target,
+        url=row.mcp_server_url or "",
+        public_url=None if public_url is None else str(public_url),
+        door_names=settings.mcp_identity.door_names,
+    )
 
 
 async def submit_mcp(

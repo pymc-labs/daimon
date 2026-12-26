@@ -40,6 +40,7 @@ from daimon.adapters.slack.credential_requests import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import credential_flow, credential_submit
+from daimon.core.agent_mcp_credentials import OWN_SIGN_IN_REFUSAL
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
@@ -52,6 +53,7 @@ from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.posted_controls import RECEIVED_FOOTER
 from daimon.core.security_audit import AuditDecision, capture_decision
 from daimon.core.stores.agent_files import get_agent_file, put_agent_file
@@ -1152,6 +1154,7 @@ async def test_dispatch_trigger_runs_after_the_card_edit_and_its_failure_is_swal
 
 _MCP_VAULT_ID = "vlt_slack_cred"
 _MCP_SERVER_URL = "https://ext.example.com/mcp"
+_OWN_SIGN_IN_URL = "https://mcp.example.com/mcp-identity/ledger"
 
 
 def _mcp_handler(
@@ -1315,12 +1318,20 @@ async def _run_mcp_submission(
     return tenant_id, token
 
 
-async def test_mcp_submission_issued_before_a_name_was_reserved_saves_nothing(
+@pytest.mark.parametrize("reserved", [True, False])
+async def test_mcp_submission_for_a_server_that_takes_no_token_saves_nothing(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    reserved: bool,
 ) -> None:
-    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, reserved=True)
+    """A form can be older than the rule, so the rule is asked again when it is sent."""
+    tenant_id, token = await _run_mcp_submission(
+        db_session,
+        db_session_factory,
+        reserved=reserved,
+        mcp_server_url=_MCP_SERVER_URL if reserved else _OWN_SIGN_IN_URL,
+    )
     async with db_session_factory() as session:
         row = await peek_credential_request(session, token=token)
         stored = (
@@ -1329,7 +1340,7 @@ async def test_mcp_submission_issued_before_a_name_was_reserved_saves_nothing(
     assert row is not None and row.used_at is None
     assert stored == 0
     assert _ephemeral_texts(fake_slack_web_client) == [
-        "This connection isn’t ready yet. Nothing was changed."
+        DOOR_CONNECTION_REFUSAL if reserved else OWN_SIGN_IN_REFUSAL
     ]
     assert _chat_updates(fake_slack_web_client) == []
     assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == []

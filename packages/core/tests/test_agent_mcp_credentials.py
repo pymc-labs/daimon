@@ -333,8 +333,8 @@ def _static(url: str) -> tuple[str, str]:
 async def test_forgetting_a_token_deletes_every_copy_in_the_agents_vaults(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """The mirror never deletes, so a detached server's token stayed in each
-    caller's vault until someone removed it by hand."""
+    """A detached server's token would else stay in each caller's vault until
+    that caller's next turn."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     agent_id, alice, bob, owner = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
@@ -356,9 +356,10 @@ async def test_forgetting_a_token_deletes_every_copy_in_the_agents_vaults(
         tenant_id=tenant.id,
         agent_id=agent_id,
         mcp_server_url=_BRIDGE_URL,
+        public_url=_PUBLIC_URL,
     )
 
-    assert failed == ()
+    assert failed == {}
     assert fake.held(alices) == [
         ("static_bearer", _PUBLIC_URL),
         ("static_bearer", "https://docs.example/mcp"),
@@ -385,9 +386,10 @@ async def test_forgetting_a_token_leaves_other_agents_and_personal_sign_ins_alon
         tenant_id=tenant.id,
         agent_id=agent_id,
         mcp_server_url=_BRIDGE_URL,
+        public_url=_PUBLIC_URL,
     )
 
-    assert failed == ()
+    assert failed == {}
     assert fake.held(other) == [("static_bearer", _BRIDGE_URL)], (
         "another agent's own token for the same server is not a copy"
     )
@@ -413,7 +415,8 @@ async def test_forgetting_a_token_reports_a_vault_it_could_not_clear_and_clears_
         tenant_id=tenant.id,
         agent_id=agent_id,
         mcp_server_url=_BRIDGE_URL,
+        public_url=_PUBLIC_URL,
     )
 
-    assert failed == (refused,)
+    assert failed == {refused: False}, "its copy could be anything: it was not read"
     assert fake.held(cleared) == [], "one vault failing must not stop the others"

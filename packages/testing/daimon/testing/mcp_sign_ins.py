@@ -23,18 +23,21 @@ SIGN_IN_URL = "https://mcp.example.com/mcp"
 class SignInVaults(Vaults):
     """The simulated vaults, holding people's sign-ins.
 
-    While `refusing`, every vault call answers 403."""
+    While `refusing`, every vault call answers `refusal` (a status, or None for a timeout), and
+    while `refusing_deletes`, every delete; a call about a vault in `refused` always does."""
 
     def __init__(self, router: MARouter | None = None) -> None:
         super().__init__()
-        self.refusing = False
+        self.refusing = self.refusing_deletes = False
+        self.refused: set[str] = set()
+        self.refusal: int | None = 403
         self.calls = 0
         self.router = router or MARouter()
         for method, path, handler in self.routes():
             self.router.add(method, path, partial(self._serve, handler))
 
     def client(self) -> AsyncAnthropic:
-        return build_fake_anthropic(self.router.dispatch)
+        return build_fake_anthropic(self.router.dispatch).copy(max_retries=0)
 
     def hold(
         self,
@@ -44,15 +47,15 @@ class SignInVaults(Vaults):
         *,
         kind: str = "mcp_oauth",
         suffix: str = "",
+        metadata: dict[str, str] | None = None,
     ) -> str:
         """Keep a credential in the person's vault for the agent; its id."""
         name = f"daimon-mcp:{account_id}:{agent_id}{suffix}"
         vault = next((v for v in self.vaults.values() if v["display_name"] == name), None)
         if vault is None:
             vault = self.add_vault({"display_name": name})
-        return self.add_credential(vault["id"], {"auth": {"type": kind, "mcp_server_url": url}})[
-            "id"
-        ]
+        fields = {"auth": {"type": kind, "mcp_server_url": url}, "metadata": metadata or {}}
+        return self.add_credential(vault["id"], fields)["id"]
 
     def _serve(
         self,
@@ -61,11 +64,18 @@ class SignInVaults(Vaults):
         match: re.Match[str],
     ) -> httpx.Response:
         self.calls += 1
-        if not self.refusing:
+        refusing = self.refusing or (self.refusing_deletes and request.method == "DELETE")
+        if not refusing and self.refused.isdisjoint(match.groups()):
             return handler(request, match)
-        # synthetic: any refusal will do, and the SDK does not retry this one
-        error = {"type": "permission_error", "message": "no"}
-        return httpx.Response(403, json={"type": "error", "error": error})
+        if self.refusal is None:
+            raise httpx.ReadTimeout("synthetic", request=request)
+        # synthetic: any refusal will do; the header stops the SDK's own waits and retries
+        error = {"type": "api_error", "message": "no"}
+        return httpx.Response(
+            self.refusal,
+            headers={"x-should-retry": "false"},
+            json={"type": "error", "error": error},
+        )
 
 
 async def record_sign_in(
