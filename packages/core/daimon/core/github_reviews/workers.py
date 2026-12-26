@@ -146,7 +146,9 @@ class NeonWorker:
                     # Cached reads may not count here; the usage checks remain required.
                     "max_total_tokens": int(order.max_usd * 1_000_000 / highest_rate),
                 },
-                "tools": [{"type": "code_execution"}],
+                # Live probe boundary: if empty tools are refused, the "never runs it"
+                # sentence in docs/github.md must change with the provider fallback.
+                "tools": [] if order.files is None else [{"type": "code_execution"}],
                 "environment": environment,
                 "background": True,
                 "store": True,

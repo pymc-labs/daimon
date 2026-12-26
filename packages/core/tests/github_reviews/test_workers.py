@@ -209,6 +209,7 @@ async def test_neon_gets_no_network_for_an_outsiders_pull_request(
     google.responses = [run("completed")]
     answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm, files=None))
     assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
+    assert google.requests[0]["tools"] == [], "outsider text has no code execution tool"
     assert not google.uploads, "no files go in"
     assert answer.cost.cost_usd == 5, "a run that reports no cost counts as the most it can be"
 
