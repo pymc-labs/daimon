@@ -148,8 +148,12 @@ needs `workflow_scoped_writes` and an admin's approval of its grant.
 
 ## Company data in a step
 
-An Agent step on Claude can use a company data server when it works in a Discord channel
-or public thread. The agent must be allowed to use that server, and the
+An Agent step can use a company data server when it works in a Discord channel or public
+thread. Its agent can run on Claude, OpenAI or Gemini. Self-hosted agents can't use company
+data. A step on OpenAI needs its built-in tools approved, which gives it a shell, so what it
+reads can reach whatever that shell can.
+
+The agent must be allowed to use that server, and the
 [room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
 the person the run is for and for whoever published the version. In a test run they hold for
 whoever last edited the draft.
@@ -163,7 +167,7 @@ person, file edits and personal Google tools stay closed. A test run only reads.
 again to let a step use tools added to the server since.
 
 Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
-with no place, off Discord or off Claude.
+with no place, off Discord or on a self-hosted agent.
 
 In one try, a step cannot send the same change twice, unless the first one certainly
 changed nothing. If the answer is lost or unclear, the step is told the change may have

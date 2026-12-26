@@ -57,7 +57,12 @@ _DATA_REFUSED = (
     _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
     _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
     _DATA_PUBLISH + "test_data_tools_work_only_on_discord",
-    _DATA_PUBLISH + "test_data_tools_need_a_claude_step",
+    _DATA_PUBLISH + "test_data_tools_refuse_a_self_hosted_step",
+)
+_DATA_HOSTED = (
+    "tests/integration/test_workflow_step_data_providers.py::"
+    "test_a_step_reads_and_makes_only_its_scoped_write",
+    _DATA_PUBLISH + "test_a_step_on_another_provider_publishes_with_data_tools",
 )
 _DATA_AUTHOR = _DATA + "test_a_step_reads_only_what_its_author_may_read_too"
 _DATA_SEEN = _DATA_PUBLISH + "test_publishing_a_shared_workflow_warns_who_sees_company_data"
@@ -750,7 +755,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
         "test_a_lock_pins_only_a_sealed_private_workflow_version",
     ),
-    "An Agent step on Claude can use a company data server": _DATA_WRITES[0],
+    "An Agent step can use a company data server": _DATA_WRITES[0],
+    "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
+    "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
+    "A step on OpenAI needs its built-in tools approved": _SHELL,
     "The agent must be allowed to use that server": _DATA
     + "test_running_step_loses_the_data_server_at_once",
     "The step changes company data only through `writes_to`": _DATA_WRITES,
