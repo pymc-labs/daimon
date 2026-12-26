@@ -156,6 +156,7 @@ class RepoClient:
         json: Mapping[str, object] | None = None,
         params: Mapping[str, str | int] | None = None,
         accept: str = "application/vnd.github+json",
+        retry: bool = True,
     ) -> httpx.Response:
         async def once() -> httpx.Response:
             async def send() -> httpx.Response:
@@ -177,7 +178,7 @@ class RepoClient:
             return response
 
         # A repeated POST could post twice; `_post_once` repeats those.
-        return await (self._again(once) if method in ("GET", "PATCH") else once())
+        return await (self._again(once) if retry and method in ("GET", "PATCH") else once())
 
     async def _again[T](self, call: Callable[[], Awaitable[T]]) -> T:
         """Repeat a call that is safe to repeat while GitHub is briefly away, or once it
@@ -194,11 +195,13 @@ class RepoClient:
                 await asyncio.sleep(wait_s)
         return await call()
 
-    async def _pages(self, path: str) -> list[dict[str, Any]]:
+    async def _pages(self, path: str, *, retry: bool = True) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         page = 1
         while True:
-            response = await self._call("GET", path, params={"per_page": 100, "page": page})
+            response = await self._call(
+                "GET", path, params={"per_page": 100, "page": page}, retry=retry
+            )
             raw: object = response.json()
             if not isinstance(raw, list) or not all(
                 isinstance(item, dict) for item in cast(list[object], raw)
@@ -319,15 +322,17 @@ class RepoClient:
         made = await self._call("POST", f"issues/{number}/comments", json={"body": body})
         return int(made.json()["id"])
 
-    async def edit_comment(self, comment_id: int, body: str) -> str:
-        edited = await self._call("PATCH", f"issues/comments/{comment_id}", json={"body": body})
+    async def edit_comment(self, comment_id: int, body: str, *, retry: bool = True) -> str:
+        edited = await self._call(
+            "PATCH", f"issues/comments/{comment_id}", json={"body": body}, retry=retry
+        )
         return str(edited.json()["html_url"])
 
     async def delete_comment(self, comment_id: int) -> None:
         await self._call("DELETE", f"issues/comments/{comment_id}")
 
     async def _ours(self, path: str, mark: str) -> str | None:
-        for item in await self._pages(path):
+        for item in await self._pages(path, retry=False):
             if _author(item).login == self.bot_login and mark in (item.get("body") or ""):
                 return str(item["html_url"])
         return None
@@ -337,12 +342,9 @@ class RepoClient:
     ) -> str:
         """Post, unless a post with this mark is already there: an answer may have been lost."""
 
-        async def once() -> str:
-            if url := await self._ours(listed, mark):
-                return url
-            return str((await self._call("POST", path, json=body)).json()["html_url"])
-
-        return await self._again(once)
+        if url := await self._ours(listed, mark):
+            return url
+        return str((await self._call("POST", path, json=body)).json()["html_url"])
 
     async def post_review(self, number: int, payload: Mapping[str, object], *, mark: str) -> str:
         """Post a review once."""

@@ -212,88 +212,95 @@ class ReviewRunner:
             await self._quietly(ask, self._deliver(ask))
 
     async def _deliver(self, ask: GithubAskRow) -> None:
-        """Post only saved text, holding the ask lock across the GitHub call."""
+        """Lease the saved post, make one GitHub attempt, then settle separately."""
         async with self.sm.begin() as db:
-            saved = await store.delivery(db, ask.id)
-            if saved is None or saved.delivery_payload is None:
-                return
-            if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
+            saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
+        if saved is None or saved.delivery_payload is None:
+            return
+        if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
+            async with self.sm.begin() as db:
                 await store.finish(
                     db,
                     ask.id,
                     state="failed",
                     now=self.clock(),
                     note="GitHub did not accept the saved result within 24 hours",
+                    owner=self.owner,
                     delivering=True,
                 )
-                return
-            client = self._client(saved)
-            payload = saved.delivery_payload
-            mark = publish.mark(ask.id)
-            url: str | None = None
-            if saved.delivery_kind == "review":
-                primary = payload["primary"]
-                fallback = payload["fallback"]
-                if not isinstance(primary, dict) or not isinstance(fallback, dict):
-                    raise ValueError("bad saved review")
-                try:
-                    url = await client.post_review(
-                        ask.pr_number, cast(dict[str, object], primary), mark=mark
-                    )
-                except LineRefused:
-                    try:
-                        url = await client.post_review(
-                            ask.pr_number, cast(dict[str, object], fallback), mark=mark
-                        )
-                    except httpx.HTTPStatusError as error:
-                        if error.response.status_code != 422:
-                            raise
-                        # GitHub may also refuse the old commit after a force push.
-                        unanchored = dict(cast(dict[str, object], fallback))
-                        unanchored.pop("commit_id", None)
-                        url = await client.post_review(ask.pr_number, unanchored, mark=mark)
-                except httpx.HTTPStatusError as error:
-                    if error.response.status_code != 422:
-                        raise
-                    unanchored = dict(cast(dict[str, object], fallback))
-                    unanchored.pop("commit_id", None)
-                    url = await client.post_review(ask.pr_number, unanchored, mark=mark)
-            elif saved.delivery_kind == "answer":
-                body = payload["body"]
-                if not isinstance(body, str):
-                    raise ValueError("bad saved answer")
-                if ask.reply_to is not None:
-                    url = await client.reply(ask.pr_number, ask.reply_to, body, mark=mark)
-                    if saved.status_comment_id is not None:
-                        await self._quietly(ask, client.delete_comment(saved.status_comment_id))
-                elif saved.status_comment_id is not None:
-                    url = await client.edit_comment(saved.status_comment_id, body)
-                else:
-                    url = await client.answer(ask.pr_number, body, mark=mark)
-            elif saved.delivery_kind == "notice":
-                body = payload["body"]
-                if not isinstance(body, str):
-                    raise ValueError("bad saved notice")
-                if saved.status_comment_id is not None:
-                    url = await client.edit_comment(saved.status_comment_id, body)
-                else:
-                    url = await client.answer(ask.pr_number, body + "\n\n" + mark, mark=mark)
-            else:
-                raise ValueError("bad saved delivery kind")
-            state = saved.delivery_result_state
-            if state not in ("done", "failed", "stopped", "over_budget", "timed_out"):
-                raise ValueError("bad saved result state")
+            return
+        try:
+            url = await self._post_saved(saved)
+        except BaseException:
+            async with self.sm.begin() as db:
+                await store.release_delivery(db, ask.id, owner=self.owner)
+            raise
+        state = saved.delivery_result_state
+        if state not in ("done", "failed", "stopped", "over_budget", "timed_out", "refused"):
+            raise ValueError("bad saved result state")
+        async with self.sm.begin() as db:
             await store.finish(
                 db,
                 ask.id,
                 state=state,
                 now=self.clock(),
                 result_url=url,
+                owner=self.owner,
                 delivering=True,
             )
         if saved.delivery_kind == "review":
             sha = saved.head_sha[:8] if saved.head_sha else ""
             await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha}`]({url})."))
+
+    async def _post_saved(self, saved: GithubAskRow) -> str:
+        """One external delivery attempt, using only the payload saved before posting."""
+        client = self._client(saved)
+        payload = saved.delivery_payload
+        if payload is None:
+            raise ValueError("missing saved delivery")
+        mark = publish.mark(saved.id)
+        if saved.delivery_kind == "review":
+            primary, fallback = payload["primary"], payload["fallback"]
+            if not isinstance(primary, dict) or not isinstance(fallback, dict):
+                raise ValueError("bad saved review")
+            try:
+                return await client.post_review(
+                    saved.pr_number, cast(dict[str, object], primary), mark=mark
+                )
+            except LineRefused:
+                try:
+                    return await client.post_review(
+                        saved.pr_number, cast(dict[str, object], fallback), mark=mark
+                    )
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 422:
+                        raise
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 422:
+                    raise
+            unanchored = dict(cast(dict[str, object], fallback))
+            unanchored.pop("commit_id", None)
+            return await client.post_review(saved.pr_number, unanchored, mark=mark)
+        if saved.delivery_kind == "answer":
+            body = payload["body"]
+            if not isinstance(body, str):
+                raise ValueError("bad saved answer")
+            if saved.reply_to is not None:
+                url = await client.reply(saved.pr_number, saved.reply_to, body, mark=mark)
+                if saved.status_comment_id is not None:
+                    await self._quietly(saved, client.delete_comment(saved.status_comment_id))
+                return url
+            if saved.status_comment_id is not None:
+                return await client.edit_comment(saved.status_comment_id, body, retry=False)
+            return await client.answer(saved.pr_number, body, mark=mark)
+        if saved.delivery_kind == "notice":
+            body = payload["body"]
+            if not isinstance(body, str):
+                raise ValueError("bad saved notice")
+            if saved.status_comment_id is not None:
+                return await client.edit_comment(saved.status_comment_id, body, retry=False)
+            return await client.answer(saved.pr_number, body + "\n\n" + mark, mark=mark)
+        raise ValueError("bad saved delivery kind")
 
     async def _finish(
         self, ask: GithubAskRow, state: State, *, note: str | None = None, url: str | None = None
@@ -419,19 +426,8 @@ class ReviewRunner:
         if claimed is None:
             return
         if isinstance(claimed, str):
-            text = {
-                "month_spent": (
-                    f"I did not start: GitHub reviews reached this month's limit of "
-                    f"${limits.monthly_usd:f}. It starts again on the 1st."
-                ),
-                "already_running": (
-                    "I am already reviewing this pull request. Ask again when that is done."
-                ),
-                "stopped": "Stopped before it started.",
-            }[claimed]
-            await self._quietly(ask, self._say(ask, text))
-            state: State = "stopped" if claimed == "stopped" else "refused"
-            return await self._finish(ask, state, note=claimed)
+            await self._quietly(ask, self._deliver(ask))
+            return
         await self._drive(claimed, client, asyncio.Event(), resume=False)
 
     async def _drive(
@@ -463,8 +459,12 @@ class ReviewRunner:
                     continue
                 kept = now
                 if asked is None:
-                    # Ended by this work a moment ago, or taken for lost by another process.
-                    await asyncio.wait({work}, timeout=self.heartbeat_s)
+                    # The run may have saved its delivery and still be posting it.
+                    async with self.sm() as db:
+                        current = await store.get(db, ask.id)
+                    if current is not None and current.state == "delivering":
+                        await work
+                        break
                     if not work.done():
                         log.warning("github_reviews.lease_lost", ask_id=str(ask.id))
                         return

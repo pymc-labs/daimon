@@ -651,7 +651,10 @@ async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("queued", 0), "its provider run remains available"
     next_model = Model([review_text()])
-    await world.drain(world.runner(next_model))
+    resumed = world.runner(next_model)
+    await world.drain(resumed)
+    if (await world.row(ask_id)).state == "delivering":
+        await world.drain(resumed)
     assert (await world.row(ask_id)).state == "done"
     assert len(next_model.resumed) == 1 and not next_model.orders
 
@@ -659,10 +662,71 @@ async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
 async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -> None:
     ask_id = await world.ask()
     world.github.fail_posts = 1
-    await world.drain(world.runner(Model([review_text()])))
+    runner = world.runner(Model([review_text()]))
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "delivering", "one failed post waits for a sweep"
+    await world.drain(runner)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("1.20")), "the paid review arrives"
     assert len(world.github.reviews) == 1, "once"
+
+
+async def test_delivery_keeps_no_database_lock_during_a_slow_github_post(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        mark = f"<!-- daimon-ask:{ask_id} -->"
+        body = {"commit_id": SHA, "event": "COMMENT", "body": mark, "comments": []}
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="review",
+            payload={"primary": body, "fallback": body},
+            result_state="done",
+            now=world.now,
+        )
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_post(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("pulls/12/reviews"):
+            started.set()
+            await release.wait()
+        return world.github(request)
+
+    original = world.http
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_post)) as slow:
+        world.http = slow
+        runner = world.runner(Model([]))
+        task = asyncio.create_task(runner._deliver(claimed))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            async with world.sm.begin() as db:
+                assert (
+                    await db.scalar(
+                        select(GithubAsk.id)
+                        .where(GithubAsk.id == ask_id)
+                        .with_for_update(nowait=True)
+                    )
+                    == ask_id
+                )
+            other = world.runner(Model([]))
+            await asyncio.wait_for(other._deliver(claimed), 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 5)
+            world.http = original
+    assert len(world.github.reviews) == 1
 
 
 async def test_a_saved_review_beyond_ten_pages_is_found(world: World) -> None:
@@ -718,7 +782,10 @@ async def test_an_incomplete_review_search_never_causes_another_post(world: Worl
 async def test_a_rate_limit_only_delays_a_paid_review(world: World) -> None:
     ask_id = await world.ask()
     world.github.limited_posts = 1
-    await world.drain(world.runner(Model([review_text()])))
+    runner = world.runner(Model([review_text()]))
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "delivering", "the rate limit waits for a sweep"
+    await world.drain(runner)
     assert (await world.row(ask_id)).state == "done", "a 403 for the limit is no refusal"
     assert len(world.github.reviews) == 1, "it is posted when GitHub takes calls again"
 
@@ -761,7 +828,10 @@ async def test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner(world:
     await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
     assert not world.github.reviews, "the first process stops working on it"
     next_model = Model([review_text()])
-    await world.drain(world.runner(next_model))
+    next_runner = world.runner(next_model)
+    await world.drain(next_runner)
+    if (await world.row(ask_id)).state == "delivering":
+        await world.drain(next_runner)
     assert len(world.github.reviews) == 1 and len(next_model.resumed) == 1
 
 
@@ -926,6 +996,35 @@ async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -
     assert (await world.row(later)).state == "done", "a new month starts at zero"
 
 
+async def test_a_refused_claim_saves_one_notice_before_another_runner_can_claim(
+    world: World,
+) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        first = await store.claim(
+            db,
+            ask_id,
+            owner=uuid.uuid4(),
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(0),
+            max_running=6,
+        )
+    async with world.sm.begin() as db:
+        second = await store.claim(
+            db,
+            ask_id,
+            owner=uuid.uuid4(),
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(0),
+            max_running=6,
+        )
+    row = await world.row(ask_id)
+    assert first == "month_spent" and second is None
+    assert row.state == "delivering" and row.delivery_kind == "notice"
+
+
 async def test_money_a_running_ask_may_not_need_only_delays_the_next(world: World) -> None:
     await world.ask()
     model = Model([], wait_for_stop=True, cost=Decimal("0.10"))
@@ -1011,6 +1110,8 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
     assert (await world.row(ask_id)).state == "running", "its process may still be alive"
     world.now += store.LEASE + timedelta(seconds=1)
     await world.drain(runner)
+    if (await world.row(ask_id)).state == "delivering":
+        await world.drain(runner)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("1.20"))
     assert model.resumed == ["r"] and not model.orders, "it reattaches instead of starting again"

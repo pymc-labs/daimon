@@ -182,14 +182,39 @@ async def cleaned(session: AsyncSession, ask_id: uuid.UUID) -> None:
     )
 
 
-async def delivery(session: AsyncSession, ask_id: uuid.UUID) -> GithubAskRow | None:
-    """Lock one saved result through its external post and settlement."""
+async def claim_delivery(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow | None:
+    """Lease one saved post in a short transaction, without holding its row during HTTP."""
     row = await session.scalar(
         select(GithubAsk)
-        .where(GithubAsk.id == ask_id, GithubAsk.state == "delivering")
-        .with_for_update()
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "delivering",
+            (GithubAsk.lease_expires_at.is_(None)) | (GithubAsk.lease_expires_at <= now),
+        )
+        .with_for_update(skip_locked=True)
     )
-    return GithubAskRow.model_validate(row) if row is not None else None
+    if row is None:
+        return None
+    row.lease_owner = owner
+    row.lease_expires_at = now + LEASE
+    await session.flush()
+    return GithubAskRow.model_validate(row)
+
+
+async def release_delivery(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
+    """Let the next sweep retry a failed external call."""
+    released = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "delivering",
+            GithubAsk.lease_owner == owner,
+        )
+        .values(lease_owner=None, lease_expires_at=None)
+    )
+    return bool(cast(CursorResult[Any], released).rowcount)
 
 
 async def save_delivery(
@@ -270,7 +295,7 @@ async def claim(
     if ask is None or ask.state != "queued":
         return None
     if ask.stop_requested:
-        return "stopped"
+        return await _refuse(session, ask, "stopped", now=now, monthly_usd=monthly_usd)
     running = (
         await session.scalars(
             select(GithubAsk).where(
@@ -283,12 +308,12 @@ async def claim(
         other.kind == "review" and other.repo_id == ask.repo_id and other.pr_number == ask.pr_number
         for other in running
     ):
-        return "already_running"
+        return await _refuse(session, ask, "already_running", now=now, monthly_usd=monthly_usd)
     spent, held = await month_spent(session, now=now)
     # An ask that starts again already counts with what it spent.
     more = max_usd - ask.cost_usd
     if spent + more > monthly_usd:
-        return "month_spent"
+        return await _refuse(session, ask, "month_spent", now=now, monthly_usd=monthly_usd)
     if held + more > monthly_usd or len(running) >= max_running:
         return None
     ask.state = "running"
@@ -297,6 +322,28 @@ async def claim(
     ask.lease_owner, ask.lease_expires_at = owner, now + LEASE
     await session.flush()
     return GithubAskRow.model_validate(ask)
+
+
+async def _refuse(
+    session: AsyncSession, ask: GithubAsk, reason: Refusal, *, now: datetime, monthly_usd: Decimal
+) -> Refusal:
+    """Save the one refusal while the admission lock is still held."""
+    body = {
+        "month_spent": (
+            f"I did not start: GitHub reviews reached this month's limit of "
+            f"${monthly_usd:f}. It starts again on the 1st."
+        ),
+        "already_running": "I am already reviewing this pull request. Ask again when that is done.",
+        "stopped": "Stopped before it started.",
+    }[reason]
+    ask.state = "delivering"
+    ask.note = reason
+    ask.delivery_kind = "notice"
+    ask.delivery_payload = {"body": body}
+    ask.delivery_result_state = "stopped" if reason == "stopped" else "refused"
+    ask.delivery_expires_at = now + timedelta(hours=24)
+    await session.flush()
+    return reason
 
 
 async def claim_resume(
@@ -524,11 +571,16 @@ async def finish(
                 & (GithubAsk.lease_owner == owner)
                 & (owner is not None)
             )
-            | ((GithubAsk.state == "delivering") & delivering),
+            | (
+                (GithubAsk.state == "delivering")
+                & delivering
+                & (GithubAsk.lease_owner == owner)
+                & (owner is not None)
+            ),
         )
         .values(
             state=state,
-            note=note[:500] if note else None,
+            note=note[:500] if note else GithubAsk.note,
             result_url=result_url,
             question="",
             finished_at=now,
