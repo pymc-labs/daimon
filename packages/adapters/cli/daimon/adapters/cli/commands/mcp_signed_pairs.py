@@ -166,9 +166,11 @@ def show_pairs(pairs: Sequence[SignedPair], *, console: Console, as_json: bool) 
     if as_json:
         typer.echo(json.dumps([asdict(pair) for pair in pairs], ensure_ascii=False, indent=2))
         return
-    table = Table(
-        "workspace", "agent", "id to list", "answers on", "server", "auth", "on OpenAI or Gemini"
-    )
+    table = Table("workspace", "agent")
+    # An operator copies this one: whole, on one line, however narrow the terminal is.
+    table.add_column("id to list", no_wrap=True, min_width=36)
+    for heading in ("answers on", "server", "auth", "on OpenAI or Gemini"):
+        table.add_column(heading)
     for pair in pairs:
         table.add_row(
             pair.workspace,

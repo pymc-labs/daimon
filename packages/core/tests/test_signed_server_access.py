@@ -189,6 +189,18 @@ _DOOR_FILES = {
 _ENTRY_NAMES = {"server", "door", "declaration", "registration", "entry"}
 
 
+def _is_entry_agents(node: ast.expr) -> bool:
+    """`<entry>.agents`, alone or as `(<entry>.agents or ())`."""
+    if isinstance(node, ast.BoolOp):
+        return any(_is_entry_agents(value) for value in node.values)
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "agents"
+        and isinstance(node.value, ast.Name)
+        and node.value.id in _ENTRY_NAMES
+    )
+
+
 def _name_lookups(*roots: Path) -> set[str]:
     found: set[str] = set()
     paths = [path for root in roots for path in root.rglob("*.py")]
@@ -197,11 +209,7 @@ def _name_lookups(*roots: Path) -> set[str]:
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Compare) and any(
-                isinstance(op, ast.In | ast.NotIn)
-                and isinstance(right, ast.Attribute)
-                and right.attr == "agents"
-                and isinstance(right.value, ast.Name)
-                and right.value.id in _ENTRY_NAMES
+                isinstance(op, ast.In | ast.NotIn) and _is_entry_agents(right)
                 for op, right in zip(node.ops, node.comparators, strict=True)
             ):
                 found.add(path.name)
@@ -212,7 +220,5 @@ def test_no_path_looks_a_name_up_in_a_servers_agent_list_outside_the_one_rule() 
     packages = Path(__file__).resolve().parents[2]
     found = _name_lookups(packages / "core" / "daimon", packages / "adapters")
 
-    assert found <= _DOOR_FILES, (
-        "ask `server.lists_agent` instead of `in <entry>.agents`: "
-        + ", ".join(sorted(found - _DOOR_FILES))
-    )
+    assert not found - _DOOR_FILES, "ask `server.lists_agent` instead of `in <entry>.agents`"
+    assert not _DOOR_FILES - found, "a file that no longer looks a name up leaves the list"

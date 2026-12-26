@@ -208,9 +208,11 @@ async def _refuse_relay_lists(
     The lists are deployment settings, so the rename cannot move them
     (`daimon.core.signed_server_access.rename_refusal` says what it refuses and why).
     """
+    if not servers:
+        return 0
     tenant = await get_tenant(session, plan.tenant_id)
     if tenant is None:
-        return 0
+        raise AgentRenameRefused("This workspace is gone, so its servers' lists can't be checked.")
     workspace = f"{tenant.platform}:{tenant.external_id}"
     message = rename_refusal(
         servers,

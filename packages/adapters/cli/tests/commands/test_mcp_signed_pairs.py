@@ -210,7 +210,9 @@ async def test_the_list_prints_as_a_table_and_as_json(
     assert out.getvalue().count("private chats only") == 5
     assert "closed: the server names no agents" in out.getvalue()
     assert "id to list" in out.getvalue()
-    assert any(p.list_id in out.getvalue().replace("\n", "") for p in pairs)
+    narrow = io.StringIO()
+    show_pairs(pairs, console=Console(file=narrow, width=80, highlight=False), as_json=False)
+    assert all(p.list_id in out.getvalue() and p.list_id in narrow.getvalue() for p in pairs)
     show_pairs(pairs, console=Console(file=out), as_json=True)
     rows = json.loads(capsys.readouterr().out)
     assert len(rows) == 10
