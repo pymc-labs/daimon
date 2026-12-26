@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -642,12 +642,13 @@ class ReviewRunner:
                 "",
                 RunCost(step=order.step, provider="", model="", native_id="", outcome="stopped"),
             )
-        self._spending.add(order.ask_id)  # still there after an error: the cost is unknown
         try:
             answer = (
                 await self.worker.resume(order, current.environment_id, current.run_id)
                 if current.run_id is not None and current.environment_id is not None
-                else await self.worker.run(order)
+                else await self.worker.run(
+                    replace(order, creating=lambda: self._spending.add(order.ask_id))
+                )
             )
         except NotStarted:
             self._spending.discard(order.ask_id)

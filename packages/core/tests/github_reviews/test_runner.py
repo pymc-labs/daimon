@@ -1064,6 +1064,26 @@ async def test_a_crash_before_a_run_starts_is_free_and_said(world: World) -> Non
     assert "boom" not in world.github.comments[100], "the reason stays with the operator"
 
 
+async def test_an_uncertain_create_charges_the_reserved_limit(world: World) -> None:
+    ask_id = await world.ask()
+
+    class Uncertain(Model):
+        async def run(self, order: Order) -> Answer:
+            order.creating()
+            raise RuntimeError("network response lost during create")
+
+    await world.drain(world.runner(Uncertain([])))
+    row = await world.row(ask_id)
+    assert (row.cost_usd, row.cost_estimated) == (Decimal(5), True)
+    async with world.sm() as db:
+        debits = (
+            await db.scalars(
+                select(TenantLedger.delta_usd).where(TenantLedger.tenant_id == world.tenant_id)
+            )
+        ).all()
+    assert Decimal("-5") in debits
+
+
 @pytest.mark.parametrize(
     ("outcome", "words"),
     [("over_budget", "limit of $5"), ("timed_out", "90 minutes"), ("failed", "model run failed")],

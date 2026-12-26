@@ -455,7 +455,6 @@ async def charge_reserve(
             GithubAsk.id == ask_id,
             GithubAsk.state == "running",
             GithubAsk.lease_owner == owner,
-            GithubAsk.run_id.is_not(None),
         )
         .with_for_update()
     )
@@ -464,7 +463,13 @@ async def charge_reserve(
     before = ask.cost_usd
     ask.cost_usd = max(ask.cost_usd, ask.reserved_usd)
     ask.cost_estimated = True
-    await _debit(session, ask, ask.cost_usd - before, key=f"reserve:{ask.run_id}", markup=markup)
+    await _debit(
+        session,
+        ask,
+        ask.cost_usd - before,
+        key=f"reserve:{ask.run_id or 'create'}",
+        markup=markup,
+    )
     await session.flush()
 
 

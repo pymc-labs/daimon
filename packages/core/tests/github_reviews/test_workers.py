@@ -247,6 +247,26 @@ async def test_a_start_google_may_have_taken_is_not_free(
     assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
 
 
+async def test_create_boundary_is_after_upload_and_before_provider_create(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    calls: list[str] = []
+    google.upload_errors = [ProviderError("overloaded", retryable=True)]
+    with pytest.raises(NotStarted):
+        await NeonWorker(google, sm, SETTINGS).run(
+            replace(await order(sm), creating=lambda: calls.append("create"))
+        )
+    assert calls == []
+    google.upload_errors = []
+    google.responses = [ProviderError("transient_network", retryable=True)]
+    with pytest.raises(ProviderError):
+        await NeonWorker(google, sm, SETTINGS).run(
+            replace(await order(sm), creating=lambda: calls.append("create"))
+        )
+    assert calls == ["create"]
+
+
 async def test_a_stop_gets_through_while_google_answers_no_reads(
     committing_sessionmaker: Sessions,
 ) -> None:
