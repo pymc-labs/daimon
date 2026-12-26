@@ -10,6 +10,7 @@ from daimon.core.config import WebSettings
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_one
+from daimon.core.features.tool_gate import connections_open
 from daimon.core.stores import github_grant_proposals
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.pending_skill_adds import (
@@ -790,8 +791,8 @@ def test_a_sender_from_another_organisation_gets_no_web_links() -> None:
     assert "web_url" not in rendered, "and the sentence about it is left out"
 
 
-def _features(**values: str) -> FeatureSnapshot:
-    place = FeaturePlace(uuid.uuid4(), "discord", agent_id="agt_stats", backend="anthropic")
+def _features(platform: str = "discord", **values: str) -> FeatureSnapshot:
+    place = FeaturePlace(uuid.uuid4(), platform, agent_id="agt_stats", backend="anthropic")
     found = {key: resolve_one(spec, None, place, []) for key, spec in FEATURES.items()}
     found |= {key: ResolvedFeature(key, value, "workspace") for key, value in values.items()}
     return FeatureSnapshot(place, 1, found)
@@ -816,6 +817,22 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         {"shared_channel": True},
     ):
         assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web", "mcp"])
+def test_no_place_is_told_that_connections_are_off_unless_somebody_turned_them_off(
+    platform: str,
+) -> None:
+    """The switch is the workspace's, so an agent reads it alike wherever it is asked: a web
+    chat was told they are off beside the list of what it can use."""
+    from daimon.core.self_knowledge import CONNECTIONS_HINT
+
+    features = _features(platform)
+    text = render_turn_origin(
+        _origin(attended=True, platform=platform), effective_is_admin=False, features=features
+    )
+    assert _controls(text)["connections"] == CONNECTIONS_HINT
+    assert connections_open(features.features), "nor is an isolated agent without their tools"
 
 
 @pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
