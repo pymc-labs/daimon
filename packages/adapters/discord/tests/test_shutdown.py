@@ -608,19 +608,15 @@ async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) 
         await bot.close()
 
 
-async def test_without_a_bot_token_the_process_stays_up_instead_of_exiting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Compose restarts a service that exits, even cleanly, so a deployment without
-    Discord would see a restart loop."""
-    from daimon.adapters.discord import __main__ as entry
+async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() -> None:
+    from daimon.adapters.discord.__main__ import idle
 
-    monkeypatch.setenv("DAIMON_DISCORD__HEALTH_PORT", "0")
-    monkeypatch.setattr(entry, "load_settings", lambda: SimpleNamespace(discord=None))
-
-    running = asyncio.create_task(entry.main())
-    await asyncio.sleep(0.3)
-    assert not running.done()
-    assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL, "a stop would wait for a kill"
-    signal.raise_signal(signal.SIGTERM)
-    await asyncio.wait_for(running, timeout=5)
+    unhandled = signal.getsignal(signal.SIGTERM)
+    running = asyncio.create_task(idle(health_port=0))
+    async with asyncio.timeout(5):
+        while signal.getsignal(signal.SIGTERM) is unhandled:
+            assert not running.done()
+            await asyncio.sleep(0)
+        assert not running.done()
+        signal.raise_signal(signal.SIGTERM)
+        await running

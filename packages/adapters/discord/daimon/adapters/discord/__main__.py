@@ -133,19 +133,22 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
     return not bot.runtime.ownership_lost.is_set()
 
 
-async def main() -> None:
-    settings = load_settings()
-    if settings.discord is None:
-        # Stays up, answering the health check: an exit, even a clean one, is restarted
-        # for ever by the compose file, which starts this service for every deployment.
-        log.info("discord adapter disabled", reason="no bot token")
-        health_port = int(os.environ.get("DAIMON_DISCORD__HEALTH_PORT", "8081"))
-        stopped = asyncio.Event()
+async def idle(health_port: int = 8081) -> None:
+    """Stay up without a bot, answering the health check, until stopped. An exit, even a
+    clean one, is restarted for ever by the compose file, which always starts this service."""
+    stopped = asyncio.Event()
+    async with await start_liveness_responder(health_port):
         # As a container's first process it ignores a SIGTERM it does not handle.
         with contextlib.suppress(NotImplementedError):
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
-        async with await start_liveness_responder(health_port):
-            await stopped.wait()
+        await stopped.wait()
+
+
+async def main() -> None:
+    settings = load_settings()
+    if settings.discord is None:
+        log.info("discord adapter disabled", reason="no bot token")
+        await idle()
         return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
