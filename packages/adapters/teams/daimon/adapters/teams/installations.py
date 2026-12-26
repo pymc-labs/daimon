@@ -29,7 +29,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
 )
-from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
 from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from microsoft_teams.api import (
@@ -98,7 +98,7 @@ class TeamInstalls:
         entra_tenant_id: str,
         alert_url: SecretStr | None = None,
         reprovision: Callable[[], None] | None = None,
-        allowed: AllowedWorkspaces | None = None,
+        allowed: AllowedWorkspaces,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._groups = groups
@@ -107,7 +107,7 @@ class TeamInstalls:
         self._alert_url = alert_url
         self._reprovision = reprovision
         self._allowed = allowed
-        self._refusal_logged = False
+        self._refused = False
         # Team id -> the name last recorded (None when the activity named none).
         self._recorded: dict[str, str | None] = {}
         self._chats: set[str] = set()
@@ -132,6 +132,8 @@ class TeamInstalls:
         if time.monotonic() >= self._live_until:
             await self.restore()
             self._live_until = time.monotonic() + _LIVE_CHECK_S
+        if self._refused:
+            return False  # the list refuses this organisation: record nothing
         data = activity.channel_data
         team = data.team if data is not None else None
         if team is None or not team.id:
@@ -178,7 +180,8 @@ class TeamInstalls:
         activity = ctx.activity
         if not self.is_ours(activity):
             return
-        await self.restore()
+        if not await self.restore():
+            return  # refused by the list: no row, no ops alert, no welcome
         kind = activity.conversation.conversation_type
         if kind in _CHAT_KINDS:
             await self._record_chat(activity)
@@ -202,28 +205,44 @@ class TeamInstalls:
         except TEAMS_SEND_ERRORS as err:
             log.warning("teams.welcome.send_failed", error=type(err).__name__)
 
-    async def restore(self) -> None:
-        """Clear the tenant's archive and provision it again; a live tenant is left alone."""
+    async def restore(self) -> bool:
+        """Clear the tenant's archive and provision it again; a live tenant is left alone.
+
+        Returns False when the list of allowed organisations refuses this one: it is archived
+        or has no workspace row, and is not on the list. Then nothing is written.
+        """
         try:
+            if not self._allowed.allows("teams", self._entra_tenant_id or ""):
+                tenant = await get_tenant_liveness(self._sessionmaker, self._tenant_id)
+                if (
+                    tenant is None
+                    or tenant.archived_at is not None
+                    or tenant.retired_at is not None
+                ):
+                    return self._refuse()
             restored = await set_provision_status(
                 self._sessionmaker,
                 tenant_id=self._tenant_id,
                 clear_archive=True,
                 allowed=self._allowed,
             )
-            if not restored:
-                return
         except WorkspaceNotAllowed:
-            if not self._refusal_logged:
-                self._refusal_logged = True
-                log.warning("teams.tenant.not_allowed", tenant_id=str(self._tenant_id))
-            return
+            return self._refuse()
         except SQLAlchemyError as err:
             log.warning("teams.tenant.restore_failed", error=type(err).__name__)
-            return
-        log.info("teams.tenant.restored", tenant_id=str(self._tenant_id))
-        if self._reprovision is not None:
-            self._reprovision()
+            return not self._refused
+        self._refused = False
+        if restored:
+            log.info("teams.tenant.restored", tenant_id=str(self._tenant_id))
+            if self._reprovision is not None:
+                self._reprovision()
+        return True
+
+    def _refuse(self) -> bool:
+        if not self._refused:
+            log.warning("teams.tenant.not_allowed", tenant_id=str(self._tenant_id))
+        self._refused = True
+        return False
 
     async def on_uninstall(self, ctx: ActivityContext[UninstalledActivity]) -> None:
         """Forget a team or chat the bot was removed from, archiving the tenant with the last."""

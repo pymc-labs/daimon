@@ -205,10 +205,22 @@ def _calls_without_the_list() -> list[str]:
                 and keywords["platform"].value == "cli"
             )
             clears = name == "set_provision_status" and "clear_archive" in keywords
-            if (provisions or clears) and "allowed" not in keywords:
+            installs = name == "TeamInstalls"
+            given = keywords.get("allowed")
+            none_given = isinstance(given, ast.Constant) and given.value is None
+            if (provisions or clears or installs) and (given is None or none_given):
                 missing.append(f"{path.relative_to(root)}:{node.lineno} {name}")
     return missing
 
 
 def test_every_adapter_way_in_passes_the_list() -> None:
     assert _calls_without_the_list() == []
+
+
+def test_teams_installs_cannot_be_built_without_the_list() -> None:
+    import inspect
+
+    from daimon.adapters.teams.installations import TeamInstalls
+
+    allowed = inspect.signature(TeamInstalls).parameters["allowed"]
+    assert allowed.default is inspect.Parameter.empty

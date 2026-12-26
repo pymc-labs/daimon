@@ -389,15 +389,91 @@ async def test_a_chat_recorded_after_the_last_removal_archived_clears_the_archiv
         assert row is not None and (row.archived_at, row.retired_at) == (None, None)
 
 
+_OTHER_ORG = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
+
+
+@pytest.fixture
+def ops_alerts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    sent: list[str] = []
+    # patch-ok: the ops webhook is an outbound edge; the test only records what would be sent.
+    monkeypatch.setattr(
+        adapter_installations, "alert_ops", lambda _url, *, key, message: sent.append(key)
+    )
+    return sent
+
+
+async def _refused_sees_nothing(
+    factory: async_sessionmaker[AsyncSession],
+    api: TeamsApiFake,
+    alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Install and message from an organisation the list refuses: no welcome, nothing kept."""
+    reprovisions: list[uuid.UUID] = []
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, api) as service:
+        monkeypatch.setattr(service.turns, "reprovision", lambda: reprovisions.append(TENANT))
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add", team="19:second@thread.tacv2"))
+        await post_activity(
+            service,
+            make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID),
+        )
+    assert not [r for r in api.activity_requests if "I'm daimon" in str(r.body)], "no welcome"
+    assert alerts == [], "no ops alert"
+    async with factory() as session:
+        assert await list_teams_installations(session, tenant_id=TENANT) == []
+    assert reprovisions == []
+
+
+async def test_an_archived_organisation_that_is_not_listed_gets_no_row_alert_or_welcome(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await set_provision_status(factory, tenant_id=TENANT, archive=True)
+    await _refused_sees_nothing(factory, teams_api_fake, ops_alerts, monkeypatch)
+    assert await _archived(factory), "and the archive stays"
+
+
+async def test_an_organisation_with_no_workspace_row_that_is_not_listed_gets_nothing(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        await session.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": TENANT})
+    await _refused_sees_nothing(factory, teams_api_fake, ops_alerts, monkeypatch)
+    async with factory() as session:
+        assert await get_tenant(session, TENANT) is None
+
+
+async def test_a_live_organisation_that_is_not_listed_is_welcomed_and_recorded_as_before(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+    assert len(teams_api_fake.activity_requests) == 1
+    assert ops_alerts == [f"install:teams:{TEAM}"]
+    assert await _row(factory) is not None
+
+
 async def test_activity_from_an_organisation_that_is_not_listed_does_not_bring_back_its_archive(
     db_committing_engine: AsyncEngine,
     teams_api_fake: TeamsApiFake,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    other_org = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
     reprovisions: list[uuid.UUID] = []
-    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=other_org)
+    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=_OTHER_ORG)
     async with running_service(runtime, teams_api_fake) as service:
         monkeypatch.setattr(service.turns, "reprovision", lambda: reprovisions.append(TENANT))
         await post_activity(service, _installation("add"))
