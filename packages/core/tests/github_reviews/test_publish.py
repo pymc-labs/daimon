@@ -7,8 +7,6 @@ import re
 import uuid
 
 import pytest
-from markdown_it import MarkdownIt
-from markdown_it.token import Token
 from daimon.core.github_reviews.asks import read_ask
 from daimon.core.github_reviews.client import RepoFile, pack, unpack
 from daimon.core.github_reviews.diffs import diff_lines
@@ -21,6 +19,8 @@ from daimon.core.github_reviews.findings import (
 )
 from daimon.core.github_reviews.publish import BODY_MAX, build_review, clean, mark, without_lines
 from daimon.testing.github_reviews import comment_event
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 ASK_ID = uuid.UUID(int=7)
 DIFF = """diff --git a/a.py b/a.py

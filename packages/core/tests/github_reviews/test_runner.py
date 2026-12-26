@@ -1396,6 +1396,13 @@ async def test_an_uncertain_create_charges_the_reserved_limit(world: World) -> N
             )
         ).all()
     assert Decimal("-5") in debits
+    async with world.sm() as db:
+        rows = await store.spend(
+            db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
+        )
+    assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
+        ("unknown (the run was lost)", Decimal(5), True),
+    ]
 
 
 async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:

@@ -43,7 +43,6 @@ from daimon.core._models import (
     UserSkill,
 )
 from daimon.core.config import Settings, load_settings
-from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.db_transient import sqlstate
 from daimon.core.defaults.provisioning import (
     archive_tenant,
@@ -51,6 +50,7 @@ from daimon.core.defaults.provisioning import (
     teardown_slack_install,
 )
 from daimon.core.errors import SettlePending, StoreError
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     erasure_work,
     github_links,
