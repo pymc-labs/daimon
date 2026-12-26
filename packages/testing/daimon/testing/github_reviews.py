@@ -63,6 +63,8 @@ class GitHub:
     author: str = "bo"
     diff_text: str = DIFF
     head: str = SHA
+    head_after_diff: str | None = None
+    archives_read: list[str] = field(default_factory=list[str])
     refuse_lines: bool = False
     down: bool = False
     fail_posts: int = 0
@@ -111,6 +113,8 @@ class GitHub:
             )
         if path == "pulls/12":
             if "diff" in request.headers["accept"]:
+                if self.head_after_diff is not None:
+                    self.head, self.head_after_diff = self.head_after_diff, None
                 return httpx.Response(200, text=self.diff_text)
             ids = {"ana": 5, "bo": 6, "eve": 8}
             return httpx.Response(
@@ -137,6 +141,7 @@ class GitHub:
             size = int(request.url.params.get("per_page", "30"))
             return httpx.Response(200, json=self.changed_files[(page - 1) * size : page * size])
         if path.startswith("tarball/"):
+            self.archives_read.append(path.removeprefix("tarball/"))
             return httpx.Response(200, content=pack(self.archive_files))
         if path.startswith("contents/"):
             return httpx.Response(404)

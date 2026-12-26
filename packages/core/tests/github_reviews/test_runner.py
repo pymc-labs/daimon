@@ -353,6 +353,17 @@ async def test_a_cut_diff_names_its_changed_files_as_unread(world: World) -> Non
     assert "did not read: a.py" in world.github.reviews[0]["body"]
 
 
+async def test_a_push_during_diff_collection_restarts_on_one_commit(world: World) -> None:
+    newer = "b" * 40
+    world.github.head_after_diff = newer
+    ask_id = await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert (await world.row(ask_id)).head_sha == newer
+    assert world.github.archives_read == [SHA, newer]
+    assert newer in model.orders[0].prompt
+
+
 async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:
     world.github.author = "eve"
     ask_id = await world.ask()

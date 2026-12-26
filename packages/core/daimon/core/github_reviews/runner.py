@@ -53,6 +53,10 @@ class _LostLease(Exception):
     """The ask was taken by recovery while its worker was ending."""
 
 
+class _MovingHead(Exception):
+    """The pull request changed on every attempt to collect one commit."""
+
+
 @dataclass(frozen=True)
 class _Material:
     """What the worker gets, for one commit."""
@@ -470,13 +474,16 @@ class ReviewRunner:
         trusted = pr.authors_own_code and await client.can_push(
             user_id=pr.author_id, login=pr.author_login
         )
-        async with self.sm.begin() as db:
-            await store.note(db, ask.id, head_sha=pr.head_sha, ran_code=trusted)
         try:
             material = await self._gather(client, pr, trusted)
         except RepoTooLarge:
             await self._say(ask, f"No {what}: this repository or change is too large for me.")
             return await self._finish(ask, "failed", note="too large")
+        except _MovingHead:
+            await self._say(ask, f"No {what}: the pull request changed while I read it. Ask again when it settles.")
+            return await self._finish(ask, "failed", note="head kept moving")
+        async with self.sm.begin() as db:
+            await store.note(db, ask.id, head_sha=material.pr.head_sha, ran_code=material.trusted)
         deadline = self.clock() + timedelta(minutes=self.settings.github_reviews.max_minutes)
         if ask.kind == "review":
             await self._review(ask, client, material, stop, deadline)
@@ -488,6 +495,18 @@ class ReviewRunner:
         return self.settings.github_reviews.max_usd - ask.cost_usd
 
     async def _gather(self, client: RepoClient, pr: PullRequest, trusted: bool) -> _Material:
+        for _ in range(3):
+            material = await self._gather_once(client, pr, trusted)
+            latest = await client.pull_request(pr.number)
+            if latest.head_sha == pr.head_sha:
+                return material
+            pr = latest
+            trusted = pr.authors_own_code and await client.can_push(
+                user_id=pr.author_id, login=pr.author_login
+            )
+        raise _MovingHead
+
+    async def _gather_once(self, client: RepoClient, pr: PullRequest, trusted: bool) -> _Material:
         found = [await client.file(name, pr.default_branch) for name in HOUSE_RULES]
         # AGENTS.md and CLAUDE.md are often one file under two names.
         rules = "\n\n".join(dict.fromkeys(rule for rule in found if rule))[:60_000]
