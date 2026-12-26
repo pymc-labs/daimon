@@ -54,6 +54,7 @@ from daimon.core import host_calls
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_STEP_PLACE,
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
@@ -76,6 +77,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
+    TEMPLATE_TURN_PROVIDERS,
     SessionCredential,
 )
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
@@ -327,6 +329,38 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
         )
     except ValueError:
         return None
+
+
+def _step_credential(
+    claims: Mapping[str, object], turn: RelayTurn | None
+) -> SessionCredential | None:
+    """What a workflow step's turn on OpenAI or Gemini calls a data server with, as a Claude
+    step's session does. Its label, which only an agent template's own turn gets, names the
+    provider. None for any other turn; the signed handler proves the step itself."""
+    provider = TEMPLATE_TURN_PROVIDERS.get(str(claims.get(TOKEN_LABEL_CLAIM)))
+    if (
+        turn is None
+        or provider is None
+        or turn.workflow_run_id is None
+        or turn.execution_id is None
+        or turn.token_jti is None
+        or turn.expires_at is None
+    ):
+        return None
+    asker = claims.get("platform_user_id")
+    return SessionCredential(
+        turn.tenant_id,
+        turn.account_id,
+        turn.agent_id,
+        turn.chat_session_id,
+        None,
+        turn.token_jti,
+        turn.expires_at,
+        asker if isinstance(asker, str) else None,
+        session_kind="room",
+        workflow_execution=WorkflowExecution(turn.workflow_run_id, turn.execution_id),
+        provider=provider,
+    )
 
 
 def _awaits_turn(
@@ -769,6 +803,7 @@ class ConnectorRelay:
             write_call = (
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
+            step = _step_credential(claims, turn)
             # Keep the admission checks in order so the log names the first refusal.
             if turn is None:
                 refusal = "turn_unbound"
@@ -786,7 +821,10 @@ class ConnectorRelay:
                         origin is not None and str(origin.id) == turn.chat_session_id,
                         "origin_grant_mismatch",
                     ),
-                    (origin is not None and origin.attended, "unattended_origin"),
+                    (
+                        origin is not None and origin.attended == (step is None),
+                        "unattended_origin" if step is None else "attended_step",
+                    ),
                     (served is not None, "receiver_unavailable"),
                     (saved is not None, "saved_agent_unavailable"),
                     (
@@ -795,13 +833,17 @@ class ConnectorRelay:
                     ),
                     (isinstance(asker, str) and bool(asker.strip()), "asker_missing"),
                     (self._signed_door is not None, "signed_handler_unavailable"),
-                    (not write_call, "hosted_write"),
+                    (step is not None or not write_call, "hosted_write"),
                 )
                 refusal = next((reason for passed, reason in checks if not passed), None)
             if refusal is None:
                 assert turn is not None and turn.token_jti is not None
                 assert turn.expires_at is not None and isinstance(asker, str)
                 assert served is not None and saved is not None and self._signed_door is not None
+                if step is not None:
+                    return await self._session_request(
+                        key, step, claims, message, raw_body, saved_agent=saved
+                    )
                 hosted = HostedCredential(
                     turn.tenant_id,
                     turn.account_id,
@@ -815,7 +857,9 @@ class ConnectorRelay:
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )
             message_text = (
-                "I can read company data, but I can’t make changes or save Gmail drafts here."
+                REFUSE_UNVERIFIED_STEP_PLACE
+                if step is not None
+                else "I can read company data, but I can’t make changes or save Gmail drafts here."
                 if write_call
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
@@ -1004,8 +1048,11 @@ class ConnectorRelay:
         claims: Mapping[str, object],
         message: dict[str, JsonValue],
         raw_body: bytes,
+        *,
+        saved_agent: BetaManagedAgentsAgent | None = None,
     ) -> Response:
-        """A Managed Agents session's request. It calls its connectors itself, so the only
+        """A Managed Agents session's request, or a workflow step's on another provider, whose
+        `saved_agent` the relay read. It calls its connectors itself, so the only
         thing here for it is a declared signed receiver of its own workspace. The signed
         handler reads the agent's connectors afresh for each call, and refuses a shared name.
 
@@ -1045,7 +1092,9 @@ class ConnectorRelay:
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:
                     return await self._signed_door(
-                        SessionRequest(credential, *served, message, raw_body)
+                        SessionRequest(
+                            credential, *served, message, raw_body, saved_agent=saved_agent
+                        )
                     )
             if method == "tools/call":
                 note("refused", "other_workspace")

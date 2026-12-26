@@ -183,6 +183,7 @@ class ProviderLaneTurn:
                 on_session=step.on_session,
                 on_render=step.on_render,
                 on_outputs=step.before.snapshot if step.before.take is not None else None,
+                needs_data=step.needs_data,
             )
         files, notices = await stage_files(
             sm,

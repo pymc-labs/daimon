@@ -579,6 +579,7 @@ def build_door_handler(
                             tool_name=tool_name,
                             arguments=arguments,
                             utc_now=utc_now,
+                            saved_agent=request.saved_agent,
                         )
                 except ReadRefused as refusal:
                     return refuse_read(

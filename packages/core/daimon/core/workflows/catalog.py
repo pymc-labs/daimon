@@ -35,6 +35,7 @@ from daimon.core.workflows.taint import (
     named_tools,
 )
 from daimon.core.workflows.views import Person
+from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -107,9 +108,11 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent) -> list[str]:
 
 def data_tool_ids(settings: Settings, agent: BetaManagedAgentsAgent, workspace: str) -> list[str]:
     """The `server/tool` ids the company data servers declare, where this agent may use them."""
+    provider = (agent.model.model_extra or {}).get("provider") or MANAGED_AGENTS.provider
+    doors = eligible_agent_doors(settings, agent, workspace=workspace, provider=provider)
     return [
         f"{declaration.name}/{tool}"
-        for _, declaration in eligible_agent_doors(settings, agent, workspace=workspace)
+        for _, declaration in doors
         for tool, _ in declaration.door.tools
     ]
 

@@ -411,10 +411,12 @@ async def decide_read(
     tool_name: str,
     arguments: dict[str, JsonValue],
     utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    saved_agent: BetaManagedAgentsAgent | None = None,
 ) -> ReadDecision | PrivateReadDecision:
     """Check current permission for a signed read.
 
-    `token` is the session's verified credential.
+    `token` is the session's verified credential, `saved_agent` the record the relay read
+    for a turn on another provider.
     """
     loop = asyncio.get_running_loop()
     ready_by = loop.time() + FACTS_WAIT_S
@@ -443,6 +445,7 @@ async def decide_read(
                 arguments_json=arguments_json,
                 ready_by=ready_by,
                 utc_now=utc_now,
+                saved=saved_agent,
             )
             if app_use == "file":
                 caller = dispatch.document.caller

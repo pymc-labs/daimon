@@ -10,6 +10,7 @@ from typing import Final
 from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import Action, Surface, authorize, build_agent_ref
@@ -137,6 +138,8 @@ from daimon_door import (
     may_run_under_sitting,
 )
 from mux.errors import ProviderError, ScopeViolation
+from mux.profiles import DAIMON_RECORD_PROVIDERS
+from mux.profiles.anthropic import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
 
 EDIT_REFUSED: Final = {
@@ -303,6 +306,7 @@ async def decide_private_read(
     arguments_json: bytes,
     ready_by: float,
     utc_now: Callable[[], datetime],
+    saved: BetaManagedAgentsAgent | None = None,
 ) -> PrivateReadDecision:
     """Check a live or routine read with the private session's committed execution."""
     tenant_id = credential.tenant_id
@@ -332,6 +336,7 @@ async def decide_private_read(
             arguments=arguments,
             arguments_json=arguments_json,
             ready_by=ready_by,
+            saved=saved,
         )
     if credential.workflow_execution is not None:
         # A private step works in no room.
@@ -724,9 +729,11 @@ async def _decide_unattended_room(
     arguments: dict[str, JsonValue],
     arguments_json: bytes,
     ready_by: float,
+    saved: BetaManagedAgentsAgent | None,
 ) -> PrivateReadDecision:
     """A routine's read in the room it reports to, or a workflow step's read or granted write
-    in the room it works in: one set of checks for both, and only a step may write."""
+    in the room it works in: one set of checks for both, and only a step may write. Off
+    Claude it takes a step only, whose agent record the relay `saved`."""
     claim = credential.routine_execution
     unverified = (
         REFUSE_UNVERIFIED_STEP_PLACE if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
@@ -769,16 +776,25 @@ async def _decide_unattended_room(
         account_id=str(credential.account_id),
         authorization_id="unattended-room",
     )
+    hosted = credential.provider != MANAGED_AGENTS.provider
+    if hosted and (
+        step is None or saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS
+    ):
+        raise ReadRefused("access", unverified)
     try:
-        require_anthropic(client)
-        provider = client.with_options(max_retries=0)
-        if routine is not None:
-            agent_id = routine.agent_id
+        if hosted:
+            assert saved is not None
+            agent, agent_id = saved, saved.id
         else:
-            assert step is not None
-            session = await retrieve_session_record(provider, step.session_id, scope=scope_of)
-            agent_id = session.agent.id
-        agent = await retrieve_agent(provider, agent_id, scope=scope_of, records=None)
+            require_anthropic(client)
+            provider = client.with_options(max_retries=0)
+            if routine is not None:
+                agent_id = routine.agent_id
+            else:
+                assert step is not None
+                session = await retrieve_session_record(provider, step.session_id, scope=scope_of)
+                agent_id = session.agent.id
+            agent = await retrieve_agent(provider, agent_id, scope=scope_of, records=None)
     except ScopeViolation:
         raise ReadRefused("access") from None
     except APIStatusError as failure:
@@ -793,7 +809,11 @@ async def _decide_unattended_room(
         derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
         or agent.name not in declaration.agents
         or not saved_agent_matches(
-            agent, tenant_id=tenant_id, ma_agent_id=agent_id, agent_name=agent.name
+            agent,
+            tenant_id=tenant_id,
+            ma_agent_id=agent_id,
+            agent_name=agent.name,
+            provider=credential.provider,
         )
     ):
         raise ReadRefused("access")

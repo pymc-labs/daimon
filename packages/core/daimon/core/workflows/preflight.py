@@ -64,7 +64,7 @@ from daimon.core.workflows.taint import catalog_of, named_tools
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import PROVIDER_LABELS, backend_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, PROVIDER_LABELS, backend_profile
 from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -345,11 +345,11 @@ async def provider_refusals(
             offer = await load_model_offer(
                 session, place.tenant_id, settings=settings, now=datetime.now(UTC)
             )
-        if provider != DEFAULT_BACKEND and any(
+        if provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS) and any(
             tool.rpartition("/")[0] in settings.mcp_identity.door_names
             for tool in named_tools(inner)
         ):
-            message = f"Step {node_id} uses company data, which only steps on Anthropic can."
+            message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
         elif (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
             found.append(refused)

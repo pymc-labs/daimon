@@ -55,7 +55,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 import anthropic
 import structlog
@@ -203,10 +203,6 @@ class StepTurn:
     granted: frozenset[str] = frozenset()
     #: Whether a step of its lane names a data server's tool: no session is made without one.
     needs_data: bool = False
-
-
-#: Why such a step doesn't start. It tries again.
-NO_DATA_SERVER: Final = "This step couldn't reach the company data it uses."
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:
@@ -856,7 +852,7 @@ async def run_turn_impl(
                 except DoorFallback as failure:
                     log.warning("session.door_fallback", stage=failure.stage)
         if step is not None and step.needs_data:
-            from daimon.core.workflows.step_errors import Restart
+            from daimon.core.workflows.step_errors import NO_DATA_SERVER, Restart
 
             raise Restart(NO_DATA_SERVER)
         return await create()

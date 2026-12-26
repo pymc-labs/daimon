@@ -3,13 +3,16 @@ refused before it could only fail at run time."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import agent_tool_rules, workflows
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import service
@@ -20,6 +23,7 @@ from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import BackendConfig
+from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _GUILD = "400"
@@ -224,15 +228,40 @@ async def test_data_tools_work_only_on_discord(db_session: AsyncSession) -> None
     assert f"{_GET}, which workflows can't use in this chat app" in found, f"it says why: {found}"
 
 
-async def test_data_tools_need_a_claude_step(db_session: AsyncSession) -> None:
+async def _runs_on(db: AsyncSession, world: World, provider: Provider, profile: str) -> None:
+    model = "gemini-3.8-flash" if provider == "gemini" else "gpt-6-luna"
+    backend = BackendConfig(backend=provider, profile=profile, model=model)
+    await set_channel_backend(db, channel_ref(world.tenant_id, "discord", _ROOM), backend)
+    await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("provider", "profile", "builtins"),
+    [("openai", "openai.persistent_workspace", "all"), ("gemini", "gemini.inline_reuse", None)],
+)
+async def test_a_step_on_another_provider_publishes_with_data_tools(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Provider,
+    profile: str,
+    builtins: str | None,
+) -> None:
+    monkeypatch.setenv(DEFAULT_KEY_ENV[provider], "test")
+    step = _agent(tools=["records/get_item"], at="home", builtins=builtins)
+    world, env = await _world(db_session, step, home=_ROOM)
+    # An agent made on that provider: Daimon keeps its record.
+    agent = ma_agent(id="dm_agent_reader", name="reader", tenant_id=world.tenant_id)
+    model = agent.model.model_copy(update={"provider": provider})
+    agents = AsyncMock(return_value=[agent.model_copy(update={"model": model})])
+    await _runs_on(db_session, world, provider, profile)
+    await service.publish(replace(env, agents=agents), world.workflow_id, "")
+
+
+async def test_data_tools_refuse_a_self_hosted_step(db_session: AsyncSession) -> None:
     step = _agent(tools=["records/get_item"], at="home")
     world, env = await _world(db_session, step, home=_ROOM)
-    gemini = BackendConfig(
-        backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
-    )
-    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", _ROOM), gemini)
-    await db_session.commit()
-    with pytest.raises(service.Invalid, match="company data, which only steps on Anthropic can"):
+    await _runs_on(db_session, world, "selfhosted", "selfhosted.loop")
+    with pytest.raises(service.Invalid, match="company data, which self-hosted agents can't"):
         await service.publish(env, world.workflow_id, "")
 
 

@@ -40,6 +40,8 @@ _GONE: Final = {
         "This step's cloud computer is gone. Pick another in the workflow, or ask an admin."
     ),
 }
+#: Why a step that names company data doesn't start without it. It tries again.
+NO_DATA_SERVER: Final = "This step couldn't reach the company data it uses."
 
 
 class Restart(RuntimeError):

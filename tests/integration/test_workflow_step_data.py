@@ -15,7 +15,12 @@ from uuid import UUID
 
 import jwt
 import pytest
-from daimon.adapters.scheduler.workflows import HeadlessLaneTurn, WorkflowEngine, run_once
+from daimon.adapters.scheduler.workflows import (
+    HeadlessLaneTurn,
+    ProviderLaneTurn,
+    WorkflowEngine,
+    run_once,
+)
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
     REFUSE_STEP_AUTHOR,
@@ -176,6 +181,7 @@ async def _flow(
     nodes: dict[str, Any] | None = None,
     author: str | None = None,
     declared: dict[str, Any] | None = None,
+    provider: ProviderLaneTurn | None = None,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -269,6 +275,7 @@ async def _flow(
         DeploymentDefault(),
         new_resolver_cache(),
         world.deps.membership_resolver,
+        provider,
     )
     execute = AgentStepExecutor(world.sessions, settings, turn)
 
