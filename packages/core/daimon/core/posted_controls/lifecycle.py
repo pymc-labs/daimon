@@ -236,7 +236,8 @@ class PostedConfirmations[Card: PromptCard]:
         """Post the card and wait for its answer.
 
         `after_post` runs once the card is registered, so a press during it is answered. It is
-        inside the block that retires the card when the turn is cancelled."""
+        inside the block that retires the card when the turn is cancelled. An error it raises
+        is logged: a card that is up, or already answered, is never ended for its record."""
         token, future = self.pending.open()
         posting = self._posting[token] = asyncio.Event()
         try:
@@ -254,7 +255,10 @@ class PostedConfirmations[Card: PromptCard]:
         timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
         try:
             if after_post is not None:
-                await after_post(posted)
+                try:
+                    await after_post(posted)
+                except Exception as error:  # The card is up; a failed record never ends it.
+                    _log.warning("confirmation.after_post_failed", error_type=type(error).__name__)
             await _remind_once(future, prompt.expires_at, remind)
             timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
             answer = await self.pending.wait(token, future, timeout_s=timeout_s)

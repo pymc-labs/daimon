@@ -233,6 +233,33 @@ async def test_a_press_while_the_post_is_recorded_answers_and_a_cancel_there_ret
     assert controls.pending._pending == {}  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_a_record_that_fails_after_the_press_leaves_the_answer_standing():
+    controls = PostedConfirmations[_Card]()
+    prompt, retired, tokens = _prompt(30), [], []
+    recording, fail = asyncio.Event(), asyncio.Event()
+
+    async def post(token: str) -> _Card:
+        tokens.append(token)
+        return _Card(prompt)
+
+    async def record(_card: _Card) -> None:
+        recording.set()
+        await fail.wait()
+        raise RuntimeError("the record was not written")
+
+    async def retire(_card: _Card, state: str) -> None:
+        retired.append(state)
+
+    asking = asyncio.create_task(
+        controls.confirm(prompt, post=post, retire=retire, after_post=record)
+    )
+    await asyncio.wait_for(recording.wait(), 1)
+    assert controls.claim(tokens[0], "U1", "approved") is None
+    fail.set()
+    assert await asyncio.wait_for(asking, 1) == "approved"
+    assert retired == [], "an answered card is not stopped for its record"
+
+
 async def test_a_cancel_while_waiting_to_remind_leaves_no_wait_behind(monkeypatch):
     monkeypatch.setattr(lifecycle, "REMIND_AFTER_S", 30)
     monkeypatch.setattr(lifecycle, "REMIND_MIN_LEFT_S", 1)

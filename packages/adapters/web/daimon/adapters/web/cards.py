@@ -67,9 +67,15 @@ class _PostedCard:
 class WebCards:
     """Approval cards awaiting their requester, keyed by card id."""
 
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], *, post_wait_s: float | None = None
+    ) -> None:
         self._sessionmaker = sessionmaker
-        self._controls = PostedConfirmations[_PostedCard]()
+        self._controls = (
+            PostedConfirmations[_PostedCard]()
+            if post_wait_s is None
+            else PostedConfirmations[_PostedCard](post_wait_s=post_wait_s)
+        )
 
     def hook(
         self, *, thread_id: uuid.UUID, lifecycle: Callable[[], WebTurnLifecycle], subject: Subject
@@ -110,9 +116,9 @@ class WebCards:
 
         return confirm
 
-    async def ready(self, card_id: str) -> None:
-        """Until a card whose post is under way is posted and saved (or failed)."""
-        await self._controls.card(card_id)
+    async def ready(self, card_id: str) -> bool:
+        """Wait for a card whose post is under way to be posted and saved; whether it is there."""
+        return await self._controls.card(card_id) is not None
 
     def missing_message(self, card_id: str) -> str:
         return self._controls.missing_message(card_id)

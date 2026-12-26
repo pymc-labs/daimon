@@ -161,61 +161,83 @@ def test_a_later_segment_shows_only_what_follows() -> None:
     assert (view.text, view.steps) == ("After.", ())
 
 
+class _SlowSave:
+    """A web card whose save is held until `held` is set."""
+
+    def __init__(self, post_wait_s: float) -> None:
+        self.stream = TurnStream(uuid.uuid4())
+        self.held, self.saving = asyncio.Event(), asyncio.Event()
+        row = WebMessageRow(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            thread_id=uuid.uuid4(),
+            role="assistant",
+            content="",
+            blocks=WebMessageBlocks(),
+            turn_id=None,
+            status="done",
+            cost_usd=None,
+            duration_ms=None,
+            feedback=None,
+            seq=0,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+        async def save(reply_id: uuid.UUID, *_: object) -> WebMessageRow:
+            self.saving.set()
+            await self.held.wait()
+            return row.model_copy(update={"id": reply_id})
+
+        self.thread_id = uuid.uuid4()
+        self.lifecycle = WebTurnLifecycle(self.stream, save, clock=lambda: 0.0)  # pyright: ignore[reportArgumentType]
+        self.cards = WebCards(sessionmaker=MagicMock(), post_wait_s=post_wait_s)
+        hook = self.cards.hook(
+            thread_id=self.thread_id, lifecycle=lambda: self.lifecycle, subject=Subject()
+        )
+        prompt = ConfirmationPrompt(
+            title="Post it?",
+            consequence="It will be visible.",
+            detail_lines=(),
+            requester_platform_user_id="U1",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        self.asking = asyncio.create_task(hook(prompt))
+
+    async def card_id(self) -> str:
+        await asyncio.wait_for(self.saving.wait(), 1)
+        return next(e["card"]["id"] for _, e in self.stream._events if e["type"] == "card")  # pyright: ignore[reportPrivateUsage]
+
+    async def deny(self, card_id: str) -> str | None:
+        return await self.cards.answer(
+            thread_id=self.thread_id, card_id=card_id, clicker="U1", choice="deny"
+        )
+
+
 async def test_a_press_while_the_card_is_being_saved_streams_what_follows_the_card() -> None:
     """The card shows before its save ends; an answer then must not stream the card's own
     `done` as if it were the reply."""
-    stream = TurnStream(uuid.uuid4())
-    held, saving = asyncio.Event(), asyncio.Event()
-    row = WebMessageRow(
-        id=uuid.uuid4(),
-        tenant_id=uuid.uuid4(),
-        thread_id=uuid.uuid4(),
-        role="assistant",
-        content="",
-        blocks=WebMessageBlocks(),
-        turn_id=None,
-        status="done",
-        cost_usd=None,
-        duration_ms=None,
-        feedback=None,
-        seq=0,
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
-
-    async def save(reply_id: uuid.UUID, *_: object) -> WebMessageRow:
-        saving.set()
-        await held.wait()
-        return row.model_copy(update={"id": reply_id})
-
-    lifecycle = WebTurnLifecycle(stream, save, clock=lambda: 0.0)  # pyright: ignore[reportArgumentType]
-    cards = WebCards(sessionmaker=MagicMock())
-    hook = cards.hook(thread_id=uuid.uuid4(), lifecycle=lambda: lifecycle, subject=Subject())
-    prompt = ConfirmationPrompt(
-        title="Post it?",
-        consequence="It will be visible.",
-        detail_lines=(),
-        requester_platform_user_id="U1",
-        expires_at=datetime.now(UTC) + timedelta(minutes=5),
-    )
-    asking = asyncio.create_task(hook(prompt))
-    await asyncio.wait_for(saving.wait(), 1)
-    card_id = next(e["card"]["id"] for _, e in stream._events if e["type"] == "card")  # pyright: ignore[reportPrivateUsage]
-    ready = asyncio.create_task(cards.ready(card_id))
-    await asyncio.sleep(0.02)
+    web = _SlowSave(post_wait_s=5)
+    card_id = await web.card_id()
+    ready = asyncio.create_task(web.cards.ready(card_id))
+    await asyncio.sleep(0)
     assert not ready.done(), "the press waits for the card's save"
-    held.set()
-    await asyncio.wait_for(ready, 1)
-    after = stream.last_id
-    assert (
-        await cards.answer(
-            thread_id=next(iter(cards._controls.cards.values())).thread_id,  # pyright: ignore[reportPrivateUsage]
-            card_id=card_id,
-            clicker="U1",
-            choice="deny",
-        )
-        is None
-    )
-    assert await asyncio.wait_for(asking, 1) == "denied"
-    lifecycle.next_segment()
-    await stream.publish({"type": "done", "message": {"content": "reply"}})  # pyright: ignore[reportArgumentType]
-    assert [e["message"]["content"] async for _, e in stream.segment(after)] == ["reply"]
+    web.held.set()
+    assert await asyncio.wait_for(ready, 1) is True
+    after = web.stream.last_id
+    assert await web.deny(card_id) is None
+    assert await asyncio.wait_for(web.asking, 1) == "denied"
+    await web.stream.publish({"type": "done", "message": {"content": "reply"}})  # pyright: ignore[reportArgumentType]
+    assert [e["message"]["content"] async for _, e in web.stream.segment(after)] == ["reply"]
+
+
+async def test_a_press_that_outwaits_a_slow_save_is_refused_at_once_and_the_card_stays() -> None:
+    """The save ends after one wait but before two: the press is refused after one wait,
+    and the next press answers."""
+    web = _SlowSave(post_wait_s=0.05)
+    card_id = await web.card_id()
+    assert await web.cards.ready(card_id) is False
+    assert "press" in web.cards.missing_message(card_id).lower()
+    web.held.set()
+    assert await asyncio.wait_for(web.cards.ready(card_id), 1) is True
+    assert await web.deny(card_id) is None
+    assert await asyncio.wait_for(web.asking, 1) == "denied"
