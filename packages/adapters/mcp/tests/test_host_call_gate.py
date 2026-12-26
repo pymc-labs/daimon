@@ -631,7 +631,16 @@ async def test_each_gated_tool_asks_and_runs_as_on_claude(
     settings = _settings()
     policy = settings.tool_safety.model_copy(update={"enabled": on, "agent_rules": on})
     settings = settings.model_copy(update={"tool_safety": policy})
-    runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
+    # A connection's card reads the agent from Anthropic, as it does in production.
+    router = MARouter()
+    agent = ma_agent(id=_MA_AGENT, name="Researcher", tenant_id=rig.tenant_id)
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    runtime = SimpleNamespace(
+        session_factory=rig.sessions,
+        settings=settings,
+        client=build_fake_anthropic(router.dispatch),
+    )
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
     if rule is not None:
         await _set_rule(
