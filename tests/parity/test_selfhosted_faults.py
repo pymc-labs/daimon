@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from daimon.core.turn import selfhosted_host
+from daimon.core.turn import selfhosted_host, steering
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_lines,
+    render_termination_notice,
+)
+from daimon.core.turn.termination import termination_reason
+from daimon.testing.turn_fakes import RecordingLifecycle
+from mux.contracts.events import Event
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .selfhosted_e2e import E2E, Fault, replying, selfhosted_e2e
+from .selfhosted_e2e import E2E, PERSON, CallNext, Fault, replying, selfhosted_e2e
 
 
 @pytest.fixture
@@ -34,10 +42,10 @@ async def e2e(
 def refusing(status: int, detail: Any, *, session: str = "") -> Fault:
     """The harness's own refusal of every request about `session`, or about any."""
 
-    async def answer(request: Request) -> Response | None:
+    async def answer(request: Request, call_next: CallNext) -> Response:
         about = request.url.path + str(request.query_params) + (await request.body()).decode()
         if request.url.path == "/v0/healthz" or session not in about:
-            return None
+            return await call_next(request)
         return JSONResponse({"detail": detail}, status, headers={"Retry-After": "0"})
 
     return answer
@@ -93,3 +101,88 @@ async def test_an_outage_never_replaces_a_conversation(
     e2e.fault = None
     second = await e2e.reply("Go on")
     assert second.outcome.ma_session_id == first.outcome.ma_session_id
+
+
+def losing(path: str, *, arrives: bool = True) -> Fault:
+    """The first answer to a POST that ends in `path` is lost, after the harness got it or
+    before."""
+    left = 1
+
+    async def answer(request: Request, call_next: CallNext) -> Response:
+        nonlocal left
+        if request.method != "POST" or not request.url.path.endswith(path) or not left:
+            return await call_next(request)
+        left -= 1
+        if arrives:
+            await call_next(request)
+        return JSONResponse({"detail": "bad gateway"}, 502, headers={"Retry-After": "0"})
+
+    return answer
+
+
+async def test_a_message_the_harness_never_got_is_sent_again(e2e: E2E) -> None:
+    e2e.fault = losing("/v0/turns", arrives=False)
+    e2e.pi.script(replying("Done"))
+    reply = await e2e.reply("Work")
+    assert "Done" in reply.text and reply.lifecycle.terminal_failures == []
+
+
+async def test_a_decision_the_harness_never_got_is_sent_again(e2e: E2E) -> None:
+    write = {"call_id": "c1", "name": "write", "arguments": {"path": "a.txt", "content": "x"}}
+    prompted, asked, *said = replying("Done")
+    e2e.pi.script([prompted, asked, {"tool": write}, *said])
+    e2e.fault = losing("/actions", arrives=False)
+    asks: list[object] = []
+
+    async def approve(proposed: object) -> Any:
+        asks.append(proposed)
+        return "approved"
+
+    async with asyncio.timeout(60):
+        reply = await e2e.reply("Write a file", confirm=approve)
+    assert "Done" in reply.text and len(asks) == 1
+
+
+class Running(RecordingLifecycle):
+    """Tells when the harness runs the reply, and so can be steered or stopped."""
+
+    def __init__(self, e2e: E2E) -> None:
+        super().__init__()
+        self.e2e, self.ready = e2e, asyncio.Event()
+
+    async def on_provider_event(self, event: Event) -> None:
+        if event.type == "session.status_running" and self.e2e.steering is not None:
+            self.ready.set()
+
+
+async def test_a_message_the_running_reply_took_is_known_as_taken(e2e: E2E) -> None:
+    """Though the harness's answer was lost: else the message is answered a second time."""
+    prompted, asked, *said = replying("Both")
+    taken = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    took = {"emit": {"type": "message_start", "message": taken}}
+    e2e.pi.script([prompted, asked, {"expect": "steer"}, took, *said])
+    e2e.fault = losing("/input")
+    running = Running(e2e)
+    reply = asyncio.create_task(e2e.reply("First", lifecycle=running))
+    await asyncio.wait_for(running.ready.wait(), 30)
+    assert e2e.steering is not None
+    offered = await steering.offer(e2e.steering, PERSON, "Also this", "m2")
+    assert "Both" in (await reply).text
+    assert offered and await steering.took("m2")
+
+
+async def test_a_stop_that_never_got_through_says_so_and_the_thread_goes_on(e2e: E2E) -> None:
+    prompted, asked, *_ = replying("")
+    e2e.pi.script([prompted, asked, {"expect": "steer"}])
+    running, stop = Running(e2e), asyncio.Event()
+    reply = asyncio.create_task(e2e.reply("First", lifecycle=running, cancel=stop))
+    await asyncio.wait_for(running.ready.wait(), 30)
+    e2e.fault = refusing(503, "down")
+    stop.set()
+    [(state, error)] = (await reply).lifecycle.terminal_failures
+    notice = render_termination_notice(termination_reason(error), state=state)
+    assert notice is not None and notice.title.startswith("Stopping, but not confirmed")
+
+    e2e.fault = None
+    e2e.pi.script(replying("Going on"))
+    assert "Going on" in (await e2e.reply("Second")).text

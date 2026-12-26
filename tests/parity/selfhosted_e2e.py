@@ -111,7 +111,8 @@ price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """
 
 type Step = dict[str, Any]
-type Fault = Callable[[Request], Awaitable[Response | None]]
+type CallNext = Callable[[Request], Awaitable[Response]]
+type Fault = Callable[[Request, CallNext], Awaitable[Response]]
 # pi's steps (`fake_pi.py`): it reads the prompt, asks the gateway through the relay, streams
 # the answer and writes its session.
 PROMPT: Step = {"expect": "prompt"}
@@ -219,11 +220,8 @@ class E2E:
         app.middleware("http")(self._faulty)
         await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
 
-    async def _faulty(
-        self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        answer = await self.fault(request) if self.fault is not None else None
-        return answer if answer is not None else await call_next(request)
+    async def _faulty(self, request: Request, call_next: CallNext) -> Response:
+        return await (self.fault(request, call_next) if self.fault else call_next(request))
 
     async def stop_harness(self) -> None:
         if self.harness is not None:

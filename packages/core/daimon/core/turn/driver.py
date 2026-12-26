@@ -2679,9 +2679,15 @@ async def _handle_interrupt_in_consume(
     """
     try:
         stop = await io.interrupt(timeout_s=interrupt_timeout_s)
-    except TurnError as err:
-        # The codec raises TurnError(kind="interrupt_timeout") on its timeout;
+    except (TurnError, ProviderError, TurnConnectionLost) as failed:
+        # The codec raises TurnError(kind="interrupt_timeout") on its timeout, and a
+        # backend that failed the stop did not confirm it either;
         # propagate through the on_terminal_failure path.
+        err = (
+            failed
+            if isinstance(failed, TurnError)
+            else TurnError(kind="interrupt_timeout", message=str(failed), cause=failed)
+        )
         log.warning(
             "turn.interrupt.timeout",
             session_id=session_id,
