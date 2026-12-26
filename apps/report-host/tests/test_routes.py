@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 from report_host import reports_store, threads_store
@@ -69,11 +70,12 @@ def _poisoned_seam() -> SeamClient:
 
 
 def _seam_client(app: FakeASGIApp) -> SeamClient:
-    transport = httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
     return SeamClient(
         mcp_url="http://testserver/mcp",
-        http_client=httpx.AsyncClient(transport=transport),
-        transport=transport,
+        http_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
+        ),
+        transport=httpx2.ASGITransport(app=app),  # pyright: ignore[reportArgumentType]
     )
 
 

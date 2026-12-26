@@ -131,12 +131,14 @@ def _poisoned_seam() -> SeamClient:
 
 def _seam_client(app: FakeASGIApp) -> SeamClient:
     import httpx
+    import httpx2
 
-    transport = httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
     return SeamClient(
         mcp_url="http://testserver/mcp",
-        http_client=httpx.AsyncClient(transport=transport),
-        transport=transport,
+        http_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
+        ),
+        transport=httpx2.ASGITransport(app=app),  # pyright: ignore[reportArgumentType]
     )
 
 
