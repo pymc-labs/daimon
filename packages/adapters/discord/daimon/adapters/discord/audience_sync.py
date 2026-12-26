@@ -770,7 +770,7 @@ class AudienceSync:
                     "discord.audience.reconcile_failed", guild_id=str(guild.id), why=err.reason
                 )
                 return False
-        raw = await self._raw_wanted(tenant_id)
+        raw = await self._raw_wanted(tenant_id, again=slot.switch_retry_s is not None)
         if raw is None:
             if slot.switch_retry_s is None:
                 slot.switch_retry_s = min(SWITCH_RETRY_S, self._reconcile_every_s)
@@ -956,11 +956,13 @@ class AudienceSync:
             self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
         return True
 
-    async def _raw_wanted(self, tenant_id: uuid.UUID) -> bool | None:
+    async def _raw_wanted(self, tenant_id: uuid.UUID, *, again: bool) -> bool | None:
         """Whether a publish writes raw facts: Spaces is Report only or On. Read in its own
         transaction before the publishing one and bounded by
         `switch_wait_s`, so a slow or failed read never stops or delays the room facts past
-        that bound. None leaves out raw facts for this publish and asks the slot to retry."""
+        that bound. None leaves out raw facts for this publish and asks the slot to retry.
+        The first miss is common while the bot starts and the retry comes in seconds, so only
+        a miss that comes `again` is a warning."""
         try:
             async with asyncio.timeout(self._switch_wait_s), self._sessionmaker() as session:
                 tenant = await get_tenant(session, tenant_id)
@@ -970,7 +972,7 @@ class AudienceSync:
                     and await raw_facts_wanted(session, tenant_id, tenant.platform)
                 )
         except Exception as err:
-            log.warning(
+            (log.warning if again else log.info)(
                 "discord.audience.switch_unread",
                 tenant_id=str(tenant_id),
                 err_type=type(err).__name__,
