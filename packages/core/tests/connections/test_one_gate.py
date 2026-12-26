@@ -20,10 +20,20 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
+from daimon.core.confirmation import ConnectionCard
 from daimon.core.connections import calls, model
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
-from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, agent_use
+from daimon.core.connections.agent_use import (
+    UNKNOWN,
+    YOUR_OWN,
+    AgentTurn,
+    AgentUse,
+    Room,
+    agent_use,
+    for_yes,
+    named_for_yes,
+)
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
@@ -523,6 +533,63 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
                     for kind in ("read", "change")
                 ]  # fmt: skip
                 assert (read, change) == ("ran", "not_here" if runs == "reads" else "ran")
+
+
+@pytest.mark.parametrize("yes", ["none", "one"])
+async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
+    committing_sessionmaker: Sessions, yes: Yes
+) -> None:
+    """None of its tools works in the web app's chat, so a card there would lead nowhere; a yes
+    for a routine still can be given there."""
+    world = await _world(committing_sessionmaker, "private")
+    async with world.sessions.begin() as s:
+        await store.upsert_signed(
+            s, server="ledger", url="https://ledger.example.com/mcp", answers_per_person=True,
+            kept_to_spaces=True, tenant_id=world.tenant.id,
+        )  # fmt: skip
+        found = await store.list_connections(s, tenant_id=world.tenant.id)
+    world.ids["ledger"] = next(c.id for c in found if c.key == "ledger")
+    await world.set("private", yes, False, "admins")
+    chat = world.turn("private")
+    web = replace(chat, place=replace(chat.place, kind="web", platform="web"))
+    settings, sessions, now = make_settings(), world.sessions, datetime.now(UTC)
+    use = await agent_use(sessions, settings, web, now=now)
+    assert isinstance(use, AgentUse) and use.room.kind == "private", use
+
+    says = (
+        "Not in the web app's chat: ledger. They can ask you for it in Discord: in a private "
+        "chat, or in a room of its Space."
+    )
+    assert {r.connection.key for r in (*use.usable, *use.lacking)} == HAS.keys()
+    assert use.closing is not None and use.closing.endswith(says)
+    assert says in await connections_line(sessions, settings, web)
+    refused = use.find("ledger")
+    assert isinstance(refused, model.Refused) and refused.text.endswith(says)
+    asked = ToolCall(
+        tool_use_id="toolu_1", server_name="daimon", tool_name="use_my_connections",
+        input={"connection": "ledger"},
+    )  # fmt: skip
+
+    async def card(turn: AgentTurn) -> object:
+        return await connection_card(
+            sessions, settings, turn, "helper", asked, client=None, admin=False
+        )
+
+    assert await card(web) == model.Refused(says)
+    assert isinstance(named_for_yes(use, "ledger"), model.Reach), "for a routine"
+
+    handed_over = await agent_use(sessions, settings, replace(web, own=False), now=now)
+    assert isinstance(handed_over, AgentUse) and handed_over.missing == YOUR_OWN, "not named"
+    paused = use.elsewhere[0].connection.model_copy(update={"paused": True})
+    shut = replace(use, elsewhere=(replace(use.elsewhere[0], connection=paused),))
+    assert shut.away is None, "it works nowhere for now"
+    assert await for_yes(sessions, web, shut, "ledger") == model.Refused(UNKNOWN)
+
+    in_discord = await agent_use(sessions, settings, chat, now=now)
+    assert isinstance(in_discord, AgentUse) and not in_discord.elsewhere
+    assert says not in await connections_line(sessions, settings, chat)
+    if yes == "none":
+        assert isinstance(await card(chat), ConnectionCard)
 
 
 @pytest.mark.parametrize("where", ["private", "space", "open", "outsiders", "unreadable"])
