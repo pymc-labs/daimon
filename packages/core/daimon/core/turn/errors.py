@@ -107,6 +107,10 @@ HARNESS_BUSY: Final = "harness_busy"
 MissingConfigPart = Literal["agent", "environment"]
 
 
+#: Why a provider whose shell is always on can't run unattended without a built-ins grant.
+SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
+
+
 class AdmissionDenied(DaimonError):
     """Raised by `admit()` when the invoker policy, channel protection, balance, cap
     or channel budget gate rejects the turn.

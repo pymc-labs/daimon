@@ -15,6 +15,7 @@ from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import (
     HARNESS_UNREACHABLE,
+    SHELL_UNATTENDED,
     AdmissionDenialReason,
     AdmissionDenied,
     BackendRefusalCause,
@@ -93,6 +94,11 @@ _REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to
 _NO_CREDIT = (
     "Daimon's account with its AI provider is out of credit.",
     "Ask whoever runs Daimon to top it up.",
+)
+# A timer, or any reply nobody just asked for, on a model whose shell can't be turned off.
+_CANT_START_ALONE = (
+    "This agent's model can't start a reply by itself.",
+    "Ask for it here, or ask an admin to switch the agent to another provider's model.",
 )
 _USAGE_LIMIT = (
     "Daimon has reached its usage limit.",
@@ -818,6 +824,11 @@ def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
         return _USAGE_LIMIT
     if (told := provider_quota_copy(error) or selfhosted_copy(error)) is not None:
         return told
+    if any(
+        isinstance(cause, AdmissionDenied) and cause.detail == SHELL_UNATTENDED
+        for cause in _error_chain(error)
+    ):
+        return _CANT_START_ALONE
     return _BUSY if _is_busy(error) else None
 
 

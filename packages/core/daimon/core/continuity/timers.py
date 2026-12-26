@@ -30,6 +30,7 @@ from daimon.core.stores.task_continuations import (
     lock_timer_quota,
     record_continuation,
 )
+from mux.profiles import backend_profile
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -88,6 +89,42 @@ def parse_fire_at(value: str, *, now: datetime) -> datetime:
     return fire_at
 
 
+async def _require_can_fire(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: ChatPlatform,
+    channel_id: str,
+    thread_id: str,
+    caller_id: str,
+    target_ma_agent_id: str,
+) -> None:
+    """Refuse a timer whose turn could never run: the provider this conversation's next turn
+    runs on (`effective_thread_backend`) must run one nobody waits on (`runs_scope_timers`)."""
+    from daimon.core.channel_backend import AnsweringAgent, effective_thread_backend
+    from daimon.core.turn.notices import provider_name
+    from daimon.core.turn.unattended import runs_scope_timers
+
+    agent = AnsweringAgent.of(tenant_id, target_ma_agent_id)
+    provider = await effective_thread_backend(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        caller_id=caller_id,
+        agent_id=agent.agent_id,
+        daimon_record=agent.daimon_record,
+    )
+    if not runs_scope_timers(backend_profile(provider)):
+        raise TimerError(
+            f"This conversation runs on {provider_name(provider)}, where a reply can't start by "
+            "itself, so a timer can't run here. Nothing was saved. Tell the person. They can ask "
+            "again here when it's time, or pick a model from another provider for this "
+            "conversation and set the timer again. If they can't pick one, an admin can."
+        )
+
+
 async def schedule_timer(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -110,6 +147,16 @@ async def schedule_timer(
         raise TimerError("note is empty; say what to do when the timer fires.")
     if len(note) > MAX_TIMER_NOTE:
         raise TimerError(f"note is longer than {MAX_TIMER_NOTE} characters; shorten it.")
+    async with sessionmaker() as session:
+        await _require_can_fire(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=parent_channel_id,
+            thread_id=thread_id,
+            caller_id=requester_external_user_id,
+            target_ma_agent_id=target_ma_agent_id,
+        )
     timer_id = uuid.uuid4()
     # Count and insert under one per-person lock, so two concurrent creators
     # cannot both see room for the last timer.
