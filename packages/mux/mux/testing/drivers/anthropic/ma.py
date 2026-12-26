@@ -115,7 +115,7 @@ class MARouter:
     def add_environment_list(self, *environments: BetaEnvironment) -> None:
         """Serve `GET /v1/environments` with exactly these environments."""
         items = [environment.model_dump(mode="json") for environment in environments]
-        self.add("GET", r"/v1/environments", lambda _r, _m: list_response(items))
+        self.add("GET", r"/v1/environments", lambda _r, _m: environment_list_response(items))
 
     def dispatch(self, request: httpx.Request) -> httpx.Response:
         for method, pattern, handler in self.routes:
@@ -153,10 +153,15 @@ def json_body(request: httpx.Request) -> dict[str, Any]:
 def list_response(data: list[dict[str, Any]]) -> httpx.Response:
     """MA LIST shape on its last page: {data: [...]}, with no `next_page`.
 
-    Live fact (observed 2026-12-26) for agents, sessions and vaults. Only environments
-    send `next_page: null` instead.
+    Live fact (observed 2026-12-26) for agents, sessions and vaults.
     """
     return httpx.Response(200, json={"data": data})
+
+
+def environment_list_response(data: list[dict[str, Any]]) -> httpx.Response:
+    """The environment list's last page: the one list that sends `next_page: null` (observed
+    2026-12-26)."""
+    return httpx.Response(200, json={"data": data, "next_page": None})
 
 
 def not_found_response(message: str) -> httpx.Response:

@@ -246,8 +246,7 @@
       "platform": "ma_http",
       "result": {
         "body": {
-          "data": [],
-          "next_page": null
+          "data": []
         },
         "status": 200
       }
@@ -852,8 +851,7 @@
       "platform": "ma_http",
       "result": {
         "body": {
-          "data": [],
-          "next_page": null
+          "data": []
         },
         "status": 200
       }
@@ -908,8 +906,7 @@
       "platform": "ma_http",
       "result": {
         "body": {
-          "data": [],
-          "next_page": null
+          "data": []
         },
         "status": 200
       }

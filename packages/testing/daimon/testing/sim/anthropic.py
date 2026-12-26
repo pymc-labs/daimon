@@ -27,6 +27,7 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     FakeMemoryStoreState,
     NotHandled,
+    environment_list_response,
     list_response,
     ma_id,
     make_fake_ma_handler,
@@ -372,7 +373,7 @@ class AnthropicAPI(StrictFake):
         )
 
     def _list_environments(self, _: httpx.Request, __: re.Match[str]) -> httpx.Response:
-        return list_response(list(self.environments.values()))
+        return environment_list_response(list(self.environments.values()))
 
     def _create_environment(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
         body = json.loads(request.content)

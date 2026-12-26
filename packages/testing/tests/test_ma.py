@@ -27,6 +27,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     build_stub_anthropic,
     combine_handlers,
+    environment_list_response,
     list_response,
     make_fake_ma_handler,
 )
@@ -137,6 +138,13 @@ def test_list_response_format() -> None:
     assert response.status_code == 200, "list_response should return 200"
     body = response.json()
     assert body == {"data": [{"id": "x"}]}, "list_response should wrap data in MA list envelope"
+
+
+def test_the_environment_list_alone_ends_on_a_null_cursor() -> None:
+    assert environment_list_response([{"id": "x"}]).json() == {
+        "data": [{"id": "x"}],
+        "next_page": None,
+    }
 
 
 def test_shared_constants_are_valid() -> None:
