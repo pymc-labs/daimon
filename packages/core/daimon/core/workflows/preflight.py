@@ -9,7 +9,7 @@ the same rule functions as the publisher (`service.publish_checks`).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -335,7 +335,7 @@ async def provider_refusals(
         )
     home = place.workflow.home_channel_id
     offer: ModelOffer | None = None
-    company = (await declared_policy(session, settings, place.tenant_id)).data_tools
+    company: Mapping[str, object] | None = None
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
@@ -346,9 +346,10 @@ async def provider_refusals(
             offer = await load_model_offer(
                 session, place.tenant_id, settings=settings, now=datetime.now(UTC)
             )
-        if provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS) and any(
-            tool in company for tool in named_tools(inner)
-        ):
+        self_hosted = provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS)
+        if self_hosted and company is None:
+            company = (await declared_policy(session, settings, place.tenant_id)).data_tools
+        if self_hosted and any(tool in (company or {}) for tool in named_tools(inner)):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
         elif (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:

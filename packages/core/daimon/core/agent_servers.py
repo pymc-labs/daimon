@@ -41,7 +41,7 @@ class AgentServer:
     others: bool
     listed: tuple[review.Listed, ...] = ()
     asks: frozenset[str] = frozenset()
-    """The connection's reads an admin set to ask first."""
+    """The connection's tools an admin set to ask first."""
     called: Mapping[str, str] = field(default_factory=dict[str, str])
     """The name some agents (by Managed Agents id) have for a connection instead."""
 
@@ -108,7 +108,7 @@ async def reached_by(
                 {row.name: True for row in on},
                 False,
                 tuple(row.snapshot for row in on),
-                frozenset(r.name for r in on if r.kind == "read" and r.level == "ask"),
+                frozenset(row.name for row in on if row.level == "ask"),
                 called[conn.id],
             )
         )

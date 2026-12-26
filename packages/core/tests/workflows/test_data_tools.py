@@ -11,19 +11,22 @@ import pytest
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
-from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.connections import declared, review
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
-from daimon.core.stores import agent_tool_rules, workflows
+from daimon.core.stores import agent_tool_rules, connection_moves, connections, workflows
+from daimon.core.stores.accounts import get_account
+from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.validate import Validation
-from daimon.testing.factories import make_account
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import Provider
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _GUILD = "400"
@@ -85,12 +88,44 @@ async def _world(
         workspace_id=_GUILD,
         spec_fields=fields,
     )
+    tenant = await get_tenant(db, world.tenant_id)
+    assert tenant is not None, "the workflow's workspace exists"
+    await make_platform_principal(
+        db, tenant=tenant, account=await get_account(db, world.owner), platform=platform,
+        external_id="U-owner",
+    )  # fmt: skip
+    await db.commit()
 
     async def agents() -> list[Any]:
         return [ma_agent(id="agent_reader", name="reader", tenant_id=world.tenant_id)]
 
     who = Who(world.tenant_id, world.owner, admin=True)
-    return world, Env(world.sm, _with_data(world.settings), who, NOW, agents)
+    env = Env(world.sm, _with_data(world.settings), who, NOW, agents)
+    await _connect(env)
+    return world, env
+
+
+async def _connect(env: Env, **levels: Any) -> ConnectionRow | None:
+    """The data server as the connection it is in this workspace, which the publisher reaches.
+    Its reads have full access and the rest asks first, but for `levels`."""
+    tenant_id = env.who.tenant_id
+    await declared.refresh(env.sm, env.settings.mcp_identity)
+    async with env.sm.begin() as db:
+        found = await connections.list_connections(db, tenant_id=tenant_id)
+        if not found:
+            return None
+        listed = [
+            {"name": name, "inputSchema": {}, "annotations": {"readOnlyHint": kind == "read"}}
+            for name, kind in _TOOLS
+        ]
+        await review.note_listing(db, found[0], listed)
+        for name, kind in _TOOLS:
+            await connections.set_tool(
+                db, tenant_id=tenant_id, connection_id=found[0].id, name=name, by=None, now=NOW,
+                level=levels.get(name, "full" if kind == "read" else "ask"),
+            )  # fmt: skip
+        await db.execute(text("UPDATE connections SET added_by = :me"), {"me": env.who.account_id})
+    return found[0]
 
 
 async def _validated(env: Env, world: World) -> Validation:
@@ -119,6 +154,7 @@ async def test_a_step_in_a_room_may_name_its_data_tools(
 
 
 _GET = "Get item uses company data"
+_CHANGE = {"tools": ["records/move_item"], "writes_to": [_SCOPE]}
 
 
 @pytest.mark.parametrize(
@@ -149,11 +185,16 @@ _GET = "Get item uses company data"
         ),
         *(
             pytest.param(
-                _agent(writes={"records/move_item": rule}, writes_to=[_SCOPE]),
+                _agent(writes={"records/move_item": rule}, **_CHANGE),
                 "Move item changes company data, so limit it with a scoped write instead",
                 id=f"{rule} rule",
             )
             for rule in ("ask", "allow")
+        ),
+        pytest.param(
+            _agent(writes_to=[_SCOPE]),
+            "Move item uses company data, so list each tool this step may use",
+            id="no tools list",
         ),
         pytest.param(
             _agent(tools=["records/pay"]),
@@ -268,32 +309,53 @@ async def test_data_tools_refuse_a_self_hosted_step(db_session: AsyncSession) ->
 async def test_an_agent_rule_that_asks_rules_out_a_data_tool(db_session: AsyncSession) -> None:
     world, env = await _world(db_session, _agent(tools=["records/get_item"]))
     env.settings.tool_safety = env.settings.tool_safety.model_copy(update={"agent_rules": True})
-    (registration,) = eligible_door_registrations(env.settings)
+    conn = await _connect(env)
+    assert conn is not None, "the workspace has the data server"
     await agent_tool_rules.set_rule(
         db_session,
         tenant_id=world.tenant_id,
         agent_id="agent_reader",
         agent_name="reader",
         tool_key="records/get_item",
-        server_url=registration.local_url,
+        server_url=conn.url,
         rule="ask",
         set_by="U1",
         actor=Subject(platform_user_id="U1", is_admin=True),
     )
     await db_session.commit()
-    message = "The agent's tool rules ask before Get item, so a workflow can't use it"
+    message = "Get item asks a person first here, so a workflow can't use it. Ask an admin"
     assert _codes(await _validated(env, world)) == [message], "a data read can't stop to ask"
 
 
-@pytest.mark.parametrize(("at", "tainted"), [(_ROOM, True), (None, False)])
-async def test_only_a_step_with_a_place_counts_as_reading_company_data(
-    db_session: AsyncSession, at: str | None, tainted: bool
+async def test_a_level_that_asks_rules_out_a_read_but_no_scoped_change(
+    db_session: AsyncSession,
 ) -> None:
-    """A step that inherits its agent's tools gets the data server only where it works in a
-    room, so only there does what it reads taint its writes."""
-    world, env = await _world(db_session, _agent(at=at, writes="allow"))
-    codes = [p.code for p in (await _validated(env, world)).errors]
-    assert ("rule_of_two" in codes) is tainted, f"at={at}: {codes}"
+    """The scope the admin approved lets a change out that asks first. Nothing lets out a read."""
+    both = {**_CHANGE, "tools": ["records/get_item", "records/move_item"]}
+    world, env = await _world(db_session, _agent(**both))
+    await _connect(env, get_item="ask", move_item="ask")
+    message = "Get item asks a person first here, so a workflow can't use it. Ask an admin"
+    assert _codes(await _validated(env, world)) == [message], "only the read"
+
+
+async def test_an_older_name_of_the_data_server_is_held_to_the_same_rules(
+    db_session: AsyncSession,
+) -> None:
+    step = _agent(tools=["old/get_item", "old/move_item"])
+    world, env = await _world(db_session, step)
+    conn = await _connect(env)
+    assert conn is not None, "the workspace has the data server"
+    async with world.sm.begin() as db:
+        await connection_moves.save(
+            db,
+            connection_moves.MoveRow(
+                tenant_id=world.tenant_id, agent_id="agent_reader", name="old",
+                agent_name="reader", url=conn.url, entry=None, safety={},
+                connection_id=conn.id, own_connection_id=None, moved_at=NOW,
+            ),
+        )  # fmt: skip
+    message = "Move item changes company data, so it needs a scoped write"
+    assert _codes(await _validated(env, world)) == [message], "the read passes"
 
 
 async def test_a_version_keeps_the_data_tools_it_was_published_with(
