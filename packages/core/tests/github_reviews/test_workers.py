@@ -1,4 +1,4 @@
-"""What the workers send and record, with the providers' shared stand-ins."""
+"""What the worker sends and records, with the provider's shared stand-in."""
 
 from __future__ import annotations
 
@@ -120,6 +120,7 @@ async def test_a_neon_run_is_cancelled_when_its_worker_is(
     work.cancel()
     await asyncio.wait({work}, timeout=5)
     assert work.cancelled() and google.cancelled == ["run-1"], "it does not go on spending"
+    assert google.deleted_environments == ["environment-1"], "and its copy of the code is deleted"
 
 
 async def test_neon_gets_no_network_for_an_outsiders_pull_request(
@@ -134,20 +135,75 @@ async def test_neon_gets_no_network_for_an_outsiders_pull_request(
 
 
 @pytest.mark.parametrize(
-    ("error", "later"),
+    ("at", "error", "later"),
     [
-        (ProviderError("overloaded", retryable=True), True),
-        (ProviderError("invalid_request", retryable=False), False),
+        ("upload", ProviderError("overloaded", retryable=True), True),
+        ("upload", ProviderError("invalid_request", retryable=False), False),
+        ("create", ProviderError("rate_limited", retryable=True), True),
     ],
-    ids=["busy", "refused"],
 )
 async def test_a_run_google_refuses_before_the_model_starts_is_free(
-    committing_sessionmaker: Sessions, error: ProviderError, later: bool
+    committing_sessionmaker: Sessions, at: str, error: ProviderError, later: bool
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
-    google.upload_errors = [error]
+    if at == "upload":
+        google.upload_errors = [error]
+    else:
+        google.responses = [error]
     with pytest.raises(NotStarted) as raised:
         await NeonWorker(google, sm, SETTINGS).run(await order(sm))
     assert raised.value.later is later, "a busy provider is tried again"
-    assert not google.requests and await ledger(sm) == [], "no model ran, nothing is charged"
+    assert await ledger(sm) == [], "no model ran, nothing is charged"
     assert google.deleted_environments == ["environment-1"], "the sandbox is deleted"
+
+
+async def test_a_start_google_may_have_taken_is_not_free(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [ProviderError("transient_network", retryable=True)]
+    with pytest.raises(ProviderError):
+        await NeonWorker(google, sm, SETTINGS).run(await order(sm))
+    assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
+
+
+async def test_a_stop_gets_through_while_google_answers_no_reads(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [
+        ProviderError("overloaded", retryable=True),
+        run("cancelled", usage=USAGE),
+    ]
+    given = await order(sm)
+    given.stop.set()
+    work = NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given)
+    answer = await asyncio.wait_for(work, 5)
+    assert (answer.outcome, google.cancelled) == ("stopped", ["run-1"]), "it is cancelled at once"
+
+
+@pytest.mark.parametrize(
+    ("status", "cancelled"), [("in_progress", ["run-1"]), ("completed", list[str]())]
+)
+async def test_what_a_dead_process_left_is_cleared_by_its_ids(
+    committing_sessionmaker: Sessions, status: str, cancelled: list[str]
+) -> None:
+    sm, google, held = committing_sessionmaker, FakeTransport(), list[tuple[str, str | None]]()
+    google.responses = [run(status, usage=USAGE)]
+
+    async def holds(environment: str, run_id: str | None) -> None:
+        held.append((environment, run_id))
+        if run_id is not None:
+            raise asyncio.CancelledError  # the last thing the process did
+
+    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01)
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run(replace(await order(sm), holds=holds))
+    assert held == [("environment-1", None), ("environment-1", "run-1")], "both ids are handed over"
+    google.cancelled.clear()
+    google.deleted_environments.clear()
+    google.environment_files["environment-1"] = {}
+    await worker.clear("environment-1", "run-1")
+    assert google.cancelled == cancelled, "a run that still goes is cancelled"
+    assert google.deleted_environments == ["environment-1"], "and the code is deleted"

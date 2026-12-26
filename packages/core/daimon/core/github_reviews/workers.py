@@ -36,10 +36,14 @@ MODEL: Final = "gemini-4-neon"
 PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
 _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
+_GOING: Final = ("in_progress", "queued")
+_MAY_HAVE_STARTED: Final = ("transient_network", "upstream", "overloaded")
+"""Errors after which Google may still run what it was sent."""
+
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
 
 
-async def _nothing() -> None: ...
+async def _nothing(*_: object) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,9 @@ class Order:
     max_usd: Decimal
     deadline: datetime
     stop: asyncio.Event
+    #: Called with the sandbox's id, then again with the run's, before either is used: a
+    #: process that dies leaves both for the next one to `clear`.
+    holds: Callable[[str, str | None], Awaitable[None]] = _nothing
     #: Called once a run that had to wait for room, or might have, is under way.
     started: Callable[[], Awaitable[None]] = _nothing
 
@@ -67,6 +74,10 @@ class Answer:
 
 class Worker(Protocol):
     async def run(self, order: Order) -> Answer: ...
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        """End what a process that died left: its run, and the sandbox with the code."""
+        ...
 
 
 class NotStarted(Exception):
@@ -106,6 +117,7 @@ class NeonWorker:
         except ProviderError as error:
             raise _unpaid(error) from error
         try:
+            await order.holds(environment, None)
             if order.files is not None:
                 try:
                     await transport.upload_archive(
@@ -113,35 +125,68 @@ class NeonWorker:
                     )
                 except ProviderError as error:
                     raise _unpaid(error) from error
-            made = await transport.create(
-                {
-                    "agent": _ANTIGRAVITY,
-                    "agent_config": {
-                        "type": "antigravity",
-                        "model": MODEL,
-                        # Google's own stop, for when this process dies: it counts new input
-                        # and output. 200,000 tokens cost about $1 at the usual mix.
-                        "max_total_tokens": int(order.max_usd * 200_000),
-                    },
-                    "tools": [{"type": "code_execution"}],
-                    "environment": environment,
-                    "background": True,
-                    "store": True,
-                    "input": [
-                        {
-                            "type": "user_input",
-                            "content": [{"type": "text", "text": order.prompt}],
-                        }
-                    ],
-                }
-            )
-            return await self._follow(transport, order, str(made["id"]), started)
+            request: dict[str, JsonValue] = {
+                "agent": _ANTIGRAVITY,
+                "agent_config": {
+                    "type": "antigravity",
+                    "model": MODEL,
+                    # Google's own stop, for when this process dies: it counts new input
+                    # and output. 200,000 tokens cost about $1 at the usual mix.
+                    "max_total_tokens": int(order.max_usd * 200_000),
+                },
+                "tools": [{"type": "code_execution"}],
+                "environment": environment,
+                "background": True,
+                "store": True,
+                "input": [
+                    {
+                        "type": "user_input",
+                        "content": [{"type": "text", "text": order.prompt}],
+                    }
+                ],
+            }
+            try:
+                made = await transport.create(request)
+            except ProviderError as error:
+                if error.category in _MAY_HAVE_STARTED:
+                    raise
+                raise _unpaid(error) from error
+            return await self._follow(transport, order, environment, str(made["id"]), started)
         finally:
-            with suppress(ProviderError):
-                await transport.delete_environment(environment)
+            await self._delete(transport, environment)
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        transport = self.transport
+        if transport is None:
+            return
+        assert isinstance(transport, EnvironmentTransport)
+        if run_id is not None:
+            try:
+                if (await transport.get(run_id)).get("status") in _GOING:
+                    await self._cancel(transport, run_id)
+            except ProviderError as error:
+                log.warning(
+                    "github_reviews.run_left", run_id=run_id, causes=backend_refusal_causes(error)
+                )
+        await self._delete(transport, environment)
+
+    async def _delete(self, transport: EnvironmentTransport, environment: str) -> None:
+        for again in (True, True, False):
+            try:
+                return await transport.delete_environment(environment)
+            except ProviderError as error:
+                if error.category == "not_found":
+                    return
+                if not again:
+                    log.warning(
+                        "github_reviews.sandbox_left",
+                        environment=environment,
+                        causes=backend_refusal_causes(error),
+                    )
+            await asyncio.sleep(self.poll_s)
 
     async def _follow(
-        self, transport: Transport, order: Order, run_id: str, started: float
+        self, transport: Transport, order: Order, environment: str, run_id: str, started: float
     ) -> Answer:
         live: dict[str, JsonValue] = {}
 
@@ -167,6 +212,7 @@ class NeonWorker:
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
         try:
+            await order.holds(environment, run_id)
             await order.started()
             while True:
                 with suppress(TimeoutError):
@@ -174,10 +220,10 @@ class NeonWorker:
                 try:
                     run = await transport.get(run_id)
                 except ProviderError as error:
-                    if not error.retryable or datetime.now(UTC) >= order.deadline:
+                    if not error.retryable:
                         raise
-                    continue
-                if run.get("status") not in ("in_progress", "queued"):
+                    run = {"status": "in_progress"}  # unknown; a stop must still get through
+                if run.get("status") not in _GOING:
                     break
                 spent = _spent(live)
                 why = (

@@ -1,4 +1,4 @@
-"""What the workers are told. Everything from GitHub is marked as data."""
+"""What the worker is told. Everything from GitHub is marked as data."""
 
 from __future__ import annotations
 

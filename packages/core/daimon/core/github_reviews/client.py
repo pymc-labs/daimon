@@ -1,6 +1,6 @@
 """GitHub for one ask: one repository, no right to write code.
 
-Only this holds a token. The workers get files and text."""
+Only this holds a token. The worker gets files and text."""
 
 from __future__ import annotations
 

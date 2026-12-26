@@ -1928,6 +1928,9 @@ class GithubAsk(Base):
     reserved_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
     cost_estimated: Mapped[FalseFlag]
+    # The provider's sandbox and model run, for whoever cleans up after a dead process.
+    environment_id: Mapped[str | None]
+    run_id: Mapped[str | None]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]
     # What the review said, so the next one can say what was fixed.
@@ -1960,7 +1963,6 @@ class GithubAskRun(Base):
     outcome: Mapped[str]
     input_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     cached_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
-    cache_write_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     output_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
     cost_estimated: Mapped[FalseFlag]

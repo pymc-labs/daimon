@@ -74,6 +74,8 @@ class GithubAskRow(BaseModel):
     cost_usd: Decimal
     cost_estimated: bool
     """Part of it is a guess: a run's limit, for a run nobody could ask what it spent."""
+    environment_id: str | None
+    run_id: str | None
     status_comment_id: int | None
     result_url: str | None
     findings: list[dict[str, Any]] | None
@@ -95,7 +97,6 @@ class RunCost(BaseModel):
     outcome: str
     input_tokens: int = 0
     cached_tokens: int = 0
-    cache_write_tokens: int = 0
     output_tokens: int = 0
     cost_usd: Decimal = Decimal(0)
     cost_estimated: bool = False

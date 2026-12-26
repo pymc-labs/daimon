@@ -59,6 +59,10 @@ class Model:
     error: Exception | None = None
     hangs: bool = False
     orders: list[Order] = field(default_factory=list[Order])
+    cleared: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        self.cleared.append((environment, run_id))
 
     async def run(self, order: Order) -> Answer:
         self.orders.append(order)
@@ -241,6 +245,42 @@ async def test_someone_who_cannot_push_gets_silence(world: World, asker: dict[st
         "a stranger makes it post nothing"
     )
     assert not model.orders, "and spends nothing"
+
+
+async def test_someone_who_cannot_push_stops_nothing(world: World) -> None:
+    waiting = await world.ask()
+    await world.ask("stop", asker_id=8, asker_login="eve")
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(waiting)).state == "done", "a stranger's stop is ignored"
+
+
+async def test_the_model_reads_what_people_said_and_not_its_own_posts(world: World) -> None:
+    world.github.author = "eve"  # an outsider's pull request goes in as text
+    world.github.said = [("ana", "Is sigma right?"), ("pymc-daimon[bot]", "Wrong sign")]
+    await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert "Is sigma right?" in model.orders[0].prompt, "the discussion is part of the change"
+    assert "Wrong sign" not in model.orders[0].prompt, "Daimon does not feed on itself"
+
+
+async def test_a_paid_run_is_not_paid_for_again_when_its_post_fails(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([review_text()])
+
+    class Falls(Model):
+        async def run(self, order: Order) -> Answer:
+            answer = await model.run(order)
+            world.github.down = True
+            return answer
+
+    runner = world.runner(Falls([]))
+    await world.drain(runner)
+    world.github.down = False
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", Decimal("1.20")), "it ends, and costs one run"
+    assert len(model.orders) == 1, "the model ran once"
 
 
 async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
@@ -443,14 +483,18 @@ async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
             monthly_usd=Decimal(150),
             max_running=6,
         )
-    runner = world.runner(Model([]))
+        await store.note(db, ask_id, environment_id="e", run_id="r")
+    model = Model([])
+    runner = world.runner(model)
     await world.drain(runner)
+    assert not model.cleared, "nor its run be touched"
     assert (await world.row(ask_id)).state == "running", "its process may still be alive"
     world.now += store.LEASE + timedelta(seconds=1)
     await world.drain(runner)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown, so all counts"
     assert row.cost_estimated, "and is marked as a guess"
+    assert model.cleared == [("e", "r")], "its run and its copy of the code are ended"
     assert "failed on our side" in world.github.comments[100], "the person is told"
 
 

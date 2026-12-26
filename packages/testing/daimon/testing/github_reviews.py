@@ -33,6 +33,8 @@ class GitHub:
     """How many new comments GitHub answers with 502 without saving them."""
     head_owner: int | None = None
     """Whose fork holds the commits; None for a branch of the repository."""
+    said: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    """The conversation so far: who, and what."""
     comments: dict[int, str] = field(default_factory=dict[int, str])
     reviews: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     replies: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
@@ -109,7 +111,10 @@ class GitHub:
             self.replies.append((found[1], body["body"]))
             return httpx.Response(201, json={"html_url": "https://r/reply"})
         if path in ("issues/12/comments", "pulls/12/comments") and method == "GET":
-            return httpx.Response(200, json=[])
+            found = self.said if path.startswith("issues") else []
+            return httpx.Response(
+                200, json=[{"user": {"id": 1, "login": who}, "body": text} for who, text in found]
+            )
         if path == "issues/12/comments":
             if self.fail_comments:
                 self.fail_comments -= 1

@@ -141,6 +141,10 @@ class ReviewRunner:
             self.tasks[uuid.uuid4()] = asyncio.create_task(
                 self._quietly(ask, self._say(ask, _failed(ask)))
             )
+            if ask.environment_id is not None:
+                self.tasks[uuid.uuid4()] = asyncio.create_task(
+                    self._quietly(ask, self.worker.clear(ask.environment_id, ask.run_id))
+                )
         full = len(self._running) >= self.settings.github_reviews.max_running
         for ask in waiting:
             if ask.id not in self.tasks and (ask.kind == "stop" or not full):
@@ -162,12 +166,12 @@ class ReviewRunner:
         self.tasks.clear()
 
     async def _quietly(self, ask: GithubAskRow, step: Awaitable[object]) -> None:
-        """A post that is only a courtesy must not end the ask."""
+        """A step the ask does not need must not end it."""
         try:
             await step
         except Exception as error:
             log.warning(
-                "github_reviews.post_failed", ask_id=str(ask.id), error=type(error).__name__
+                "github_reviews.step_failed", ask_id=str(ask.id), error=type(error).__name__
             )
 
     async def _finish(
@@ -310,6 +314,10 @@ class ReviewRunner:
         made = await client.comment(ask.pr_number, text)
         async with self.sm.begin() as db:
             await store.note(db, ask.id, status_comment_id=made)
+
+    async def _holds(self, ask: GithubAskRow, environment: str, run_id: str | None) -> None:
+        async with self.sm.begin() as db:
+            await store.note(db, ask.id, environment_id=environment, run_id=run_id)
 
     async def _working(self, ask: GithubAskRow, sha: str) -> None:
         what = "review" if ask.kind == "review" else "answer"
@@ -455,6 +463,7 @@ class ReviewRunner:
                 max_usd=self._left(ask),
                 deadline=deadline,
                 stop=stop,
+                holds=partial(self._holds, ask),
                 started=partial(self._under_way, ask, sha),
             ),
         )
@@ -484,8 +493,9 @@ class ReviewRunner:
             url = await client.post_review(ask.pr_number, flat.payload(), mark=flat.mark)
         async with self.sm.begin() as db:
             await store.note(db, ask.id, findings=_standing(review, earlier))
-        await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha[:8]}`]({url})."))
+        # Ended before its comment is edited: a process that dies here has still delivered it.
         await self._finish(ask, "done", url=url)
+        await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha[:8]}`]({url})."))
 
     async def _answer(
         self,
@@ -510,6 +520,7 @@ class ReviewRunner:
                 max_usd=self._left(ask),
                 deadline=deadline,
                 stop=stop,
+                holds=partial(self._holds, ask),
                 started=partial(self._under_way, ask, material.pr.head_sha),
             ),
         )
@@ -547,7 +558,7 @@ def _failed(ask: GithubAskRow, error: Exception | None = None) -> str:
         return (
             f"No {what}: I could not start it for an hour. Ask again later."
             if error.later
-            else f"No {what}: the model for it is not set up. Ask a Daimon admin to set it up, "
+            else f"No {what}: it could not start. Ask a Daimon admin to check the model's setup, "
             "then ask again."
         )
     return f"The {what} failed on our side. Ask again to retry."
