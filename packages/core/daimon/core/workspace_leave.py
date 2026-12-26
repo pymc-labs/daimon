@@ -19,14 +19,12 @@ from decimal import Decimal
 from typing import Literal
 
 import httpx
-from daimon.core._models import UsageEvent
 from daimon.core.discord_rest import DISCORD_API
 from daimon.core.errors import StoreError
-from daimon.core.stores import tenant_ledger
-from daimon.core.stores.tenants import get_tenant_dependent_counts
+from daimon.core.stores import tenant_ledger, usage_events
+from daimon.core.stores.tenants import get_tenant, get_tenant_dependent_counts
 from daimon.core.workspace_admission import AllowedWorkspaces
 from pydantic import SecretStr
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _TIMEOUT_S = 15.0
@@ -59,23 +57,16 @@ async def review_workspace(
     session: AsyncSession, *, tenant_id: uuid.UUID, external_id: str, name: str | None
 ) -> WorkspaceReview | None:
     """The workspace's balance, routines and last use; None when it has no record."""
-    from daimon.core.stores.tenants import get_tenant
-
     tenant = await get_tenant(session, tenant_id)
     if tenant is None:
         return None
     counts = await get_tenant_dependent_counts(session, tenant_id=tenant_id)
-    last_use = (
-        await session.execute(
-            select(func.max(UsageEvent.occurred_at)).where(UsageEvent.tenant_id == tenant_id)
-        )
-    ).scalar_one()
     return WorkspaceReview(
         external_id=external_id,
         name=name,
         balance=await tenant_ledger.get_balance(session, tenant_id=tenant_id),
         routines=counts.routines,
-        last_use=last_use,
+        last_use=await usage_events.last_use_in_tenant(session, tenant_id=tenant_id),
         archived=tenant.archived_at is not None,
     )
 
