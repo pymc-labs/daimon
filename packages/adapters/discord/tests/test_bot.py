@@ -26,6 +26,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores.tenants import set_turn_cap
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.testing.builders import provision_workspace
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -2408,6 +2409,7 @@ class TestGuildInstallLifecycle:
             clear_archive: bool = False,
             reason: str | None = None,
             clear_reason: bool = False,
+            allowed: AllowedWorkspaces | None = None,
         ) -> None:
             if archive:
                 remove_entered.set()
@@ -2420,6 +2422,7 @@ class TestGuildInstallLifecycle:
                 clear_archive=clear_archive,
                 reason=reason,
                 clear_reason=clear_reason,
+                allowed=allowed,
             )
             if clear_archive:
                 join_unarchived.set()

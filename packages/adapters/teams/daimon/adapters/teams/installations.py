@@ -31,6 +31,7 @@ from daimon.core.stores.teams_installations import (
 )
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from microsoft_teams.api import (
     ActivityBase,
     InstalledActivity,
@@ -97,6 +98,7 @@ class TeamInstalls:
         entra_tenant_id: str,
         alert_url: SecretStr | None = None,
         reprovision: Callable[[], None] | None = None,
+        allowed: AllowedWorkspaces | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._groups = groups
@@ -104,6 +106,8 @@ class TeamInstalls:
         self._entra_tenant_id = canonical_uuid(entra_tenant_id)
         self._alert_url = alert_url
         self._reprovision = reprovision
+        self._allowed = allowed
+        self._refusal_logged = False
         # Team id -> the name last recorded (None when the activity named none).
         self._recorded: dict[str, str | None] = {}
         self._chats: set[str] = set()
@@ -202,10 +206,18 @@ class TeamInstalls:
         """Clear the tenant's archive and provision it again; a live tenant is left alone."""
         try:
             restored = await set_provision_status(
-                self._sessionmaker, tenant_id=self._tenant_id, clear_archive=True
+                self._sessionmaker,
+                tenant_id=self._tenant_id,
+                clear_archive=True,
+                allowed=self._allowed,
             )
             if not restored:
                 return
+        except WorkspaceNotAllowed:
+            if not self._refusal_logged:
+                self._refusal_logged = True
+                log.warning("teams.tenant.not_allowed", tenant_id=str(self._tenant_id))
+            return
         except SQLAlchemyError as err:
             log.warning("teams.tenant.restore_failed", error=type(err).__name__)
             return

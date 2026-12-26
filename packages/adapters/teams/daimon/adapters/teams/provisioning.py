@@ -28,6 +28,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.accounts import demote_unlisted_admins
 from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -64,8 +65,10 @@ async def provision_configured_tenant(
     entra_tenant_id: str,
     signup_credit: Decimal,
     admin_ids: Collection[str] | None,
+    allowed: AllowedWorkspaces,
 ) -> uuid.UUID | None:
-    """Provision and reconcile the configured tenant. Returns its id unless archived.
+    """Provision and reconcile the configured tenant. Returns its id unless archived
+    or not on the deployment's list of allowed workspaces.
 
     `admin_ids` None (the admin team's owners could not be read) demotes no one.
     """
@@ -77,9 +80,17 @@ async def provision_configured_tenant(
     # First, so the reconcile below neither delays nor skips it; a failure never blocks it.
     if admin_ids is not None:
         await demote_former_admins(sessionmaker, tenant_id=tenant_id, admin_ids=admin_ids)
-    await provision_tenant(
-        sessionmaker, platform="teams", workspace_id=entra_tenant_id, signup_credit=signup_credit
-    )
+    try:
+        await provision_tenant(
+            sessionmaker,
+            platform="teams",
+            workspace_id=entra_tenant_id,
+            signup_credit=signup_credit,
+            allowed=allowed,
+        )
+    except WorkspaceNotAllowed:
+        log.warning("teams.tenant_not_allowed", tenant_id=str(tenant_id))
+        return None
     # A new row defaults to ready; it is not until the reconcile below passes.
     was_ready = existing is not None and existing.provision_status == "ready"
     if not was_ready:

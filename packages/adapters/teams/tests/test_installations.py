@@ -12,6 +12,7 @@ from daimon.adapters.teams.installations import (
     welcome_message,
     welcome_text,
 )
+from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import erasure_work, tenant_retirement
 from daimon.core.stores.teams_installations import (
@@ -386,3 +387,23 @@ async def test_a_chat_recorded_after_the_last_removal_archived_clears_the_archiv
     async with sm() as observer:
         row = await get_tenant(observer, TENANT)
         assert row is not None and (row.archived_at, row.retired_at) == (None, None)
+
+
+async def test_activity_from_an_organisation_that_is_not_listed_does_not_bring_back_its_archive(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    other_org = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
+    reprovisions: list[uuid.UUID] = []
+    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=other_org)
+    async with running_service(runtime, teams_api_fake) as service:
+        monkeypatch.setattr(service.turns, "reprovision", lambda: reprovisions.append(TENANT))
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("remove"))
+        assert await _archived(db_session_factory)
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add"))
+    assert await _archived(db_session_factory), "an install must not clear the archive"
+    assert reprovisions == []

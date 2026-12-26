@@ -93,6 +93,7 @@ from daimon.core.teams_bot_framework import SERVICE_URL, retry_throttled
 from daimon.core.teams_graph import GRAPH_SCOPE, GraphClient, GraphMessage, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.core.workflows import chat_cards
+from daimon.core.workspace_admission import AllowedWorkspaces
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from microsoft_teams.api import SearchInvokeActivity, SearchInvokeResponse, UninstalledActivity
@@ -315,6 +316,7 @@ def create_teams_http_service(
         entra_tenant_id=settings.tenant_id,
         alert_url=runtime.settings.ops.alert_webhook_url,
         reprovision=lambda: turns.reprovision(),  # Built below.
+        allowed=AllowedWorkspaces.of(runtime.settings),
     )
 
     files = ChannelFiles(SharePoint(graph), groups)

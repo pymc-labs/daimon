@@ -5,7 +5,12 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.config import (
+    AllowedWorkspacesSettings,
+    AnthropicSettings,
+    DatabaseSettings,
+    Settings,
+)
 from pydantic import PostgresDsn, SecretStr
 
 #: The deployment values for the plain card, reactions and in-place answer, the older chat mode.
@@ -16,6 +21,7 @@ def mock_settings(**features: str) -> MagicMock:
     """`Settings` stand-in; `features` are the deployment tier's values (`DAIMON_FEATURES__*`)."""
     settings = MagicMock()
     settings.features = dict(features)
+    settings.allowed_workspaces = AllowedWorkspacesSettings()  # every workspace
     return settings
 
 

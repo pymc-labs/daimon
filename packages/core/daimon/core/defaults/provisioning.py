@@ -29,6 +29,7 @@ from daimon.core.stores.slack_connect_prompts import delete_connect_prompts_for_
 from daimon.core.stores.slack_event_dedup import delete_event_dedup_for_team
 from daimon.core.stores.tenants import drop_retirement_queue
 from daimon.core.stores.workspace_members import clear_members
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from pydantic import BaseModel
 from sqlalchemy import case, func, null, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -80,8 +81,14 @@ async def provision_tenant(
     platform: Platform,
     workspace_id: str,
     signup_credit: Decimal = Decimal("0"),
+    allowed: AllowedWorkspaces | None = None,
 ) -> ProvisionResult:
     """Create Tenant + Account in one idempotent transaction (DB only).
+
+    `allowed`: the deployment's workspace lists (`AllowedWorkspaces.of(settings)`). A
+    workspace that is not on its platform's list is refused with `WorkspaceNotAllowed`
+    when it is new, archived or retired; a live one passes. Every platform adapter
+    passes it (a contract test finds each call); None is for the CLI, tests and tools.
 
     Keyed on the deterministic derive_tenant_uuid(platform, workspace_id). Idempotent:
     ON CONFLICT DO NOTHING + re-SELECT per resource. Does NOT call apply_defaults / MA
@@ -98,6 +105,17 @@ async def provision_tenant(
     account_id = _derive_account_uuid(tenant_id)
 
     async with session_factory() as s, s.begin():
+        if allowed is not None and not allowed.allows(platform, workspace_id):
+            # Under the row lock, so an archive in flight cannot slip past the check.
+            state = (
+                await s.execute(
+                    select(Tenant.archived_at, Tenant.retired_at)
+                    .where(Tenant.id == tenant_id)
+                    .with_for_update()
+                )
+            ).first()
+            if state is None or state.archived_at is not None or state.retired_at is not None:
+                raise WorkspaceNotAllowed(platform=platform, workspace_id=workspace_id)
         # Step 1: Tenant upsert — explicit id (the derived uuid5) + platform/external_id.
         # The id is derived, so it can't be re-rolled: one whose first 8 hex
         # chars another tenant has (skill titles name a tenant by those) is refused.

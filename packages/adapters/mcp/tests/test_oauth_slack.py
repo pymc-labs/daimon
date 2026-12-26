@@ -67,6 +67,7 @@ from daimon.core.stores.slack_user_tokens import get_slack_user_token
 from daimon.core.stores.tenant_ledger import get_balance
 from daimon.core.stores.tenants import (
     get_tenant,
+    get_tenant_liveness,
     list_expired_archived_tenants,
     list_tenants_by_platform,
     set_provision_status,
@@ -666,7 +667,11 @@ async def test_callback_reinstall_after_uninstall_unarchives_tenant(
         return old
 
     async def clear(
-        factory: async_sessionmaker[AsyncSession], *, tenant_id: UUID, clear_archive: bool
+        factory: async_sessionmaker[AsyncSession],
+        *,
+        tenant_id: UUID,
+        clear_archive: bool,
+        allowed: object,
     ) -> bool:
         assert factory is sm and clear_archive
         async with db_committing_engine.connect() as connection:
@@ -778,6 +783,93 @@ async def test_callback_grants_advertised_signup_credit(
     assert settings.billing.signup_credit > 0, (
         "test precondition: configured signup credit should be non-zero"
     )
+
+
+async def _install_with_list(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    listed: tuple[str, ...] | None,
+    *,
+    path: str = "callback",
+) -> httpx.Response:
+    from daimon.core.config import AllowedWorkspacesSettings
+
+    settings = _build_slack_settings().model_copy(
+        update={"allowed_workspaces": AllowedWorkspacesSettings(slack=listed)}
+    )
+    handler = _make_slack_exchange_handler()
+
+    def make_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10.0)  # type: ignore[arg-type]
+
+    state = mint_state(signing_secret=_SIGNING_SECRET, now=time.time())
+    app = _build_isolated_slack_app(
+        sessionmaker,
+        settings=settings,
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+        client_factory=make_client,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        if path == "install":
+            return await client.get("/oauth/slack/install")
+        return await client.get(f"/oauth/slack/callback?code={_SLACK_CODE}&state={state}")
+
+
+async def test_callback_refuses_a_new_workspace_that_is_not_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    assert r.status_code == 403
+    assert "This Daimon does not take new workspaces." in r.text
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    assert await list_tenants_by_platform(sessionmaker, platform="slack") == []
+
+
+async def test_callback_does_not_bring_back_an_archived_workspace_that_is_not_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    assert r.status_code == 403
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    row = await get_tenant_liveness(sessionmaker, tenant.tenant_id)
+    assert row is not None and row.archived_at is not None
+
+
+async def test_callback_brings_back_an_archived_workspace_that_is_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    r = await _install_with_list(sessionmaker, (_SLACK_TEAM_ID,))
+    assert r.status_code == 200
+    row = await get_tenant_liveness(sessionmaker, tenant.tenant_id)
+    assert row is not None and row.archived_at is None
+
+
+async def test_callback_lets_a_live_workspace_that_is_not_listed_install_again(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    assert r.status_code == 200
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 1
+
+
+async def test_install_page_says_this_daimon_takes_no_new_workspaces_only_when_a_list_is_set(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    closed = await _install_with_list(sessionmaker, ("T0LISTED",), path="install")
+    assert "This Daimon does not take new workspaces" in closed.text
+    assert "in credit" not in closed.text
+    open_page = await _install_with_list(sessionmaker, None, path="install")
+    assert "does not take new workspaces" not in open_page.text
+    assert "in credit" in open_page.text
 
 
 async def test_enterprise_install_rejected_stores_nothing(

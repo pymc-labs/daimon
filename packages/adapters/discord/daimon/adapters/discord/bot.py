@@ -320,6 +320,7 @@ from daimon.core.turn_keys import answering_env_sha256, list_mounted_key_names
 from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import chat_cards
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
@@ -985,6 +986,8 @@ class DaimonBot(commands.Bot):
         # tenant provision/archive transitions so an earlier remove cannot
         # overwrite a later join's archive clear.
         self._guild_lifecycle_locks: dict[int, asyncio.Lock] = {}
+        # Servers already logged as not allowed, so a busy one logs once, not per mention.
+        self._refused_guild_ids: set[int] = set()
         # Track spawned background tasks so they aren't GC'd; discard on done.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
@@ -1985,18 +1988,28 @@ class DaimonBot(commands.Bot):
             # a remove callback updated the gateway cache. Do not revive it.
             if self.get_guild(guild.id) is None:
                 return None
-            result = await provision_tenant(
-                self.runtime.sessionmaker,
-                platform="discord",
-                workspace_id=guild_id,
-                signup_credit=self.runtime.settings.billing.signup_credit,
-            )
-            await set_provision_status(
-                self.runtime.sessionmaker,
-                tenant_id=result.tenant_id,
-                status="pending",
-                clear_archive=True,
-            )
+            allowed = AllowedWorkspaces.of(self.runtime.settings)
+            try:
+                result = await provision_tenant(
+                    self.runtime.sessionmaker,
+                    platform="discord",
+                    workspace_id=guild_id,
+                    signup_credit=self.runtime.settings.billing.signup_credit,
+                    allowed=allowed,
+                )
+                await set_provision_status(
+                    self.runtime.sessionmaker,
+                    tenant_id=result.tenant_id,
+                    status="pending",
+                    clear_archive=True,
+                    allowed=allowed,
+                )
+            except WorkspaceNotAllowed:
+                # Silent in the server: no welcome, no credit, no alert per mention.
+                if guild.id not in self._refused_guild_ids:
+                    self._refused_guild_ids.add(guild.id)
+                    log.warning("guild_not_allowed", guild_id=guild_id, guild_name=guild.name)
+                return None
         return result.tenant_id
 
     async def _ensure_provisioning(self, guild: discord.Guild) -> None:
@@ -2731,6 +2744,8 @@ class DaimonBot(commands.Bot):
                             self._spawn(self._reconcile_unjoined_tenant_defaults(tr.id))
                         )
                     continue
+                if tr.archived_at is not None and tr.id not in recovered_tenant_ids:
+                    continue  # still archived: the list refused it, so nothing is seeded
                 if tr.id not in recovered_tenant_ids and not reconciled:
                     boot_tasks.append(
                         self._spawn(
@@ -3771,8 +3786,8 @@ class DaimonBot(commands.Bot):
                 # Unprovisioned OR archived → provision + un-archive + seed in background.
                 await self._ensure_provisioning(guild)
                 tr = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
-            if tr is None:
-                return
+            if tr is None or tr.archived_at is not None:
+                return  # not provisioned, or refused: this server is not one we serve
 
             async with self.runtime.sessionmaker() as session:
                 claimed = await claim_message(

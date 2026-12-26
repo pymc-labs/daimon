@@ -1,0 +1,193 @@
+"""The list of workspaces a deployment may set up or bring back."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from daimon.core._models import Tenant
+from daimon.core.config import Settings
+from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.tenants import get_tenant, set_provision_status
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
+from pydantic import ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_LISTED = "111111111111111111"
+_OTHER = "222222222222222222"
+_ONLY_LISTED = AllowedWorkspaces(discord=frozenset({_LISTED}))
+
+
+def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
+    for key, value in env.items():
+        monkeypatch.setenv(f"DAIMON_ALLOWED_WORKSPACES__{key.upper()}", value)
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@localhost/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "test")
+    return Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+
+
+def test_the_lists_are_not_set_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = AllowedWorkspaces.of(_settings(monkeypatch))
+    assert allowed == AllowedWorkspaces()
+    assert allowed.allows("discord", _OTHER)
+    assert allowed.allows("slack", "TANY")
+    assert allowed.allows("teams", "anything")
+
+
+def test_a_list_names_its_platform_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = AllowedWorkspaces.of(
+        _settings(monkeypatch, discord=f" {_LISTED}, 333 ", slack="T0ABC", teams="")
+    )
+    assert allowed.allows("discord", _LISTED)
+    assert allowed.allows("discord", "333")
+    assert not allowed.allows("discord", _OTHER)
+    assert allowed.allows("slack", "T0ABC")
+    assert not allowed.allows("slack", "T0XYZ")
+    # An empty variable is "not set", never "allow nobody".
+    assert allowed.allows("teams", "6f2e8c1a-0000-4000-8000-000000000000")
+    assert allowed.allows("cli", "local")
+
+
+def test_a_teams_directory_id_is_compared_in_canonical_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upper = "85E8E0E4-C400-4AEB-9EDB-78DB438DAD1F"
+    allowed = AllowedWorkspaces.of(_settings(monkeypatch, teams=upper))
+    assert allowed.allows("teams", upper.lower())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("discord", "my-server"), ("slack", "t0abc"), ("teams", "not-a-uuid")]
+)
+def test_a_malformed_entry_stops_startup(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    with pytest.raises(ValidationError):
+        _settings(monkeypatch, **{name: value})
+
+
+async def test_a_new_workspace_that_is_not_listed_is_not_provisioned(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    with pytest.raises(WorkspaceNotAllowed):
+        await provision_tenant(
+            db_session_factory,
+            platform="discord",
+            workspace_id=_OTHER,
+            signup_credit=Decimal("10"),
+            allowed=_ONLY_LISTED,
+        )
+    assert (await db_session.execute(select(func.count()).select_from(Tenant))).scalar_one() == 0
+
+
+async def test_a_listed_workspace_is_provisioned(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    result = await provision_tenant(
+        db_session_factory, platform="discord", workspace_id=_LISTED, allowed=_ONLY_LISTED
+    )
+    assert result.external_id == _LISTED
+
+
+async def test_with_no_list_anyone_is_provisioned(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    for allowed in (None, AllowedWorkspaces()):
+        await provision_tenant(
+            db_session_factory, platform="discord", workspace_id=_OTHER, allowed=allowed
+        )
+
+
+async def test_a_live_workspace_that_is_not_listed_keeps_working(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    await provision_tenant(db_session_factory, platform="discord", workspace_id=_OTHER)
+    again = await provision_tenant(
+        db_session_factory, platform="discord", workspace_id=_OTHER, allowed=_ONLY_LISTED
+    )
+    assert (
+        await set_provision_status(
+            db_session_factory, tenant_id=again.tenant_id, clear_archive=True, allowed=_ONLY_LISTED
+        )
+    ) is False
+    row = await get_tenant(db_session, again.tenant_id)
+    assert row is not None
+    assert row.archived_at is None
+
+
+async def test_an_archived_workspace_that_is_not_listed_is_not_brought_back(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    first = await provision_tenant(db_session_factory, platform="discord", workspace_id=_OTHER)
+    await set_provision_status(db_session_factory, tenant_id=first.tenant_id, archive=True)
+
+    with pytest.raises(WorkspaceNotAllowed):
+        await provision_tenant(
+            db_session_factory, platform="discord", workspace_id=_OTHER, allowed=_ONLY_LISTED
+        )
+    with pytest.raises(WorkspaceNotAllowed):
+        await set_provision_status(
+            db_session_factory, tenant_id=first.tenant_id, clear_archive=True, allowed=_ONLY_LISTED
+        )
+    db_session.expire_all()
+    row = await get_tenant(db_session, first.tenant_id)
+    assert row is not None
+    assert row.archived_at is not None
+
+
+async def test_an_archived_workspace_on_the_list_is_brought_back(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    first = await provision_tenant(db_session_factory, platform="discord", workspace_id=_LISTED)
+    await set_provision_status(db_session_factory, tenant_id=first.tenant_id, archive=True)
+
+    await provision_tenant(
+        db_session_factory, platform="discord", workspace_id=_LISTED, allowed=_ONLY_LISTED
+    )
+    assert await set_provision_status(
+        db_session_factory, tenant_id=first.tenant_id, clear_archive=True, allowed=_ONLY_LISTED
+    )
+    db_session.expire_all()
+    row = await get_tenant(db_session, derive_tenant_uuid(platform="discord", workspace_id=_LISTED))
+    assert row is not None
+    assert row.archived_at is None
+
+
+async def test_archiving_works_for_a_workspace_that_is_not_listed(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    live = await provision_tenant(db_session_factory, platform="discord", workspace_id=_OTHER)
+    assert await set_provision_status(db_session_factory, tenant_id=live.tenant_id, archive=True)
+    db_session.expire_all()
+    row = await get_tenant(db_session, live.tenant_id)
+    assert row is not None
+    assert row.archived_at is not None
+
+
+def _calls_without_the_list() -> list[str]:
+    """Every way into a chat platform's workspace that does not pass the list."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    missing: list[str] = []
+    for path in sorted(root.glob("adapters/*/daimon/**/*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+            keywords = {k.arg: k.value for k in node.keywords}
+            provisions = name == "provision_tenant" and not (
+                isinstance(keywords.get("platform"), ast.Constant)
+                and keywords["platform"].value == "cli"
+            )
+            clears = name == "set_provision_status" and "clear_archive" in keywords
+            if (provisions or clears) and "allowed" not in keywords:
+                missing.append(f"{path.relative_to(root)}:{node.lineno} {name}")
+    return missing
+
+
+def test_every_adapter_way_in_passes_the_list() -> None:
+    assert _calls_without_the_list() == []

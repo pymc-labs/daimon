@@ -218,6 +218,7 @@ from daimon.core.turn_origin import (
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue, TurnTicket
+from daimon.core.workspace_admission import AllowedWorkspaces
 from microsoft_teams.api import (
     Account,
     AdaptiveCardInvokeActivity,
@@ -927,6 +928,7 @@ class TeamsApp:
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
+            allowed=AllowedWorkspaces.of(settings),
         )
 
     async def drain(self, timeout: float) -> None:

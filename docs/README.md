@@ -28,6 +28,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 
 [Move a workspace to a signed tool server](switch-day.md).
 
+[Limit which workspaces may install](allowed-workspaces.md).
+
 ## Reference
 
 - [Configuration](https://pymc-labs.github.io/daimon/configuration/)

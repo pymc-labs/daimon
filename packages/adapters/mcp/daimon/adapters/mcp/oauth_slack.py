@@ -41,10 +41,15 @@ from daimon.core.slack_oauth import (
     verify_state,
 )
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
-from daimon.core.stores.slack_bot_tokens import get_slack_bot_token, upsert_slack_bot_token
+from daimon.core.stores.slack_bot_tokens import (
+    delete_slack_bot_token,
+    get_slack_bot_token,
+    upsert_slack_bot_token,
+)
 from daimon.core.stores.slack_user_tokens import upsert_slack_user_token
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import set_provision_status
+from daimon.core.workspace_admission import REFUSAL_SENTENCE, AllowedWorkspaces, WorkspaceNotAllowed
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.exc import SQLAlchemyError
@@ -107,6 +112,7 @@ def _install_landing_html(
     authorize_url: str,
     signup_credit: Decimal,
     display_name: str = "daimon",
+    closed: bool = False,
 ) -> HTMLResponse:
     """Branded install landing page.
 
@@ -116,9 +122,14 @@ def _install_landing_html(
     safe_href = html.escape(authorize_url, quote=True)
     credit = _format_credit(signup_credit)
     safe_name = html.escape(display_name, quote=False)
+    offer = (
+        f"{REFUSAL_SENTENCE[:-1]}; a workspace it already serves can add it again."
+        if closed
+        else f"Get {credit} in credit for analysis, code review and research."
+    )
     body = f"""
 <h1>Add Daimon to Slack</h1>
-<p>Get {credit} in credit for analysis, code review and research.</p>
+<p>{html.escape(offer, quote=False)}</p>
 <h2>Slack access</h2>
 {_SCOPES_HTML}
 <a class="btn" href="{safe_href}">Add to Slack</a>
@@ -250,12 +261,13 @@ _ERROR_COPY: dict[str, tuple[str, str, int]] = {
         "open daimon's connect link from your own Slack account and try again. nothing was saved.",
         400,
     ),
+    "not_allowed": (REFUSAL_SENTENCE, "Nothing was saved.", 403),
 }
 
 
 def _error_html(
     *,
-    kind: Literal["expired", "unconfigured", "exchange_failed", "wrong_account"],
+    kind: Literal["expired", "unconfigured", "exchange_failed", "wrong_account", "not_allowed"],
 ) -> HTMLResponse:
     """Branded error variant.
 
@@ -365,6 +377,7 @@ def build_oauth_slack_routes(
             display_name=settings.slack.bot_display_name
             if settings.slack is not None
             else "daimon",
+            closed=AllowedWorkspaces.of(settings).restricts("slack"),
         )
 
     async def callback_handler(request: Request) -> Response:
@@ -474,12 +487,18 @@ def build_oauth_slack_routes(
             # This branch is unreachable in normal flow; guards the type narrowing.
             return _enterprise_rejection_html()
 
-        tenant = await provision_tenant(
-            sessionmaker,
-            platform="slack",
-            workspace_id=team_id,
-            signup_credit=settings.billing.signup_credit,
-        )
+        allowed = AllowedWorkspaces.of(settings)
+        try:
+            tenant = await provision_tenant(
+                sessionmaker,
+                platform="slack",
+                workspace_id=team_id,
+                signup_credit=settings.billing.signup_credit,
+                allowed=allowed,
+            )
+        except WorkspaceNotAllowed:
+            logger.warning("slack install refused: workspace not allowed", team_id=team_id)
+            return _error_html(kind="not_allowed")
 
         expires_at = (
             datetime.now(tz=UTC) + timedelta(seconds=result.expires_in)
@@ -509,7 +528,15 @@ def build_oauth_slack_routes(
         # the token is stored: teardown locks the tenant row and skips when
         # the stored token postdates its event, so a stale teardown landing
         # on either side of this clear cannot leave the workspace archived.
-        await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, clear_archive=True)
+        try:
+            await set_provision_status(
+                sessionmaker, tenant_id=tenant.tenant_id, clear_archive=True, allowed=allowed
+            )
+        except WorkspaceNotAllowed:
+            # Archived between the two calls; its token was just stored, so take it out.
+            async with sessionmaker.begin() as s:
+                await delete_slack_bot_token(s, team_id=team_id)
+            return _error_html(kind="not_allowed")
         alert_ops(
             settings.ops.alert_webhook_url,
             key=f"install:slack:{team_id}",
