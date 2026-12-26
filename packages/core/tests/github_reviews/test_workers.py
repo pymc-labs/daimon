@@ -128,7 +128,8 @@ async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
     worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01, usage_gap_s=0.01)
     answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
-    assert google.requests[0]["agent_config"]["max_total_tokens"] == 33333
+    agent_config = google.requests[0]["agent_config"]
+    assert isinstance(agent_config, dict) and agent_config["max_total_tokens"] == 33333
 
 
 async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(
@@ -398,3 +399,46 @@ async def test_stalled_run_id_save_has_a_bounded_shutdown(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(work, 1)
     assert ended_before_release, "shutdown cannot wait for an unresponsive database save"
+
+
+async def test_slow_run_id_save_without_shutdown_waits_for_the_database(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "RUN_ID_SAVE_GRACE_S", 0.01)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("completed", usage=USAGE, steps=SAID)]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(
+        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.sleep(0.03)
+    assert not task.done(), "a normal save outlasts the shutdown-only grace"
+    release.set()
+    assert (await asyncio.wait_for(task, 1)).outcome == "done"
+    assert google.cancelled == []
+
+
+async def test_failed_run_id_save_cancels_the_provider_run(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            raise RuntimeError("database refused save")
+
+    with pytest.raises(RuntimeError, match="database refused save"):
+        await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+            replace(await order(sm), holds=holds)
+        )
+    assert google.cancelled == ["run-1"]
+    assert google.deleted_environments == ["environment-1"]

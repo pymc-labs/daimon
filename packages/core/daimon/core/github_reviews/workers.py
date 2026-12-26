@@ -239,14 +239,19 @@ class NeonWorker:
         try:
             saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
-            save_deadline = time.monotonic() + RUN_ID_SAVE_GRACE_S
+            save_deadline: float | None = None
             while not saved.done():
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(saved), timeout=max(0, save_deadline - time.monotonic())
-                    )
+                    if save_deadline is None:
+                        await asyncio.shield(saved)
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.shield(saved), timeout=max(0, save_deadline - time.monotonic())
+                        )
                 except asyncio.CancelledError:
                     cancelled = True
+                    if save_deadline is None:
+                        save_deadline = time.monotonic() + RUN_ID_SAVE_GRACE_S
                 except TimeoutError:
                     saved.cancel()
                     raise asyncio.CancelledError from None
