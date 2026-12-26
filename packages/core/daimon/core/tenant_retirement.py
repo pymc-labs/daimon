@@ -380,6 +380,7 @@ def deleters(
     *,
     legacy_anthropic: AsyncAnthropic | None = None,
     review_transport: Transport | None = None,
+    review_poll_s: float = 1,
 ) -> dict[str, Deleter]:
     """One delete per queued kind; each treats an already missing resource as done.
 
@@ -436,10 +437,12 @@ def deleters(
         if transport is None:
             key = os.environ.get(DEFAULT_KEY_ENV["gemini"], "").strip()
             if not key:
-                raise RuntimeError("the review provider key is unavailable")
+                raise ProviderError("upstream", retryable=True, native_code="missing_key")
             transport = configured_transport(api_key=key)
-        if not await clear_provider_resources(transport, environment, run_id, poll_s=1):
-            raise RuntimeError("review provider cleanup is unconfirmed")
+        if not await clear_provider_resources(
+            transport, environment, run_id, poll_s=review_poll_s
+        ):
+            raise ProviderError("upstream", retryable=True, native_code="cleanup_unconfirmed")
 
     return {
         "sessions": _session_deleter(client, scope, legacy),

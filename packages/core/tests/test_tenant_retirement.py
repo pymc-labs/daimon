@@ -84,6 +84,7 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from mux.testing.drivers.gemini.fake import FakeTransport
+from mux.errors import ProviderError
 from pydantic import SecretStr
 from sqlalchemy import Numeric, delete, event, func, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -947,6 +948,59 @@ async def test_a_stuck_item_is_passed_over_and_given_up_after_its_tries(
     assert await tenant_retirement.clean_upstream(
         db_session_factory, tenant_id=tenant_id, deleters=deleters
     ), "the stuck item is given up after its tries"
+
+
+async def test_review_cleanup_missing_key_uses_a_counted_error(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    async with ScriptedTransport(router=MARouter()).client() as client, httpx.AsyncClient() as http:
+        delete = tenant_retirement.deleters(client, settings, http, uuid.uuid4())
+        with pytest.raises(ProviderError) as caught:
+            await delete["github_review_resources"](
+                json.dumps({"environment": "review-env", "run": None})
+            )
+    assert caught.value.category == "upstream"
+    assert not tenant_retirement._provider_wide(caught.value)
+
+
+async def test_unconfirmed_review_cleanup_counts_tries_and_continues(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Unconfirmed(FakeTransport):
+        async def delete_environment(self, environment_id: str) -> None:
+            if environment_id == "bad":
+                raise ProviderError("upstream", retryable=True)
+            await super().delete_environment(environment_id)
+
+    tenant_id = uuid.uuid4()
+    bad = json.dumps({"environment": "bad", "run": None})
+    good = json.dumps({"environment": "good", "run": None})
+    db_session.add(TenantRetirement(
+        tenant_id=tenant_id, pending={"github_review_resources": [bad, good]}
+    ))
+    await db_session.flush()
+    review = Unconfirmed()
+    review.environment_files["good"] = {}
+    monkeypatch.setattr(store, "ITEM_TRIES", 2)
+    async with ScriptedTransport(router=MARouter()).client() as client, httpx.AsyncClient() as http:
+        deleters = tenant_retirement.deleters(
+            client, settings, http, tenant_id, review_transport=review, review_poll_s=0.001
+        )
+        assert not await tenant_retirement.clean_upstream(
+            db_session_factory, tenant_id=tenant_id, deleters=deleters
+        )
+        async with db_session_factory() as session:
+            row = await session.get(TenantRetirement, tenant_id)
+            assert row is not None
+            assert row.pending == {"github_review_resources": [bad]}
+            assert row.tries == {f"github_review_resources:{bad}": 1}
+        assert await tenant_retirement.clean_upstream(
+            db_session_factory, tenant_id=tenant_id, deleters=deleters
+        )
 
 
 async def test_the_backoff_doubles_to_its_cap_and_progress_elsewhere_keeps_it(
