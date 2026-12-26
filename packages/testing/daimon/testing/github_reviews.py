@@ -65,6 +65,7 @@ class GitHub:
     refuse_lines: bool = False
     down: bool = False
     fail_posts: int = 0
+    review_page_failure: int | None = None
     """How many review posts GitHub answers with 502 although it saved them."""
     limited_posts: int = 0
     """How many review posts GitHub refuses with its rate-limit 403."""
@@ -131,7 +132,12 @@ class GitHub:
             return httpx.Response(201, json={})
         if path == "pulls/12/reviews":
             if method == "GET":
-                return httpx.Response(200, json=self.reviews)
+                # GitHub's documented per_page/page contract; a full page needs another read.
+                page = int(request.url.params.get("page", "1"))
+                if page == self.review_page_failure:
+                    return httpx.Response(503)
+                size = int(request.url.params.get("per_page", "30"))
+                return httpx.Response(200, json=self.reviews[(page - 1) * size : page * size])
             if self.limited_posts:
                 self.limited_posts -= 1
                 return httpx.Response(

@@ -519,6 +519,56 @@ async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -
     assert len(world.github.reviews) == 1, "once"
 
 
+async def test_a_saved_review_beyond_ten_pages_is_found(world: World) -> None:
+    ask_id = await world.ask()
+    mark = f"<!-- daimon-ask:{ask_id} -->"
+    world.github.reviews = [
+        {
+            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "body": "earlier review",
+            "html_url": f"https://r/{i}",
+        }
+        for i in range(1000)
+    ] + [
+        {
+            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "body": mark,
+            "html_url": "https://r/saved",
+        }
+    ]
+    async with world.sm() as db:
+        ask = await store.get(db, ask_id)
+    assert ask is not None
+    client = world.runner(Model([]))._client(ask)
+    url = await client.post_review(
+        12, {"commit_id": SHA, "event": "COMMENT", "body": mark, "comments": []}, mark=mark
+    )
+    assert url == "https://r/saved" and len(world.github.reviews) == 1001
+
+
+async def test_an_incomplete_review_search_never_causes_another_post(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.reviews = [
+        {
+            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "body": "earlier review",
+            "html_url": f"https://r/{i}",
+        }
+        for i in range(1000)
+    ]
+    world.github.review_page_failure = 11
+    async with world.sm() as db:
+        ask = await store.get(db, ask_id)
+    assert ask is not None
+    client = world.runner(Model([]))._client(ask)
+    mark = f"<!-- daimon-ask:{ask_id} -->"
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.post_review(
+            12, {"commit_id": SHA, "event": "COMMENT", "body": mark, "comments": []}, mark=mark
+        )
+    assert len(world.github.reviews) == 1000
+
+
 async def test_a_rate_limit_only_delays_a_paid_review(world: World) -> None:
     ask_id = await world.ask()
     world.github.limited_posts = 1

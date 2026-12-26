@@ -40,7 +40,6 @@ MAX_REPO_FILES: Final = 20_000
 MAX_ARCHIVE_BYTES: Final = 60_000_000
 _API: Final = "https://api.github.com"
 _TOKEN_FOR_S: Final = 3000
-_PAGES: Final = 10
 
 
 def passing(error: BaseException) -> bool:
@@ -191,11 +190,19 @@ class RepoClient:
 
     async def _pages(self, path: str) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
-        for page in range(1, _PAGES + 1):
-            got = (await self._call("GET", path, params={"per_page": 100, "page": page})).json()
+        page = 1
+        while True:
+            response = await self._call("GET", path, params={"per_page": 100, "page": page})
+            raw: object = response.json()
+            if not isinstance(raw, list) or not all(
+                isinstance(item, dict) for item in cast(list[object], raw)
+            ):
+                raise ValueError("GitHub returned an incomplete list")
+            got = cast(list[dict[str, Any]], raw)
             found += got
             if len(got) < 100:
                 break
+            page += 1
         return found
 
     async def can_push(self, *, user_id: int, login: str) -> bool:
