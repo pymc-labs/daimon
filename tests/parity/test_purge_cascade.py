@@ -152,5 +152,9 @@ def test_every_chat_app_says_what_is_still_being_deleted(
     left = done.model_copy(update={"vaults_left": True, "memory_left": True})
     slow = json.dumps(receipt(left), ensure_ascii=False)
     assert left.still_deleting("Daimon")[0] in slow
-    for card in (shown, slow):  # the person has nothing to do in either case
+    kept = done.model_copy(update={"openai_conversations_left": True})
+    at_openai = json.dumps(receipt(kept), ensure_ascii=False)
+    assert all(line in at_openai for line in kept.still_deleting("Daimon"))
+    assert "from OpenAI" in at_openai
+    for card in (shown, slow, at_openai):  # the person has nothing to do in either case
         assert "✅ Account deleted" in card and "Your Daimon account has been deleted." in card

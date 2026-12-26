@@ -1,17 +1,18 @@
-"""Delete a purged account's sessions at the other model providers, best effort.
+"""Delete a purged account's sessions at the other model providers.
 
-Runs after the erasure commits, so a failure is logged and never undoes it. Only
-OpenAI sessions can be deleted: the Gemini driver has no session delete, so its
+The erasure saves the OpenAI ones in its work item (`privacy_session_deletes`), and the
+scheduler's sweep deletes them until they are gone (`purge.retry_account_provider_delete`).
+Only OpenAI sessions can be deleted: the Gemini driver has no session delete, so its
 stored interactions stay for Google's own retention, which the privacy policy says.
 Each session is deleted with the key and project header it was created under
 (`usage_transport`), with the keys file it mounted; a session whose key cannot be
-resolved is left and logged.
+resolved waits, logged, for the key.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Iterable
 
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
@@ -24,16 +25,13 @@ from mux.drivers.openai import (
     MemoryUsageRevisions,
     OpenAIDriver,
 )
-from mux.errors import MuxError
+from mux.errors import MuxError, ProviderError
 from mux.profiles import MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.state.store import SESSION_REF
 
 OPENAI = PERSISTENT_WORKSPACE.provider
 
 log = structlog.get_logger(__name__)
-
-#: Deletes the given provider sessions; returns how many were deleted.
-ProviderSessionDeleter = Callable[[Iterable[ProviderSession]], Awaitable[int]]
 
 
 def _only(scope: Scope) -> Callable[[Scope, str, str | None], bool]:
@@ -109,41 +107,48 @@ async def delete_released_env_file(
     await delete_env_file(scope, driver, ref, refs, key=key)
 
 
-async def delete_provider_sessions(
-    sessions: Iterable[ProviderSession], *, openai_project: str | None = None
-) -> int:
-    """Delete each OpenAI session through the driver's Sessions port; log the rest.
+def savable(sessions: Iterable[ProviderSession]) -> tuple[ProviderSession, ...]:
+    """The conversations that can be deleted later: OpenAI's, whose key and project are known.
 
-    `openai_project` is the deployment's, as for `_driver`.
+    The Managed Agents ones are found again by the sweep that lists them. The rest are left
+    at the provider, which `PRIVACY.md` says, and logged.
     """
-    deleted = 0
+    saved: list[ProviderSession] = []
     for item in sessions:
         if item.provider == MANAGED_AGENTS.provider:
-            continue  # the Managed Agents sweep in `purge_account` deletes these
-        if item.provider == OPENAI and item.account_scope_id is None:
-            log.warning("purge.provider_session_unscoped", tenant_id=str(item.tenant_id))
             continue
-        opened = (
-            _driver(
-                item.tenant_id,
-                item.profile,
-                item.account_scope_id,
-                item.session_id,
-                openai_project=openai_project,
-            )
-            if item.provider == OPENAI and item.account_scope_id is not None
-            else None
-        )
-        if opened is None:
+        if item.provider == OPENAI and item.account_scope_id is not None:
+            saved.append(item)
+        else:
             log.info(
                 "purge.provider_session_kept", provider=item.provider, tenant_id=str(item.tenant_id)
             )
-            continue
-        scope, driver, ref = opened
-        key = f"privacy-delete:{uuid.uuid5(item.tenant_id, item.session_id)}"
-        try:
-            await driver.sessions.delete(scope, ref, key=key)
-        except MuxError as error:
+    return tuple(saved)
+
+
+async def delete_provider_session(item: ProviderSession, *, openai_project: str | None) -> bool:
+    """Delete one OpenAI conversation, and its keys file. True when it is gone at the provider.
+
+    A conversation the provider no longer has is gone. False, and logged, when it is still
+    there or its key is not set: the work item keeps it for the next sweep.
+    """
+    assert item.account_scope_id is not None
+    opened = _driver(
+        item.tenant_id,
+        item.profile,
+        item.account_scope_id,
+        item.session_id,
+        openai_project=openai_project,
+    )
+    if opened is None:
+        log.warning("purge.provider_session_waiting", tenant_id=str(item.tenant_id))
+        return False
+    scope, driver, ref = opened
+    key = f"privacy-delete:{uuid.uuid5(item.tenant_id, item.session_id)}"
+    try:
+        await driver.sessions.delete(scope, ref, key=key)
+    except MuxError as error:
+        if not (isinstance(error, ProviderError) and error.native_code == "404"):
             log.warning(
                 "purge.provider_session_failed",
                 provider=item.provider,
@@ -151,9 +156,8 @@ async def delete_provider_sessions(
                 error=type(error).__name__,
                 causes=backend_refusal_causes(error),
             )
-            continue
-        finally:
-            # No keys stay at the provider, whether or not the session went.
-            await delete_env_file(scope, driver, ref, item.native_refs, key=key)
-        deleted += 1
-    return deleted
+            return False
+    finally:
+        # No keys stay at the provider, whether or not the session went.
+        await delete_env_file(scope, driver, ref, item.native_refs, key=key)
+    return True

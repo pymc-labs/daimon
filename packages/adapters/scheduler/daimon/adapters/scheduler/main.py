@@ -659,7 +659,12 @@ async def _sweep_privacy_deletes(
 ) -> None:
     """Retry failed account erasures and retired tenants' upstream cleanup."""
     try:
-        await sweep_privacy_session_deletes(client, sm, legacy_anthropic=legacy_anthropic)
+        await sweep_privacy_session_deletes(
+            client,
+            sm,
+            legacy_anthropic=legacy_anthropic,
+            openai_project=settings.channel_openai_project,
+        )
     except Exception:
         log.exception("scheduler.privacy_delete_sweep.failed")
     try:

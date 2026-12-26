@@ -454,7 +454,7 @@ async def test_an_account_whose_sign_ins_are_all_gone_still_loses_its_vaults(
     keyless = client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
 
     await world.delete(keyless)
-    await sweep_privacy_session_deletes(keyless, async_sessionmaker())  # no database to ask
+    await sweep_privacy_session_deletes(keyless, world.sessions)
     assert await world.queued(), "without a key the work waits for one"
     assert vaults.calls == 0
 

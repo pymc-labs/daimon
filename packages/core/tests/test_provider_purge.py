@@ -1,4 +1,4 @@
-"""Erasure deletes each provider session under the key it was created with."""
+"""The sweep deletes each provider session under the key it was created with."""
 
 import uuid
 from collections.abc import Mapping
@@ -57,8 +57,13 @@ async def test_each_session_is_deleted_with_its_own_key_and_project(
         ProviderSession(tenant, "gemini", "s-3", "g", "gemini.interactions"),
     ]
 
-    deleted = await provider_purge.delete_provider_sessions(sessions, openai_project="proj-new")
-    assert deleted == 1
+    saved = provider_purge.savable(sessions)
+    assert [item.session_id for item in saved] == ["s-1", "s-2"], "only OpenAI's can be deleted"
+    done = [
+        await provider_purge.delete_provider_session(item, openai_project="proj-new")
+        for item in saved
+    ]
+    assert done == [True, False], "a session whose key is not set waits"
     assert asked == [
         (str(tenant), "openai.persistent_workspace", "proj-own", "proj-new"),
         (str(tenant), "openai.conversation_only", "default", "proj-new"),

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 
 from daimon.core._models import PrivacySessionDelete
+from daimon.core.stores.mux_erasure import ProviderSession
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # deleted. Every version finishes a row only when no key holds anything, and reads the other
 # keys by tenant id, so a version that knows nothing of vaults keeps the row for one that does.
 _VAULTS = "vaults"
+# Another key that is no tenant's: the conversations the account kept at OpenAI, one JSON text
+# each (`_session_entry`), saved in the transaction that erases the account because nothing
+# else names them afterwards. A version that does not know the key still keeps the row while
+# one is left, as for the vaults.
+_OPENAI = "openai"
 
 
 @dataclass(frozen=True)
@@ -22,9 +29,40 @@ class PrivacySessionDeleteRow:
     pending_session_ids: dict[str, list[str]]
 
     @property
+    def openai_sessions(self) -> tuple[ProviderSession, ...]:
+        """The OpenAI conversations still to be deleted."""
+        return tuple(_session(entry) for entry in self.pending_session_ids.get(_OPENAI, []))
+
+    @property
     def vaults_gone(self) -> bool:
         """They were checked and none is left. A row of an older version has no mark."""
         return self.pending_session_ids.get(_VAULTS) == []
+
+
+def _session_entry(item: ProviderSession) -> str:
+    return json.dumps(
+        {
+            "tenant_id": str(item.tenant_id),
+            "provider": item.provider,
+            "session_id": item.session_id,
+            "account_scope_id": item.account_scope_id,
+            "profile": item.profile,
+            "native_refs": dict(item.native_refs),
+        },
+        sort_keys=True,
+    )
+
+
+def _session(entry: str) -> ProviderSession:
+    data = json.loads(entry)
+    return ProviderSession(
+        uuid.UUID(data["tenant_id"]),
+        data["provider"],
+        data["session_id"],
+        data["account_scope_id"],
+        data["profile"],
+        data["native_refs"],
+    )
 
 
 def _row(model: PrivacySessionDelete) -> PrivacySessionDeleteRow:
@@ -62,6 +100,35 @@ async def set_vaults_owed(session: AsyncSession, *, account_id: uuid.UUID, owed:
     await session.flush()
 
 
+async def add_provider_sessions(
+    session: AsyncSession, *, account_id: uuid.UUID, sessions: tuple[ProviderSession, ...]
+) -> None:
+    """Save the OpenAI conversations to delete. Called in the local purge transaction, so a
+    crash after the commit loses none of them. Creates the work item if it is not there yet."""
+    if not sessions:
+        return
+    await ensure_work(session, account_id=account_id, tenant_ids={s.tenant_id for s in sessions})
+    row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
+    assert row is not None
+    saved = set(row.pending_session_ids.get(_OPENAI, []))
+    row.pending_session_ids = row.pending_session_ids | {
+        _OPENAI: sorted(saved | {_session_entry(item) for item in sessions})
+    }
+    await session.flush()
+
+
+async def remove_provider_session(
+    session: AsyncSession, *, account_id: uuid.UUID, item: ProviderSession
+) -> None:
+    """Forget one OpenAI conversation: it is gone at the provider."""
+    row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
+    if row is None:
+        return
+    left = set(row.pending_session_ids.get(_OPENAI, [])) - {_session_entry(item)}
+    row.pending_session_ids = row.pending_session_ids | {_OPENAI: sorted(left)}
+    await session.flush()
+
+
 async def lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> None:
     """Serialize local purge and retries for this account across processes."""
     await session.execute(
@@ -70,12 +137,16 @@ async def lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> None:
     )
 
 
-async def try_lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> bool:
-    """Take `lock_account`'s lock if it is free, without waiting."""
+async def try_lock_account(session: AsyncSession, *, account_id: uuid.UUID, kind: str = "") -> bool:
+    """Take `lock_account`'s lock if it is free, without waiting.
+
+    A `kind` is a lock of its own for one provider's sweep, so a slow sweep of one provider
+    never holds back another's. It does not exclude the purge, which locks the account.
+    """
     return bool(
         await session.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:account_id, 0))"),
-            {"account_id": str(account_id)},
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"{account_id}{kind}"},
         )
     )
 
