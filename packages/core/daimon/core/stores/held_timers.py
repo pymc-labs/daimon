@@ -69,10 +69,6 @@ def supported(definition: ImportedTimer) -> bool:
     )
 
 
-#: Places whose timers only a Managed Agents agent runs (a thread's timers run anywhere).
-SCOPE_PLACES = frozenset({"direct-message", "channel"})
-
-
 async def import_held_timer(
     session: AsyncSession,
     definition: ImportedTimer,
@@ -218,7 +214,7 @@ async def delete_for_users(
 async def agent_runs_scope_timers(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
 ) -> bool:
-    """Whether DM and channel timers can fire on the agent's backend (`runs_scope_timers`)."""
+    """Whether a timer can fire on the agent's backend (`runs_scope_timers`)."""
     from daimon.core.turn.unattended import runs_scope_timers
 
     revision = await agent_backends.current(
@@ -245,14 +241,15 @@ async def list_unrunnable_timers(
     agent_id: str,
     agent_runs: bool,
 ) -> list[str]:
-    """Source ids of the agent's open DM and channel timers that would never fire.
+    """Source ids of the agent's open timers that would never fire.
 
-    A channel timer runs on its channel's own backend when one is set, else on the agent's
-    (`agent_runs`), as its turn's admission decides. Such timers stay held, never scheduled.
+    A timer in a channel or one of its threads runs on the channel's own backend when one is set,
+    else on the agent's (`agent_runs`), as its turn's admission decides. Such timers stay held,
+    never scheduled.
     """
     timers = await session.execute(
         select(HeldTimer.source_id, HeldTimer.place_type, HeldTimer.channel_id)
-        .where(*_open_timers(tenant_id, agent_id), HeldTimer.place_type.in_(SCOPE_PLACES))
+        .where(*_open_timers(tenant_id, agent_id))
         .order_by(HeldTimer.source_id)
     )
     from daimon.core.turn.unattended import runs_scope_timers
@@ -260,7 +257,7 @@ async def list_unrunnable_timers(
     unrunnable: list[str] = []
     for source_id, place_type, channel_id in timers:
         runs = agent_runs
-        if place_type == "channel":
+        if place_type != "direct-message":
             channel = ChannelRef(
                 tenant_id=str(tenant_id), platform="discord", channel_id=channel_id
             )

@@ -141,7 +141,7 @@ async def test_go_live_and_full_import_touch_only_their_own_agents_timers(
     assert await outcomes(db_session_factory) == {"t-1": "cancelled", "t-2": "scheduled"}
 
 
-async def test_dm_and_channel_timers_stay_held_for_an_agent_off_managed_agents(
+async def test_timers_stay_held_for_an_agent_that_cannot_run_them(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="700000102")
@@ -166,19 +166,15 @@ async def test_dm_and_channel_timers_stay_held_for_an_agent_off_managed_agents(
         skip=named,
     )
 
-    assert named == ["t-dm", "t-room"]
-    assert counts == {"scheduled": 1}, "only the thread timer is scheduled"
-    assert await outcomes(db_session_factory) == {
-        "t-dm": None,
-        "t-room": None,
-        "t-thread": "scheduled",
-    }
+    assert named == ["t-dm", "t-room", "t-thread"]
+    assert counts == {}, "none is scheduled"
+    assert await outcomes(db_session_factory) == {"t-dm": None, "t-room": None, "t-thread": None}
 
 
 async def test_a_timer_is_held_only_where_the_backend_cannot_run_it(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Managed Agents, Gemini and a self-hosted agent run DM and channel timers; OpenAI does not."""
+    """Managed Agents, Gemini and a self-hosted agent run timers; OpenAI does not."""
     tenant = await make_tenant(db_session, workspace_id="700000102")
     await db_session.commit()
     await hold(db_session_factory, tenant, "room", place="channel")
@@ -241,6 +237,7 @@ async def test_a_channels_own_backend_wins_over_the_agents_for_its_timers(
     tenant = await make_tenant(db_session, workspace_id="700000102")
     await db_session.commit()
     await hold(db_session_factory, tenant, "room", place="channel")  # channel "900"
+    await hold(db_session_factory, tenant, "thread", place="thread")  # a thread in it
     channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="900")
 
     async def unrunnable(*, agent_runs: bool) -> list[str]:
@@ -252,13 +249,13 @@ async def test_a_channels_own_backend_wins_over_the_agents_for_its_timers(
                 agent_runs=agent_runs,
             )
 
-    assert await unrunnable(agent_runs=False) == ["t-room"], "no channel setting: the agent's"
+    assert await unrunnable(agent_runs=False) == ["t-room", "t-thread"], "no channel setting: the agent's"
     async with db_session_factory.begin() as session:
         await set_channel_backend(session, channel, BackendConfig())  # Managed Agents
     assert await unrunnable(agent_runs=False) == [], "the channel runs it though the agent won't"
     async with db_session_factory.begin() as session:
         await set_channel_backend(session, channel, BackendConfig(backend="openai", model="gpt-5"))
-    assert await unrunnable(agent_runs=True) == ["t-room"], "the channel's other backend wins"
+    assert await unrunnable(agent_runs=True) == ["t-room", "t-thread"], "the channel's other backend wins"
 
 
 async def test_the_migration_settles_due_dm_timers_and_no_others(
