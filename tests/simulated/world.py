@@ -254,11 +254,27 @@ def _describe(task: asyncio.Task[Any]) -> str:
     return f"{task.get_name()} {' > '.join(names)} waiting at {where}"
 
 
-async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str]:
+def _is_session_close(task: asyncio.Task[Any]) -> bool:
+    """SQLAlchemy closes a session in a task of its own, under `asyncio.shield`, so the close
+    goes on after the task that was inside `async with session` is cancelled: the task
+    `AsyncSession.__aexit__` starts (`close`) and the one `sessionmaker.begin()` starts (`go`)."""
+    coro: Any = task.get_coro()
+    code, frame = getattr(coro, "cr_code", None), getattr(coro, "cr_frame", None)
+    if code is None or frame is None:
+        return False
+    if code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go":
+        return True
+    return code.co_name == "close" and isinstance(frame.f_locals.get("self"), AsyncSession)
+
+
+async def _end_leftover_work(
+    started_before: set[asyncio.Task[Any]], *, closing_s: float = 5.0
+) -> list[str]:
     """Cancel the tasks a test left running, and name them.
 
     Tests share one event loop. A task that outlives its world runs inside the next test,
-    or between two tests, where the network is the real one."""
+    or between two tests, where the network is the real one. A session close that a
+    cancelled task left behind ends by itself: it gets `closing_s` to end before it counts."""
     names: set[str] = set()
     while True:  # a cancelled task's callback may start another
         await asyncio.sleep(0)
@@ -267,12 +283,20 @@ async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str
             for task in asyncio.all_tasks() - started_before
             if task is not asyncio.current_task() and not task.done()
         ]
-        if not left:
-            return sorted(names)
-        names.update(_describe(task) for task in left)
-        for task in left:
+        # Anything but a session close is named and cancelled at once, whatever a close is
+        # doing beside it. A close is waited for only when it is all that is left.
+        others = [task for task in left if not _is_session_close(task)]
+        if not others:
+            if not left:
+                return sorted(names)
+            await asyncio.wait(left, timeout=closing_s)
+            others = [task for task in left if not task.done()]
+            if not others:
+                continue
+        names.update(_describe(task) for task in others)
+        for task in others:
             task.cancel()
-        await asyncio.gather(*left, return_exceptions=True)
+        await asyncio.gather(*others, return_exceptions=True)
 
 
 @asynccontextmanager
