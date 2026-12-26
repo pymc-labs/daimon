@@ -384,3 +384,22 @@ async def test_an_alert_without_a_destination_claims_nothing(
             session, tenant_id=tenant.id, platform=tenant.platform, channel_id="chan-1"
         )
     assert status is not None and status.alert_level == 0, "nothing was claimed"
+
+
+async def test_an_archived_workspace_gets_no_budget_alert_until_it_is_back(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The alert stays unclaimed while archived, is not listed, and posts once restored."""
+    from daimon.core.stores.tenants import set_provision_status
+
+    tenant = await _alert_budget(db_session, spent="5.50")
+    await set_provision_status(db_session_factory, tenant_id=tenant.id, archive=True)
+    sent: list[BudgetAlert] = []
+    await _alert(db_session_factory, tenant, sent)
+    assert sent == []
+    async with db_session_factory() as session:
+        listed = await channel_budgets.list_alert_budgets(session, platform=tenant.platform)
+    assert tenant.id not in {b.tenant_id for b in listed}
+    await set_provision_status(db_session_factory, tenant_id=tenant.id, clear_archive=True)
+    await _alert(db_session_factory, tenant, sent)
+    assert [a.level for a in sent] == [1]

@@ -165,17 +165,13 @@ async def _tokens(sm: async_sessionmaker[AsyncSession]) -> int:
 async def test_a_removal_cleans_up_a_retired_workspace_without_restarting_its_clock(
     db_session_factory: async_sessionmaker[AsyncSession], kind: str
 ) -> None:
-    from daimon.core._models import Tenant
     from daimon.core.ma_identity import derive_tenant_uuid
     from daimon.core.stores.tenants import get_tenant
-    from sqlalchemy import func, update
+    from daimon.testing.builders import mark_retired
 
     await _world(db_session_factory)
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_RETIRED)
-    async with db_session_factory.begin() as session:
-        await session.execute(
-            update(Tenant).where(Tenant.id == tenant_id).values(retired_at=func.now())
-        )
+    await mark_retired(db_session_factory, tenant_id)
     await _store_token(db_session_factory, _RETIRED)
     async with db_session_factory() as session:
         before = await get_tenant(session, tenant_id)

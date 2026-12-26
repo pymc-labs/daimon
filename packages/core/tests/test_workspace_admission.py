@@ -235,6 +235,43 @@ async def test_archiving_works_for_a_workspace_that_is_not_listed(
     assert row.archived_at is not None
 
 
+@pytest.mark.parametrize(
+    ("state", "listed", "keeps"),
+    [
+        ("archived", False, True),
+        ("retired", False, True),
+        ("archived", True, False),
+        ("retired", True, False),
+        ("live", False, False),
+        ("live", True, False),
+    ],
+)
+async def test_archiving_keeps_the_clock_of_a_workspace_the_list_refuses(
+    db_session_factory: async_sessionmaker[AsyncSession], state: str, listed: bool, keeps: bool
+) -> None:
+    """One rule: archiving an already archived or retired workspace the list refuses leaves
+    `archived_at` and `retired_at` as they were. Everything else archives as before."""
+    from daimon.testing.builders import mark_retired
+
+    first = await provision_tenant(db_session_factory, platform="discord", workspace_id=_OTHER)
+    if state != "live":
+        await set_provision_status(db_session_factory, tenant_id=first.tenant_id, archive=True)
+    if state == "retired":
+        await mark_retired(db_session_factory, first.tenant_id)
+    async with db_session_factory() as session:
+        before = await get_tenant(session, first.tenant_id)
+    allowed = AllowedWorkspaces(discord=frozenset({_OTHER if listed else _LISTED}))
+    await set_provision_status(
+        db_session_factory, tenant_id=first.tenant_id, archive=True, allowed=allowed
+    )
+    async with db_session_factory() as session:
+        after = await get_tenant(session, first.tenant_id)
+    assert before is not None and after is not None
+    same = (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
+    assert same is keeps
+    assert after.archived_at is not None
+
+
 def _calls_without_the_list() -> list[str]:
     """Every way into a chat platform's workspace that does not pass the list."""
     import ast
@@ -252,7 +289,9 @@ def _calls_without_the_list() -> list[str]:
                 isinstance(keywords.get("platform"), ast.Constant)
                 and keywords["platform"].value == "cli"
             )
-            clears = name == "set_provision_status" and "clear_archive" in keywords
+            clears = name == "set_provision_status" and bool(
+                {"clear_archive", "archive"} & keywords.keys()
+            )
             installs = name == "TeamInstalls"
             given = keywords.get("allowed")
             none_given = isinstance(given, ast.Constant) and given.value is None

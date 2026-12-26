@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Literal
 
-from daimon.core._models import GitHubConnectInvitation
+from daimon.core._models import GitHubConnectInvitation, Tenant
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,6 +80,10 @@ async def claim_next(
             GitHubConnectInvitation.requested_work.is_(None),
             GitHubConnectInvitation.notice_attempts < 8,
             GitHubConnectInvitation.used_at > now - timedelta(hours=24),
+            # An archived workspace is told nothing; its notice waits, and ages out in 24 hours.
+            GitHubConnectInvitation.tenant_id.in_(
+                select(Tenant.id).where(Tenant.archived_at.is_(None))
+            ),
             or_(
                 GitHubConnectInvitation.notice_next_attempt_at.is_(None),
                 GitHubConnectInvitation.notice_next_attempt_at <= now,

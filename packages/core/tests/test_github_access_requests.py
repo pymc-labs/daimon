@@ -868,3 +868,48 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
     assert (
         await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
     ).status == "open"
+
+
+@pytest.mark.asyncio
+async def test_an_archived_workspace_gets_no_expiry_notice_until_it_is_back(
+    db_session: AsyncSession,
+) -> None:
+    """The row stays unsent and is not picked while archived; it is claimed once restored."""
+    from sqlalchemy import update
+
+    archived_id, live_id, asker_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    now = datetime.now(UTC)
+    for tenant_id in (archived_id, live_id):
+        db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add(Account(id=asker_id, tenant_id=archived_id, role="user"))
+    live_asker = uuid.uuid4()
+    db_session.add(Account(id=live_asker, tenant_id=live_id, role="user"))
+    await db_session.flush()
+    for tenant_id, who, thread in ((archived_id, asker_id, "t-a"), (live_id, live_asker, "t-l")):
+        await request_access(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=who,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id=thread,
+            agent_id=uuid.uuid4(),
+            ma_agent_id="ag_x",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=True,
+            now=now - timedelta(days=8),
+        )
+    await db_session.execute(update(Tenant).where(Tenant.id == archived_id).values(archived_at=now))
+    group = await claim_due_expiry_group(db_session, platform="discord", now=now)
+    assert {row.tenant_id for row in group} == {live_id}, "the live one is not blocked"
+    await mark_expiry_notice_sent(db_session, request_ids=tuple(r.id for r in group), now=now)
+    assert await claim_due_expiry_group(db_session, platform="discord", now=now) == []
+    await db_session.execute(
+        update(Tenant).where(Tenant.id == archived_id).values(archived_at=None)
+    )
+    back = await claim_due_expiry_group(db_session, platform="discord", now=now)
+    assert {row.tenant_id for row in back} == {archived_id}

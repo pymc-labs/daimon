@@ -224,7 +224,7 @@ async def unclaim(
 
 def _on(platform: str) -> ColumnElement[bool]:
     return WorkflowPublishRequest.tenant_id.in_(
-        select(Tenant.id).where(Tenant.platform == platform)
+        select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
     )
 
 

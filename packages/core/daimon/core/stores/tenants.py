@@ -142,7 +142,9 @@ async def set_provision_status(
 
     `allowed`: with `clear_archive`, an archived or retired tenant whose platform list
     does not name it is refused with `WorkspaceNotAllowed` and nothing changes; a live
-    tenant has nothing to clear. Every platform adapter passes it.
+    tenant has nothing to clear. With `archive`, the same tenant keeps `archived_at` and
+    `retired_at` as they were, so a removal never restarts its 30-day clock. Every
+    platform adapter passes it.
 
     Raises StoreError when archive and clear_archive are both set, or when
     reason and clear_reason are both set (each pair is mutually exclusive).
@@ -181,7 +183,7 @@ async def set_provision_status(
         return False
     update_status = update(Tenant).where(Tenant.id == tenant_id)
     async with session_factory() as session, session.begin():
-        if clear_archive and allowed is not None:
+        if (clear_archive or archive) and allowed is not None:
             state = (
                 await session.execute(
                     select(
@@ -191,12 +193,21 @@ async def set_provision_status(
                     .with_for_update()
                 )
             ).first()
-            if (
-                state is not None
-                and (state.archived_at is not None or state.retired_at is not None)
-                and not allowed.allows(state.platform, state.external_id)
+            if state is not None and allowed.refuses(
+                state.platform,
+                state.external_id,
+                archived=state.archived_at is not None,
+                retired=state.retired_at is not None,
             ):
-                raise WorkspaceNotAllowed(platform=state.platform, workspace_id=state.external_id)
+                if clear_archive:
+                    raise WorkspaceNotAllowed(
+                        platform=state.platform, workspace_id=state.external_id
+                    )
+                # Archiving what is already archived or retired, and refused: keep its clock.
+                values.pop("archived_at", None)
+                values.pop("retired_at", None)
+                if not values:
+                    return False
         if clear_archive and status is None and reason is None and not clear_reason:
             # A conditional update alone can skip an archive that has yet to commit.
             lock = select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()

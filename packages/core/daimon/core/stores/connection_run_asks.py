@@ -173,7 +173,9 @@ async def claim_uncarded(
         .where(
             ConnectionRunAsk.state.in_(("pending", "failed")),
             claimable(ConnectionRunAsk.carded_at, ConnectionRunAsk.retry_at, now),
-            ConnectionRunAsk.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
+            ConnectionRunAsk.tenant_id.in_(
+                select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+            ),
         )
         .order_by(ConnectionRunAsk.created_at),
         limit,

@@ -3225,7 +3225,12 @@ class DaimonBot(commands.Bot):
             if self.get_guild(guild.id) is not None:
                 log.info("stale_guild_remove_skipped", guild_id=guild_id, guild_name=guild.name)
                 return
-            await set_provision_status(self.runtime.sessionmaker, tenant_id=tenant_id, archive=True)
+            await set_provision_status(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                archive=True,
+                allowed=AllowedWorkspaces.of(self.runtime.settings),
+            )
             await self._member_sync.removed(guild.id)
         log.warning("guild_removed", guild_id=guild_id, guild_name=guild.name)
 
@@ -4955,6 +4960,11 @@ class DaimonBot(commands.Bot):
                 now=datetime.now(UTC),
             )
             return True
+        tenant = await get_tenant_liveness(self.runtime.sessionmaker, wake.tenant_id)
+        if tenant is None or tenant.archived_at is not None:
+            # Archived: no new post. The rows are pushed back, not offered every poll, and
+            # run if the server comes back (as on Slack and Teams).
+            return False
         try:
             channel = self.get_channel(thread_id) or await self.fetch_channel(thread_id)
         except (discord.NotFound, discord.Forbidden) as exc:

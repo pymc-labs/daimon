@@ -519,7 +519,9 @@ async def claim_untold_shares(
             ConnectionShare.decided_at >= now - TELL_FOR,
             ConnectionShare.person_id.is_distinct_from(ConnectionShare.requested_by),
             ConnectionShare.person_id.is_distinct_from(ConnectionShare.decided_by),
-            ConnectionShare.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
+            ConnectionShare.tenant_id.in_(
+                select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+            ),
         )
         .order_by(ConnectionShare.decided_at),
         limit,

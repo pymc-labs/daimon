@@ -16,6 +16,7 @@ from daimon.core._models import (
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
+    Tenant,
 )
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
@@ -358,6 +359,10 @@ async def claim_due_expiry_group(
             GitHubAccessRequest.expires_at <= now,
             GitHubAccessRequest.expiry_notice_sent_at.is_(None),
             GitHubAccessRequest.status.in_((*_ACTIVE, "expired")),
+            # An archived workspace is told nothing; its rows wait for it to come back.
+            GitHubAccessRequest.tenant_id.in_(
+                select(Tenant.id).where(Tenant.archived_at.is_(None))
+            ),
         )
         .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id)
         .limit(1)

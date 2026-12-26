@@ -405,3 +405,44 @@ async def test_with_no_list_the_helper_reads_nothing(
     reads = _count_reads(bot, monkeypatch)
     assert await bot.serves_now(_NEVER_SEEN)
     assert reads == []
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["archived", "retired"])
+async def test_the_bot_leaving_an_already_archived_refused_server_keeps_its_clock(
+    db_session_factory: async_sessionmaker[AsyncSession], retired: bool
+) -> None:
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.testing.builders import mark_retired
+
+    await _world(db_session_factory)
+    from daimon.core.ma_identity import derive_tenant_uuid
+
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(_REFUSED))
+    if retired:
+        await mark_retired(db_session_factory, tenant_id)
+    async with db_session_factory() as session:
+        before = await get_tenant(session, tenant_id)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    bot._member_sync.removed = AsyncMock()  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+    await bot.on_guild_remove(SimpleNamespace(id=_REFUSED, name="gone"))  # type: ignore[arg-type]
+    async with db_session_factory() as session:
+        after = await get_tenant(session, tenant_id)
+    assert before is not None and after is not None
+    assert (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
+
+
+async def test_a_wake_in_an_archived_server_opens_nothing_and_is_pushed_back(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.ma_identity import derive_tenant_uuid
+
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, None)  # no list: an archived server gets no new post either
+    bot.get_channel = lambda _id: pytest.fail("the thread must not be opened")  # type: ignore[assignment]
+    wake = SimpleNamespace(
+        tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(_REFUSED)),
+        thread_id="123",
+        parent_channel_id="1",
+        requester_account_id=None,
+    )
+    assert await bot._open_wake_thread(wake) is False  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage]

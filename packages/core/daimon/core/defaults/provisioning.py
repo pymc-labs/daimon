@@ -336,23 +336,39 @@ async def teardown_slack_install(
     """
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with session_factory() as s, s.begin():
-        await s.execute(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
+        state = (
+            await s.execute(
+                select(Tenant.archived_at, Tenant.retired_at)
+                .where(Tenant.id == tenant_id)
+                .with_for_update()
+            )
+        ).first()
         if event_time is not None:
             stored = await get_slack_bot_token(s, team_id=team_id)
             if stored is not None and stored.updated_at > event_time:
                 _log.info("slack.teardown_skipped_stale_event", team_id=team_id)
                 return
-        archive = update(Tenant).where(Tenant.id == tenant_id)
-        if allowed is not None and not allowed.allows("slack", team_id):
-            archive = archive.where(Tenant.archived_at.is_(None))
-        await s.execute(
-            archive.values(
-                archived_at=func.greatest(
-                    now, Tenant.archived_at + text("interval '1 microsecond'")
-                ),
-                retired_at=None,
+        keeps_clock = (
+            allowed is not None
+            and state is not None
+            and allowed.refuses(
+                "slack",
+                team_id,
+                archived=state.archived_at is not None,
+                retired=state.retired_at is not None,
             )
         )
+        if not keeps_clock:
+            await s.execute(
+                update(Tenant)
+                .where(Tenant.id == tenant_id)
+                .values(
+                    archived_at=func.greatest(
+                        now, Tenant.archived_at + text("interval '1 microsecond'")
+                    ),
+                    retired_at=None,
+                )
+            )
         await delete_slack_bot_token(s, team_id=team_id, stored_at_or_before=event_time)
         await delete_connect_prompts_for_team(s, team_id=team_id)
         await delete_event_dedup_for_team(s, team_id=team_id)

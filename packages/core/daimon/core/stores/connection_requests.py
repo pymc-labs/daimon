@@ -231,7 +231,9 @@ async def unmark_no_admin(session: AsyncSession, request_id: uuid.UUID) -> None:
 
 
 def _on(platform: str) -> ColumnElement[bool]:
-    return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
+    return ConnectionRequest.tenant_id.in_(
+        select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    )
 
 
 async def claim_uncarded(
