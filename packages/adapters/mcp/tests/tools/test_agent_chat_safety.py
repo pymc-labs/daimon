@@ -14,6 +14,7 @@ import dataclasses
 import datetime as dt
 import json
 import re
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -78,6 +79,7 @@ from mux.testing.drivers.anthropic.ma import (
     ma_session,
     send_events_response,
 )
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
@@ -465,8 +467,34 @@ def _auth(
 async def _settle(runtime: McpRuntime) -> None:
     """Wait for this runtime's confirmation worker, if one is running."""
     worker = safety._workers.get((id(runtime), _SESSION))  # pyright: ignore[reportPrivateUsage]
-    if worker is not None:
-        await asyncio.wait_for(worker.task, timeout=5)
+    if worker is None:
+        return
+    done, _ = await asyncio.wait({worker.task}, timeout=5)
+    if done:
+        worker.task.result()
+        return
+    # Not finished in time: say where it stands, as the database and the pool see it, before
+    # it is stopped. A worker waiting on one answer of the database is told apart from a loop
+    # that was not running (the worker's stack is the same for both; the loop's lag is not).
+    stack = "".join(
+        line for frame in worker.task.get_stack(limit=3) for line in traceback.format_stack(frame)
+    )
+    engine = runtime.session_factory.kw["bind"]
+    async with engine.connect() as conn:
+        activity = (
+            await conn.execute(
+                text(
+                    "SELECT pid, application_name, state, wait_event_type, wait_event, "
+                    "now() - state_change AS in_state, left(query, 60) AS query "
+                    "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                )
+            )
+        ).all()
+    worker.task.cancel()
+    raise AssertionError(
+        f"the confirmation worker did not finish in 5 s\n{stack}\n"
+        f"pool: {engine.pool.status()}\n" + "\n".join(map(str, activity))
+    )
 
 
 def _restart() -> None:
