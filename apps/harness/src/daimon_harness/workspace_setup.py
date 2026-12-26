@@ -70,7 +70,7 @@ def setup_note(request: TurnRequest | None, saved: list[str], failed: list[str])
     ]
     if not lines:
         return ""
-    return "\n".join(["~ is your home directory; file tools take these paths without ~/.", *lines])
+    return "\n".join(["~ is your home directory.", *lines])
 
 
 def keep_json(path: Path, payload: object) -> None:

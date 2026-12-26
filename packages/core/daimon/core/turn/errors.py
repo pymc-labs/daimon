@@ -102,7 +102,13 @@ BackendRefusalCause = Literal[
 ]
 #: The same reason on a reply already under way, as its `ProviderError.native_code`.
 HARNESS_UNREACHABLE: Final = "harness_unreachable"
+#: Likewise a harness with no room for the conversation, before it was sent the message.
+HARNESS_BUSY: Final = "harness_busy"
 MissingConfigPart = Literal["agent", "environment"]
+
+
+#: Why a provider whose shell is always on can't run unattended without a built-ins grant.
+SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
 
 
 class AdmissionDenied(DaimonError):

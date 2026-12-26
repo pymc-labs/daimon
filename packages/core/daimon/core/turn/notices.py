@@ -15,6 +15,7 @@ from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import (
     HARNESS_UNREACHABLE,
+    SHELL_UNATTENDED,
     AdmissionDenialReason,
     AdmissionDenied,
     BackendRefusalCause,
@@ -28,9 +29,11 @@ from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
     CLEANUP_EXHAUSTED,
     DAIMON_UNREACHABLE,
+    MODEL_FORBIDDEN,
     MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
+    MODEL_OVERLOADED,
     MODEL_RATE_LIMITED,
     POOL_FULL,
     SANDBOX_LOST,
@@ -91,6 +94,11 @@ _REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to
 _NO_CREDIT = (
     "Daimon's account with its AI provider is out of credit.",
     "Ask whoever runs Daimon to top it up.",
+)
+# A timer, or any reply nobody just asked for, on a model whose shell can't be turned off.
+_CANT_START_ALONE = (
+    "This agent's model can't start a reply by itself.",
+    "Ask for it here, or ask an admin to switch the agent to another provider's model.",
 )
 _USAGE_LIMIT = (
     "Daimon has reached its usage limit.",
@@ -745,6 +753,8 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
         "Send your request again to carry on.",
     ),
     MODEL_RATE_LIMITED: _BUSY,
+    MODEL_OVERLOADED: _BUSY,
+    MODEL_FORBIDDEN: _REFUSED,
     MODEL_NO_CREDIT: _NO_CREDIT,
     # OpenAI's own code for the same thing, from an agent it hosts.
     "insufficient_quota": _NO_CREDIT,
@@ -814,6 +824,11 @@ def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
         return _USAGE_LIMIT
     if (told := provider_quota_copy(error) or selfhosted_copy(error)) is not None:
         return told
+    if any(
+        isinstance(cause, AdmissionDenied) and cause.detail == SHELL_UNATTENDED
+        for cause in _error_chain(error)
+    ):
+        return _CANT_START_ALONE
     return _BUSY if _is_busy(error) else None
 
 

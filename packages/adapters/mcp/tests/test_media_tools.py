@@ -32,6 +32,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import spend_allowances, tenant_ledger
 from daimon.core.stores.domain import Role
@@ -355,10 +356,12 @@ async def test_fetch_youtube_transcript_returns_the_transcript_in_the_untrusted_
     assert spoken in (envelope.text or "")
 
 
+@pytest.mark.parametrize("named", [True, False])
 @pytest.mark.parametrize(("limit_usd", "refused"), [(Decimal("5"), False), (Decimal("0"), True)])
 async def test_a_billed_transcript_counts_toward_the_turns_channel_budget(
     tmp_path: Path,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    named: bool,
     limit_usd: Decimal,
     refused: bool,
 ) -> None:
@@ -393,6 +396,7 @@ async def test_a_billed_transcript_counts_toward_the_turns_channel_budget(
         platform="discord",
         platform_user_id="u1",
         chat_session_id="test-session",
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_x"),
     )
     gemini_calls: list[httpx.Request] = []
 
@@ -403,7 +407,9 @@ async def test_a_billed_transcript_counts_toward_the_turns_channel_budget(
     mcp = await _registered_billing_mcp(
         tmp_path, auth=auth, sessionmaker=committing_sessionmaker, handler=handler
     )
-    call = {"url": "https://youtu.be/dQw4w9WgXcQ", "origin_context_id": str(origin.id)}
+    call = {"url": "https://youtu.be/dQw4w9WgXcQ"}
+    if named:  # a model often leaves its turn out
+        call["origin_context_id"] = str(origin.id)
     async with Client(mcp) as client:
         if refused:
             with pytest.raises(ToolError, match="TERMINAL ERROR: This channel has used its"):

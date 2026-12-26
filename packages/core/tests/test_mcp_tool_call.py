@@ -92,8 +92,11 @@ async def test_sse_reply_with_multi_line_data_is_read():
         frames = "event: message\n" + "".join(f"data: {line}\n" for line in reply.splitlines())
         noise = 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
         if body["method"] == "tools/call":
-            result = {"content": [{"type": "text", "text": '{"rows": [1, 2]}'}]}
-            reply = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+            # A separator JSON leaves unescaped is text, not the end of a stream's line.
+            result = {"content": [{"type": "text", "text": '{"rows": ["a\u2028b\x85", 2]}'}]}
+            reply = json.dumps(
+                {"jsonrpc": "2.0", "id": body["id"], "result": result}, ensure_ascii=False
+            )
             frames = f"data: {reply}\n"
         return httpx.Response(
             200, text=noise + frames + "\n", headers={"content-type": "text/event-stream"}
@@ -102,7 +105,7 @@ async def test_sse_reply_with_multi_line_data_is_read():
     async with mcp_tool_session(
         URL, None, resolve=pinned, transport=httpx.MockTransport(handler)
     ) as source:
-        assert await source.call_tool("t", {}) == {"rows": [1, 2]}
+        assert await source.call_tool("t", {}) == {"rows": ["a\u2028b\x85", 2]}
 
 
 async def test_json_reply_prefers_structured_content_then_one_text_item():

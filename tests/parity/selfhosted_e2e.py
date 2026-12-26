@@ -15,7 +15,7 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -71,6 +71,7 @@ from daimon_harness.pi_history import Entry, append_message
 from daimon_harness.providers import load_registry
 from daimon_harness.relay import provider_auth
 from daimon_harness.service import create_app
+from fastapi import FastAPI
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, ToolSpec
@@ -78,6 +79,8 @@ from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.runner import serve_app
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import Response
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
@@ -109,6 +112,8 @@ price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """
 
 type Step = dict[str, Any]
+type CallNext = Callable[[Request], Awaitable[Response]]
+type Fault = Callable[[Request, CallNext], Awaitable[Response]]
 # pi's steps (`fake_pi.py`): it reads the prompt, asks the gateway through the relay, streams
 # the answer and writes its session.
 PROMPT: Step = {"expect": "prompt"}
@@ -202,16 +207,26 @@ class E2E:
     harness: AsyncExitStack | None = None
     steering: steering.Reply | None = None
     """The running reply's steering, set when `reply` starts it."""
+    fault: Fault | None = None
+    """Answers a request in the harness's place, as a proxy or a failing harness would."""
 
     async def start_harness(self) -> None:
         """The harness on its home and port; a second start is a restart."""
         await self.stop_harness()
         self.harness = AsyncExitStack()
+        app = self.app()
+        app.middleware("http")(self._faulty)
+        await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
+
+    def app(self) -> FastAPI:
+        """A harness on `home`, not started."""
         registry = load_registry(os.environ)
         auth = provider_auth(registry, os.environ)
         loop = PiModelAdapter(registry, auth, str(self.pi.binary), self.home.parent / "pi", None, 2)
-        app = create_app(home=self.home, token=HARNESS_TOKEN, adapter=loop)
-        await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
+        return create_app(home=self.home, token=HARNESS_TOKEN, adapter=loop)
+
+    async def _faulty(self, request: Request, call_next: CallNext) -> Response:
+        return await (self.fault(request, call_next) if self.fault else call_next(request))
 
     async def stop_harness(self) -> None:
         if self.harness is not None:
@@ -228,14 +243,17 @@ class E2E:
         thread: str = THREAD,
         origin: bool = True,
         lifecycle: RecordingLifecycle | None = None,
+        wake: str | None = None,
     ) -> Reply:
         """The person's message in `thread` through admission, the session and the turn; its
         reply. `confirm` decides approvals; `files` go into the workspace. Unless the caller opened
         one, the turn's origin is registered around it as a chat adapter does; `origin=False`
-        registers none, as a Discord wizard's submit."""
+        registers none, as a Discord wizard's submit. `wake` names what started the turn when no
+        person did."""
         admitted = await admit(
             self.deps,
-            origin="chat",
+            origin=wake or "chat",
+            attended=False if wake else None,
             tenant_id=self.tenant_id,
             requester_org=RequesterOrg.HOST,
             platform=PLATFORM,

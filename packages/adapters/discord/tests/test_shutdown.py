@@ -606,3 +606,17 @@ async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) 
         assert bot._room_write_recovery_task is None
     finally:
         await bot.close()
+
+
+async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() -> None:
+    from daimon.adapters.discord.__main__ import idle
+
+    unhandled = signal.getsignal(signal.SIGTERM)
+    running = asyncio.create_task(idle(health_port=0))
+    async with asyncio.timeout(5):
+        while signal.getsignal(signal.SIGTERM) is unhandled:
+            assert not running.done()
+            await asyncio.sleep(0)
+        assert not running.done()
+        signal.raise_signal(signal.SIGTERM)
+        await running

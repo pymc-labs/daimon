@@ -37,8 +37,10 @@ from uuid import uuid4
 import httpx
 from aiohttp import web
 from mux.drivers.selfhosted.wire import (
+    MODEL_FORBIDDEN,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
+    MODEL_OVERLOADED,
     MODEL_RATE_LIMITED,
     EventType,
 )
@@ -403,10 +405,13 @@ REFUSALS = {
     429: (MODEL_RATE_LIMITED, "The model provider is limiting requests"),
     402: (MODEL_NO_CREDIT, "The model provider's account has no credit"),
     401: (MODEL_KEY_REFUSED, "The model provider refused the key"),
+    403: (MODEL_FORBIDDEN, "The model provider refused this request"),
+    503: (MODEL_OVERLOADED, "The model provider is unavailable"),
+    529: (MODEL_OVERLOADED, "The model provider is unavailable"),
 }
 # A refused request is sent again, twice at most, after these waits or the provider's own
 # `Retry-After`; a longer one is not waited for.
-RETRIED = frozenset({429, 502, 503})
+RETRIED = frozenset({429, 502, 503, 529})
 RETRY_WAITS_S = (1.0, 3.0)
 RETRY_AFTER_MAX_S = 10.0
 

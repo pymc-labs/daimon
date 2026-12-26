@@ -1317,7 +1317,8 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
     assert reads == [], "the reply's own reads come first"
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2)) == 1
     await rereads.wait()
-    assert reads == [("GET", "/v0/sessions/session/events?after_seq=1", 1)]
+    path = "/v0/sessions/session/events?after_seq=1&if_room=true"
+    assert reads == [("GET", path, 1)], "in a slot no reply could need"
     assert await balance(sessions) == Decimal("-0.004050")
     assert await pending(sessions) == []
     async with sessions() as db:
@@ -1932,6 +1933,36 @@ async def test_a_billed_estimate_is_read_a_few_times_a_day_and_never_from_a_full
     assert len([a for a, b in zip([-60, *read], read, strict=False) if b - a > 15]) == 4
     assert len(paths) - len(read) <= 8, "a full pool is asked every ten minutes"
     assert all(path.endswith("&if_room=true") for path in paths)
+
+
+async def test_an_unmeasured_request_takes_a_replys_slot_only_in_its_last_hour(
+    sessions, monkeypatch
+):
+    """A session the harness refuses, or a pool with no room, is asked again all day."""
+    from daimon.core import selfhosted_models
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from mux.errors import ProviderError
+
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    _harness(monkeypatch, [])
+    paths = {}
+
+    class Harness:
+        async def request(self, method, path, **_):
+            paths[minute] = path
+            raise ProviderError("rate_limited", retryable=True, native_error_code="pool_full")
+
+    async def transport(*_):
+        return Harness()
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    rereads = SelfhostedRereads()
+    for minute in range(1, 25 * 60):
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minute))
+        await rereads.wait()
+    taking = [minute for minute, path in paths.items() if not path.endswith("&if_room=true")]
+    assert 0 < len(taking) <= 6 and min(taking) > 23 * 60, taking
+    assert len(paths) <= 24 * 6, "every ten minutes"
 
 
 @pytest.mark.timeout(5)

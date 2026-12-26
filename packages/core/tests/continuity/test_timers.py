@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from daimon.core.channel_backend import set_channel_backend
 from daimon.core.continuity import timers as timers_module
 from daimon.core.continuity.continuation import ContinuationRequest, decide_continuation
 from daimon.core.continuity.messages import render_timer_seed
@@ -31,9 +32,16 @@ from daimon.core.continuity.wakes import (
     settle_wake,
     start_wake,
 )
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_backends
+from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.thread_models import put_thread_consent, set_thread_model
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import ChannelRef, Provider
+from mux.profiles import backend_profile
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -66,6 +74,91 @@ async def _schedule(
 async def _tenant(sessionmaker: async_sessionmaker[AsyncSession]) -> uuid.UUID:
     async with sessionmaker.begin() as session:
         return (await make_tenant(session)).id
+
+
+@pytest.mark.parametrize(
+    ("agent", "channel", "thread", "refused"),
+    [
+        (None, None, None, False),
+        ("anthropic", None, None, False),
+        ("gemini", None, None, False),
+        ("selfhosted", None, None, False),
+        ("openai", None, None, True),
+        ("anthropic", None, "openai", True),
+        ("openai", None, "anthropic", False),
+        ("anthropic", "openai", None, True),
+        ("openai", "gemini", None, False),
+    ],
+)
+async def test_a_timer_is_refused_where_its_turn_could_never_run(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    agent: Provider | None,
+    channel: Provider | None,
+    thread: Provider | None,
+    refused: bool,
+) -> None:
+    """The provider that decides is the one the timer's turn would run on: the channel's own,
+    else the conversation's pick, else the agent's. Only OpenAI can't run it."""
+    tenant_id = await _tenant(db_session_factory)
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_stats")
+    async with db_session_factory.begin() as session:
+        if agent is not None:
+            await agent_backends.put_revision(
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                local=1,
+                backend=agent,
+                model=None if agent == "anthropic" else "m",
+                digest="d",
+                previous_local=None,
+                agent_name="stats-bot",
+                preview_digest="d",
+            )
+        if channel is not None:
+            await set_channel_backend(
+                session,
+                ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="channel-1"),
+                BackendConfig(backend=channel, model="m", profile=backend_profile(channel)),
+            )
+        if thread is not None:
+            await set_thread_model(
+                session,
+                tenant_id=tenant_id,
+                platform="discord",
+                thread_id="thread-1",
+                model="m",
+                provider=thread,
+            )
+            await put_thread_consent(
+                session,
+                platform="discord",
+                thread_id="thread-1",
+                revision=AgentBackendRevision(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    local=1,
+                    backend=thread,
+                    model="m",
+                    agent_name="stats-bot",
+                    preview_digest="p",
+                    digest="d",
+                    previous_local=None,
+                    created_at=_NOW,
+                ),
+            )
+    account_id = uuid.uuid4()
+    expected = (
+        pytest.raises(TimerError, match="runs on OpenAI.*Nothing was saved.*another provider")
+        if refused
+        else contextlib.nullcontext()
+    )
+    with expected:
+        await _schedule(
+            db_session_factory, tenant_id, account_id=account_id, fire_at=_NOW + timedelta(hours=2)
+        )
+    pending = await list_timers(db_session_factory, tenant_id=tenant_id, account_id=account_id)
+    assert len(pending) == (0 if refused else 1), pending
 
 
 @pytest.mark.parametrize(

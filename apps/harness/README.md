@@ -5,7 +5,7 @@ Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
 app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
 imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
 model request has one usage observation. The pi loop's relay sends a request refused with
-429, 502 or 503 again, twice at most and before the loop sees anything, each a request of its own.
+429, 502, 503 or 529 again, twice at most and before the loop sees anything, each a request of its own.
 
 ## Run locally
 
@@ -204,8 +204,8 @@ and an estimate from the bytes sent and received. When its provider has a usage
 lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
 records the measured usage under the same request ID, after `turn_ended` if the
 turn is over; else it records the estimate, marked `estimated`. A lookup a stop
-cut short is taken up again at the next start, and holds the worker busy until
-then. A request a restart found open closes with the estimate its start recorded.
+cut short is taken up again at the next start, so it never holds the worker busy.
+A request a restart found open closes with the estimate its start recorded.
 An own-key request's cost adds the provider's charge to the gateway's fee.
 `/v0/complete` streams its call and records the same way: a call cut or failed
 after it was sent answers `completed` with no text and its usage, also after a
@@ -336,8 +336,9 @@ it. After tool workers stop, every terminal turn (including cancellation) checkp
 and `work/` to `sessions/<sandbox_id>/<seq>.tar.zst`. SQLite's backup API includes
 committed WAL data. Upload failures are logged by stage and exception class and
 mark the session not durable until a later successful snapshot. They never seal
-polls, cancellation or later turns. A `checkpoint_warning` notice is emitted once
-per session as a non-terminal native notice on the next new turn. A durable
+polls, cancellation or later turns. A `checkpoint_warning` notice is emitted as a
+non-terminal native notice on the next new turn: once per session for failed or
+partial snapshots, and once for each damaged one. A durable
 pending marker retains late upload failures after the completed turn's reader
 closes, including across a local process restart. SQLite snapshot capture runs on the
 journal worker; workspace export, upload and retention run separately with one
@@ -400,7 +401,15 @@ cleanup, checkpoint publication and restore.
 
 An authenticated first turn, poll, action or cancel restores the latest snapshot
 when local state is empty. An interrupted restore retries before serving.
-Corrupt snapshots and conflicting local workspace state fail closed. Journal
+A snapshot that reads in full but is damaged is kept as `<name>.unreadable` (the
+newest one of a session) and logged (`checkpoint_unreadable`); restore goes on from
+the one before it, or from none, and the next turn carries a `checkpoint_warning`,
+also when that start failed or its sandbox was lost. Write-ahead records still
+name every turn and cost, so no turn runs or bills again. A snapshot or record that
+a newer harness wrote (an unknown `layout` in the manifest, an unknown file or
+request field) is never set aside: requests answer a retryable 503 with kind
+`checkpoint_newer` until that version, or a later one, runs again. A failing store, a
+damaged write-ahead record and conflicting local workspace state fail closed. Journal
 sequence numbers, history and replay keys continue without re-executing a turn.
 Every request includes `after_seq`, seeded from the host's persisted session
 projection, including after a host process restart.
