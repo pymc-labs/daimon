@@ -49,6 +49,7 @@ from daimon.core.stores import (
     identity,
     lead_intake,
     mcp_tokens,
+    message_choices,
     monitoring,
     ops_events,
     prompt_backups,
@@ -785,6 +786,13 @@ ERASABLE: tuple[Erasable, ...] = (
             (connection_consents.count_for_account, connection_consents.delete_for_account),
         ),
         tables=("connection_consents",),
+    ),
+    replace(
+        by_account(
+            "message_choices",
+            (message_choices.count_for_account, message_choices.delete_for_account),
+        ),
+        tables=message_choices.TABLES,
     ),
     by_account(
         "direct_message_conversations",

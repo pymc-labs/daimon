@@ -11,7 +11,7 @@ from daimon.adapters.cli.commands.connections import connections_app, move_serve
 from daimon.core.config import McpSettings
 from daimon.core.errors import ConfigError
 from daimon.core.stores import connection_moves
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -34,6 +34,7 @@ async def test_move_shows_then_moves_then_puts_back(
         tenants = [await make_tenant(session, workspace_id=each) for each in ("first", "second")]
         for tenant in tenants:
             await connection_moves.hold(session, tenant_id=tenant.id)
+        await make_routine(session, tenant=tenants[0], agent_id="agent_1")
     state = FakeMAState()
     for tenant, agent_id, name in zip(
         tenants, ("agent_1", "agent_2"), ("helper", "writer"), strict=True
@@ -80,6 +81,7 @@ async def test_move_shows_then_moves_then_puts_back(
     shown = await run(dry_run=True)
     assert f"helper: docs ({_URL}), no sign-in" in shown and "no answer now" in shown
     assert "who may use it: everyone here" in shown
+    assert "runs that lose it, as their owner may not use it or never signed in: Agent One" in shown
     assert all(f"--tenant {tenant.id}" in shown for tenant in tenants), "how to move one alone"
     assert held() == before, "a dry run changes nothing"
 
