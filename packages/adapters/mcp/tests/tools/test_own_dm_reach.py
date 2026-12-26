@@ -40,6 +40,7 @@ from daimon.core.config import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
+from daimon.core.mcp_identity import RelayBinding
 from daimon.core.private_job import tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
@@ -248,6 +249,7 @@ async def _caller(
     run: Literal["live", "ended"] | None = None,
     hold: TurnHold | None = None,
     private: Literal["proven", "list not noted", "list noted, shared"] | None = None,
+    wake: Literal["watch", "timer"] | None = None,
 ) -> _Caller:
     """A Discord DM turn (or a turn in the limited room's neighbour) with its signed token.
 
@@ -257,6 +259,7 @@ async def _caller(
     (`ensure_agent_mcp_vault` with a `chat_session_id`). `run` signs a routine's fire into it,
     which still runs or has ended, and `hold` the room a held run is kept to. `private` is the
     run of a private job: whether its session is noted to have taken a private job's list.
+    `wake` signs a watch's or a timer's credential beside that run in place of the run's own.
     """
     tenant = await make_tenant(db, platform="discord", workspace_id=_GUILD)  # pyright: ignore[reportArgumentType]
     principal = await make_platform_principal(
@@ -333,7 +336,10 @@ async def _caller(
             secret=_SECRET,
             chat_session_id=session,
             seal_ids=seals,
-            routine_execution=fire,
+            routine_execution=None if wake else fire,
+            relay=RelayBinding("daimon", watch_id=uuid.uuid4(), owner=_CALLER)
+            if wake == "watch"
+            else None,
             hold=hold,
             now=now,
         )
@@ -795,6 +801,39 @@ async def test_only_a_proven_private_job_reads_a_room_limited_by_hand(
     assert await _latched(sessionmaker, who) is reads
     closed = await _call(app, who, "read_channel", {"channel_id": _LIMITED_TOO})
     assert closed.get("isError"), "a room its owner cannot open stays shut"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"wake": "watch"}, id="watch"),
+        pytest.param({"wake": "timer"}, id="timer"),
+        # Held where its turn runs, so the hold alone refuses and not a turn named elsewhere.
+        pytest.param(
+            {"hold": TurnHold("discord", _OPEN, client=False), "channel_turn": True}, id="held run"
+        ),
+    ],
+)
+async def test_only_the_private_jobs_own_free_run_reads_a_room_limited_by_hand(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    fields: dict[str, Any],
+) -> None:
+    """A watch or a timer of the same owner and agent while the job runs with its proof, and
+    that very run held to a room."""
+    who = await _caller(
+        db_session, reach=True, attended=False, run="live", private="proven",
+        policy=TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS), **fields,
+    )  # fmt: skip
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+    for tool, arguments in _READS:
+        payload = await _call(app, who, tool, arguments)
+        assert payload.get("isError"), f"{tool}: {payload!r}"
+    assert not await _latched(sessionmaker, who)
 
 
 @pytest.mark.asyncio
