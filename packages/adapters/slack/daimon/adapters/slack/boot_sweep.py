@@ -91,8 +91,9 @@ from daimon.core.stores.turn_card_intents import (
 from daimon.core.turn.bookkeeping import orphan_scope, reconcile_found_card, retire_orphan_marker
 from daimon.core.turn.orphan_card import (
     OrphanCardDecision,
-    completed_orphan_text,
+    OrphanTurn,
     decide_orphan_card,
+    read_orphan_turn,
 )
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -621,8 +622,7 @@ async def _sweep_rows(
 
     async def ask(row: ThreadSessionRow) -> None:
         async with gate:
-            if (text := await completed_orphan_text(runtime.anthropic, row)) is not None:
-                sweep.finished[row.id] = text
+            sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
 
     await asyncio.gather(*(ask(row) for row in orphans))
 
@@ -695,7 +695,7 @@ async def _clear_open_rows(
                 session, id=row.id, expected_message_id=row.active_turn_message_id
             ):
                 continue
-            if row.id not in sweep.finished:
+            if not sweep.turns.get(row.id, _RUNNING).finished:
                 await mark_dead(session, id=row.id)
                 to_stop.append(row)
     return to_stop
@@ -717,14 +717,17 @@ async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessi
             )
 
 
+_RUNNING = OrphanTurn(finished=False)
+
+
 class _Sweep:
-    """One sweep's deadline, the finished answers the provider holds, and the rows settled."""
+    """One sweep's deadline, what the provider said of each turn, and the rows settled."""
 
     def __init__(self, deadline: float, sleep: Callable[[float], Awaitable[None]]) -> None:
         self._deadline = deadline
         self._sleep = sleep
         self.done: set[uuid.UUID] = set()
-        self.finished: dict[uuid.UUID, str] = {}
+        self.turns: dict[uuid.UUID, OrphanTurn] = {}
 
     def has_time(self) -> bool:
         """Whether new card work may start: the last seconds are left for writes under way."""
@@ -778,7 +781,7 @@ async def _retire_orphan_row(
 ) -> None:
     """Settle one orphaned turn.
 
-    The provider's answer (`sweep.finished`) alone decides about the session: a finished
+    The provider's answer (`sweep.turns`) alone decides about the session: a finished
     turn is never interrupted, whatever Slack says or does. The card is read first. A
     card that already holds an answer or a notice is left as it is. A working card gets
     the finished answer if the provider has it, and the cut-off notice if not. A card
@@ -789,7 +792,7 @@ async def _retire_orphan_row(
     if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
         return
     channel_id = row.active_turn_channel_id
-    text = sweep.finished.get(row.id)
+    turn = sweep.turns.get(row.id, _RUNNING)
     card = CardRead.GONE
     if client is not None and channel_id is not None:
         card = (
@@ -797,14 +800,21 @@ async def _retire_orphan_row(
             if sweep.has_time()
             else CardRead.UNREADABLE
         )
+    if card is CardRead.WORKING and not turn.finished and sweep.has_time():
+        # It may have finished since the first question; ask again before cutting it off.
+        turn = sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
+
+    async def known() -> OrphanTurn:
+        return turn
+
     if card in (CardRead.GONE, CardRead.UNREADABLE):
-        decision = OrphanCardDecision("cut_off", text)
+        decision = OrphanCardDecision("cut_off")
     else:
         async with runtime.sessionmaker() as session:
             decision = await decide_orphan_card(
-                session, row, card_is_working=card is CardRead.WORKING, finished_text=text
+                session, row, card_is_working=card is CardRead.WORKING, read=known
             )
-    interrupt = decision.interrupts_session
+    interrupt = decision.action == "cut_off" and not turn.finished
     writable = card in (CardRead.WORKING, CardRead.FINISHED) and sweep.has_time()
     if writable and client is not None and channel_id is not None and decision.action != "leave":
         try:

@@ -1222,6 +1222,7 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     message.edit.assert_awaited_once()
     kwargs = message.edit.await_args.kwargs
     if not ordinary:
+        assert reads == []
         assert kwargs["content"] is None and kwargs["embeds"] == []
         assert not kwargs.get("attachments")
         words = "\n".join(component_text(kwargs["view"].to_components()))

@@ -6,6 +6,7 @@ sends or bills another turn.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -35,10 +36,20 @@ log = structlog.get_logger()
 ORPHAN_RESULT_READ_TIMEOUT_S = 5.0
 
 
-async def completed_orphan_text(
-    anthropic_client: AsyncAnthropic, row: ThreadSessionRow
-) -> str | None:
-    """Recover only a successful current turn; bound reads before closing its card."""
+@dataclass(frozen=True)
+class OrphanTurn:
+    """What the provider says of a dead process's turn.
+
+    `finished`: its session is idle, so there is nothing to interrupt. `text`: the answer
+    of a successful current turn, if it holds one.
+    """
+
+    finished: bool
+    text: str | None = None
+
+
+async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionRow) -> OrphanTurn:
+    """Read the turn's session: idle or not, and a successful current answer; bounded reads."""
     try:
         async with asyncio.timeout(ORPHAN_RESULT_READ_TIMEOUT_S):
             scope = session_scope(
@@ -60,7 +71,7 @@ async def completed_orphan_text(
             # Match SDK partial replies; recovery consumes only status here.
             session = construct_type_unchecked(value=native, type_=BetaManagedAgentsSession)
             if session.status != "idle":
-                return None
+                return OrphanTurn(False)
             events = await turn_io(anthropic_client, row.ma_session_id, scope=scope).replay(
                 timeout_s=4
             )
@@ -69,7 +80,7 @@ async def completed_orphan_text(
             # an idle previous turn. Never deliver that old answer as this one.
             user_events = [event for event in current if event.type == "user.message"]
             if not user_events or row.active_turn_started_at is None:
-                return None
+                return OrphanTurn(True)
             processed_at = getattr(user_events[-1], "processed_at", None)
             if isinstance(processed_at, str):
                 processed_at = datetime.fromisoformat(processed_at.replace("Z", "+00:00"))
@@ -77,7 +88,7 @@ async def completed_orphan_text(
                 not isinstance(processed_at, datetime)
                 or processed_at.astimezone(UTC) < row.active_turn_started_at
             ):
-                return None
+                return OrphanTurn(True)
             state = TurnState()
             for event in current:
                 state = apply(state, event)
@@ -86,8 +97,8 @@ async def completed_orphan_text(
                 or state.stop_reason is None
                 or state.stop_reason.type != "end_turn"
             ):
-                return None
-            return extract_final_response(state.content, display=True) or None
+                return OrphanTurn(True)
+            return OrphanTurn(True, extract_final_response(state.content, display=True) or None)
     # The event replay raises mux errors (a malformed event, an unsupported profile) and
     # lost connections (a raw httpx error, `TurnConnectionLost`):
     # an unreadable result must not fail the orphan sweep, which then reruns every turn.
@@ -105,23 +116,22 @@ async def completed_orphan_text(
             error_type=type(err).__name__,
             causes=backend_refusal_causes(err),
         )
-        return None
+        return OrphanTurn(False)
+
+
+async def completed_orphan_text(
+    anthropic_client: AsyncAnthropic, row: ThreadSessionRow
+) -> str | None:
+    """The answer of a successful current turn, if the provider holds one."""
+    return (await read_orphan_turn(anthropic_client, row)).text
 
 
 @dataclass(frozen=True)
 class OrphanCardDecision:
-    """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so.
-
-    `text` is the finished answer the provider holds, if it holds one.
-    """
+    """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so."""
 
     action: Literal["leave", "deliver", "cut_off"]
     text: str | None = None
-
-    @property
-    def interrupts_session(self) -> bool:
-        """Only a turn that may still be running at the provider is interrupted."""
-        return self.action == "cut_off" and self.text is None
 
 
 async def decide_orphan_card(
@@ -129,22 +139,21 @@ async def decide_orphan_card(
     row: ThreadSessionRow,
     *,
     card_is_working: bool,
-    finished_text: str | None,
+    read: Callable[[], Awaitable[OrphanTurn]],
 ) -> OrphanCardDecision:
-    """Finish, mark cut off, or leave alone, given the provider's finished text, if any.
+    """Finish, mark cut off, or leave alone. `read` asks the provider, only when it must.
 
     A card that is not showing work already holds its answer or its own notice,
     so it is never overwritten. A working card gets the finished answer when the
     provider holds one, and the cut-off notice otherwise. The people a signed
-    read was checked for are lost with the process, so no answer that could hold
-    one is posted; the turn is still finished.
+    read was checked for are lost with the process, so in a thread that had one no
+    answer is posted, and the provider is not read.
     """
     if not card_is_working:
         return OrphanCardDecision("leave")
-    if finished_text is None:
-        return OrphanCardDecision("cut_off")
     if await thread_had_receiver(
         session, tenant_id=row.tenant_id, platform=row.platform, thread_id=row.thread_id
     ):
-        return OrphanCardDecision("cut_off", finished_text)
-    return OrphanCardDecision("deliver", finished_text)
+        return OrphanCardDecision("cut_off")
+    text = (await read()).text
+    return OrphanCardDecision("deliver", text) if text else OrphanCardDecision("cut_off")

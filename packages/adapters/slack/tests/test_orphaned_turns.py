@@ -40,6 +40,8 @@ from daimon.testing.builders import new_thread_session
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from packages.core.tests.test_session_compat import receiver_snapshot as receiver_snapshot
+
 from .conftest import CHAT_OK_PAYLOAD
 from .harness import build_slack_runtime, register_thread
 
@@ -60,6 +62,7 @@ async def _seed_orphan(
     with_token: bool = True,
     ma_session_id: str = "sesn_test",
     mark_active: bool = True,
+    effective_config: Any = None,
 ) -> uuid.UUID:
     """Seed one tenant with a mid-flight thread_sessions row.
 
@@ -83,6 +86,7 @@ async def _seed_orphan(
             platform="slack",
             thread_id=thread_id,
             ma_session_id=ma_session_id,
+            effective_config=effective_config,
         )
         if mark_active:
             await mark_turn_active(
@@ -534,14 +538,18 @@ async def test_a_provider_that_never_answers_does_not_hold_the_sweep(
     )
 
 
-def _answered_session(router_sid: str, *, answer: str | None) -> httpx.MockTransport | Any:
-    """A provider that holds a finished answer (or a still running turn) and records interrupts."""
+def _answered_session(
+    router_sid: str, *, answer: str | None, idle: bool | None = None
+) -> httpx.MockTransport | Any:
+    """A provider that holds a finished answer (or a still running turn) and records interrupts.
+
+    `idle=True` without an answer is a session that stopped without one."""
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import MARouter, list_response
     from mux.testing.drivers.anthropic.ma_models import ma_session
 
     router = MARouter()
-    router.add_session(ma_session(id=router_sid, status="idle" if answer else "running"))
+    router.add_session(ma_session(id=router_sid, status="idle" if answer or idle else "running"))
     events: list[dict[str, Any]] = [
         {
             "id": "evt_user",
@@ -660,6 +668,91 @@ class _Sleeps:
 
     async def __call__(self, seconds: float) -> None:
         self.seconds.append(seconds)
+
+
+async def test_a_turn_that_finishes_after_the_first_question_gets_its_answer_not_a_cut_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(db_session_factory, fernet_key, team_id="T_LATE", message_id="4.1")
+    _with_card(fake_slack_web_client.mock, "4.1", working=True)
+    running, _ = _answered_session("sesn_test", answer=None)
+    finished, interrupts = _answered_session("sesn_test", answer="Recovered answer")
+    asked: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        """Running the first time the session is read, finished from then on."""
+        if request.method == "GET" and request.url.path == "/v1/sessions/sesn_test":
+            asked.append("session")
+        return (running if len(asked) <= 1 else finished)(request)
+
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert [u.kwargs["json"]["blocks"] for u in updates] == [
+        [{"type": "markdown", "text": "Recovered answer"}]
+    ]
+    assert interrupts.sent == []
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_a_session_idle_without_an_answer_gets_the_notice_and_no_interrupt(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(db_session_factory, fernet_key, team_id="T_IDLE", message_id="4.2")
+    _with_card(fake_slack_web_client.mock, "4.2", working=True)
+    provider, interrupts = _answered_session("sesn_test", answer=None, idle=True)
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    [update] = fake_slack_web_client.mock.requests[("POST", _UPDATE_URL)]
+    assert "restarted" in json.dumps(update.kwargs["json"])
+    assert interrupts.sent == []
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_a_finished_answer_in_a_thread_that_had_a_receiver_is_not_sent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    receiver_snapshot: dict[str, Any],
+) -> None:
+    from daimon.core.session_snapshot import SessionSnapshot
+
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(
+        db_session_factory,
+        fernet_key,
+        team_id="T_RECV",
+        message_id="4.3",
+        effective_config=SessionSnapshot.model_validate(receiver_snapshot),
+    )
+    _with_card(fake_slack_web_client.mock, "4.3", working=True)
+    provider, interrupts = _answered_session("sesn_test", answer="private answer")
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    [update] = fake_slack_web_client.mock.requests[("POST", _UPDATE_URL)]
+    assert "restarted" in json.dumps(update.kwargs["json"])
+    assert "private answer" not in json.dumps(update.kwargs["json"])
+    assert not fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
+    assert interrupts.sent == [], "the turn had finished"
+    assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
 async def test_a_card_that_is_rate_limited_once_is_read_again_and_finished(
