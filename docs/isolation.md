@@ -109,8 +109,7 @@ Personal stores are mounted on chat turns on every platform, on the hub's `ask`
 and `start_turn`, on a routine that reports to its owner's DM, and read-only on
 a routine with no destination or channel. Per-agent keys, operator and CLI
 tokens and every other routine get the shared store alone. `daimon sessions
-create` mounts no memory for a Claude agent. For an agent on another provider it
-opens a conversation that gets the shared store alone.
+create` mounts no memory for a Claude agent and the shared store for any other.
 
 Both mounts are read-only in three cases. This stops a turn from writing; it
 does not hide what others wrote to the shared store.
@@ -129,9 +128,8 @@ definition alone, for its whole life: no vault, keys, connector or MCP server,
 memory, repository, helper agent or platform, feature or channel skill.
 
 A bundle
-needs an isolated agent; one started without a bundle is an ordinary
-conversation, but an isolated agent has no Daimon tools in any conversation, on
-every provider, apart from its own memory. On a provider other than Claude, Daimon keeps the bundle and the
+needs an isolated agent. An isolated agent has no Daimon tools in any
+conversation, on every provider, apart from its own memory. On a provider other than Claude, Daimon keeps the bundle and the
 first message carries it as a file in the agent's uploads folder, up to 10 MiB.
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.
