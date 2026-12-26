@@ -166,11 +166,12 @@ def register_agent_company_data_tools(
         if stamp != private_person_stamp(auth.account_id):
             # A new conversation helps only where the connections would answer in it.
             found_now = await _looked(auth)
-            if found_now is not None and found_now.sources:
+            mine, targets = _targets(auth, found_now, None)
+            if targets:
                 note("refused", "new_conversation")
                 raise ToolError(NEW_CONVERSATION)
             note("refused", "connection")
-            raise ToolError(_no_connection(found_now))
+            raise ToolError(_no_connection(found_now if mine else None))
         driver = AgentChatDriver(
             auth.tenant_id,
             auth.account_id,
@@ -187,6 +188,20 @@ def register_agent_company_data_tools(
             return await look(runtime, auth)
         except ToolError:
             return None
+
+    def _targets(
+        auth: AuthIdentity, found: Found | None, server: str | None
+    ) -> tuple[list[PersonalRegistration], list[PersonalRegistration]]:
+        """The workspace's company-data servers, and those the agent may use for them now."""
+        sources = () if found is None else found.sources
+        names = {source.reach.connection.signed_server for source in sources}
+        mine = [
+            target
+            for target in personal_registrations(runtime.settings)
+            if target.workspace_id == auth.external_id
+            and server in (None, target.registration.name)
+        ]
+        return mine, [target for target in mine if target.registration.name in names]
 
     def _no_connection(found: Found | None) -> str:
         """Why no company data is reachable, in the connections' own words where they say."""
@@ -220,15 +235,7 @@ def register_agent_company_data_tools(
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
         found = await _looked(auth)
-        sources = () if found is None else found.sources
-        names = {source.reach.connection.signed_server for source in sources}
-        mine = [
-            target
-            for target in personal_registrations(runtime.settings)
-            if target.workspace_id == auth.external_id
-            and server in (None, target.registration.name)
-        ]
-        targets = [target for target in mine if target.registration.name in names]
+        mine, targets = _targets(auth, found, server)
         if len(targets) > 1:
             note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))
