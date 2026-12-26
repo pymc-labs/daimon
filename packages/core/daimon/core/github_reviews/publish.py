@@ -89,30 +89,66 @@ def clean(text: str, limit: int = 6000) -> str:
 
 
 def _unbreak_code(text: str) -> str:
-    """Restore code spans and CommonMark fenced blocks, leaving prose breaks intact."""
+    """Restore breaks only where a top-level fence or complete inline span is certain."""
     lines: list[str] = []
     fence: str | None = None
     for line in text.splitlines(keepends=True):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
-        if marker is not None:
-            found = marker[1]
-            if fence is None:
-                if found[0] == "~" or "`" not in marker[2]:
-                    fence = found
-            elif found[0] == fence[0] and len(found) >= len(fence) and not marker[2].strip(" \t"):
+        body = line.rstrip("\r\n")
+        if fence is not None:
+            closer = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", body)
+            if closer and closer[1][0] == fence[0] and len(closer[1]) >= len(fence):
                 fence = None
-            lines.append(line.replace(_BREAK, "") if fence is not None else line)
-        elif fence is not None:
             lines.append(line.replace(_BREAK, ""))
-        else:
-            lines.append(
-                re.sub(
-                    r"(`+)([^`\n]*?)\1",
-                    lambda match: match[0].replace(_BREAK, ""),
-                    line,
-                )
-            )
+            continue
+        opener = re.match(r"^(`{3,}|~{3,})([^\r\n]*)", body)
+        if opener and (opener[1][0] == "~" or "`" not in opener[2]):
+            fence = opener[1]
+            lines.append(line.replace(_BREAK, ""))
+            continue
+        lines.append(_unbreak_inline(line))
     return "".join(lines)
+
+
+def _unbreak_inline(line: str) -> str:
+    """Match whole, equally long backtick runs. Multiline spans keep their breaks."""
+    result: list[str] = []
+    i = 0
+    while i < len(line):
+        if line[i] != "`":
+            result.append(line[i])
+            i += 1
+            continue
+        end = i
+        while end < len(line) and line[end] == "`":
+            end += 1
+        slashes = 0
+        before = i - 1
+        while before >= 0 and line[before] == "\\":
+            slashes += 1
+            before -= 1
+        if slashes % 2:
+            result.append(line[i:end])
+            i = end
+            continue
+        close = end
+        matched = False
+        while close < len(line) and line[close] not in "\r\n":
+            if line[close] != "`":
+                close += 1
+                continue
+            after = close
+            while after < len(line) and line[after] == "`":
+                after += 1
+            if after - close == end - i:
+                result.append(line[i:after].replace(_BREAK, ""))
+                i = after
+                matched = True
+                break
+            close = after
+        if not matched:
+            result.append(line[i:end])
+            i = end
+    return "".join(result)
 
 
 def mark(ask_id: UUID) -> str:

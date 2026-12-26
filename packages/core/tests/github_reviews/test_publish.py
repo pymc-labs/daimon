@@ -7,6 +7,8 @@ import re
 import uuid
 
 import pytest
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from daimon.core.github_reviews.asks import read_ask
 from daimon.core.github_reviews.client import RepoFile, pack, unpack
 from daimon.core.github_reviews.diffs import diff_lines
@@ -171,6 +173,59 @@ def test_only_commonmark_fences_unbreak_code(raw: str) -> None:
             assert "@\u2060outside" in safe
         else:
             assert "@still-inside" in safe
+
+
+_HOSTILE = "@victim #123 GH-123 <img src=x> [a](rel)"
+_MARKDOWN_CASES = [
+    ("backticks in info", f"```foo```\n{_HOSTILE}"),
+    ("nested backticks", f"````md\n```\n@in1\n```\n@in2\n````\n{_HOSTILE}"),
+    ("tilde closer with text", f"~~~py\n@in\n~~~ trailing\n@in2\n~~~\n{_HOSTILE}"),
+    ("four spaces", f"    ```py\n{_HOSTILE}"),
+    ("quote fence", f"> ```\n> @in\n> ```\n{_HOSTILE}"),
+    ("unclosed fence", f"```py\n@in\n{_HOSTILE}"),
+    ("unordered list fence", f"- item\n  ```\n{_HOSTILE}"),
+    ("ordered list fence", f"1. item\n   ~~~\n{_HOSTILE}"),
+    ("mismatched short run", f"hi ` {_HOSTILE} ``"),
+    ("mismatched long run", f"hi ``` {_HOSTILE} `"),
+    ("escaped opener", f"\\` {_HOSTILE} `"),
+    ("fence after list at column zero", f"- item\n```py\n@in\n```\n{_HOSTILE}"),
+    ("tilde inside backticks", f"```md\n~~~\n@in\n```\n{_HOSTILE}"),
+    ("backticks inside tilde", f"~~~md\n```\n@in\n~~~\n{_HOSTILE}"),
+    ("four backticks", f"````md\n```\n@in\n````\n{_HOSTILE}"),
+    ("five backticks", f"`````md\n@in\n`````\n{_HOSTILE}"),
+    ("inline code with newline", f"`code\n@in`\n{_HOSTILE}"),
+    ("inline code over blank line", f"`code\n\n{_HOSTILE} `"),
+    ("backslash before fence", f"\\```py\n{_HOSTILE}"),
+    ("html-looking fence line", f"<aside>```py\n{_HOSTILE}"),
+    ("crlf", f"```py\r\n@in\r\n```\r\n{_HOSTILE}"),
+    ("tab before fence", f"\t```py\n{_HOSTILE}"),
+    ("plain inline code", f"`@in` {_HOSTILE}"),
+    ("plain fenced code", f"```py\n@in\n```\n{_HOSTILE}"),
+]
+
+
+def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
+    parser = MarkdownIt("commonmark")
+
+    def check(tokens: list[Token], case: str) -> None:
+        for token in tokens:
+            if token.type in {"fence", "code_block", "code_inline"}:
+                continue
+            if token.type in {"html_block", "html_inline"}:
+                assert not re.search(r"<[a-zA-Z/!?]", token.content), case
+            if token.type == "link_open":
+                href = token.attrGet("href") or ""
+                assert not href.startswith("rel"), case
+            if token.type == "text":
+                assert not re.search(r"@\w|#\d|GH-\d", token.content), case
+            if token.children:
+                check(token.children, case)
+
+    for case, raw in _MARKDOWN_CASES:
+        safe = clean(raw)
+        rendered = parser.render(safe)
+        assert "<img " not in rendered and 'href="rel"' not in rendered, case
+        check(parser.parse(safe), case)
 
 
 def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
