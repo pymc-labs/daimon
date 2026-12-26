@@ -1,82 +1,126 @@
-"""The world's end-of-test check: a session close that ends by itself is not a leak."""
+"""The world's end-of-test check: a SQLAlchemy exit that ends by itself is not a leak."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .world import _end_leftover_work  # pyright: ignore[reportPrivateUsage]
 
 
-class _SlowClose(AsyncSession):
-    """A session whose close takes a moment, as a connection close does on a busy machine."""
+@dataclass
+class _HeldExit:
+    """A session exit whose caller has been cancelled while the driver ends its transaction."""
 
-    def __init__(self, closing_s: float) -> None:
-        super().__init__()
-        self.closing_s = closing_s
-        self.closed = False
-
-    async def close(self) -> None:
-        await asyncio.sleep(self.closing_s)
-        self.closed = True
+    release: asyncio.Event
+    failure: list[BaseException]
 
 
-async def _cancelled_inside_the_close(session: _SlowClose) -> None:
-    """A task cancelled twice: once to leave its work, once while its session closes."""
+@asynccontextmanager
+async def _exit_left_behind(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> AsyncIterator[_HeldExit]:
+    """`context` is `session` (`async with session`) or `sessionmaker.begin`: the driver's
+    transaction end is held, and the task inside the context is cancelled meanwhile, so
+    SQLAlchemy's shielded exit goes on without it."""
+    release, entered = asyncio.Event(), asyncio.Event()
+    held = _HeldExit(release, [])
+    command = "COMMIT;" if context == "sessionmaker.begin" else "ROLLBACK;"
+    execute = asyncpg.Connection.execute  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    ready = False
 
-    async def work() -> None:
-        async with session:
-            await asyncio.sleep(60)
+    async def hold(connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any) -> Any:
+        if ready and query == command and not entered.is_set():
+            entered.set()
+            await release.wait()
+            if held.failure:
+                raise held.failure[0]
+        return await execute(connection, query, *args, **kwargs)
 
-    task = asyncio.create_task(work())
-    await asyncio.sleep(0)
-    task.cancel()
-    await asyncio.sleep(0.01)  # `__aexit__` has started the close
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    sessions = async_sessionmaker(engine)
+
+    async def owner() -> None:
+        nonlocal ready
+        manager = sessions.begin() if context == "sessionmaker.begin" else sessions()
+        async with manager as db:
+            await db.execute(text("SELECT 1"))
+            ready = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncpg.Connection, "execute", hold)
+        task = asyncio.create_task(owner())
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        try:
+            yield held
+        finally:
+            release.set()
+            await asyncio.sleep(0)
 
 
-async def test_a_session_close_a_cancelled_task_left_behind_is_let_finish_and_not_reported() -> (
-    None
-):
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin"])
+async def test_a_session_exit_a_cancelled_task_left_behind_is_let_finish_and_not_reported(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
     before = asyncio.all_tasks()
-    session = _SlowClose(0.2)
-    await _cancelled_inside_the_close(session)
-    assert not session.closed, "the close is still going when the check starts"
-    assert await _end_leftover_work(before) == []
-    assert session.closed, "it ended by itself, not by being cancelled"
+    async with _exit_left_behind(db_nullpool_engine, monkeypatch, context) as held:
+        asyncio.get_running_loop().call_soon(held.release.set)  # it ends while the check waits
+        assert await _end_leftover_work(before) == []
 
 
-async def test_a_session_close_that_does_not_end_is_still_reported() -> None:
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin"])
+async def test_a_session_exit_that_does_not_end_is_still_reported(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
     before = asyncio.all_tasks()
-    session = _SlowClose(60)
-    await _cancelled_inside_the_close(session)
-    left = await _end_leftover_work(before, closing_s=0.05)
-    assert len(left) == 1 and "close" in left[0], left
-    assert not session.closed
+    async with _exit_left_behind(db_nullpool_engine, monkeypatch, context):
+        left = await _end_leftover_work(before, closing_s=0.05)
+        assert len(left) == 1, left
 
 
-async def test_a_task_that_is_not_a_session_close_is_still_reported() -> None:
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin"])
+async def test_a_session_exit_that_ends_with_an_error_is_reported(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
     before = asyncio.all_tasks()
-    forgotten: Any = asyncio.create_task(asyncio.sleep(60), name="forgotten")
+    async with _exit_left_behind(db_nullpool_engine, monkeypatch, context) as held:
+        held.failure.append(ConnectionResetError("the connection dropped"))
+        asyncio.get_running_loop().call_soon(held.release.set)
+        left = await _end_leftover_work(before)
+        assert len(left) == 1 and "ConnectionResetError" in left[0], left
+
+
+async def test_a_task_that_is_not_a_session_exit_is_still_reported() -> None:
+    before = asyncio.all_tasks()
+    forgotten = asyncio.create_task(asyncio.Event().wait(), name="forgotten")
     left = await _end_leftover_work(before)
     assert len(left) == 1 and left[0].startswith("forgotten"), left
     assert forgotten.cancelled()
 
 
-async def test_a_real_leftover_is_reported_even_while_a_session_close_is_going() -> None:
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin"])
+async def test_a_real_leftover_is_reported_and_cancelled_at_once_while_an_exit_is_going(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
     before = asyncio.all_tasks()
-    ran_on: list[str] = []
+    ran_on = asyncio.Event()
 
     async def leak() -> None:
-        await asyncio.sleep(0.05)
-        ran_on.append("after the close was waited for")
+        await asyncio.Event().wait()
+        ran_on.set()  # only if it were let run on
 
-    session = _SlowClose(0.2)
-    await _cancelled_inside_the_close(session)
-    leaked = asyncio.create_task(leak(), name="real-leak")
-    left = await _end_leftover_work(before)
-    assert [name.split()[0] for name in left] == ["real-leak"], left
-    assert leaked.cancelled() and not ran_on, "it was cancelled at once, not let finish"
+    async with _exit_left_behind(db_nullpool_engine, monkeypatch, context) as held:
+        leaked = asyncio.create_task(leak(), name="real-leak")
+        asyncio.get_running_loop().call_soon(held.release.set)
+        left = await _end_leftover_work(before)
+        assert [name.split()[0] for name in left] == ["real-leak"], left
+        assert leaked.cancelled() and not ran_on.is_set()
