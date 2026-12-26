@@ -18,12 +18,18 @@ from daimon.adapters.cli.commands.environments import (
     environments_list,
     environments_update,
 )
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import StoreError
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_environment
+from mux.contracts.resources import EnvironmentSpec
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG
 from rich.console import Console
@@ -376,6 +382,43 @@ async def test_environments_fork_same_name_raises(
 
     with pytest.raises(StoreError, match="conflicts with source"):
         await environments_fork(rt=rt, console=console, src="same", dst="same")
+
+
+@pytest.mark.parametrize("command", ["update", "archive", "delete"])
+async def test_environments_commands_change_an_environment_daimon_stores_itself(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, command: str
+) -> None:
+    """The operator needs no account of their own to change a Daimon-owned record."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+    store = SelfHostedEnvironments(db_session_factory)
+    scope = owned_scope(tenant.id, None)
+    made = await store.create(
+        scope,
+        EnvironmentSpec(
+            name="workshop", metadata=build_metadata(tenant_id=tenant.id, name="workshop")
+        ),
+        key="workshop",
+    )
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    rt = build_cli_runtime(db_session_factory, settings=_FakeSettings())
+    rt.anthropic.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+
+    if command == "update":
+        path = tmp_path / "env.yaml"
+        path.write_text("name: workshop\ndescription: For the workshop\n")
+        await environments_update(rt=rt, console=console, name="workshop", path=path)
+        after = await store.retrieve(scope, made.ref)
+        assert after.spec.description == "For the workshop", "the new description is saved"
+    elif command == "archive":
+        await environments_archive(rt=rt, console=console, name="workshop", yes=True)
+        after = await store.retrieve(scope, made.ref)
+        assert after.archived_at is not None, "the record is archived"
+    else:
+        await environments_delete(rt=rt, console=console, name="workshop", yes=True)
+        with pytest.raises(ProviderError) as gone:
+            await store.retrieve(scope, made.ref)
+        assert gone.value.category == "not_found", "the record is gone"
 
 
 @pytest.mark.asyncio

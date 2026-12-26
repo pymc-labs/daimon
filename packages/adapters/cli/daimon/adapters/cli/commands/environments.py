@@ -26,6 +26,7 @@ from daimon.core.defaults.ma_index import (
     list_environments_by_tenant,
 )
 from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import StoreError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_environment, create_environment, update_environment
@@ -187,7 +188,7 @@ async def environments_update(*, rt: CliRuntime, console: Console, name: str, pa
             **spec.model_dump(exclude_none=True),
             "metadata": build_metadata(tenant_id=tenant_id, name=spec.name),
         },
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, None),
         records=rt.sessionmaker,
     )
     console.print(f"[green]✓ updated environment {spec.name!r}[/green]")
@@ -224,7 +225,7 @@ async def environments_archive(*, rt: CliRuntime, console: Console, name: str, y
     await archive_environment(
         rt.anthropic,
         env.id,
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, None),
         records=rt.sessionmaker,
     )
     await _clear_picks(rt, console, tenant_id=tenant_id, name=name)
@@ -277,7 +278,7 @@ async def environments_delete(*, rt: CliRuntime, console: Console, name: str, ye
         await delete_environment(
             rt.anthropic,
             env.id,
-            scope=resource_scope(tenant_id=str(tenant_id)),
+            scope=owned_scope(tenant_id, None),
             records=rt.sessionmaker,
         )
     except APIStatusError as err:
@@ -285,7 +286,7 @@ async def environments_delete(*, rt: CliRuntime, console: Console, name: str, ye
             await archive_environment(
                 rt.anthropic,
                 env.id,
-                scope=resource_scope(tenant_id=str(tenant_id)),
+                scope=owned_scope(tenant_id, None),
                 records=rt.sessionmaker,
             )
             archived_instead = True

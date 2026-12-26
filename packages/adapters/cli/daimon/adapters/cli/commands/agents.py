@@ -1430,7 +1430,7 @@ async def agents_archive(
         tenant_id=tenant_id,
         name=name,
         agent=agent,
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, None),
     )
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")

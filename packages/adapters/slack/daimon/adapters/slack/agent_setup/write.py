@@ -23,8 +23,8 @@ from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import DaimonError
-from daimon.core.mux_backend import resource_scope
 
 if TYPE_CHECKING:
     pass
@@ -81,7 +81,7 @@ async def delete_agent(runtime: SlackRuntime, *, tenant_id: uuid.UUID, name: str
         tenant_id=tenant_id,
         name=name,
         agent=agent,
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, None),
     )
 
 
