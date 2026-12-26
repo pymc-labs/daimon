@@ -113,6 +113,8 @@ AWAY: Final = (
     "Does not work here: {names}. They can ask you for it in {app}: in a private chat, or in a "
     "room of its Space."
 )
+#: What a run reads of its owner's company data where it can use none (`AgentUse.away`).
+NOT_IN_A_RUN: Final = "This kind of run can't use these, even with their yes: {names}."
 #: What ends the list of a run whose owner has something a yes would open.
 ONE_WAITS: Final = "A connection of theirs waits for their yes."
 THEY_ARE_ASKED: Final = "Call use_tool with the name of the one the task needs, and they are asked."
@@ -559,8 +561,11 @@ class AgentUse:
 
     @property
     def away(self) -> str | None:
-        """Where to use what does not work in this chat, for an agent alone with its person."""
+        """What does not work here: for a run, or for an agent alone with its person, who reads
+        where it does."""
         open_there = _not_paused(self.elsewhere)
+        if open_there and self.closed == IN_A_RUN:
+            return NOT_IN_A_RUN.format(names=_named(open_there))
         if not self._alone or not open_there:
             return None
         return AWAY.format(names=_named(open_there), app=self.app)
@@ -687,6 +692,9 @@ async def _read(
     nowhere = turn.where == "nowhere"
     elsewhere = tuple(r for r in all_of_theirs if nowhere and r.connection.kept_to_spaces)
     reaches = [reach for reach in all_of_theirs if reach not in elsewhere]
+    if turn.task is not None and room.kind != "private":
+        # Others read a room: a run names there only what its owner allowed for it.
+        elsewhere = tuple(reach for reach in elsewhere if reach.connection.id in named)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_only_reads(reach, room))

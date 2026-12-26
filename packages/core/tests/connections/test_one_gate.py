@@ -25,6 +25,8 @@ from daimon.core.connections import calls, model
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import (
+    IN_A_RUN,
+    NOT_IN_A_RUN,
     UNKNOWN,
     YOUR_OWN,
     AgentTurn,
@@ -590,11 +592,46 @@ async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
     assert isinstance(later, AgentUse) and later.find("ledger") == model.Refused(YOUR_OWN)
     assert "ledger" not in await connections_line(sessions, settings, timer), "nor in a timer"
 
+    watch = replace(timer, conversation="", task=("watch", "w1"))
+    cannot = f"{IN_A_RUN} {NOT_IN_A_RUN.format(names='ledger')}"
+    watching = await agent_use(sessions, settings, watch, now=now)
+    assert isinstance(watching, AgentUse) and watching.find("ledger") == model.Refused(cannot)
+
     in_discord = await agent_use(sessions, settings, chat, now=now)
     assert isinstance(in_discord, AgentUse) and not in_discord.elsewhere
     assert says not in await connections_line(sessions, settings, chat)
     if yes == "none":
         assert isinstance(await card(chat), ConnectionCard)
+
+
+async def test_a_run_in_a_room_names_only_the_company_data_its_owner_allowed_for_it(
+    committing_sessionmaker: Sessions,
+) -> None:
+    """Others read the room, and a yes for this data opens nothing in a watch."""
+    world = await _world(committing_sessionmaker, "space")
+    async with world.sessions.begin() as s:
+        await store.upsert_signed(
+            s, server="ledger", url="https://ledger.example.com/mcp", answers_per_person=True,
+            kept_to_spaces=True, tenant_id=world.tenant.id,
+        )  # fmt: skip
+        found = await store.list_connections(s, tenant_id=world.tenant.id)
+    chat, now = world.turn("space"), datetime.now(UTC)
+    place = replace(chat.place, attended=False)
+    watch = replace(
+        chat, place=place, own=False, asked=False, conversation="", task=("watch", "w1")
+    )
+
+    async def answer() -> object:
+        use = await agent_use(world.sessions, make_settings(), watch, now=now)
+        assert isinstance(use, AgentUse) and use.room.kind == "space", use
+        return use.find("ledger")
+
+    assert await answer() == model.Refused(IN_A_RUN)
+    key, _ = watch.standing
+    assert key is not None
+    async with world.sessions.begin() as s:
+        await connection_consents.allow(s, key, next(c.id for c in found if c.key == "ledger"))
+    assert await answer() == model.Refused(f"{IN_A_RUN} {NOT_IN_A_RUN.format(names='ledger')}")
 
 
 @pytest.mark.parametrize("where", ["private", "space", "open", "outsiders", "unreadable"])
