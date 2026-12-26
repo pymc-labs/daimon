@@ -88,6 +88,14 @@ daimon usage settle-backlog --internal <tenant-uuid> --apply
 
 Applying twice does not debit a row twice. Keep the command's receipt with the deployment's billing records.
 
+## Stripe top-ups
+
+Daimon credits a top-up from the Stripe webhook at `/webhooks/stripe`. Enable `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `charge.refunded` and `charge.dispute.created` on that endpoint.
+
+Daimon credits a session only when Stripe reports it paid. A delayed payment method, such as a bank debit, completes the session before the money arrives; the credit follows when `checkout.session.async_payment_succeeded` arrives. A failed delayed payment is never credited.
+
+Enable that event before you deploy this behaviour. Without it, a delayed payment is taken and stays uncredited until you credit it by hand with `daimon tenants credit`. The same happens if you roll back: the older release ignores `async_payment_succeeded`, so a delayed payment still in flight is taken with no credit. A delayed payment that the older release already credited, and that then fails, keeps its credit; reverse it by hand from the Stripe dashboard.
+
 ## Long jobs
 
 [Long jobs](long-jobs.md) charge the job owner and pass the balance and allowance checks. Their own limit is checked during the run. A job that reaches its limit stops with `over_budget`.

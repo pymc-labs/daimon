@@ -27,6 +27,7 @@ from daimon.core.stores import payment_events, pending_clawbacks, tenant_ledger
 from daimon.testing.factories import make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 
@@ -77,21 +78,20 @@ def _checkout_session_completed_payload(
     tenant_id: str | None = None,
     amount_total: int = 1000,  # Stripe minor units (cents); default $10.00
     metadata_amount_usd: str = "10",  # kept for callers that pass it, ignored by handler
+    event_type: str = "checkout.session.completed",
+    payment_status: str | None = "paid",
 ) -> dict[str, Any]:
     metadata: dict[str, str] = {}
     if tenant_id is not None:
         metadata["tenant_id"] = tenant_id
-    return {
-        "id": event_id,
-        "type": "checkout.session.completed",
-        "data": {
-            "object": {
-                "payment_intent": f"pi_{event_id}",
-                "amount_total": amount_total,
-                "metadata": metadata,
-            },
-        },
+    session: dict[str, Any] = {
+        "payment_intent": f"pi_{event_id}",
+        "amount_total": amount_total,
+        "metadata": metadata,
     }
+    if payment_status is not None:
+        session["payment_status"] = payment_status
+    return {"id": event_id, "type": event_type, "data": {"object": session}}
 
 
 def _charge_refunded_payload(
@@ -344,6 +344,127 @@ async def test_unhandled_event_type_returns_200_noop(
     async with sessionmaker() as s:
         row = await payment_events.get(s, "evt_other")
         assert row is None, "non-checkout events write no DB row"
+
+
+async def _deliver(
+    sessionmaker: async_sessionmaker[AsyncSession], payloads: list[dict[str, Any]]
+) -> list[int]:
+    app = _build_app(sessionmaker)
+    codes: list[int] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as ac:
+        for payload in payloads:
+            body = json.dumps(payload)
+            header = _make_signed_header(body, secret=_WEBHOOK_SECRET)
+            response = await ac.post(
+                "/webhooks/stripe", content=body, headers={"stripe-signature": header}
+            )
+            codes.append(response.status_code)
+    return codes
+
+
+async def _credits(sessionmaker: async_sessionmaker[AsyncSession], intent: str) -> int:
+    async with sessionmaker() as s:
+        return int(
+            await s.scalar(
+                text("SELECT count(*) FROM tenant_ledger WHERE payment_intent = :pi"),
+                {"pi": intent},
+            )
+            or 0
+        )
+
+
+@pytest.mark.parametrize("status", ["unpaid", "no_payment_required", None])
+async def test_a_completed_checkout_that_is_not_paid_is_not_credited(
+    status: str | None, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A delayed payment method completes the session before the money arrives."""
+    tenant = await _seed_tenant_via_sessionmaker(committing_sessionmaker)
+    event = _checkout_session_completed_payload(
+        "evt_delayed", tenant_id=str(tenant), payment_status=status
+    )
+
+    assert await _deliver(committing_sessionmaker, [event]) == [200], "acknowledged, no retry"
+
+    assert await _credits(committing_sessionmaker, "pi_evt_delayed") == 0
+    async with committing_sessionmaker() as s:
+        assert await payment_events.get(s, "evt_delayed") is None, "nothing claimed"
+
+
+async def test_a_delayed_payment_is_credited_once_by_the_event_sent_when_it_succeeds(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await _seed_tenant_via_sessionmaker(committing_sessionmaker)
+    completed = _checkout_session_completed_payload(
+        "evt_ach_done", tenant_id=str(tenant), payment_status="unpaid"
+    )
+    succeeded = _checkout_session_completed_payload(
+        "evt_ach_paid",
+        tenant_id=str(tenant),
+        event_type="checkout.session.async_payment_succeeded",
+    )
+    succeeded["data"]["object"]["payment_intent"] = "pi_evt_ach_done"
+
+    codes = await _deliver(committing_sessionmaker, [completed, succeeded, succeeded])
+
+    assert codes == [200, 200, 200]
+    assert await _credits(committing_sessionmaker, "pi_evt_ach_done") == 1, "once, on success"
+
+
+async def test_a_paid_completion_and_the_later_async_success_credit_once(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await _seed_tenant_via_sessionmaker(committing_sessionmaker)
+    completed = _checkout_session_completed_payload("evt_both_a", tenant_id=str(tenant))
+    succeeded = _checkout_session_completed_payload(
+        "evt_both_b",
+        tenant_id=str(tenant),
+        event_type="checkout.session.async_payment_succeeded",
+    )
+    succeeded["data"]["object"]["payment_intent"] = "pi_evt_both_a"
+
+    await _deliver(committing_sessionmaker, [completed, succeeded])
+
+    assert await _credits(committing_sessionmaker, "pi_evt_both_a") == 1
+
+
+async def test_a_failed_delayed_payment_is_never_credited(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await _seed_tenant_via_sessionmaker(committing_sessionmaker)
+    completed = _checkout_session_completed_payload(
+        "evt_ach_fail", tenant_id=str(tenant), payment_status="unpaid"
+    )
+    failed = _checkout_session_completed_payload(
+        "evt_ach_failed",
+        tenant_id=str(tenant),
+        event_type="checkout.session.async_payment_failed",
+        payment_status="unpaid",
+    )
+    failed["data"]["object"]["payment_intent"] = "pi_evt_ach_fail"
+
+    assert await _deliver(committing_sessionmaker, [completed, failed]) == [200, 200]
+
+    assert await _credits(committing_sessionmaker, "pi_evt_ach_fail") == 0
+    async with committing_sessionmaker() as s:
+        assert await payment_events.get(s, "evt_ach_failed") is None
+
+
+async def test_an_async_success_event_that_is_not_paid_is_not_credited(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await _seed_tenant_via_sessionmaker(committing_sessionmaker)
+    odd = _checkout_session_completed_payload(
+        "evt_odd",
+        tenant_id=str(tenant),
+        event_type="checkout.session.async_payment_succeeded",
+        payment_status="unpaid",
+    )
+
+    await _deliver(committing_sessionmaker, [odd])
+
+    assert await _credits(committing_sessionmaker, "pi_evt_odd") == 0
 
 
 async def test_missing_metadata_returns_200_logs_warn(
