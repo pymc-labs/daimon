@@ -53,6 +53,13 @@ class AllowedWorkspaces:
         listed = self._list(platform)
         return listed is None or workspace_id in listed
 
+    def refuses(
+        self, platform: str, workspace_id: str, *, archived: bool, retired: bool = False
+    ) -> bool:
+        """Whether the list refuses a workspace that is `archived` (or has no row at all:
+        pass `archived=True`). A live workspace is never refused."""
+        return (archived or retired) and not self.allows(platform, workspace_id)
+
     def require(self, platform: str, workspace_id: str) -> None:
         if not self.allows(platform, workspace_id):
             raise WorkspaceNotAllowed(platform=platform, workspace_id=workspace_id)

@@ -24,7 +24,6 @@ import structlog.testing
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.report import ApplyReport
 from daimon.core.discord_card import component_text
@@ -123,7 +122,6 @@ def _make_runtime(
     mcp_public_url: str | None = None,
 ) -> DiscordRuntime:
     settings = MagicMock()
-    settings.allowed_workspaces = AllowedWorkspacesSettings()  # every workspace
     settings.mcp.public_url = mcp_public_url
     settings.defaults_root = MagicMock()
     settings.billing.signup_credit = Decimal("0")

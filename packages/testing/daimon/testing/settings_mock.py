@@ -3,7 +3,7 @@ reads deployment values, not mocks, and a real one with nothing set up."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, NonCallableMock
 
 from daimon.core.config import (
     AllowedWorkspacesSettings,
@@ -21,7 +21,7 @@ def mock_settings(**features: str) -> MagicMock:
     """`Settings` stand-in; `features` are the deployment tier's values (`DAIMON_FEATURES__*`)."""
     settings = MagicMock()
     settings.features = dict(features)
-    settings.allowed_workspaces = AllowedWorkspacesSettings()  # every workspace
+    with_open_workspace_list(settings)
     return settings
 
 
@@ -33,3 +33,12 @@ def bare_settings() -> Settings:
             "anthropic": AnthropicSettings(api_key=SecretStr("test")),
         }
     )
+
+
+def with_open_workspace_list(settings: object) -> None:
+    """Give a `MagicMock` settings stand-in the production default: no list of allowed
+    workspaces. A bare mock would read as a list that names nobody."""
+    if isinstance(settings, NonCallableMock) and not isinstance(
+        settings.allowed_workspaces, AllowedWorkspacesSettings
+    ):
+        settings.allowed_workspaces = AllowedWorkspacesSettings()

@@ -3775,7 +3775,13 @@ class DaimonBot(commands.Bot):
             # Only a rule we could read says "not allowed here"; an unknown
             # state stays fully silent, and a replayed backlog is not re-told.
             if post_state is ProtectionState.PROTECTED and not startup_replay:
-                await self._signal_protected_channel(message)
+                # A server the list refuses (archived, or never set up) hears nothing.
+                row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
+                refused = AllowedWorkspaces.of(self.runtime.settings).refuses(
+                    "discord", guild_id, archived=row is None or row.archived_at is not None
+                )
+                if not refused:
+                    await self._signal_protected_channel(message)
             return
         claimed_message = False
         queued_message = False

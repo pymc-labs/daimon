@@ -22,6 +22,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import AdminCaller, is_daimon_admin, is_guild_admin_by_permissions
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.workspace_admission import AllowedWorkspaces
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -134,11 +135,19 @@ async def refuse_if_not_admin(
 
 
 async def resolve_tenant_for_interaction(
-    bot: commands.Bot, interaction: Interaction[commands.Bot]
+    bot: commands.Bot,
+    interaction: Interaction[commands.Bot],
+    *,
+    include_archived: bool = False,
 ) -> uuid.UUID | None:
     """Resolve the tenant_id owning the interaction's guild, per-interaction.
 
-    Returns None for a DM context (no guild_id) or an unprovisioned guild.
+    Returns None for a DM context (no guild_id) or an unprovisioned guild. An archived
+    guild that the list of allowed servers refuses counts as unprovisioned, so it
+    gets the words an unregistered server gets; `include_archived` is for the commands
+    about a person's own data (`/privacy`), which stay available. An archived guild that
+    the list allows (or no list is set) is brought back by the next start, mention or join,
+    and meanwhile answers as before.
     The runtime no longer carries a boot-time tenant_id; each
     interaction resolves its own guild's tenant.
     """
@@ -148,13 +157,20 @@ async def resolve_tenant_for_interaction(
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
     async with runtime.sessionmaker() as session:
         row = await get_tenant(session, tenant_id)
-    return tenant_id if row is not None else None
+    if row is None:
+        return None
+    if not include_archived and AllowedWorkspaces.of(runtime.settings).refuses(
+        "discord", str(interaction.guild_id), archived=row.archived_at is not None
+    ):
+        return None
+    return tenant_id
 
 
 def require_registered_guild(  # noqa: UP047  -- ParamSpec used for decorator generics; PEP 695 syntax not adopted here
     func: Callable[Concatenate[Any, Interaction[commands.Bot], P], Coroutine[Any, Any, None]],
 ) -> Callable[Concatenate[Any, Interaction[commands.Bot], P], Coroutine[Any, Any, None]]:
-    """Reject interaction if the guild is not in the tenants table."""
+    """Reject interaction if the guild is not in the tenants table, or is archived and
+    refused by the list of allowed servers."""
 
     @functools.wraps(func)
     async def wrapper(
@@ -178,6 +194,7 @@ def require_registered_guild(  # noqa: UP047  -- ParamSpec used for decorator ge
             return
         await func(self, interaction, *args, **kwargs)
 
+    wrapper.registered_guild_gate = True  # type: ignore[attr-defined]  # read by a test
     return wrapper
 
 
@@ -202,6 +219,7 @@ def require_registered_guild_or_dm(  # noqa: UP047  -- ParamSpec used for decora
             return
         await guarded(self, interaction, *args, **kwargs)
 
+    wrapper.registered_guild_gate = True  # type: ignore[attr-defined]  # read by a test
     return wrapper
 
 

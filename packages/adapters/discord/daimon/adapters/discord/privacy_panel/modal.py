@@ -105,7 +105,9 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
         await interaction.response.defer()
         try:
             with privacy_read():
-                tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+                tenant_id = await resolve_tenant_for_interaction(
+                    interaction.client, interaction, include_archived=True
+                )
                 if tenant_id != self.tenant_id:
                     raise StalePurgeConfirmation(_STALE)
                 platform_user_id = str(interaction.user.id)
