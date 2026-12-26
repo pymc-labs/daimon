@@ -250,6 +250,15 @@ def test_glob_lists_sorted_relative_paths_and_skips_hidden(tmp_path: Path) -> No
 
 
 @needs_rg
+def test_a_search_reads_a_path_as_the_shell_does(tmp_path: Path) -> None:
+    work = seed(tmp_path)
+    for pattern in ("~/src/*.py", f"{work}/src/*.py", "src/*.py"):
+        assert run(tmp_path, "glob", pattern=pattern) == "src/a.py", pattern
+    assert run(tmp_path, "glob", "~/src/deep", pattern="*.py") == "src/deep/b.py"
+    assert run(tmp_path, "grep", "~", pattern="gamma", glob="~/src/*.py") == "src/a.py:3:gamma"
+
+
+@needs_rg
 def test_glob_is_capped_at_one_thousand_paths(tmp_path: Path) -> None:
     work = seed(tmp_path)
     for index in range(1100):
