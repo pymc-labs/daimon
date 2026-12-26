@@ -344,15 +344,17 @@ _SKILL_PLAN_CARDS = {
 
 
 def _plan_on_card(plan: object) -> str:
-    """The plan as the card shows it; what does not fit is counted, never silently cut."""
+    """The plan as the card shows it; names that do not fit are counted, never silently cut."""
     text = str(plan or "")
     if len(text) <= _PLAN_ON_CARD:
         return text
-    shown = text[:_PLAN_ON_CARD].rsplit(" ", 1)[0]
-    hidden = len(text) - len(shown)
+    shown = text[:_PLAN_ON_CARD].rsplit(", ", 1)[0]
+    rest = text[len(shown) :]
+    # Each name left follows a comma; ", branch" and ", folder" of a source are not names.
+    hidden = rest.count(", ") - rest.count(", branch ") - rest.count(", folder ")
     return (
-        f"{shown} ... {hidden} more characters of the plan are not shown here. The agent "
-        "showed all of it in the chat. Approving applies exactly that plan."
+        f"{shown} ... and {hidden} more skills or files are not named here. The agent showed "
+        "the full list in its message in the chat. Approving applies exactly that plan."
     )
 
 

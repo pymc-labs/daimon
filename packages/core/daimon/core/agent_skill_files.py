@@ -219,6 +219,8 @@ class SaveTarget(BaseModel):
     """None for a new skill."""
     base_version: str | None
     """The concrete version kept files come from; None when no file is kept."""
+    head_version: str | None = None
+    """The newest published version when the plan was read; None for a new skill."""
 
 
 async def save_target(
@@ -240,17 +242,19 @@ async def save_target(
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
     skill_name: str | None = None
     base: str | None = None
+    head: str | None = None
     if skill_id is not None:
         try:
             _row, skill_name = await library_skill(deps, actor, skill_id)
         except AgentEditError:
             skill_name = None
+        head = await concrete_version(deps, actor=actor, skill_id=skill_id, version="latest")
         if keeps_files:
             pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
             base = await concrete_version(
                 deps, actor=actor, skill_id=skill_id, version=version or pinned
             )
-    return SaveTarget(agent_name=name, skill_name=skill_name, base_version=base)
+    return SaveTarget(agent_name=name, skill_name=skill_name, base_version=base, head_version=head)
 
 
 async def save_skill_files(

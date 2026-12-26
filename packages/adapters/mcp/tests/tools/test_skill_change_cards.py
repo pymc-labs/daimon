@@ -468,6 +468,24 @@ async def test_agent_skill_save_needs_a_card_and_writes_only_what_was_shown(worl
     assert len(written) == 1
 
 
+async def test_agent_skill_save_when_the_skill_moved_after_the_card_saves_nothing(
+    world: World,
+) -> None:
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": "sk_h", "files": _JOURNAL}
+    async with _versions(world, latest="3"):
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+    confirm = arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]}
+    async with _versions(world, latest="4") as written:  # another save landed meanwhile
+        with world.pressed() as pressed:
+            out = await world.call(pressed, "save_agent_skill_files", **confirm)
+    assert out.is_error
+    message = str(out.content)
+    assert "nothing was changed" in message and "without content_hash" in message
+    assert written == [], "no version was published"
+
+
 # --- resync_agent_skills ------------------------------------------------------------------
 
 

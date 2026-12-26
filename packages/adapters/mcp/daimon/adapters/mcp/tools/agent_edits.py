@@ -229,7 +229,14 @@ async def _save_skill_impl(
     text = f'Changes {skill} of agent "{target.agent_name}". {files_text(files)}{base}'
     plan = Plan(
         text,
-        bind(agent_id, skill_id or "", target.base_version or "", files_hash(files), text),
+        bind(
+            agent_id,
+            skill_id or "",
+            target.base_version or "",
+            target.head_version or "",
+            files_hash(files),
+            text,
+        ),
     )
     if content_hash is None:
         return AgentSkillSaved(

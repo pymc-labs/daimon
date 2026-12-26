@@ -618,7 +618,7 @@ def test_a_skill_import_card_says_what_comes_in_and_from_where() -> None:
     )
 
 
-def test_a_plan_too_long_for_the_card_says_how_much_is_not_shown() -> None:
+def test_a_plan_too_long_for_the_card_says_how_many_are_not_named() -> None:
     from daimon.core.tool_safety import DAIMON_SERVER_NAME
 
     plan = "Replaces 1: old. " + "Adds 120: " + ", ".join(f"skill-{n}" for n in range(120)) + "."
@@ -631,6 +631,8 @@ def test_a_plan_too_long_for_the_card_says_how_much_is_not_shown() -> None:
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
     line = prompt.detail_lines[-1]
     assert line.startswith("What it does: Replaces 1: old. Adds 120:"), "the losses come first"
-    hidden = len(plan) - len(line.split(" ... ")[0].removeprefix("What it does: "))
-    assert f"{hidden} more characters of the plan are not shown here" in line
+    named = line.count("skill-")
+    assert f"and {120 - named} more skills or files are not named here" in line
+    assert "characters" not in line, "a person cannot use a count of characters"
+    assert "full list in its message in the chat" in line
     assert "Approving applies exactly that plan" in line
