@@ -32,7 +32,7 @@ from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connection_run_asks import RunAskRow
 from daimon.core.stores.connections import ConnectionToolRow
 from daimon.core.web_links import TenantLinks, WebAt
-from daimon.core.workflows import publish_asks, views
+from daimon.core.workflows import views
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -236,7 +236,7 @@ async def press(
         return decided
     async with deps.sessions() as session:
         who = await _who(session, entry)
-        (decider,) = await publish_asks.names_of(session, tenant_id, [actor.person.account_id])
+        (decider,) = await views.names_of(session, tenant_id, [actor.person.account_id])
     return outcome_card(entry, decider, approved=action != "decline", who=who)
 
 
@@ -245,7 +245,7 @@ async def _who(session: AsyncSession, entry: Asked) -> str | None:
     share = entry.share
     if share is None or share.audience != "person" or share.person_id is None:
         return None
-    (name,) = await publish_asks.names_of(session, entry.request.tenant_id, [share.person_id])
+    (name,) = await views.names_of(session, entry.request.tenant_id, [share.person_id])
     return name
 
 
@@ -390,24 +390,21 @@ async def _send_request(
     if entry is None or entry.request.state != "open":
         return 0
     async with sm() as session:
-        users = await messages.admins_to_tell(
+        told = await messages.admins_to_tell(
             session,
             settings,
             request.tenant_id,
             "share" if request.kind == "share" else "review",
             raised=request.created_at,
         )
+        users = [each.user for each in told]
         if not users:
             return 0
         asker, owner = None, None
         if request.requested_by is not None:
-            (asker,) = await publish_asks.names_of(
-                session, request.tenant_id, [request.requested_by]
-            )
+            (asker,) = await views.names_of(session, request.tenant_id, [request.requested_by])
         if entry.connection is not None and entry.connection.added_by is not None:
-            (owner,) = await publish_asks.names_of(
-                session, request.tenant_id, [entry.connection.added_by]
-            )
+            (owner,) = await views.names_of(session, request.tenant_id, [entry.connection.added_by])
         who = await _who(session, entry)
     cards = request_cards(
         entry,

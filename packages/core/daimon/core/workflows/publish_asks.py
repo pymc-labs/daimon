@@ -1,60 +1,38 @@
 """A member's publish that needs grants: who it reaches, and filing it.
 
-The admins are at most three linked on the workspace's chat platform who may decide it now
-(`access.may_decide_publish`), the requester left out. Each gets the request card by private
-message, so only where the workspace and the deployment allow one (`direct_messages`,
-`env_admits`); without any, the request waits in the web app's inbox. `chat_cards` posts and
-follows the cards, and sends a member who asked outside chat the answer the same way
-(`views.requester_dm`).
+Admins get the request card by private message only where an admin picked them for it
+(`messages.admins_to_tell`, the kind "publish"): the requester is left out, and so is anyone who
+turned it off or may not be messaged. With nobody picked, the request waits in the web app's inbox
+and in Daimon's list. `chat_cards` posts and follows the cards, and sends a member who asked
+outside chat the answer the same way (`views.requester_dm`).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from daimon.core.config import Settings, env_admits
+from daimon.core.config import Settings
+from daimon.core.connections import messages
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores.github_access_requests import AdminRecipient
 from daimon.core.workflows import service, views
-from daimon.core.workflows.access import may_decide_publish
 from daimon.core.workflows.service import Env
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: How many admins get a request's card.
-REVIEWERS = 3
 
-
-async def reviewers(
-    session: AsyncSession, settings: Settings, tenant_id: uuid.UUID, requester: uuid.UUID | None
-) -> list[AdminRecipient]:
-    """The admins who get the request card, as `(account, chat user id)`."""
-    platform = await views.dm_platform(session, tenant_id)
-    if platform is None:
-        return []
-    candidates = await publish_requests.list_admin_candidates(
-        session, tenant_id=tenant_id, platform=platform, exclude=requester
+async def recipients(
+    session: AsyncSession, settings: Settings, request: publish_requests.PublishRequestRow
+) -> list[messages.Recipient]:
+    """The admins who get this request's card by private message."""
+    return await messages.admins_to_tell(
+        session,
+        settings,
+        request.tenant_id,
+        "publish",
+        raised=request.requested_at,
+        leaving=request.requested_by_account_id,
     )
-    policies = settings.direct_message_policies
-    admins: list[AdminRecipient] = []
-    for account_id, user in candidates:
-        if len(admins) == REVIEWERS:
-            break
-        if env_admits(policies, tenant_id, user) and await may_decide_publish(
-            session, tenant_id, account_id
-        ):
-            admins.append(AdminRecipient(account_id=account_id, platform_user_id=user))
-    return admins
-
-
-async def names_of(
-    session: AsyncSession, tenant_id: uuid.UUID, account_ids: Sequence[uuid.UUID | None]
-) -> list[str]:
-    """Each person's name, in order."""
-    people = await views.people_of(session, tenant_id, account_ids)
-    return [views.person(people, a).name for a in account_ids]
 
 
 def waiting_words(name: str, admins: list[str]) -> str:
@@ -95,8 +73,8 @@ async def publish_or_ask(
         )
         if request is not None and origin is not None:
             await publish_requests.set_places(session, request.id, origin=origin)
-        admins = await reviewers(session, env.settings, env.who.tenant_id, env.who.account_id)
-        names = await names_of(session, env.who.tenant_id, [a.account_id for a in admins])
+        admins = [] if request is None else await recipients(session, env.settings, request)
+        names = await views.names_of(session, env.who.tenant_id, [a.account_id for a in admins])
         policies = env.settings.direct_message_policies
         told = (
             views.TOLD_ON_CARD

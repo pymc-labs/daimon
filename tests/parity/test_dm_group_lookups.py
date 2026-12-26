@@ -39,7 +39,7 @@ NO_GRANT_CHECK: dict[str, str] = {
     **{
         f"adapters/{platform}/daimon/adapters/{platform}/workflow_cards.py": (
             "a publish request's card to the admins who may decide it, or its answer to the "
-            "requester, not a DM with an agent; core `publish_asks.reviewers` and "
+            "requester, not a DM with an agent; core `publish_asks.recipients` and "
             "`views.requester_dm` apply the workspace's DM switch and DM policy"
         )
         for platform in ("discord", "teams")

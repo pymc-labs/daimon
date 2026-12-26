@@ -219,9 +219,10 @@ async def tell(
             wanted = await messages.wants(session, owner.account_id, "routines")
             users = [] if user is None or not wanted else [user]
         else:
-            users = await messages.admins_to_tell(
+            told = await messages.admins_to_tell(
                 session, settings, ask.tenant_id, "ownerless", raised=ask.created_at
             )
+            users = [each.user for each in told]
     card = (
         ask_card(ask, task, conn.name)
         if state == "pending"

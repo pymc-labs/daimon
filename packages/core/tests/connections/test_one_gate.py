@@ -537,7 +537,10 @@ async def test_every_caller_in_core_goes_by_the_tables(
     runs = {key for key in HAS if _expected(key, where, yes, True, "a member who does not")}
 
     line = await connections_line(sessions, settings, turn)
-    assert {key for key in HAS if re.search(rf"\b{key}\b", line)} == runs
+    said, _, waiting = line.partition("These wait for their yes:")
+    assert {key for key in HAS if re.search(rf"\b{key}\b", said)} == runs
+    named = {key for key in HAS if re.search(rf"\b{key}\b", waiting)}
+    assert named == (HAS.keys() - runs if where == "private" else set()), "named to nobody else"
 
     async def allow(*_: object) -> str:
         return "allow"

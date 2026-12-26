@@ -195,6 +195,12 @@ async def plan_upstream(
         return Refused(str(refusal))
 
 
+def asked_here(deps: UpstreamDeps, conn: ConnectionRow) -> bool:
+    """Whether this process can ask `conn`'s server at all: one that wants a `Sender` is asked by
+    the MCP service alone."""
+    return deps.sender is not None or not isinstance(server_of(deps.identity, conn), DoorServer)
+
+
 def fingerprint(plan: Plan) -> str:
     """What stands for the credential of `plan`, to key what is cached for it: the token, or
     for a signed server, the server and whom and where its tokens name."""
@@ -282,14 +288,18 @@ async def open_channel(
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
+    plan: Plan | None = None,
     turn: AgentTurn | None = None,
+    limits: Limits = INTERACTIVE_LIMITS,
 ) -> Channel | NeedsSignIn | Refused | None:
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
     address, pinning, credential and signing, but no tool session is opened. None for a
     server reached through a `Sender`, which has only tools."""
-    plan = await plan_upstream(deps, user, conn, turn=turn)
-    if isinstance(plan, NeedsSignIn | Refused):
-        return plan
+    if plan is None:
+        planned = await plan_upstream(deps, user, conn, turn=turn)
+        if isinstance(planned, NeedsSignIn | Refused):
+            return planned
+        plan = planned
     try:
         match plan:
             case _Sent():
@@ -300,7 +310,7 @@ async def open_channel(
                     pinned_http_client(
                         resolve=deps.resolve,
                         transport=deps.wire,
-                        timeout=INTERACTIVE_LIMITS.timeout_s,
+                        timeout=limits.timeout_s,
                     )
                 )
                 return Channel(http, Endpoint(conn.url, token))
@@ -310,7 +320,7 @@ async def open_channel(
                         deps.identity,
                         server,
                         claims,
-                        limits=INTERACTIVE_LIMITS,
+                        limits=limits,
                         clock=deps.clock,
                         wire=deps.wire,
                     )

@@ -11,7 +11,8 @@
   `detach_mcp_server`, `request_mcp_token`, `request_mcp_oauth` and
   `request_watch_credential` are gone
   ([Self-hosting](docs/self-hosting.md#move-agents-servers-to-connections)).
-  Connections' private messages go to the admins an admin picks, and until they do, to
-  nobody. Answers to your requests and messages about your own routines go to you. Anyone
-  can turn a kind off with **Stop these** on a message, in chat, or in **Messages** on the
-  Connections tab.
+  Private messages about connections go to the admins an admin picks, and until they do, to
+  nobody. Workflow publish requests follow the same choice: admins get none until someone
+  is picked, and a request waits in the inbox either way. Answers to your requests and
+  messages about your own routines go to you. Anyone can turn a kind off with **Stop these**
+  on a message, in chat, or in **Messages** on the Connections tab or the workflow Inbox.

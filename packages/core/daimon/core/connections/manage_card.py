@@ -30,7 +30,13 @@ from daimon.core.connections.model import (
     Refused,
     manages,
 )
-from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS, can_name, is_id
+from daimon.core.connections.people import (
+    NO_SPACE_MEMBERS,
+    SPACE_MEMBERS,
+    can_name,
+    is_id,
+    with_asker,
+)
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow, Level, SkillsMode
@@ -398,14 +404,15 @@ async def _pick_admins(on: _Reading, sent: _PickAdmins) -> ConnectionCard | Refu
         return Refused(ADMIN_ONLY)
     if not sent.people:
         return Refused(WHICH_ADMINS)
-    if not all(can_name(on.platform, person) for person in sent.people):
+    people = with_asker(sent.people, on.actor.person.platform_user_id)
+    if not all(can_name(on.platform, person) for person in people):
         return Refused(UNREADABLE)
     label = MESSAGE_LABELS[sent.kind]
     says = "They stop getting these" if sent.stop else "They get these by private message"
     return _card(
         f"Change who gets messages about {label[:1].lower()}{label[1:]}?",
         f"{label}: not changed",
-        [f"{says}: {', '.join(await on.people(sent.people))}."],
+        [f"{says}: {', '.join(await on.people(people))}."],
     )
 
 

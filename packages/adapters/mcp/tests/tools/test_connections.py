@@ -531,6 +531,7 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
         "share": (False, False),
         "review": (False, False),
         "ownerless": (False, False),
+        "publish": (False, False),
         "answers": (True, True),
         "routines": (True, True),
     }
@@ -539,6 +540,8 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
     assert [g.on for g in off.you_get if g.kind == "answers"] == [False]
     with pytest.raises(ToolError, match="Only an admin"):
         await pick(scene.member, "111")
+    with pytest.raises(ToolError, match="Only an admin"):
+        await ask(scene.member, kind="share", on=True)
     with pytest.raises(ToolError, match="Say which kind"):
         await ask(scene.member, on=False)
     with pytest.raises(ToolError, match="Say which admins"):
@@ -551,3 +554,5 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
     assert "does not get share requests" in await pick(scene.admin, "111", stop=True)
     dropped = await ask(scene.admin)
     assert dropped.who_gets is not None and dropped.who_gets[0].people == []
+    asker = replace(scene.admin, platform_user_id="111")
+    assert "gets share requests" in await pick(asker, "me")

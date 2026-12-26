@@ -20,7 +20,6 @@ from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.stores.domain import WatchRow
 from daimon.core.stores.held_timers import (
     TimerImport,
-    agent_runs_scope_timers,
     cancel_missing_timers,
     import_held_timer,
     list_unrunnable_timers,
@@ -395,10 +394,10 @@ def go_live_command(
 
     Each imported watch is confirmed on the owner, channel and thread the import
     printed, and resumes unless it was paused where it came from. Each unpaused held
-    timer still more than a minute away is scheduled once; a due one is skipped. DM and
-    channel timers on a backend that cannot run them (OpenAI; a channel's own backend
-    wins over the agent's) never fire: they are listed by name, counted as not_scheduled
-    and left held. A watch that cannot go live is listed with the reason and stays as it was.
+    timer still more than a minute away is scheduled once; a due one is skipped. Timers on
+    a backend that cannot run them (OpenAI; a channel's own backend wins over the agent's)
+    never fire: they are listed by name, counted as not_scheduled and left held. A watch
+    that cannot go live is listed with the reason and stays as it was.
     """
 
     async def run() -> tuple[Counter[str], Counter[str]]:
@@ -432,18 +431,11 @@ def go_live_command(
                     continue
                 watches["live" if row.status == "active" else "kept_paused"] += 1
             async with runtime.sessionmaker() as db:
-                unrunnable = await list_unrunnable_timers(
-                    db,
-                    tenant_id=tenant,
-                    agent_id=agent_id,
-                    agent_runs=await agent_runs_scope_timers(
-                        db, tenant_id=tenant, agent_id=agent_id
-                    ),
-                )
+                unrunnable = await list_unrunnable_timers(db, tenant_id=tenant, agent_id=agent_id)
             for source_id in unrunnable:
                 typer.echo(
-                    f"timer {source_id} not scheduled: DM and channel timers cannot run on "
-                    "OpenAI, whose shell cannot be left out of an unattended turn"
+                    f"timer {source_id} not scheduled: a timer cannot run where it was set, such "
+                    "as on OpenAI, whose shell cannot be left out of an unattended turn"
                 )
             timers = await settle_held_timers(
                 runtime.sessionmaker,

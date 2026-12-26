@@ -180,11 +180,12 @@ Validation warns on a step that names a tool they refuse or ask about.
 A test run asks only its tester, who answers every ask. A test run never writes
 to real systems.
 
-Some settings need an admin's approval before going live: writes without
+Some settings need an admin's approval: writes without
 asking, built-in tools, code with network access, an unsigned webhook, a budget
-over the default, or a step that trusts outside input. The admin approves from a
-DM or the inbox, and the grant carries over to later versions. The member is told
-where the answer shows.
+over the default, or a step that trusts outside input. The admin approves from the
+inbox, or by private message once an admin [picks](messages.md) them; until then
+nobody is messaged. The grant carries over to later versions. The member is told where the
+answer shows.
 
 ## Runs
 

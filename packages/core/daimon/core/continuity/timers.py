@@ -20,6 +20,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.continuity.wakes import cancel_wake
 from daimon.core.errors import DaimonError
 from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
@@ -30,6 +31,9 @@ from daimon.core.stores.task_continuations import (
     lock_timer_quota,
     record_continuation,
 )
+from mux.contracts.ids import Provider
+from mux.errors import ScopeViolation
+from mux.profiles import backend_profile
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -38,10 +42,12 @@ __all__ = [
     "TIMER_MAX_DELAY",
     "TIMER_MIN_DELAY",
     "TimerError",
+    "can_fire_on",
     "cancel_timer",
     "find_timer",
     "list_timers",
     "parse_fire_at",
+    "provider_at_fire",
     "schedule_timer",
     "set_by_person",
 ]
@@ -88,6 +94,100 @@ def parse_fire_at(value: str, *, now: datetime) -> datetime:
     return fire_at
 
 
+async def provider_at_fire(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str,
+    caller_id: str,
+    target_ma_agent_id: str,
+) -> Provider | None:
+    """The provider a timer's turn would run on, as its admission decides
+    (`effective_thread_backend`); None where admission would refuse the conversation. In a Discord
+    private chat the turn opens a scope of its own, so what was picked in that chat does not
+    count and the agent's own provider does."""
+    from daimon.core.channel_backend import (
+        AnsweringAgent,
+        BackendUnsupported,
+        effective_thread_backend,
+    )
+
+    agent = AnsweringAgent.of(tenant_id, target_ma_agent_id)
+    if in_own_scope(platform, thread_id):
+        channel_id = thread_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+    try:
+        return await effective_thread_backend(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            caller_id=caller_id,
+            agent_id=agent.agent_id,
+            daimon_record=agent.daimon_record,
+        )
+    except (ScopeViolation, BackendUnsupported):
+        return None
+
+
+def in_own_scope(platform: str, thread_id: str) -> bool:
+    """Whether a timer set in `thread_id` fires in a new scope (`run_dm_timer`)."""
+    return platform == "discord" and thread_id.startswith(DM_SCOPE_PREFIX)
+
+
+def can_fire_on(provider: Provider) -> bool:
+    """Whether `provider` runs a turn nobody waits on (`runs_scope_timers`)."""
+    from daimon.core.turn.unattended import runs_scope_timers
+
+    return runs_scope_timers(backend_profile(provider))
+
+
+async def _require_can_fire(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: ChatPlatform,
+    channel_id: str,
+    thread_id: str,
+    caller_id: str,
+    target_ma_agent_id: str,
+) -> None:
+    """Refuse a timer whose turn could never run (`provider_at_fire`)."""
+    from daimon.core.turn.notices import provider_name
+
+    provider = await provider_at_fire(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        caller_id=caller_id,
+        target_ma_agent_id=target_ma_agent_id,
+    )
+    if provider is None:
+        raise TimerError(
+            "A timer can't run in this conversation. Nothing was saved. Tell the person to start "
+            "a new conversation and ask for it there."
+        )
+    if can_fire_on(provider):
+        return
+    name = provider_name(provider)
+    if in_own_scope(platform, thread_id):
+        raise TimerError(
+            f"This agent runs on {name}, where a reply can't start by itself, so a timer can't "
+            "run in a private chat with it. Nothing was saved. Tell the person. They can ask "
+            "again here when it's time, or ask an agent on another provider."
+        )
+    raise TimerError(
+        f"This conversation runs on {name}, where a reply can't start by "
+        "itself, so a timer can't run here. Nothing was saved. Tell the person. They can ask "
+        "again here when it's time, or pick a model from another provider for this "
+        "conversation and set the timer again. If they can't pick one, an admin can."
+    )
+
+
 async def schedule_timer(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -110,6 +210,16 @@ async def schedule_timer(
         raise TimerError("note is empty; say what to do when the timer fires.")
     if len(note) > MAX_TIMER_NOTE:
         raise TimerError(f"note is longer than {MAX_TIMER_NOTE} characters; shorten it.")
+    async with sessionmaker() as session:
+        await _require_can_fire(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=parent_channel_id,
+            thread_id=thread_id,
+            caller_id=requester_external_user_id,
+            target_ma_agent_id=target_ma_agent_id,
+        )
     timer_id = uuid.uuid4()
     # Count and insert under one per-person lock, so two concurrent creators
     # cannot both see room for the last timer.

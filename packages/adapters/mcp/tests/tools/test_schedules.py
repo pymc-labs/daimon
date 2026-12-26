@@ -44,6 +44,7 @@ from daimon.adapters.mcp.tools.timers import (
 from daimon.adapters.mcp.tools.watches import list_watches_impl, manage_watch_impl
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
+from daimon.core.channel_backend import set_channel_backend
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.continuity import timers
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -74,6 +75,8 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import ChannelRef
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -343,6 +346,40 @@ async def test_schedule_refuses_a_routine_for_a_caller_with_no_platform_identity
                 world.runtime, nobody, do="x", **EVERY, origin_context_id=str(origin.id)
             )
     assert await _list_routines_impl(world.runtime, world.auth) == []
+
+
+async def test_a_reminder_that_could_never_run_here_is_refused_by_both_tools(
+    world: _World,
+) -> None:
+    """In a channel moved to OpenAI, a new conversation saves neither kind; one already open
+    on Claude stays there, so its reminder is kept."""
+    async with world.sm.begin() as s:
+        await set_channel_backend(
+            s,
+            ChannelRef(tenant_id=str(world.tenant.id), platform="discord", channel_id=PARENT),
+            BackendConfig(backend="openai", model="gpt-5"),
+        )
+    at = _in(hours=2)
+    async with discord_turn_origin(
+        world.sm, world.tenant, world.account, parent_channel_id=PARENT, thread_id="4243"
+    ) as origin:
+        here = str(origin.id)
+        with pytest.raises(ToolError, match="runs on OpenAI.*Nothing was saved"):
+            await _create_timer_impl(
+                world.runtime, world.auth, origin_context_id=here, fire_at=at, note="check"
+            )
+        with pytest.raises(ToolError, match="runs on OpenAI.*Nothing was saved"):
+            await _schedule_impl(
+                world.runtime, world.auth, do="check", at=at, origin_context_id=here
+            )
+    async with world.origin() as origin:
+        await _schedule_impl(
+            world.runtime, world.auth, do="check", at=at, origin_context_id=str(origin.id)
+        )
+    kept = await timers.list_timers(
+        world.sm, tenant_id=world.tenant.id, account_id=world.account.id
+    )
+    assert [row.thread_id for row in kept] == [THREAD]
 
 
 async def test_one_list_of_routines_reminders_and_watches_the_callers_own_by_default(

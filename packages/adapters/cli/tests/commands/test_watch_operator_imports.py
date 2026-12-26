@@ -505,12 +505,13 @@ async def test_go_live_names_the_timers_an_openai_agent_cannot_run(operator, tmp
     live = await go_live_with_timers(operator, tmp_path, "openai")
 
     assert live.exit_code == 0, live.output
-    assert "timer dm not scheduled" in live.output and "timer room not scheduled" in live.output
-    assert "OpenAI" in live.output and "timers not_scheduled=2 scheduled=1" in live.output
+    for source_id in ("dm", "room", "t"):
+        assert f"timer {source_id} not scheduled" in live.output, live.output
+    assert "OpenAI" in live.output and "timers not_scheduled=3" in live.output, live.output
     held = await rows(
         operator, "SELECT source_id FROM held_timers WHERE outcome IS NULL ORDER BY 1"
     )
-    assert held == [("dm",), ("room",)], "they stay held, never counted as scheduled"
+    assert held == [("dm",), ("room",), ("t",)], "they stay held, never counted as scheduled"
 
 
 @pytest.mark.parametrize("backend", ["selfhosted", "gemini"])

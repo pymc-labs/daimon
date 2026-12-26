@@ -48,7 +48,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.posted_controls import card_for_request
 from daimon.core.posted_controls.slack_blocks import build_card_blocks
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_owners
+from daimon.core.stores import agent_owners, message_choices
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
@@ -649,6 +649,12 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
     await scene.decide(ADMIN, scene.tenant_id, "stop-share")
     assert "You won't get these any more" in scene.private() and not scene.card_now()
     assert len(await scene.open_requests()) == 1, "the card still decides"
+    scene.clear()
+    await scene.decide(ADMIN, scene.tenant_id, "stop-publish")
+    assert "You won't get these any more" in scene.private()
+    async with scene.runtime.sessionmaker() as session:
+        account = scene.accounts[ADMIN]
+        assert await message_choices.is_off(session, account_id=account, kind="publish")
     scene.clear()
     await scene.decide(ADMIN, request.id, "decline")
     assert scene.card_now()

@@ -295,9 +295,10 @@ const asked: Record<string, Asked> = {
 /** The private messages: who admins picked for each admin kind, and who turned a kind off. */
 const KINDS = [
   { kind: "share", label: "Share requests" }, { kind: "review", label: "New and changed tools" }, { kind: "ownerless", label: "Tasks with no owner" },
+  { kind: "publish", label: "Publish requests" },
   { kind: "answers", label: "Answers to your requests" }, { kind: "routines", label: "Your routines, watches and workflows" },
 ] as const
-const picked: Record<string, string[]> = { share: ["p_maya"], review: ["p_maya", "p_jonas"], ownerless: [] }
+const picked: Record<string, string[]> = { share: ["p_maya"], review: ["p_maya", "p_jonas"], ownerless: [], publish: [] }
 const turnedOff = new Set(["p_jonas:review"])
 const admins = () => PEOPLE.filter((p) => p.role === "owner" || p.role === "admin")
 const messageSettings = (): MessageSettings => {

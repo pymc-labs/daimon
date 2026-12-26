@@ -67,7 +67,7 @@ from daimon.core.turn.approvals import (
     channel_for_tool_rules,
     unattended_decider,
 )
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -149,10 +149,6 @@ def without_builtins(spec: AgentSpec) -> AgentSpec:
     return spec.model_copy(update={"tools": tuple(t for t in spec.tools if t.kind != "builtin")})
 
 
-#: Why a provider whose shell is always on can't run unattended without a built-ins grant.
-SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
-
-
 def shell_always_on(profile_id: str) -> bool:
     """A provider whose hosted shell runs whatever the agent lists (OpenAI).
 
@@ -166,7 +162,7 @@ def shell_always_on(profile_id: str) -> bool:
 
 
 def runs_scope_timers(profile_id: str) -> bool:
-    """Whether a DM or channel timer can fire on `profile_id`: any provider whose shell can be
+    """Whether a timer can fire on `profile_id`: any provider whose shell can be
     left out of a turn nobody waits on (Managed Agents, Gemini, a self-hosted harness)."""
     return not shell_always_on(profile_id)
 
@@ -209,7 +205,10 @@ def require_native_unattended_capabilities(
         )
         for tool in spec.tools or ()
     ):
-        raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            detail="Automatic sandbox or custom tools cannot run without someone watching.",
+        )
     if profile.undeclared_model_options(spec.model.options) or (
         not gated
         and (
