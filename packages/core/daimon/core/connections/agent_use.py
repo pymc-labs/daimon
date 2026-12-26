@@ -108,10 +108,10 @@ ASK_FIRST: Final = (
 WAITING: Final = "These wait for their yes: {names}."
 ASK_FOR_ONE: Final = "To use one, ask first: call use_my_connections with its name."
 OFFER_ONE: Final = "They have no connections. Offer to connect one."
-#: What an agent alone with its person in the web app reads of company data (`AgentUse.away`).
+#: What an agent alone with its person reads of company data where it has none (`AgentUse.away`).
 AWAY: Final = (
-    "Not in the web app's chat: {names}. They can ask you for it in {app}: in a private chat, "
-    "or in a room of its Space."
+    "Does not work here: {names}. They can ask you for it in {app}: in a private chat, or in a "
+    "room of its Space."
 )
 #: What ends the list of a run whose owner has something a yes would open.
 ONE_WAITS: Final = "A connection of theirs waits for their yes."
@@ -523,8 +523,8 @@ class AgentUse:
     what the person's yes for one connection would open here: of a task's, only the task's
     owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list shows
     it only by name, in `closing`. `spaces_unread` is `Reached`'s. `elsewhere` is what they have
-    that no yes opens in the web app's chat, as none of its tools works there, and `app` is the
-    workspace's own chat app, where they do."""
+    that no yes opens here, as none of its tools works here, as in the web app's chat, and `app`
+    is the workspace's own chat app, where they do."""
 
     room: Room
     usable: tuple[Reach, ...]
@@ -683,8 +683,9 @@ async def _read(
     on = on and features.get("agent_connections").value == "on"
     have = await reached(sessions, person, now=now)
     all_of_theirs = _called(have.reaches, rows, own)
-    on_the_web = turn.place.kind == "web"
-    elsewhere = tuple(r for r in all_of_theirs if on_the_web and r.connection.kept_to_spaces)
+    # None of the tools of one kept to its Spaces works there (`door_selection.tool_fit`).
+    nowhere = turn.where == "nowhere"
+    elsewhere = tuple(r for r in all_of_theirs if nowhere and r.connection.kept_to_spaces)
     reaches = [reach for reach in all_of_theirs if reach not in elsewhere]
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [

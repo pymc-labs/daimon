@@ -557,8 +557,8 @@ async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
     assert isinstance(use, AgentUse) and use.room.kind == "private", use
 
     says = (
-        "Not in the web app's chat: ledger. They can ask you for it in Discord: in a private "
-        "chat, or in a room of its Space."
+        "Does not work here: ledger. They can ask you for it in Discord: in a private chat, or "
+        "in a room of its Space."
     )
     assert {r.connection.key for r in (*use.usable, *use.lacking)} == HAS.keys()
     assert use.closing is not None and use.closing.endswith(says)
@@ -584,6 +584,11 @@ async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
     shut = replace(use, elsewhere=(replace(use.elsewhere[0], connection=paused),))
     assert shut.away is None, "it works nowhere for now"
     assert await for_yes(sessions, web, shut, "ledger") == model.Refused(UNKNOWN)
+
+    timer = replace(chat, place=replace(chat.place, attended=False), own=False, asked=False)
+    later = await agent_use(sessions, settings, timer, now=now)
+    assert isinstance(later, AgentUse) and later.find("ledger") == model.Refused(YOUR_OWN)
+    assert "ledger" not in await connections_line(sessions, settings, timer), "nor in a timer"
 
     in_discord = await agent_use(sessions, settings, chat, now=now)
     assert isinstance(in_discord, AgentUse) and not in_discord.elsewhere
