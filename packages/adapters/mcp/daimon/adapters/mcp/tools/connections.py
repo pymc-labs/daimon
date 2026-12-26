@@ -32,6 +32,7 @@ from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import calls, inbox, requests, review, views, words
 from daimon.core.connections.agent_use import (
+    IN_AN_APP,
     PRIVATE_ONLY,
     UNKNOWN,
     YOUR_OWN,
@@ -243,7 +244,7 @@ async def _asker(
     if (asking := await live_asker(runtime, auth)) is not None:
         person = asking.turn.person
         if person is None or not asking.turn.asks or person.account_id != auth.account_id:
-            raise ToolError(YOUR_OWN)
+            raise ToolError(IN_AN_APP if asking.turn.in_an_app else YOUR_OWN)
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
     if card is not None:

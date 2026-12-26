@@ -506,6 +506,18 @@ async def test_a_yes_is_asked_for_one_connection_the_person_has(world: World) ->
         assert rule.named_for_yes(use, "nothing") == Refused(says)
 
 
+async def test_a_persons_own_app_is_told_what_it_can_do_itself(world: World) -> None:
+    """There no card reaches them, so asking the agent the same again would change nothing. A
+    page someone publishes is asked the same way, and is nobody's own app."""
+    place = replace(DM, entry="handle", kind="personal", room_id=None)
+    fields = {"own": False, "conversation": "", "asked": False}
+    app = await world.ready(world.turn(place, **fields))
+    assert (_keys(app), app.closed) == (["all", "named"], rule.IN_AN_APP)
+    assert _says(app, "mine") == _says(app, "nothing") == rule.IN_AN_APP
+    page = await world.ready(world.turn(place, **fields, common=True, page="open"))
+    assert page.closed == rule.YOUR_OWN
+
+
 async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:
     """Mode On with no room facts: only what has the switch on runs."""
     await world.allow()

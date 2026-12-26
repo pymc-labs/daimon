@@ -1,5 +1,5 @@
 """A person's connections on the hub: who is asking, in which workspaces, for the shared tools
-(`connection_tools`), and each connection's own tools by name.
+(`connection_tools`), each connection's own tools by name, and adding one.
 
 The hub keeps nothing between requests. Each request rebuilds the person's connections from
 their login (`HubIdentity`) and the workspaces that turned the feature on, so a listing and a
@@ -19,11 +19,10 @@ import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Annotated, Any, Final
 
 from daimon.adapters.mcp.connection_tools import (
     CHANGES,
-    CONNECTION_TOOLS,
     HUB_NOTE,
     READS,
     Connection,
@@ -37,6 +36,10 @@ from daimon.adapters.mcp.hub.identity import (
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
+from daimon.adapters.mcp.tools.connection_forms import add_connection_impl
+from daimon.adapters.mcp.tools.hub import _auth_for  # pyright: ignore[reportPrivateUsage]
+from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.connections.access import reached
 from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
@@ -45,13 +48,14 @@ from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.stores.connections import ConnectionRow
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.providers import Provider
 from fastmcp.server.tasks.config import TaskConfig
 from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.versions import VersionSpec
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from mcp.types import ToolAnnotations
 
@@ -60,6 +64,7 @@ SEARCH_AFTER: Final = 40
 #: A coding tool adds its own prefix and many cap the whole name at 64.
 NAME_LIMIT: Final = 40
 _SEPARATOR: Final = "__"
+_OFF: Final = "Connections are off here. Ask an admin."
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
 
@@ -194,6 +199,27 @@ class ConnectionsHub:
             return Found(mine, missing=SPACES_UNREAD, notes=(SPACES_UNREAD, HUB_NOTE))
         return Found(mine, notes=(HUB_NOTE,))
 
+    async def add(self, ctx: Context, *, url: str, name: str | None, workspace: str | None) -> str:
+        """Add a server for the person alone, in the one workspace they have or name."""
+        identity = await _hub_auth(ctx)
+        tenants = await self._on(identity)
+        if not tenants:
+            raise ToolError(_OFF)
+        if workspace is not None:
+            wanted = workspace.strip().casefold()
+            named = [t for t in tenants if wanted in (t.workspace_name.casefold(), t.workspace_id)]
+        else:
+            named = tenants
+        if len(named) != 1:
+            has = ", ".join(f"{t.workspace_name} ({t.workspace_id})" for t in named or tenants)
+            raise ToolError(
+                f"Ask the person where to add it, then name that as `workspace`: {has}."
+            )
+        auth = await _auth_for(self._runtime, identity, named[0], None)
+        return await add_connection_impl(
+            self._runtime, auth, origin_context_id=None, url=url, name=name, requested_work=None
+        )
+
     # --- each connection's own tools ----------------------------------------------
 
     async def _entries(self, connection: Connection) -> list[_Entry]:
@@ -287,13 +313,31 @@ class ConnectionsListMiddleware(Middleware):
         ctx = context.fastmcp_context
         identity = await ctx.get_state(HUB_AUTH_STATE_KEY) if ctx is not None else None
         if isinstance(identity, HubIdentity) and not await self._hub.any_on(identity):
-            return [t for t in tools if t.name not in CONNECTION_TOOLS]
+            return [t for t in tools if t.name not in CAPABILITY_TOOLS["connections"]]
         return tools
 
 
 def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
-    """The shared tools for whoever logged in, and each connection's own."""
+    """The shared tools for whoever logged in, each connection's own, and adding one."""
     register_connection_tools(mcp, hub.look, app=True)
+
+    @mcp.tool(annotations=HUB_LABELS["add_connection"])
+    async def add_connection(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        url: Annotated[str, Field(description="The server's public https address.")],
+        name: Annotated[
+            str | None, Field(description="Only a name the person chose. Omit it otherwise.")
+        ] = None,
+        workspace: Annotated[
+            str | None, Field(description="Only where the person has more than one workspace.")
+        ] = None,
+    ) -> str:
+        """Connect an MCP server to Daimon for the person alone, such as "connect Linear to
+        Daimon". Daimon asks the server which sign-in it wants, so never ask the person for one,
+        and never take a key here. Its tools then work from this app, and in Daimon's chats where
+        the person says yes. To share it with others, they ask Daimon in chat."""
+        return await hub.add(ctx, url=url, name=name, workspace=workspace)
+
     mcp.add_provider(ConnectionsProvider(hub))
     mcp.add_middleware(ConnectionsListMiddleware(hub))
 

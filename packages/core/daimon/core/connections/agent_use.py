@@ -125,6 +125,11 @@ SIGN_IN_FIRST: Final = (
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who would read this. Try again in a moment."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
+#: Instead of `YOUR_OWN` where a person's own app asks: no card reaches them there.
+IN_AN_APP: Final = (
+    "I can't show you a card here. Your coding tool can add a connection, and use yours, by "
+    "itself once it is signed in to Daimon. For anything else, ask me in a Daimon chat."
+)
 NOT_YOURS_ALONE: Final = (
     "Someone else can change this agent, so it can't read company data for you here. "
     "Ask it in a Daimon chat, or use another agent."
@@ -196,6 +201,12 @@ class AgentTurn:
     def asks(self) -> bool:
         """Whether the person is there to answer a card in this conversation."""
         return self.asked and self.place.attended and bool(self.conversation)
+
+    @property
+    def in_an_app(self) -> bool:
+        """Whether it was asked from a person's own app, where no card reaches them, and not on a
+        page."""
+        return self.place.entry == "handle" and self.page is None
 
     def consent(self, room: Room) -> ConsentKey | None:
         """What the person's yes here is kept under: in a private chat one for all of theirs
@@ -730,7 +741,7 @@ async def _read(
     )
     closed = _closed(turn, room, on=on)
     held = any(r.connection.kept_to_spaces and r.connection.id not in known for r in reaches)
-    if closed == YOUR_OWN and turn.where == "app" and held and not theirs_alone:
+    if closed in (YOUR_OWN, IN_AN_APP) and turn.where == "app" and held and not theirs_alone:
         closed = NOT_YOURS_ALONE
     return AgentUse(
         room, (*usable, *more), closed, lacking, have.spaces_unread, elsewhere, _app(platform)
@@ -769,7 +780,9 @@ def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
     if turn.person is None:
         return NOBODY
     if not turn.own:
-        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else YOUR_OWN
+        if turn.task is not None or turn.place.entry == "routine":
+            return IN_A_RUN
+        return IN_AN_APP if turn.in_an_app else YOUR_OWN
     return None if on and room.kind == "private" else ASK_FIRST
 
 
@@ -1011,6 +1024,7 @@ async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> N
 
 __all__ = [
     "ASK_FIRST",
+    "IN_AN_APP",
     "NOT_YOURS_ALONE",
     "ROOM_RULE",
     "YOUR_OWN",

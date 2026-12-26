@@ -7,6 +7,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -67,11 +68,14 @@ class Server:
         self.skills: list[str] = []
         self.lists_tools = True
         self.instructions: str | None = None
+        self.wants_key = False
         self.listed = 0
         self.listed_paths: list[str] = []
         self.called: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.wants_key and "authorization" not in request.headers:
+            return httpx.Response(401)
         message = json.loads(request.content)
         method = message["method"]
         if method == "notifications/initialized":
@@ -282,7 +286,7 @@ class Hub:
         deps = connection_deps(runtime, self.server, lambda: self.now)
         mcp = build_hub_app(
             platform=self.platform,
-            runtime=runtime,
+            runtime=replace(runtime, connections=deps),
             auth=StaticTokenVerifier(tokens=tokens),
             billing_config=None,
             connections=deps,
@@ -532,9 +536,113 @@ async def test_a_workspace_with_connections_off_offers_and_runs_nothing(
         overview, _ = await hub.call("ana", "what_can_i_use")
         refused = await hub.call("ana", "docs__search")
 
-    assert not names & CONNECTION_TOOLS and not _direct(names), f"got {sorted(names)}"
+    shown = names & (CONNECTION_TOOLS | {"add_connection"})
+    assert not shown and not _direct(names), f"got {sorted(names)}"
     assert "No connections" in overview and refused[1], "nothing was run"
     assert hub.server.listed == 0 and await hub.records(ana.tenant_id) == []
+
+
+async def _added(
+    sm: async_sessionmaker[AsyncSession], *people: HubTenant
+) -> list[tuple[str, uuid.UUID | None]]:
+    """Every connection of these people's workspaces, with who added it."""
+    async with sm() as session:
+        return [
+            (conn.url, conn.added_by)
+            for tenant_id in {p.tenant_id for p in people}
+            for conn in await store.list_connections(session, tenant_id=tenant_id)
+        ]
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_coding_tool_adds_a_connection_for_its_person_alone_and_runs_it(
+    sessionmaker: async_sessionmaker[AsyncSession], platform: str
+) -> None:
+    """No admin and no card: the coding tool asked its person before the call."""
+    hub = Hub(sessionmaker, Server(["search"]), platform)
+    ana, ben = await _workspace(sessionmaker, "Acme", members=2, platform=platform)
+    async with sessionmaker.begin() as session:
+        tenant = await get_tenant(session, ana.tenant_id)
+        assert tenant is not None
+        for user, person in (("ana", ana), ("ben", ben)):
+            account = await get_account(session, person.account_id)
+            assert account is not None
+            await make_platform_principal(
+                session, platform=platform, external_id=user, tenant=tenant, account=account
+            )
+    hub.people |= {"ana": [ana], "ben": [ben]}
+
+    async with hub.serving():
+        label = (await hub.tools("ana"))["add_connection"]["annotations"]
+        said, failed = await hub.call("ana", "add_connection", {"url": URL, "name": "Docs"})
+        answer = await hub.call(
+            "ana", "use_tool", {"connection": "docs", "tool": "search", "arguments": {}}
+        )
+        his = _direct(await hub.names("ben"))
+
+    assert not failed and "docs" in said, said
+    assert label["readOnlyHint"] is False, "so a coding tool asks its person first"
+    assert answer == ("ran search", False), "it works at once"
+    assert await _added(sessionmaker, ana) == [(URL, ana.account_id)] and his == set()
+
+
+async def test_a_coding_tool_says_which_workspace_when_its_person_has_more_than_one(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    """Only those with connections on count, and it is never guessed."""
+    acme, beta = await _workspace(sessionmaker, "Acme"), await _workspace(sessionmaker, "Beta")
+    off = await _workspace(sessionmaker, "Gamma", on=False)
+    hub.people |= {"ana": [acme[0], beta[0], off[0]], "ben": [acme[0], off[0]]}
+    everywhere = (acme[0], beta[0], off[0])
+
+    async with hub.serving():
+        for given in ({}, {"workspace": "Gamma"}):
+            said, failed = await hub.call("ana", "add_connection", {"url": URL, **given})
+            assert failed and "Acme" in said and "Beta" in said and "Gamma" not in said, said
+        assert await _added(sessionmaker, *everywhere) == []
+        _, failed = await hub.call("ana", "add_connection", {"url": URL, "workspace": "beta"})
+        assert not failed and await _added(sessionmaker, *everywhere) == [(URL, beta[0].account_id)]
+        _, failed = await hub.call("ben", "add_connection", {"url": URL})
+        assert not failed and await _added(sessionmaker, acme[0]) == [(URL, acme[0].account_id)]
+
+
+async def test_a_coding_tool_adds_nothing_where_connections_are_off_or_for_an_outside_guest(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    (off,) = await _workspace(sessionmaker, "Gamma", on=False)
+    (guest,) = await _workspace(sessionmaker, "Acme")
+    async with sessionmaker.begin() as session:
+        tenant = await get_tenant(session, guest.tenant_id)
+        account = await get_account(session, guest.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            session, platform="discord", external_id="guest1", tenant=tenant, account=account
+        )
+        await mark_principal_foreign(session, account_id=guest.account_id)
+    hub.people |= {"ana": [off], "guest1": [guest]}
+
+    async with hub.serving():
+        said, failed = await hub.call("ana", "add_connection", {"url": URL})
+        assert failed and "Connections are off" in said, said
+        _, failed = await hub.call("guest1", "add_connection", {"url": URL})
+        assert failed
+
+    assert await _added(sessionmaker, off, guest) == []
+    assert hub.server.listed == 0, "the server was never contacted"
+
+
+async def test_a_coding_tool_never_takes_the_key_and_says_where_it_goes(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    hub.people["ana"] = await _workspace(sessionmaker, "Acme")
+    hub.server.wants_key = True
+
+    async with hub.serving():
+        fields = (await hub.tools("ana"))["add_connection"]["inputSchema"]["properties"]
+        said, failed = await hub.call("ana", "add_connection", {"url": URL})
+
+    assert not failed and "shared key" in said and "private chat" in said, said
+    assert set(fields) == {"url", "name", "workspace"}, "no place for a key"
 
 
 async def test_a_hidden_tool_a_guessed_tool_and_a_paused_connection_are_refused_and_recorded(

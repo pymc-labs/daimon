@@ -20,7 +20,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
-from daimon.core.connections.agent_use import YOUR_OWN
+from daimon.core.connections.agent_use import IN_AN_APP, YOUR_OWN
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import NOT_YOURS, Deps
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
@@ -28,6 +28,7 @@ from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import CredentialRequestRow, TurnOriginRow
+from daimon.core.stores.session_settle_state import SessionProvenance, record_agent_chat_driver
 from daimon.testing.connection_server import (
     URL,
     ConnectionServer,
@@ -43,7 +44,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_turns import AGENT, DM, Turns, agent_turns
+from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
 from .conftest import patch_discord_http
 from .test_credential_requests import (
     _SEND_MESSAGES,
@@ -329,7 +330,23 @@ async def test_a_coding_tool_adds_it_and_never_has_to_say_which_sign_in(
     [conn] = await scene.connections()
     assert conn.sign_in == sign_in and conn.key in said
     assert ("shared key" in said) is (wants == "key")
+    page = f"https://app.example.com/w/{scene.turns.tenant.id}/integrations/connections"
+    assert (page in said and str(conn.id) in said) is (wants == "key"), "the panel that asks for it"
     assert await scene.requests() == [] and scene.posts == []
+
+
+async def test_an_agent_asked_from_a_coding_tool_says_what_that_tool_can_do_itself(
+    scene: Scene,
+) -> None:
+    """No card reaches the person there, and sending the same message again changes nothing."""
+    async with scene.turns.runtime.session_factory.begin() as session:
+        await record_agent_chat_driver(
+            session, managed_session_id="sesn_1", signed_in=True, send=True,
+            new_session=True, provenance=SessionProvenance(GRANT, None, scene.turns.ana.id),
+        )  # fmt: skip
+    with pytest.raises(ToolError, match=re.escape(IN_AN_APP)):
+        await scene.add(None)
+    assert await scene.connections() == [] and await scene.requests() == []
 
 
 async def test_a_new_key_is_asked_for_on_the_same_card(scene: Scene) -> None:

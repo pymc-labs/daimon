@@ -46,10 +46,7 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-_KEY_NEXT: Final = (
-    "Next, ask me to set its shared key in your own conversation with me: "
-    "the key is typed into a private form."
-)
+_KEY_NEXT: Final = "It works once the person has entered its shared key, never here:"
 _YOU_GO_ON: Final = "You go on with their work by yourself after that, so end your reply now."
 _ASK_AGAIN: Final = "Ask them to write to you here again after that."
 
@@ -152,7 +149,12 @@ async def add_connection_impl(
         if not isinstance(outcome, Done) or outcome.connection is None:
             return text
         text = f"{text} Its handle is {outcome.connection.key}."
-        return f"{text} {_KEY_NEXT}" if outcome.connection.sign_in == "key" else text
+        if outcome.connection.sign_in != "key":
+            return text
+        links = await tenant_links(runtime, auth)
+        page = None if links is None else links.connections(str(outcome.connection.id))
+        ask = f'they ask Daimon in a private chat to "set the key of {outcome.connection.name}".'
+        return f"{text} {_KEY_NEXT} {ask if page is None else f'they open {page}'}"
     origin = await _own_turn(runtime, auth, origin_context_id)
     card = await connect.propose(deps, actor, url=url, name=name, here=await _here(deps, asking))
     if isinstance(card, Refused):
