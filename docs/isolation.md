@@ -109,7 +109,8 @@ Personal stores are mounted on chat turns on every platform, on the hub's `ask`
 and `start_turn`, on a routine that reports to its owner's DM, and read-only on
 a routine with no destination or channel. Per-agent keys, operator and CLI
 tokens and every other routine get the shared store alone. `daimon sessions
-create` mounts no memory.
+create` mounts no memory for a Claude agent. For an agent on another provider it
+opens a conversation that gets the shared store alone.
 
 Both mounts are read-only in three cases. This stops a turn from writing; it
 does not hide what others wrote to the shared store.
