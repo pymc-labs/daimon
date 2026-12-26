@@ -108,8 +108,8 @@ An agent has two kinds of memory store:
 Personal stores are mounted on chat turns on every platform, on the hub's `ask`
 and `start_turn`, on a routine that reports to its owner's DM, and read-only on
 a routine with no destination or channel. Per-agent keys, operator and CLI
-tokens, `daimon sessions create` and every other routine get the shared store
-alone.
+tokens and every other routine get the shared store alone. `daimon sessions
+create` mounts no memory.
 
 Both mounts are read-only in three cases. This stops a turn from writing; it
 does not hide what others wrote to the shared store.
