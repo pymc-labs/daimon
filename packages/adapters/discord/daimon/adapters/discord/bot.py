@@ -3776,10 +3776,14 @@ class DaimonBot(commands.Bot):
             # state stays fully silent, and a replayed backlog is not re-told.
             if post_state is ProtectionState.PROTECTED and not startup_replay:
                 # A server the list refuses (archived, or never set up) hears nothing.
-                row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
-                refused = AllowedWorkspaces.of(self.runtime.settings).refuses(
-                    "discord", guild_id, archived=row is None or row.archived_at is not None
-                )
+                try:
+                    row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
+                    refused = AllowedWorkspaces.of(self.runtime.settings).refuses(
+                        "discord", guild_id, archived=row is None or row.archived_at is not None
+                    )
+                except Exception:  # unreadable: say nothing, as for any unknown state
+                    log.warning("protected_notice_liveness_unread", guild_id=guild_id)
+                    refused = True
                 if not refused:
                     await self._signal_protected_channel(message)
             return
