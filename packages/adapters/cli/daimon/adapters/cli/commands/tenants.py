@@ -17,7 +17,7 @@ from daimon.adapters.cli.flags import JSON_OPTION, YES_OPTION
 from daimon.adapters.cli.output import emit_rows, render_json
 from daimon.adapters.cli.prompt import confirm_or_abort
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core import allowance_limits, channel_backend, tenant_retirement
+from daimon.core import allowance_limits, channel_backend, tenant_retirement, workspace_leave
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
     TenantAccessPolicy,
@@ -66,8 +66,10 @@ from daimon.core.stores.tenants import (
     list_tenants_by_platform,
     read_tenant_target,
     set_funding_mode,
+    set_provision_status,
     set_turn_cap,
 )
+from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.core.workspace_settings import SettingRefused, parse_invokers
 from mux.contracts.ids import Provider
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -660,6 +662,84 @@ async def tenants_retire(
         console.print(f"✓ retired tenant {label}", style="green", markup=False)
     _report_left(console, left)
     await _report_erasure(rt, console, workspace=retirement.workspace)
+
+
+@tenants_app.command("leave")
+def tenants_leave_command(
+    platform: str,
+    external_id: str,
+    confirm_id: Annotated[
+        str | None,
+        typer.Option("--confirm-id", help="The server's id again, to confirm without being asked."),
+    ] = None,
+) -> None:
+    """Make the bot leave a Discord server that is not on the allowed list, and archive it."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def _run() -> None:
+        async with build_runtime(settings) as rt:
+            await tenants_leave(
+                rt=rt,
+                console=console,
+                platform=platform,
+                external_id=external_id,
+                confirm_id=confirm_id,
+            )
+
+    run_cli(_run(), console=console)
+
+
+async def tenants_leave(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    platform: str,
+    external_id: str,
+    confirm_id: str | None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Remove the bot from the server `external_id` and archive its workspace.
+
+    Works by id. Refuses a server on the allowed list. Archives the workspace even when
+    Discord says the bot is no longer in the server.
+    """
+    if platform != "discord":
+        raise typer.BadParameter("only a Discord server can be left")
+    if not is_discord_snowflake(external_id):
+        raise typer.BadParameter("pass the server's id (digits), not its name")
+    workspace_leave.refuse_if_allowed(AllowedWorkspaces.of(rt.settings), guild_id=external_id)
+    discord_settings = rt.settings.discord
+    if discord_settings is None:
+        raise StoreError("DAIMON_DISCORD__BOT_TOKEN is not set. Nothing was changed.")
+    token = discord_settings.bot_token
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=external_id)
+    name = await workspace_leave.server_name(token, external_id, transport=transport)
+    async with read_only_snapshot(rt.sessionmaker) as session:
+        review = await workspace_leave.review_workspace(
+            session, tenant_id=tenant_id, external_id=external_id, name=name
+        )
+    console.print(f"Server: {name or '(name not available)'}", markup=False)
+    console.print(f"Id: {external_id}", markup=False)
+    if review is None:
+        console.print("Workspace record: none", markup=False)
+    else:
+        console.print(f"Balance: ${review.balance:.2f}", markup=False)
+        console.print(f"Routines: {review.routines}", markup=False)
+        last = review.last_use.strftime("%Y-%m-%d %H:%M UTC") if review.last_use else "never"
+        console.print(f"Last use: {last}", markup=False)
+        console.print(f"Archived: {'yes' if review.archived else 'no'}", markup=False)
+    typed = confirm_id
+    if typed is None:
+        typed = typer.prompt("Type the server's id to confirm", default="", show_default=False)
+    if typed.strip() != external_id:
+        console.print("The id does not match. Nothing was changed.", markup=False)
+        raise typer.Exit(code=1)
+    outcome = await workspace_leave.leave_server(token, external_id, transport=transport)
+    if review is not None and not review.archived:
+        await set_provision_status(rt.sessionmaker, tenant_id=tenant_id, archive=True)
+    left = "the bot left the server" if outcome == "left" else "the bot was not in the server"
+    console.print(f"✓ {left}; its workspace is archived", style="green", markup=False)
 
 
 @tenants_app.command("funding-mode")

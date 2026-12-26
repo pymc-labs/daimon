@@ -22,3 +22,24 @@ workspace.
 In an unlisted Discord server the bot stays silent: no welcome, no signup credit.
 It logs `guild_not_allowed` once for each start. Slack's install page says that
 this Daimon does not take new workspaces, and its callback refuses one.
+
+## Make the bot leave a server
+
+Archiving a workspace does not remove the bot from its Discord server. To remove
+it, list the servers you keep, leave the server out, and run the command with the
+same list set in its environment:
+
+```bash
+daimon tenants leave discord SERVER_ID
+```
+
+The command works by id, not by name. It refuses a server that is on the list,
+and it refuses when no list is set. It shows the server's name, id, balance,
+routines and last use, then asks you to type the id. `--confirm-id SERVER_ID`
+answers that question in a script. It then removes the bot and archives the
+workspace. A server whose bot already left is archived too.
+
+The command does not use the bot's own lock, which lives in the bot's process.
+It does not need it: a server that is not listed is refused inside the database
+transaction that provisions it, so a running bot can only archive it, as the
+command does.
