@@ -36,7 +36,12 @@ from daimon.core.mux_compat import list_skill_versions
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.skill_library import SyncedSkill, github_url_of
 from daimon.core.skill_listing import library_rows, reads_catalog
-from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
+from daimon.core.skill_sync.orchestrator import (
+    SourcePlan,
+    SyncGate,
+    SyncReport,
+    sync_agent_skills,
+)
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.accounts import get_account
@@ -804,8 +809,12 @@ async def resync(
     ma_agent_id: str,
     sync: SkillResyncDeps,
     audited: ChangeRecorder | None = None,
+    gate: SyncGate | None = None,
 ) -> ResyncResults:
     """Sync the agent's repo skills now from their recorded sources; a no-op change is skipped.
+
+    A `gate` sees what each source would change before it does; a source it declines changes
+    nothing, and a run that declined any is not audited as a sync.
 
     Holds each source's push-queue lock throughout, so a push sync or another
     manual one of the same branch, in any process, gets a conflict instead.
@@ -821,6 +830,14 @@ async def resync(
         )
         sources = repo_sources(target.agent, rows, target.agent_id)
     results: list[SyncedSkill] = []
+    declined = False
+
+    async def watched(plan: SourcePlan) -> bool:
+        nonlocal declined
+        allowed = gate is None or await gate(plan)
+        declined = declined or not allowed
+        return allowed
+
     refs = {(s.repo, f"refs/heads/{s.branch}") for s in sources}
     async with hold_resync_locks(deps.session_factory, refs) as free:
         if not free:
@@ -828,9 +845,18 @@ async def resync(
         for source in sources:
             results.extend(
                 await _resync_one(
-                    deps, actor, target, source, sync, agent_name, app=(app_id, app_key)
+                    deps,
+                    actor,
+                    target,
+                    source,
+                    sync,
+                    agent_name,
+                    app=(app_id, app_key),
+                    gate=None if gate is None else watched,
                 )
             )
+    if declined:
+        return ResyncResults(results=results)
     async with deps.session_factory() as session, session.begin():
         await _audit(
             session,
@@ -852,6 +878,7 @@ async def _resync_one(
     agent_name: str,
     *,
     app: tuple[str, SecretStr],
+    gate: SyncGate | None = None,
 ) -> list[SyncedSkill]:
     async with deps.session_factory() as session:
         grant = await active_grant_for_repo(
@@ -882,6 +909,7 @@ async def _resync_one(
             app_private_key=app[1],
             max_tarball_bytes=sync.max_tarball_bytes,
             max_tarball_decompressed_bytes=sync.max_tarball_decompressed_bytes,
+            gate=gate,
         )
     # Boundary: one source failing must not stop the others or lose their results.
     except Exception as exc:

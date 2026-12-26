@@ -272,6 +272,34 @@ async def test_pending_confirmations_expire() -> None:
             "This changes Daimon for everyone who uses it.",
             'Skill "Research" not added',
         ),
+        (
+            "sync_skills",
+            {"url": "https://github.com/o/r", "agent_name": "Daimon", "preview": "Adds: a."},
+            "Import skills from GitHub?",
+            "These skills become text Daimon follows.",
+            "Skills not imported",
+        ),
+        (
+            "sync_skills",
+            {"url": "https://github.com/o/r", "preview": "Adds: a."},
+            "Import skills from GitHub?",
+            "These skills join the shared skill library.",
+            "Skills not imported",
+        ),
+        (
+            "resync_agent_skills",
+            {"agent_id": "ag", "preview": "x"},
+            "Refresh an agent's skills from GitHub?",
+            "The agent's skills are replaced by what its repos hold now.",
+            "Skills not refreshed",
+        ),
+        (
+            "save_agent_skill_files",
+            {"agent_id": "ag", "preview": "x"},
+            "Save a change to an agent's skill?",
+            "The agent follows the new text from its next reply.",
+            "Skill not changed",
+        ),
     ],
 )
 def test_approved_words_for_each_call_kind(
@@ -554,3 +582,30 @@ def test_a_one_day_notebook_link_reads_singular() -> None:
 
     assert "Link expires: in 1 day" in lines(1)
     assert "Link expires: in 14 days" in lines(14)
+
+
+def test_a_skill_import_card_says_what_comes_in_and_from_where() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="sync_skills",
+        input={
+            "url": "https://github.com/o/r",
+            "branch": "dev",
+            "path": "skills",
+            "agent_name": "Daimon",
+            "content_hash": "h",
+            "origin_context_id": "secret",
+            "preview": "Adds: beta. Replaces: alpha.",
+        },
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.detail_lines == (
+        "Repo: https://github.com/o/r",
+        "Branch: dev",
+        "Folder: skills",
+        "Agent: Daimon",
+        "What it does: Adds: beta. Replaces: alpha.",
+    )

@@ -243,12 +243,19 @@ async def _journal_gap(
 #: Gated by sessions bound after server skills reached chat. A bind from before holds
 #: neither, yet it still proves every other card it gated.
 _SERVER_SKILL_TOOLS = frozenset({"add_server_skill", "approve_server_skill_update"})
-#: What a bind may predate, newest first: the connection tools (hidden or gated), then the
-#: server skill tools too. It proves only a call to some other tool.
-_NEWER_TOOLS = (
-    frozenset[str](),
-    CAPABILITY_TOOLS["connections"],
-    CAPABILITY_TOOLS["connections"] | _SERVER_SKILL_TOOLS,
+#: Gated by sessions bound after the skill imports and edits asked first.
+_SKILL_IMPORT_TOOLS = frozenset({"sync_skills", "save_agent_skill_files", "resync_agent_skills"})
+#: What a bind may predate: the connection tools (hidden or gated), then the server skill
+#: tools too, and, apart from those, the skill import tools. It proves only a call to some
+#: other tool.
+_NEWER_TOOLS = tuple(
+    imports | older
+    for imports in (frozenset[str](), _SKILL_IMPORT_TOOLS)
+    for older in (
+        frozenset[str](),
+        CAPABILITY_TOOLS["connections"],
+        CAPABILITY_TOOLS["connections"] | _SERVER_SKILL_TOOLS,
+    )
 )
 
 

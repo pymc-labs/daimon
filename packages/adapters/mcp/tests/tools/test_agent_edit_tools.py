@@ -96,7 +96,12 @@ async def test_save_skill_when_head_moved_then_saved_but_not_applied(runtime, mo
 
     monkeypatch.setattr(edits.agent_skill_files, "save_skill_files", fake_save)
     monkeypatch.setattr(edits.agent_changes, "apply_change", conflict)
-    out = await edits._save_skill_impl(runtime, make_auth(), "ag", "notes", "6", {"a.md": "x"})
+    files: dict[str, str | None] = {"a.md": "x"}
+    shown = await edits._save_skill_impl(runtime, make_auth(), "ag", "notes", "6", files)
+    assert shown.status == "preview", "a call with no hash saves nothing"
+    out = await edits._save_skill_impl(
+        runtime, make_auth(), "ag", "notes", "6", files, shown.content_hash, shown.plan
+    )
     assert (out.skill_id, out.version, out.applied) == ("notes", "7", False), "a conflict is data"
 
 
@@ -128,7 +133,10 @@ async def test_resync_when_owner_then_results_and_agent_link(runtime, monkeypatc
 
     monkeypatch.setattr(edits.agent_github, "resync", fake_resync)
     auth = make_auth(admin=False)
-    out = await edits._resync_impl(runtime, auth, "ag")
+    shown = await edits._resync_impl(runtime, auth, "ag")
+    assert shown.status == "preview", "a call with no hash syncs nothing"
+    seen.clear()
+    out = await edits._resync_impl(runtime, auth, "ag", shown.content_hash, shown.plan)
     assert seen["ma_agent_id"] == "ag", "the agent asked for reaches core"
     assert seen["sync"].app_id == "1", "the sync reads the deployment's GitHub app settings"
     assert [(r.name, r.action) for r in out.results] == [("notes", "updated")], "data, not text"
@@ -141,7 +149,7 @@ async def test_resync_when_not_owner_or_admin_then_tool_error(runtime, monkeypat
 
     monkeypatch.setattr(edits.agent_github, "resync", forbidden)
     with pytest.raises(ToolError, match="admin or an owner"):
-        await edits._resync_impl(runtime, make_auth(admin=False), "ag")
+        await edits._resync_impl(runtime, make_auth(admin=False), "ag")  # the preview reads too
 
 
 async def test_resync_when_github_not_configured_then_tool_error(runtime, monkeypatch):

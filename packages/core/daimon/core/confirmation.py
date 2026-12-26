@@ -890,6 +890,35 @@ def prompt_for_tool_call(
             f"Agent: {_short(agent)}",
             f"Source: {source_label}",
         )
+    elif call.tool_name == "sync_skills" and own_server:
+        agent = str(data.get("agent_name") or "")
+        action = "Import skills from GitHub"
+        title = f"{action}?"
+        denied_action = "Skills not imported"
+        consequence = (
+            f"These skills become text {agent} follows."
+            if agent
+            else "These skills join the shared skill library."
+        )
+        detail_lines = (
+            f"Repo: {_short(str(data.get('url') or ''))}",
+            f"Branch: {_short(str(data.get('branch') or 'main'))}",
+            f"Folder: {_short(str(data.get('path') or '') or 'top of the repo')}",
+            f"Agent: {_short(agent) if agent else 'none, library only'}",
+            f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",
+        )
+    elif call.tool_name == "resync_agent_skills" and own_server:
+        action = "Refresh an agent's skills from GitHub"
+        title = f"{action}?"
+        denied_action = "Skills not refreshed"
+        consequence = "The agent's skills are replaced by what its repos hold now."
+        detail_lines = (f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",)
+    elif call.tool_name == "save_agent_skill_files" and own_server:
+        action = "Save a change to an agent's skill"
+        title = f"{action}?"
+        denied_action = "Skill not changed"
+        consequence = "The agent follows the new text from its next reply."
+        detail_lines = (f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",)
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server

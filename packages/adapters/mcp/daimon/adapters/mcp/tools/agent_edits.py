@@ -3,8 +3,10 @@ owners and save a skill's files. Each calls what the web app's route calls."""
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal
 
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -29,6 +31,8 @@ from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 from daimon.core.defaults.loader import load_skill_descriptions
 from daimon.core.mcp_tool_listing import McpToolLister
 from daimon.core.skill_library import SyncedSkill
+from daimon.core.skill_sync.orchestrator import SourcePlan, SyncGate
+from daimon.core.skills.plan import confirmation_hash
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -60,6 +64,11 @@ class AgentSkillSaved:
     applied: bool
     """False when the agent already pinned this version."""
     web_url: WebUrl = None
+    status: Literal["preview", "saved"] = "saved"
+    plan: str | None = None
+    """For a preview: what saving would change, in plain words, to show the person."""
+    content_hash: str | None = None
+    """For a preview: pass it, with the same arguments, once the person agrees."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +76,11 @@ class AgentSkillsResynced:
     agent_id: str
     results: list[SyncedSkill]
     web_url: WebUrl = None
+    status: Literal["preview", "resynced"] = "resynced"
+    plan: str | None = None
+    """For a preview: what each source would add, replace and remove, in plain words."""
+    content_hash: str | None = None
+    """For a preview: pass it, with the same arguments, once the person agrees."""
 
 
 def _web_edit_deps(runtime: McpRuntime) -> AgentEditDeps:
@@ -188,8 +202,26 @@ async def _save_skill_impl(
     skill_id: str | None,
     version: str | None,
     files: dict[str, str | None],
+    content_hash: str | None = None,
+    preview: str | None = None,
 ) -> AgentSkillSaved:
     actor = _edit_actor(auth)
+    bound = _save_hash(agent_id, skill_id, version, files)
+    if content_hash is None:
+        return AgentSkillSaved(
+            agent_id=agent_id,
+            skill_id=skill_id or "",
+            version=version or "",
+            applied=False,
+            status="preview",
+            plan=_save_plan(agent_id, skill_id, files),
+            content_hash=bound,
+        )
+    if content_hash != bound or preview != _save_plan(agent_id, skill_id, files):
+        raise ToolError(
+            "The files differ from the preview, so nothing was saved. Call "
+            "save_agent_skill_files without content_hash to preview them again."
+        )
     try:
         saved = await agent_skill_files.save_skill_files(
             _edit_deps(runtime),
@@ -224,15 +256,72 @@ async def _save_skill_impl(
     )
 
 
-async def _resync_impl(
+def _save_hash(
+    agent_id: str, skill_id: str | None, version: str | None, files: dict[str, str | None]
+) -> str:
+    """A hash of the agent, skill, base version and every file's text, so a save is those."""
+    body = hashlib.sha256()
+    for path in sorted(files):
+        text = files[path]
+        body.update(path.encode())
+        body.update(b"\0" if text is None else b"\1" + text.encode())
+        body.update(b"\2")
+    return confirmation_hash(agent_id, skill_id or "", version or "", body.hexdigest())
+
+
+def _save_plan(agent_id: str, skill_id: str | None, files: dict[str, str | None]) -> str:
+    written = sorted(path for path, text in files.items() if text is not None)
+    kept = sorted(path for path, text in files.items() if text is None)
+    target = f"skill {skill_id}" if skill_id else "a new skill"
+    text = f"Saves {target} on agent {agent_id} with new text for: {', '.join(written) or 'none'}."
+    return text + (f" Keeps as they are: {', '.join(kept)}." if kept else "")
+
+
+def _plans_text(plans: list[SourcePlan]) -> str:
+    lines: list[str] = []
+    for plan in plans:
+        parts = [
+            f"{label} {', '.join(names)}"
+            for label, names in (
+                ("adds", plan.adds),
+                ("replaces", plan.replaces),
+                ("removes", plan.removes),
+            )
+            if names
+        ]
+        where = f"{plan.repo_url}, branch {plan.branch}, folder {plan.path or 'top of the repo'}"
+        lines.append(f"{where}: {'; '.join(parts) or 'no change to the skill list'}.")
+    return " ".join(lines) or "This agent has no repo skill sources."
+
+
+def _plans_hash(agent_id: str, plans: list[SourcePlan]) -> str:
+    return confirmation_hash(
+        agent_id, *(f"{p.repo_url}|{p.branch}|{p.path}|{p.digest}" for p in plans)
+    )
+
+
+async def _collect_plans(
     runtime: McpRuntime, auth: AuthIdentity, agent_id: str
-) -> AgentSkillsResynced:
+) -> tuple[list[SourcePlan], agent_github.ResyncResults]:
+    """What each source would do, read without changing anything: the gate says no to all."""
+    seen: list[SourcePlan] = []
+
+    async def decline(plan: SourcePlan) -> bool:
+        seen.append(plan)
+        return False
+
+    return seen, await _run_resync(runtime, auth, agent_id, gate=decline)
+
+
+async def _run_resync(
+    runtime: McpRuntime, auth: AuthIdentity, agent_id: str, *, gate: SyncGate | None
+) -> agent_github.ResyncResults:
     settings = runtime.settings
     if runtime.fernet is None:
         raise ToolError(agent_github.NOT_CONFIGURED)
     try:
         async with httpx.AsyncClient() as http:
-            resynced = await agent_github.resync(
+            return await agent_github.resync(
                 _web_edit_deps(runtime),
                 actor=_edit_actor(auth),
                 ma_agent_id=agent_id,
@@ -245,9 +334,53 @@ async def _resync_impl(
                     max_tarball_decompressed_bytes=settings.github.max_tarball_decompressed_bytes,
                 ),
                 audited=audit_to(auth, _RESYNCED),
+                gate=gate,
             )
     except AgentEditError as err:
         raise ToolError(str(err)) from err
+
+
+async def _resync_impl(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    agent_id: str,
+    content_hash: str | None = None,
+    preview: str | None = None,
+) -> AgentSkillsResynced:
+    if content_hash is None:
+        plans, _ = await _collect_plans(runtime, auth, agent_id)
+        text = _plans_text(plans)
+        return AgentSkillsResynced(
+            agent_id=agent_id,
+            results=[],
+            status="preview",
+            plan=text,
+            content_hash=_plans_hash(agent_id, plans),
+        )
+    changed = (
+        "The repositories changed since the preview, so nothing was synced. Call "
+        "resync_agent_skills without content_hash to preview them again."
+    )
+    plans, _ = await _collect_plans(runtime, auth, agent_id)
+    if _plans_hash(agent_id, plans) != content_hash or preview != _plans_text(plans):
+        raise ToolError(changed)
+    shown = {(p.repo_url, p.branch, p.path): p.digest for p in plans}
+
+    moved: list[str] = []
+
+    async def same_as_shown(plan: SourcePlan) -> bool:
+        if shown.get((plan.repo_url, plan.branch, plan.path)) == plan.digest:
+            return True
+        moved.append(plan.repo_url)
+        return False
+
+    resynced = await _run_resync(runtime, auth, agent_id, gate=same_as_shown)
+    if moved:
+        raise ToolError(
+            f"{', '.join(moved)} changed after the preview, so that source was not synced. "
+            "Other sources may have synced as shown. Call resync_agent_skills without "
+            "content_hash to preview again."
+        )
     links = await tenant_links(runtime, auth)
     return AgentSkillsResynced(
         agent_id=agent_id,
@@ -286,19 +419,52 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         files: dict[str, str | None],
         skill_id: str | None = None,
         version: str | None = None,
+        content_hash: str | None = None,
+        preview: str | None = None,
+        origin_context_id: str | None = None,
     ) -> AgentSkillSaved:
         """Edit an agent's skill file: publish text files as a new version of one of its skills,
         or a new skill when ``skill_id`` is left out, and pin it. A null file keeps its bytes
-        from ``version`` (the one you read)."""
-        return await _save_skill_impl(runtime, await _auth(ctx), agent_id, skill_id, version, files)
+        from ``version`` (the one you read).
+
+        A call without ``content_hash`` saves nothing: it returns ``plan`` and a ``content_hash``.
+        Show the plan to the person; once they agree, call again with the same arguments, that
+        ``content_hash``, ``plan`` as ``preview`` and your ``origin_context_id``. They approve it
+        on a card."""
+        auth = await _auth(ctx)
+        if content_hash is not None:
+            await require_card(
+                runtime,
+                auth,
+                tool_name="save_agent_skill_files",
+                origin_context_id=origin_context_id,
+            )
+        return await _save_skill_impl(
+            runtime, auth, agent_id, skill_id, version, files, content_hash, preview
+        )
 
     @mcp.tool
     async def resync_agent_skills(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, agent_id: str
+        ctx: Context,
+        agent_id: str,
+        content_hash: str | None = None,
+        preview: str | None = None,
+        origin_context_id: str | None = None,
     ) -> AgentSkillsResynced:
         """Sync an agent's repo skills now from their recorded repos; an unchanged skill is
-        skipped. Only an owner of the agent or an admin."""
-        return await _resync_impl(runtime, await _auth(ctx), agent_id)
+        skipped. Only an owner of the agent or an admin.
+
+        A call without ``content_hash`` syncs nothing: it returns ``plan``, what each repo
+        would add, replace and remove, and a ``content_hash``. Show the plan to the person; once
+        they agree, call again with that ``content_hash``, the ``plan`` as ``preview`` and your
+        ``origin_context_id``. They approve it on a card. A repo that changed since the preview
+        is not synced."""
+        auth = await _auth(ctx)
+        if content_hash is not None:
+            await require_card(
+                runtime, auth, tool_name="resync_agent_skills", origin_context_id=origin_context_id
+            )
+        return await _resync_impl(runtime, auth, agent_id, content_hash, preview)
 
 
 __all__ = ["register_agent_edit_tools"]

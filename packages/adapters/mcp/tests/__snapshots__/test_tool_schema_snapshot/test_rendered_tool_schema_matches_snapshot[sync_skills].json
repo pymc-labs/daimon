@@ -10,7 +10,13 @@
     "also attach them, preserving existing skills; omit it only to stock the library.",
     "Importing alone attaches nothing. Report returned source, branch, path and",
     "summary. Inspect the repo to choose ``path`` (empty means root); ``branch``",
-    "defaults to main. Importing is admin-only."
+    "defaults to main. Importing is admin-only.",
+    "",
+    "A call without ``content_hash`` only previews: it reads the repository and returns what",
+    "would be added, what would replace a skill already in the library and which agent gets",
+    "them. Show that to the person; only after they say yes, call again with the same",
+    "arguments, the preview's ``content_hash`` and its ``plan`` as ``preview``. The person",
+    "approves it on a card. A repository that changed since the preview imports nothing."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -29,6 +35,17 @@
       "branch": {
         "default": "main",
         "type": "string"
+      },
+      "content_hash": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "expected_ma_agent_id": {
         "anyOf": [
@@ -55,6 +72,17 @@
       "path": {
         "default": "",
         "type": "string"
+      },
+      "preview": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "url": {
         "type": "string"

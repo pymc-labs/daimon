@@ -34,6 +34,7 @@ import hashlib
 import tempfile
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -89,6 +90,7 @@ from daimon.core.skill_sync.fetcher import (
 from daimon.core.skill_sync.selfhosted import SelfHostedSkillSync, sync_writer
 from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.skills.attachments import delete_skill_unless_attached
+from daimon.core.skills.plan import digest
 from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
 from daimon.core.stores.connection_consents import end_for_change
@@ -209,6 +211,26 @@ class SyncReport:
     # Uploads succeeded; only the agents.update binding failed.
     attach_failures: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     retryable_failure: bool = False
+    #: A `gate` said no: nothing was uploaded, attached or deleted.
+    declined: bool = False
+
+
+@dataclass(frozen=True)
+class SourcePlan:
+    """What syncing one recorded source would do to an agent, read before it does anything."""
+
+    repo_url: str
+    branch: str
+    path: str
+    adds: tuple[str, ...]
+    replaces: tuple[str, ...]
+    removes: tuple[str, ...]
+    #: A hash of the files themselves, so an approval names this content, not a moving branch.
+    digest: str
+
+
+#: Asked once per fetched source, before any upload or delete; False stops the sync there.
+SyncGate = Callable[[SourcePlan], Awaitable[bool]]
 
 
 def _is_retryable_error(err: Exception) -> bool:
@@ -306,6 +328,19 @@ class _PendingSkill:
     repo_path: str
     skill_dir: Path
     prebuilt_zip: bytes | None
+
+
+def _pending_digest(items: list[_PendingSkill]) -> str:
+    """A hash of the skills' files, by name; a prebuilt zip counts by its bytes."""
+    h = hashlib.sha256()
+    for item in items:
+        h.update(item.name.encode())
+        h.update(b"\0")
+        if item.prebuilt_zip is not None:
+            h.update(hashlib.sha256(item.prebuilt_zip).digest())
+        else:
+            h.update(digest([item.skill_dir]).encode())
+    return h.hexdigest()
 
 
 async def _process_one(
@@ -542,8 +577,12 @@ async def sync_agent_skills(
     max_tarball_bytes: int = 50 * 1024 * 1024,
     max_tarball_decompressed_bytes: int = DEFAULT_MAX_TARBALL_DECOMPRESSED_BYTES,
     max_tarball_members: int = MAX_TARBALL_MEMBERS,
+    gate: SyncGate | None = None,
 ) -> SyncReport:
     """Sync an agent's skill repos using its active GitHub App grants.
+
+    With a `gate`, each fetched source is shown to it first (what it would add, replace and
+    remove, and a hash of its files); the first `False` ends the sync before anything changes.
 
     A repo without a grant is fetched anonymously, allowing public skills.
     Private repos need a grant on this agent before their tarball can be read.
@@ -699,6 +738,41 @@ async def sync_agent_skills(
                     skill_dir=entry.skill_dir,
                     prebuilt_zip=entry.prebuilt_zip,
                 )
+
+        if gate is not None:
+            async with sessionmaker() as session:
+                held = await list_user_skills_for_agent(
+                    session,
+                    tenant_id=tenant_id,
+                    principal_id=ledger_principal_id,
+                    agent_name=agent_name,
+                )
+            held_names = {row.name for row in held}
+            for repo in repos:
+                if repo.url not in successfully_fetched:
+                    continue
+                mine = sorted(
+                    (item for item in pending.values() if item.repo_url == repo.url),
+                    key=lambda item: item.name,
+                )
+                plan = SourcePlan(
+                    repo_url=repo.url,
+                    branch=repo.branch,
+                    path=repo.path,
+                    adds=tuple(item.name for item in mine if item.name not in held_names),
+                    replaces=tuple(item.name for item in mine if item.name in held_names),
+                    removes=tuple(
+                        sorted(
+                            row.name
+                            for row in held
+                            if row.source_repo_url == repo.url and row.name not in pending
+                        )
+                    ),
+                    digest=_pending_digest(mine),
+                )
+                if not await gate(plan):
+                    report.declined = True
+                    return report
 
         # Recheck a bound target after any successful repo fetch and before
         # upload or orphan cleanup. Even an empty tarball can trigger orphan

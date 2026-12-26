@@ -42,3 +42,16 @@ library. OpenAI uploads each version of a custom or channel skill, and a skill
 over its size limit is off there. Gemini carries the default skills only.
 Self-hosted agents follow too, from Daimon's own library.
 <!-- /knowledge -->
+
+## Skills changed from chat ask first
+
+An agent that imports skills from GitHub, edits a skill's files or refreshes its
+repo skills first shows a preview. It names the repository, branch and folder,
+the skills it adds, the library skills it replaces and the agent that gets them.
+
+You approve that same preview on a confirmation card. If the repository changed
+after the preview, nothing is imported and the agent must preview again.
+
+A routine, a scheduled run or an agent key is refused. The web app, the
+`daimon` command line and Daimon's own sync of a repository an admin connected
+work as before. With approval cards turned off, these tools do nothing from chat.

@@ -268,6 +268,9 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "rotate_watch_key": "watch_id",
     "update_watch": "expected_revision",
     "add_skill": "content_hash",
+    "sync_skills": "content_hash",
+    "save_agent_skill_files": "content_hash",
+    "resync_agent_skills": "content_hash",
     # Listing names no skill and changes nothing; adding one reaches the whole library.
     "add_server_skill": "skill",
     "lead_intake_resolve": "resolution",
