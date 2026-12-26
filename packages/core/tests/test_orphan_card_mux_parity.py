@@ -43,11 +43,16 @@ def row(*, marker: datetime | None = NOW, account: UUID | None = ACCOUNT) -> Thr
 STOPS: dict[str, dict[str, object]] = {
     "failed": {"type": "retries_exhausted"},
     "waits-for-approval": {"type": "requires_action", "event_ids": ["event-tool"]},
+    "an-old-pause": {"type": "requires_action", "event_ids": ["event-tool"]},
 }
 
 
 def events(
-    *, old: bool = False, user: bool = True, stop: dict[str, object] | None = None
+    *,
+    old: bool = False,
+    user: bool = True,
+    stop: dict[str, object] | None = None,
+    approved: bool = False,
 ) -> list[dict[str, object]]:
     processed = NOW - timedelta(seconds=1) if old else NOW
     result: list[dict[str, object]] = (
@@ -71,6 +76,17 @@ def events(
     )
     if stop:
         result[-1]["stop_reason"] = stop
+    if approved:  # the turn paused for an approval, got it, and went on to its answer
+        pause = turn_events(agent_text="", usage_event_id=None, now=processed, event_id_suffix="-p")
+        pause[-1]["stop_reason"] = STOPS["waits-for-approval"]
+        approval: dict[str, object] = {
+            "id": "event-approval",
+            "type": "user.tool_confirmation",
+            "processed_at": processed.isoformat(),
+            "result": "allow",
+            "tool_use_id": "event-tool",
+        }
+        result[1:1] = [pause[-1], approval]
     return result
 
 
@@ -102,9 +118,10 @@ def replies(
                     200,
                     json={
                         "data": events(
-                            old=scenario == "old",
+                            old=scenario in ("old", "an-old-pause"),
                             user=scenario != "no-user",
                             stop=STOPS.get(scenario),
+                            approved=scenario == "approved",
                         ),
                         "has_more": False,
                         "next_page": None,
@@ -146,6 +163,7 @@ def test_the_read_deadline_is_unchanged() -> None:
         ({"status": "idle"}, "no-user", None),
         ({"status": "idle"}, "no-marker", None),
         ({"status": "idle"}, "failed", None),
+        ({"status": "idle"}, "approved", "Recovered answer"),
     ],
 )
 async def test_status_only_read_and_recovery_match_main(
@@ -162,7 +180,14 @@ async def test_status_only_read_and_recovery_match_main(
 
 @pytest.mark.parametrize(
     ("scenario", "finished"),
-    [("current", True), ("failed", True), ("no-user", True), ("waits-for-approval", False)],
+    [
+        ("current", True),
+        ("failed", True),
+        ("no-user", True),
+        ("waits-for-approval", False),
+        ("approved", True),
+        ("an-old-pause", False),
+    ],
 )
 async def test_an_idle_session_is_finished_unless_it_waits_for_an_approval(
     scenario: str, finished: bool

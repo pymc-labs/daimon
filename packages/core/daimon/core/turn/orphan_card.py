@@ -76,6 +76,12 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
                 timeout_s=4
             )
             current = current_turn_events(events)
+            state = TurnState()
+            for event in current:
+                state = apply(state, event)
+            if state.stop_reason is not None and state.stop_reason.type == "requires_action":
+                # Idle, but held open for an approval nobody can give now: it needs the interrupt.
+                return OrphanTurn(False)
             # A marker committed before the user.message send can coexist with
             # an idle previous turn. Never deliver that old answer as this one.
             user_events = [event for event in current if event.type == "user.message"]
@@ -89,12 +95,6 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
                 or processed_at.astimezone(UTC) < row.active_turn_started_at
             ):
                 return OrphanTurn(True)
-            state = TurnState()
-            for event in current:
-                state = apply(state, event)
-            if state.stop_reason is not None and state.stop_reason.type == "requires_action":
-                # Idle, but held open for an approval nobody can give now: it needs the interrupt.
-                return OrphanTurn(False)
             if (
                 state.error is not None
                 or state.stop_reason is None
