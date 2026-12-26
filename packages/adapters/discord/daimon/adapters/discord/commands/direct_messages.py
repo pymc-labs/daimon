@@ -103,6 +103,7 @@ from daimon.core.stores.direct_messages import (
     dm_enabled,
     get_conversation,
     get_dm_agent_name,
+    note_handled_message,
 )
 from daimon.core.stores.domain import Role, TaskContinuationRow, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
@@ -1292,6 +1293,15 @@ class DirectMessageCog(commands.Cog):
             for g in message.author.mutual_guilds
         )
         if await claim_message(self.bot.runtime, message, tenants):
+            # Answered here, so a catch-up after a restart must not answer it again.
+            async with self.bot.runtime.sessionmaker.begin() as session:
+                await note_handled_message(
+                    session,
+                    platform="discord",
+                    route_key=str(message.channel.id),
+                    external_user_id=str(message.author.id),
+                    message_id=str(message.id),
+                )
             return
         if pending is None:
             pending = self._open_pick(key)

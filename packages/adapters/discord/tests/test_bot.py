@@ -2677,22 +2677,79 @@ async def test_startup_scan_replays_unseen_addressed_messages_through_live_gates
     assert channel.history.call_args.kwargs["oldest_first"]
 
 
+def _minutes_ago(minutes: float) -> int:
+    """The id Discord would give a message sent that long ago."""
+    from datetime import UTC, datetime, timedelta
+
+    return discord.utils.time_snowflake(datetime.now(UTC) - timedelta(minutes=minutes))
+
+
 async def _private_chat(
     db_session_factory: async_sessionmaker[AsyncSession],
     *,
     route_key: str,
     user_id: str,
-    handled: tuple[str, ...] = (),
-    idle_minutes: int = 1,
     workspace_id: str,
+    handled: tuple[int, ...] = (),
+    idle_minutes: float = 1,
+    archived: bool = False,
 ) -> None:
-    """One private chat, last active `idle_minutes` ago, that already holds `handled` messages."""
+    """One private chat, last active `idle_minutes` ago, that has claimed and answered `handled`."""
     from datetime import UTC, datetime, timedelta
 
-    from daimon.core._models import DirectMessageConversation
+    from daimon.core.stores.direct_messages import OwnerDmFence, claim_message, finish_message
     from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+    from sqlalchemy import text
 
-    async with db_session_factory() as session:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, workspace_id=workspace_id)
+        account = await make_account(session, tenant=tenant)
+        conversation = await make_dm_conversation(
+            session,
+            tenant=tenant,
+            account_id=account.id,
+            route_key=route_key,
+            external_user_id=user_id,
+            workspace_id=workspace_id,
+            scope_id=f"dm:{route_key}",
+        )
+        for message_id in handled:
+            claimed = await claim_message(
+                session,
+                fence=OwnerDmFence("discord", user_id),
+                route_key=route_key,
+                message_ids=(str(message_id),),
+                expected_scope_id=conversation.scope_id,
+                claimed_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            assert claimed is not None
+            assert await finish_message(session, conversation=claimed, history=None)
+        await session.execute(
+            text(
+                "UPDATE direct_message_conversations SET updated_at = now() - :idle * interval '1 minute' "
+                "WHERE route_key = :route"
+            ),
+            {"idle": idle_minutes, "route": route_key},
+        )
+        if archived:
+            await session.execute(
+                text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": tenant.id}
+            )
+
+
+async def _switch_private_chat(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    *,
+    route_key: str,
+    user_id: str,
+    workspace_id: str,
+    started_minutes_ago: float,
+) -> None:
+    """The person moves the same private chat to another workspace, `started_minutes_ago`."""
+    from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+    from sqlalchemy import text
+
+    async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, workspace_id=workspace_id)
         account = await make_account(session, tenant=tenant)
         await make_dm_conversation(
@@ -2702,13 +2759,15 @@ async def _private_chat(
             route_key=route_key,
             external_user_id=user_id,
             workspace_id=workspace_id,
-            scope_id=f"dm:{route_key}",
+            scope_id=f"dm:{route_key}:moved",
         )
-        row = await session.get(DirectMessageConversation, ("discord", route_key, user_id))
-        assert row is not None
-        row.recent_message_ids = list(handled)
-        row.updated_at = datetime.now(UTC) - timedelta(minutes=idle_minutes)
-        await session.commit()
+        await session.execute(
+            text(
+                "UPDATE direct_message_conversations SET updated_at = now() - :ago * interval '1 minute' "
+                "WHERE route_key = :route"
+            ),
+            {"ago": started_minutes_ago, "route": route_key},
+        )
 
 
 def _private_message(message_id: int, *, user_id: int, bot: bool = False) -> SimpleNamespace:
@@ -2716,8 +2775,11 @@ def _private_message(message_id: int, *, user_id: int, bot: bool = False) -> Sim
 
 
 def _private_channel(*messages: SimpleNamespace) -> MagicMock:
+    """A private channel whose history, like Discord's, holds only what is after `after`."""
     channel = MagicMock(spec=discord.DMChannel)
-    channel.history = MagicMock(return_value=_AsyncIter(list(messages)))
+    channel.history = MagicMock(
+        side_effect=lambda after, **_: _AsyncIter([m for m in messages if m.id > after.id])
+    )
     return channel
 
 
@@ -2726,13 +2788,18 @@ async def _replay_private(
     channels: dict[int, MagicMock],
     *,
     chats_per_guild: int = 25,
-) -> tuple[AsyncMock, MagicMock]:
+    minutes: int = 15,
+    served: list[int] | None = None,
+) -> AsyncMock:
     from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 
     runtime = _make_runtime(db_session_factory)
-    runtime.settings.discord.startup_replay_minutes = 15
+    runtime.settings.discord.startup_replay_minutes = minutes
     runtime.settings.discord.startup_replay_channels_per_guild = chats_per_guild
     runtime.settings.discord.startup_replay_messages_per_channel = 100
+    if served is not None:
+        runtime.settings.environment.name = "staging"
+        runtime.settings.discord.command_guild_ids = served
     bot = make_bot(runtime)
     cog = DirectMessageCog(bot)
     live_path = AsyncMock()
@@ -2745,35 +2812,147 @@ async def _replay_private(
             await bot._replay_missed_messages()  # pyright: ignore[reportPrivateUsage]
     finally:
         await _finish_bot_work(bot)
-    return live_path, bot.get_channel
+    return live_path
+
+
+def _arrived(live_path: AsyncMock) -> list[int]:
+    return [call.args[0].id for call in live_path.await_args_list]
 
 
 async def test_startup_scan_replays_a_private_message_missed_during_the_restart(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    answered, missed = _minutes_ago(3), _minutes_ago(2)
     await _private_chat(
         db_session_factory,
         route_key="9001",
         user_id="71",
-        handled=("100",),
+        handled=(answered,),
         workspace_id="801100001",
     )
-    already = _private_message(100, user_id=71)
-    missed = _private_message(101, user_id=71)
-    someone_else = _private_message(102, user_id=72)
-    ours = _private_message(103, user_id=71, bot=True)
-    channel = _private_channel(already, missed, someone_else, ours)
+    channel = _private_channel(
+        _private_message(answered, user_id=71),
+        _private_message(missed, user_id=71),
+        _private_message(missed + 1, user_id=72),
+        _private_message(missed + 2, user_id=71, bot=True),
+    )
 
-    live_path, _ = await _replay_private(db_session_factory, {9001: channel})
+    live_path = await _replay_private(db_session_factory, {9001: channel})
 
-    live_path.assert_awaited_once_with(missed)
+    assert _arrived(live_path) == [missed]
+    assert channel.history.call_args.kwargs["after"].id == answered, (
+        "nothing at or before the newest message the chat already holds is read"
+    )
     assert channel.history.call_args.kwargs["limit"] == 100
     assert channel.history.call_args.kwargs["oldest_first"]
+
+
+async def test_a_chat_moved_to_another_workspace_replays_nothing_from_before_the_move(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    before_one, before_two, after = _minutes_ago(12), _minutes_ago(11), _minutes_ago(2)
+    await _private_chat(
+        db_session_factory,
+        route_key="9031",
+        user_id="73",
+        handled=(before_one, before_two),
+        workspace_id="801100031",
+    )
+    await _switch_private_chat(
+        db_session_factory,
+        route_key="9031",
+        user_id="73",
+        workspace_id="801100032",
+        started_minutes_ago=5,
+    )
+    channel = _private_channel(
+        _private_message(before_one, user_id=73),
+        _private_message(before_two, user_id=73),
+        _private_message(after, user_id=73),
+    )
+
+    live_path = await _replay_private(db_session_factory, {9031: channel})
+
+    assert _arrived(live_path) == [after], "the old conversation's messages stay with it"
+
+
+async def test_a_chat_with_more_than_fifty_answered_messages_replays_only_the_newer_one(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    answered = [_minutes_ago(50 - i * 0.2) for i in range(60)]
+    missed = _minutes_ago(2)
+    await _private_chat(
+        db_session_factory,
+        route_key="9041",
+        user_id="74",
+        handled=tuple(answered),
+        workspace_id="801100041",
+    )
+    channel = _private_channel(
+        *(_private_message(i, user_id=74) for i in answered), _private_message(missed, user_id=74)
+    )
+
+    live_path = await _replay_private(db_session_factory, {9041: channel}, minutes=60)
+
+    assert _arrived(live_path) == [missed], "the first ten were answered too, though not listed"
+
+
+async def test_a_message_that_answered_a_workflow_question_is_not_replayed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.stores.direct_messages import note_handled_message
+
+    asked_for, answer, missed = _minutes_ago(6), _minutes_ago(4), _minutes_ago(2)
+    await _private_chat(
+        db_session_factory,
+        route_key="9051",
+        user_id="75",
+        handled=(asked_for,),
+        workspace_id="801100051",
+    )
+    async with db_session_factory.begin() as session:
+        await note_handled_message(
+            session,
+            platform="discord",
+            route_key="9051",
+            external_user_id="75",
+            message_id=str(answer),
+        )
+    channel = _private_channel(
+        _private_message(asked_for, user_id=75),
+        _private_message(answer, user_id=75),
+        _private_message(missed, user_id=75),
+    )
+
+    live_path = await _replay_private(db_session_factory, {9051: channel})
+
+    assert _arrived(live_path) == [missed]
+
+
+async def test_a_new_chat_with_nothing_claimed_reads_from_the_moment_it_started(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    earlier, later = _minutes_ago(9), _minutes_ago(2)
+    await _private_chat(
+        db_session_factory,
+        route_key="9061",
+        user_id="76",
+        workspace_id="801100061",
+        idle_minutes=5,
+    )
+    channel = _private_channel(
+        _private_message(earlier, user_id=76), _private_message(later, user_id=76)
+    )
+
+    live_path = await _replay_private(db_session_factory, {9061: channel})
+
+    assert _arrived(live_path) == [later]
 
 
 async def test_startup_scan_leaves_private_chats_outside_the_window_and_over_the_cap(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    ids = {n: _minutes_ago(0.5) + n for n in (1, 2, 3)}
     await _private_chat(
         db_session_factory, route_key="9011", user_id="81", workspace_id="801100011"
     )
@@ -2788,23 +2967,52 @@ async def test_startup_scan_leaves_private_chats_outside_the_window_and_over_the
         workspace_id="801100013",
     )
     channels = {
-        9011: _private_channel(_private_message(201, user_id=81)),
-        9012: _private_channel(_private_message(202, user_id=82)),
-        9013: _private_channel(_private_message(203, user_id=83)),
+        9011: _private_channel(_private_message(ids[1], user_id=81)),
+        9012: _private_channel(_private_message(ids[2], user_id=82)),
+        9013: _private_channel(_private_message(ids[3], user_id=83)),
     }
 
-    live_path, _ = await _replay_private(db_session_factory, channels, chats_per_guild=1)
+    live_path = await _replay_private(db_session_factory, channels, chats_per_guild=1)
 
-    assert [call.args[0].id for call in live_path.await_args_list] == [201], (
+    assert _arrived(live_path) == [ids[1]], (
         "only the newest chat inside the window is read when the cap is one"
     )
     channels[9012].history.assert_not_called()
     channels[9013].history.assert_not_called()
 
 
+async def test_archived_and_unserved_workspaces_do_not_take_a_place_under_the_cap(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    mine = _minutes_ago(0.5)
+    await _private_chat(
+        db_session_factory, route_key="9071", user_id="91", workspace_id="801100071", archived=True
+    )
+    await _private_chat(
+        db_session_factory, route_key="9072", user_id="92", workspace_id="801100072", idle_minutes=2
+    )
+    await _private_chat(
+        db_session_factory, route_key="9073", user_id="93", workspace_id="801100073", idle_minutes=3
+    )
+    channels = {
+        9071: _private_channel(_private_message(mine, user_id=91)),
+        9072: _private_channel(_private_message(mine + 1, user_id=92)),
+        9073: _private_channel(_private_message(mine + 2, user_id=93)),
+    }
+
+    live_path = await _replay_private(
+        db_session_factory, channels, chats_per_guild=1, served=[801100073]
+    )
+
+    assert _arrived(live_path) == [mine + 2]
+    channels[9071].history.assert_not_called()
+    channels[9072].history.assert_not_called()
+
+
 async def test_one_unreadable_private_chat_does_not_stop_the_next(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    missed = _minutes_ago(0.5)
     await _private_chat(
         db_session_factory, route_key="9021", user_id="91", workspace_id="801100021"
     )
@@ -2813,11 +3021,72 @@ async def test_one_unreadable_private_chat_does_not_stop_the_next(
     )
     broken = _private_channel()
     broken.history = MagicMock(side_effect=discord.Forbidden(MagicMock(status=403), "no access"))
-    channels = {9021: broken, 9022: _private_channel(_private_message(301, user_id=92))}
+    channels = {9021: broken, 9022: _private_channel(_private_message(missed, user_id=92))}
 
-    live_path, _ = await _replay_private(db_session_factory, channels)
+    live_path = await _replay_private(db_session_factory, channels)
 
-    assert [call.args[0].id for call in live_path.await_args_list] == [301]
+    assert _arrived(live_path) == [missed]
+
+
+async def test_a_replayed_private_message_meets_the_live_checks_and_costs_nothing_when_access_is_gone(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Private chats switched off after the message was sent: replay reaches the real cog, which refuses."""
+    import httpx
+    from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+    from daimon.core.stores.direct_messages import set_dm_enabled
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+    from sqlalchemy import text
+    from structlog.testing import capture_logs
+
+    missed = _minutes_ago(1)
+    await _private_chat(
+        db_session_factory, route_key="9081", user_id="94", workspace_id="801100081"
+    )
+    async with db_session_factory.begin() as session:
+        tenant_id = (
+            await session.execute(text("SELECT tenant_id FROM direct_message_conversations"))
+        ).scalar_one()
+        await set_dm_enabled(session, tenant_id=tenant_id, enabled=False)
+    provider_calls: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        provider_calls.append(request.url.path)
+        return httpx.Response(404, json={"error": {"type": "not_found_error", "message": "none"}})
+
+    runtime = replace(_make_runtime(db_session_factory), anthropic=build_fake_anthropic(provider))
+    runtime.settings.discord.startup_replay_minutes = 15
+    runtime.settings.discord.startup_replay_channels_per_guild = 25
+    runtime.settings.discord.startup_replay_messages_per_channel = 100
+    bot = make_bot(runtime)
+    cog = DirectMessageCog(bot)
+    bot.get_cog = MagicMock(return_value=cog)  # type: ignore[method-assign]
+    channel = _private_channel()
+    message = MagicMock(spec=discord.Message)
+    message.id = missed
+    message.author = SimpleNamespace(id=94, bot=False, mutual_guilds=[])
+    message.channel = channel
+    message.channel.id = 9081
+    message.channel.send = AsyncMock()
+    message.content = "hello again"
+    channel.history = MagicMock(return_value=_AsyncIter([message]))
+    bot.get_channel = MagicMock(return_value=channel)  # type: ignore[method-assign]
+    try:
+        with capture_logs() as logs:
+            async with asyncio.timeout(5):
+                await bot._replay_missed_messages()  # pyright: ignore[reportPrivateUsage]
+                await _finish_bot_work(bot)
+    finally:
+        await cog.cog_unload()
+
+    channel.history.assert_called_once()
+    assert any(
+        entry.get("event") == "discord.dm.suppressed"
+        and entry.get("reason") == "active_access_revoked"
+        for entry in logs
+    ), "the live path refused it"
+    message.channel.send.assert_not_awaited()
+    assert provider_calls == [], "no model call was made for a person who may not ask any more"
 
 
 @pytest.mark.parametrize("status", ["pending", "failed"])

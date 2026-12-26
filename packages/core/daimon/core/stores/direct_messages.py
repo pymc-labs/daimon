@@ -150,20 +150,60 @@ async def get_conversation(
     return None if row is None else DirectMessageRow.model_validate(row)
 
 
+@dataclass(frozen=True, slots=True)
+class PrivateChat:
+    """A private chat with the time its row last changed and its workspace's platform id.
+
+    `changed_at` is when the conversation started if no message has been claimed in it
+    since: only starting, claiming and finishing change the row, and finishing needs a
+    claim.
+    """
+
+    row: DirectMessageRow
+    changed_at: datetime
+    workspace_external_id: str
+
+
 async def list_recent_private_chats(
     session: AsyncSession, *, platform: str, cutoff: datetime, limit: int
-) -> list[DirectMessageRow]:
-    """The private chats active since `cutoff`, newest first, at most `limit`."""
-    rows = await session.scalars(
-        select(DirectMessageConversation)
+) -> list[PrivateChat]:
+    """The private chats of workspaces that are not archived, active since `cutoff`, newest first.
+
+    A chat of an archived workspace is left out before `limit` applies, so it never takes
+    the place of a live one.
+    """
+    rows = await session.execute(
+        select(DirectMessageConversation, Tenant.external_id)
+        .join(Tenant, Tenant.id == DirectMessageConversation.tenant_id)
         .where(
             DirectMessageConversation.platform == platform,
             DirectMessageConversation.updated_at >= cutoff,
+            Tenant.archived_at.is_(None),
         )
         .order_by(DirectMessageConversation.updated_at.desc())
         .limit(limit)
     )
-    return [DirectMessageRow.model_validate(row) for row in rows]
+    return [
+        PrivateChat(DirectMessageRow.model_validate(row), row.updated_at, external_id)
+        for row, external_id in rows
+    ]
+
+
+async def note_handled_message(
+    session: AsyncSession, *, platform: str, route_key: str, external_user_id: str, message_id: str
+) -> None:
+    """Record a message another path answered (a workflow's question) as handled in its chat.
+
+    It then counts with the claimed ones: a catch-up after a restart skips it. A chat that
+    does not exist has nothing to record.
+    """
+    row = await session.get(
+        DirectMessageConversation, (platform, route_key, external_user_id), with_for_update=True
+    )
+    if row is None or message_id in row.recent_message_ids:
+        return
+    row.recent_message_ids = [*row.recent_message_ids, message_id][-50:]
+    await session.flush()
 
 
 async def get_conversation_in_scope(
