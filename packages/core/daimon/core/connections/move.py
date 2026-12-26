@@ -213,7 +213,9 @@ async def keep_data_servers(
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
             kept = {row.agent_id for row in rows}
             for agent in agents:
-                if agent.name in server.agents and str(agent.id) not in kept:
+                # A data server's list takes names only.
+                listed = server.lists_agent(name=agent.name, agent_id=None)
+                if listed and str(agent.id) not in kept:
                     place = await Place.read(session, deps, tenant_id, agent)
                     if not place.late:
                         await place.keep(server, reads, conn, agent)
