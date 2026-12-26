@@ -31,9 +31,11 @@ from daimon.core.features.tool_gate import SESSION_KEPT_TOOLS
 from daimon.core.ma_resolver import MAResolverMissError, ResolverCache, new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef
+from daimon.core.stores import external_ids
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, FundingMode, Role, TenantRow
+from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -61,6 +63,7 @@ from mux.testing.drivers.anthropic.ma import (
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from daimon.testing.factories import (  # isort: skip
     make_account,
@@ -724,6 +727,51 @@ async def test_admit_happy_path_returns_admission_with_retrieved_agent_and_accou
     assert admission.account_id == principal.account_id, (
         "account_id must match the principal resolved for this (platform, external_id)"
     )
+
+
+@pytest.mark.parametrize(
+    ("platform", "move_fails"),
+    [
+        ("discord", False),
+        ("slack", False),
+        ("teams", False),
+        pytest.param("discord", True, marks=pytest.mark.fresh_schema),
+    ],
+)
+async def test_a_first_message_is_answered_and_takes_the_links_held_for_its_sender(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    platform: str,
+    move_fails: bool,
+) -> None:
+    """A failed move leaves the link held and the turn admitted."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None, platform=platform)
+    tie = ExternalId(EMAIL, "held@example.com", IMPORTED, None, platform, "user-1")
+    await external_ids.add_if_free(db_session, tenant_id=tenant.id, account_id=None, tie=tie)
+    if move_fails:
+        await db_session.execute(
+            text("ALTER TABLE account_external_ids ADD CONSTRAINT refuse CHECK (kind <> 'email')")
+        )
+    await db_session.commit()
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+
+    with capture_logs() as logs:
+        admission = await admit_chat(deps, tenant, platform=platform, now=_NOW)
+
+    async with db_session_factory() as session:
+        email = await external_ids.get(session, account_id=admission.account_id, kind=EMAIL)
+        held = await external_ids.held(
+            session, tenant_id=tenant.id, platform=platform, platform_user_id="user-1"
+        )
+    assert (None if email is None else email.value, [t.value for t in held]) == (
+        (None, ["held@example.com"]) if move_fails else ("held@example.com", [])
+    )
+    said = [line for line in logs if line["event"] == "identity.held_links_not_moved"]
+    assert len(said) == int(move_fails)
+    assert "held@example.com" not in str(logs), "the log names no email"
 
 
 async def test_admission_limits_follow_their_settings(

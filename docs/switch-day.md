@@ -295,8 +295,8 @@ you can reword it. Step 17 returns to the skipped places.
 daimon cutover links import --tenant "$TENANT" --export "$LINKS"
 ```
 
-Review conflicts and links that wait for an account. Do not replace an existing
-link to make the totals match.
+Review conflicts. A waiting link moves when its person first uses Daimon. Do not
+replace an existing link to make the totals match.
 
 <!-- step start -->
 ### 15. Start for acceptance

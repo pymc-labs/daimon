@@ -2,7 +2,8 @@
 
 One home in two states. `account_external_ids` holds a tie to a Daimon account, one per
 kind. `pending_identity_links` holds a tie made for a chat user with no account yet (an
-admin's or an import's); `apply_pending` moves it once their account exists.
+admin's or an import's); `identity.get_or_create_platform_principal` moves it with
+`apply_pending` when it makes their account.
 
 Nothing reads these tables in place of `github_user_links` and `account_github_links` yet:
 those stay the GitHub links' home. Migration `0257_copy_github_links` copied each link
@@ -330,15 +331,30 @@ async def apply_pending(
     platform_user_id: str,
     account_id: uuid.UUID,
 ) -> int:
-    """Move the ties held for a chat user onto their account, once it exists. A kind the
-    account already has keeps its own tie; the held one is dropped. How many moved."""
+    """Move the ties held for a chat user onto their account, once it exists. How many moved.
+
+    It never gives more than running the import again would. A value another account of the
+    tenant has stays held. So does one held for another chat user too: whether two chat ids
+    are one person is in the import's file, not here. A kind the account already has keeps
+    its own tie; the held one is dropped."""
     moved = await session.execute(
         text(
             """
             WITH gone AS (
-                DELETE FROM pending_identity_links
-                WHERE tenant_id = :tenant AND platform = :platform
-                  AND platform_user_id = :user
+                DELETE FROM pending_identity_links h
+                WHERE h.tenant_id = :tenant AND h.platform = :platform
+                  AND h.platform_user_id = :user
+                  AND NOT EXISTS (
+                      SELECT 1 FROM account_external_ids a
+                      WHERE a.tenant_id = h.tenant_id AND a.kind = h.kind
+                        AND lower(a.value) = lower(h.value) AND a.account_id <> :account
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pending_identity_links o
+                      WHERE o.tenant_id = h.tenant_id AND o.kind = h.kind
+                        AND lower(o.value) = lower(h.value)
+                        AND (o.platform, o.platform_user_id) <> (h.platform, h.platform_user_id)
+                  )
                 RETURNING kind, value, label, how, made_by_account_id, made_at
             )
             INSERT INTO account_external_ids (

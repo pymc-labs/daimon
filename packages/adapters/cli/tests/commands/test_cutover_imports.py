@@ -11,6 +11,7 @@ import pytest
 from daimon.adapters.cli.commands.cutover import cutover_app, links
 from daimon.core.stores import external_ids
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -155,6 +156,67 @@ async def test_account_links_import_once_and_never_replace_a_link(
 
     again = await run(dry_run=False)
     assert _counts(again) == "0 0 4 10 1", "nothing twice"
+
+
+async def test_a_first_message_gives_no_link_that_running_the_import_again_would_not(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+    export = links.parse_export(
+        {
+            "people": [
+                _person("p0", email="a0@example.com"),
+                _person("p1", email="b1@example.com"),
+                _person("p2", email="c2@example.com"),
+                _person("p3", email="d3@example.com", status="suspended"),
+                _person("p4", email="same@example.com"),
+                _person("p5", email="same@example.com"),
+            ],
+            "identities": [
+                *(_identity(f"p{n}", "discord", _user(n)) for n in range(6)),
+                # One person with two chat ids.
+                _identity("p2", "discord", _user(12)),
+                _identity("p0", GITHUB, "101"),
+            ],
+        }
+    )
+
+    async def run() -> Lines:
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant.id, export=export, dry_run=False)
+        return out
+
+    async def emails(accounts: dict[int, uuid.UUID]) -> dict[int, str]:
+        async with sessions() as db:
+            found = {
+                n: await external_ids.get(db, account_id=a, kind=EMAIL) for n, a in accounts.items()
+            }
+        return {n: tie.value for n, tie in found.items() if tie is not None}
+
+    assert _counts(await run()) == "0 4 0 3 0"
+    async with sessions.begin() as db:
+        # Someone else took p1's email before p1 first wrote.
+        taker = await make_account(db, tenant=tenant)
+        own = ExternalId(EMAIL, "b1@example.com", "google_sign_in")
+        await external_ids.link(db, tenant_id=tenant.id, account_id=taker.id, tie=own)
+    accounts: dict[int, uuid.UUID] = {}
+    for n in range(6):
+        async with sessions.begin() as db:
+            principal = await get_or_create_platform_principal(
+                db, tenant_id=tenant.id, platform="discord", external_id=_user(n)
+            )
+        accounts[n] = principal.account_id
+    first = await emails(accounts)
+    assert first == {0: "a0@example.com"}
+
+    out = await run()
+
+    who = f"discord user {_user(0)}"
+    assert f"{who}: email: already there" in out and f"{who}: github: already there" in out
+    # The export knows that p2's two chat ids are one person; the held links do not.
+    assert await emails(accounts) == {**first, 2: "c2@example.com"}
 
 
 def test_a_links_export_refuses_what_it_cannot_read_safely() -> None:
