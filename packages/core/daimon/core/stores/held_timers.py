@@ -236,7 +236,7 @@ async def list_unrunnable_timers(
             caller_id=timer.external_user_id,
             target_ma_agent_id=agent_id,
         )
-        if provider is not None and not can_fire_on(provider):
+        if provider is None or not can_fire_on(provider):
             unrunnable.append(timer.source_id)
     return unrunnable
 

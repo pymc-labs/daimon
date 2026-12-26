@@ -569,6 +569,7 @@ class AgentChats:
                 error = (
                     _described(denied)
                     if denied.reason == "membership_unavailable"
+                    or denied.detail == SHELL_UNATTENDED
                     else denied.detail or denied.reason
                 )
             except Exception as failure:  # the conversation shows it; it never stays running

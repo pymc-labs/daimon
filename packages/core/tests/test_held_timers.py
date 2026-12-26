@@ -23,6 +23,7 @@ from daimon.core.stores.held_timers import (
 )
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_models import put_thread_consent, set_thread_model
+from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef, Provider
@@ -254,6 +255,24 @@ async def test_a_channels_own_backend_wins_over_the_agents_for_its_timers(
         await set_channel_backend(session, channel, BackendConfig(backend="openai", model="gpt-5"))
     await run_agent_on(db_session_factory, tenant, "anthropic", local=2)
     assert await unrunnable(db_session_factory, tenant) == held, "the channel's other backend wins"
+
+
+async def test_a_timer_stays_held_where_its_turn_would_be_refused(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Its thread's session belongs to another channel, so no provider would answer there."""
+    tenant = await make_tenant(db_session, workspace_id="700000102")
+    await db_session.commit()
+    await hold(db_session_factory, tenant, "thread", place="thread")  # in conversation "900"
+    assert await unrunnable(db_session_factory, tenant) == []
+    async with db_session_factory.begin() as session:
+        owner = await session.scalar(text("SELECT account_id FROM held_timers"))
+        await create_thread_session(
+            session, tenant_id=tenant.id, platform="discord", thread_id="900",
+            account_id=owner, ma_session_id="sesn_1", channel_id="901",
+            created_at=datetime.now(UTC) - timedelta(minutes=1),
+        )  # fmt: skip
+    assert await unrunnable(db_session_factory, tenant) == ["t-thread"]
 
 
 async def test_a_model_picked_in_a_thread_decides_for_the_timers_held_there(

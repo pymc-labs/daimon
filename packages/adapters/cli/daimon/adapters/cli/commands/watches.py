@@ -434,8 +434,8 @@ def go_live_command(
                 unrunnable = await list_unrunnable_timers(db, tenant_id=tenant, agent_id=agent_id)
             for source_id in unrunnable:
                 typer.echo(
-                    f"timer {source_id} not scheduled: timers cannot run on OpenAI, whose shell "
-                    "cannot be left out of an unattended turn"
+                    f"timer {source_id} not scheduled: a timer cannot run where it was set, such "
+                    "as on OpenAI, whose shell cannot be left out of an unattended turn"
                 )
             timers = await settle_held_timers(
                 runtime.sessionmaker,
