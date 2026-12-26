@@ -1,10 +1,8 @@
 """Run the asks: check the person, reserve the money, drive a worker, post the result.
 
 One scheduler process runs them, a task per ask, so a long review holds nothing else back.
-A process that is told to stop ends its model runs, records what they cost and puts their asks
-back, and the next process starts them again with the money that is left. One that dies leaves
-its asks leased: the next one ends them, says so on the pull request and charges all they had
-reserved, because nobody knows what they spent."""
+Provider runs are reattached after a restart. Finished publication payloads are kept until
+GitHub accepts them or their delivery window ends."""
 
 from __future__ import annotations
 
@@ -15,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import structlog
@@ -137,8 +135,12 @@ class ReviewRunner:
             return
         self.tasks = {key: task for key, task in self.tasks.items() if not task.done()}
         async with self.sm.begin() as db:
-            lost = await store.take_lost(db, now=self.clock(), markup=self.settings.billing.markup)
+            lost = await store.take_lost(db, now=self.clock())
             waiting = await store.queued(db, limit=50)
+            delivering = await store.deliveries(db, limit=50)
+        for ask in delivering:
+            if ask.id not in self.tasks:
+                self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._deliver(ask)))
         for ask in lost:
             log.warning("github_reviews.lost", ask_id=str(ask.id), repo=ask.repo_full_name)
             # Under a key of its own: this process may still have a task for the ask.
@@ -160,10 +162,6 @@ class ReviewRunner:
 
     async def close(self) -> None:
         self.closing = True
-        for stop in self._running.values():
-            stop.set()
-        if self.tasks:
-            await asyncio.wait(self.tasks.values(), timeout=self.grace_s)
         for task in self.tasks.values():
             task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
@@ -177,6 +175,100 @@ class ReviewRunner:
             log.warning(
                 "github_reviews.step_failed", ask_id=str(ask.id), error=type(error).__name__
             )
+
+    async def _save_and_deliver(
+        self,
+        ask: GithubAskRow,
+        *,
+        kind: str,
+        payload: dict[str, object],
+        result_state: State,
+        findings: list[Mapping[str, object]] | None = None,
+    ) -> None:
+        async with self.sm.begin() as db:
+            saved = await store.save_delivery(
+                db,
+                ask.id,
+                owner=self.owner,
+                kind=kind,
+                payload=payload,
+                result_state=result_state,
+                now=self.clock(),
+            )
+            if saved and findings is not None:
+                await store.note(db, ask.id, findings=findings)
+        if saved:
+            await self._quietly(ask, self._deliver(ask))
+
+    async def _deliver(self, ask: GithubAskRow) -> None:
+        """Post only saved text, holding the ask lock across the GitHub call."""
+        async with self.sm.begin() as db:
+            saved = await store.delivery(db, ask.id)
+            if saved is None or saved.delivery_payload is None:
+                return
+            if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
+                await store.finish(
+                    db,
+                    ask.id,
+                    state="failed",
+                    now=self.clock(),
+                    note="GitHub did not accept the saved result within 24 hours",
+                    delivering=True,
+                )
+                return
+            client = self._client(saved)
+            payload = saved.delivery_payload
+            mark = publish.mark(ask.id)
+            url: str | None = None
+            if saved.delivery_kind == "review":
+                primary = payload["primary"]
+                fallback = payload["fallback"]
+                if not isinstance(primary, dict) or not isinstance(fallback, dict):
+                    raise ValueError("bad saved review")
+                try:
+                    url = await client.post_review(
+                        ask.pr_number, cast(dict[str, object], primary), mark=mark
+                    )
+                except LineRefused:
+                    url = await client.post_review(
+                        ask.pr_number, cast(dict[str, object], fallback), mark=mark
+                    )
+            elif saved.delivery_kind == "answer":
+                body = payload["body"]
+                if not isinstance(body, str):
+                    raise ValueError("bad saved answer")
+                if ask.reply_to is not None:
+                    url = await client.reply(ask.pr_number, ask.reply_to, body, mark=mark)
+                    if saved.status_comment_id is not None:
+                        await self._quietly(ask, client.delete_comment(saved.status_comment_id))
+                elif saved.status_comment_id is not None:
+                    url = await client.edit_comment(saved.status_comment_id, body)
+                else:
+                    url = await client.answer(ask.pr_number, body, mark=mark)
+            elif saved.delivery_kind == "notice":
+                body = payload["body"]
+                if not isinstance(body, str):
+                    raise ValueError("bad saved notice")
+                if saved.status_comment_id is not None:
+                    url = await client.edit_comment(saved.status_comment_id, body)
+                else:
+                    url = await client.answer(ask.pr_number, body + "\n\n" + mark, mark=mark)
+            else:
+                raise ValueError("bad saved delivery kind")
+            state = saved.delivery_result_state
+            if state not in ("done", "failed", "stopped", "over_budget", "timed_out"):
+                raise ValueError("bad saved result state")
+            await store.finish(
+                db,
+                ask.id,
+                state=state,
+                now=self.clock(),
+                result_url=url,
+                delivering=True,
+            )
+        if saved.delivery_kind == "review":
+            sha = saved.head_sha[:8] if saved.head_sha else ""
+            await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha}`]({url})."))
 
     async def _finish(
         self, ask: GithubAskRow, state: State, *, note: str | None = None, url: str | None = None
@@ -210,7 +302,11 @@ class ReviewRunner:
         except _LostLease:
             return
         except asyncio.CancelledError:
-            await self._broke(ask, None)
+            if self.closing:
+                async with self.sm.begin() as db:
+                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+            else:
+                await self._broke(ask, None)
             raise
         except Exception as error:
             log.exception("github_reviews.failed", ask_id=str(ask.id))
@@ -244,9 +340,15 @@ class ReviewRunner:
                 await self._quietly(ask, self._say(ask, _WAITING))
             return
         why = f"{type(error).__name__}: {error}" if error is not None else "cut off by a restart"
-        await self._finish(ask, "failed", note=why)
         if running:
-            await self._quietly(ask, self._say(ask, _failed(ask, error)))
+            await self._save_and_deliver(
+                ask,
+                kind="notice",
+                payload={"body": _failed(ask, error)},
+                result_state="failed",
+            )
+        else:
+            await self._finish(ask, "failed", note=why)
 
     async def _take(self, ask: GithubAskRow) -> None:
         client = self._client(ask)
@@ -401,7 +503,11 @@ class ReviewRunner:
         return _Material(pr, diff, discussion, rules, "", await asyncio.to_thread(pack, packed))
 
     async def _run(self, order: Order) -> Answer:
-        if order.stop.is_set():
+        async with self.sm() as db:
+            current = await store.get(db, order.ask_id)
+        if current is None:
+            raise _LostLease
+        if order.stop.is_set() and current.run_id is None:
             return Answer(
                 "stopped",
                 "",
@@ -409,7 +515,11 @@ class ReviewRunner:
             )
         self._spending.add(order.ask_id)  # still there after an error: the cost is unknown
         try:
-            answer = await self.worker.run(order)
+            answer = (
+                await self.worker.resume(order, current.environment_id, current.run_id)
+                if current.run_id is not None and current.environment_id is not None
+                else await self.worker.run(order)
+            )
         except NotStarted:
             self._spending.discard(order.ask_id)
             raise
@@ -454,8 +564,12 @@ class ReviewRunner:
             if outcome == "stopped"
             else f"No {what} for `{sha[:8]}`: {why[outcome]}. Ask again to retry."
         )
-        await self._quietly(ask, self._say(ask, text))
-        await self._finish(ask, outcome)
+        await self._save_and_deliver(
+            ask,
+            kind="notice",
+            payload={"body": text},
+            result_state=outcome,
+        )
         return True
 
     async def _review(
@@ -496,11 +610,18 @@ class ReviewRunner:
             return
         review = read_review(result.text)
         if review is None:
-            await self._say(
-                ask, f"No review for `{sha[:8]}`: I could not read the result. Ask again to retry."
+            notice = f"No review for `{sha[:8]}`: I could not read the result. Ask again to retry."
+            await self._save_and_deliver(
+                ask,
+                kind="notice",
+                payload={"body": notice},
+                result_state="failed",
             )
-            return await self._finish(ask, "failed", note="unreadable result")
-        moved = (await client.pull_request(ask.pr_number)).head_sha != sha
+            return
+        try:
+            moved = (await client.pull_request(ask.pr_number)).head_sha != sha
+        except httpx.HTTPError:
+            moved = False
         request = publish.build_review(
             review,
             diff=material.diff,
@@ -511,19 +632,14 @@ class ReviewRunner:
             earlier=earlier,
             unread=unread(changed, review),
         )
-        async with self.sm.begin() as db:
-            if not await store.owned(db, ask.id, owner=self.owner):
-                return
-            try:
-                url = await client.post_review(ask.pr_number, request.payload(), mark=request.mark)
-            except LineRefused:
-                flat = publish.without_lines(request, review)
-                url = await client.post_review(ask.pr_number, flat.payload(), mark=flat.mark)
-            await store.note(db, ask.id, findings=_standing(review, earlier))
-            await store.finish(
-                db, ask.id, state="done", now=self.clock(), result_url=url, owner=self.owner
-            )
-        await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha[:8]}`]({url})."))
+        flat = publish.without_lines(request, review)
+        await self._save_and_deliver(
+            ask,
+            kind="review",
+            payload={"primary": request.payload(), "fallback": flat.payload()},
+            result_state="done",
+            findings=_standing(review, earlier),
+        )
 
     async def _answer(
         self,
@@ -558,24 +674,12 @@ class ReviewRunner:
         if await self._ended(ask, material.pr.head_sha, outcome):
             return
         body = publish.build_answer(answer.text, ask.id)
-        mark = publish.mark(ask.id)
-        async with self.sm() as db:
-            current = await store.get(db, ask.id)
-        status = current.status_comment_id if current is not None else None
-        async with self.sm.begin() as db:
-            if not await store.owned(db, ask.id, owner=self.owner):
-                return
-            if ask.reply_to is not None:
-                url = await client.reply(ask.pr_number, ask.reply_to, body, mark=mark)
-                if status is not None:
-                    await self._quietly(ask, client.delete_comment(status))
-            elif status is not None:
-                url = await client.edit_comment(status, body)
-            else:
-                url = await client.answer(ask.pr_number, body, mark=mark)
-            await store.finish(
-                db, ask.id, state="done", now=self.clock(), result_url=url, owner=self.owner
-            )
+        await self._save_and_deliver(
+            ask,
+            kind="answer",
+            payload={"body": body},
+            result_state="done",
+        )
 
 
 def _standing(review: Review, earlier: list[Finding]) -> list[Mapping[str, object]]:

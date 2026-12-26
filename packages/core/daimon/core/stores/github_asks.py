@@ -2,8 +2,8 @@
 
 The month's limit is kept here: `claim` takes one lock for the whole deployment, adds up
 what the month spent and what running asks may still spend, and starts an ask only when its
-own limit fits as well. An ask whose process died is charged all it had reserved, because
-what it spent is unknown."""
+own limit fits as well. Settlement writes the ask and workspace debit in one transaction.
+Provider runs and saved publication payloads survive process restarts."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ LEASE = timedelta(minutes=3)
 type State = Literal[
     "queued",
     "running",
+    "delivering",
     "done",
     "stopped",
     "failed",
@@ -80,6 +81,10 @@ class GithubAskRow(BaseModel):
     run_id: str | None
     status_comment_id: int | None
     result_url: str | None
+    delivery_payload: dict[str, Any] | None
+    delivery_kind: str | None
+    delivery_result_state: str | None
+    delivery_expires_at: datetime | None
     findings: list[dict[str, Any]] | None
     stop_requested: bool
     created_at: datetime
@@ -143,6 +148,59 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
         .limit(limit)
     )
     return [GithubAskRow.model_validate(row) for row in rows]
+
+
+async def deliveries(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
+    """Saved results and notices that GitHub has not taken yet."""
+    rows = await session.scalars(
+        select(GithubAsk)
+        .where(GithubAsk.state == "delivering")
+        .order_by(GithubAsk.created_at)
+        .limit(limit)
+    )
+    return [GithubAskRow.model_validate(row) for row in rows]
+
+
+async def delivery(session: AsyncSession, ask_id: uuid.UUID) -> GithubAskRow | None:
+    """Lock one saved result through its external post and settlement."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(GithubAsk.id == ask_id, GithubAsk.state == "delivering")
+        .with_for_update()
+    )
+    return GithubAskRow.model_validate(row) if row is not None else None
+
+
+async def save_delivery(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    kind: str,
+    payload: dict[str, Any],
+    result_state: State,
+    now: datetime,
+) -> bool:
+    """Keep the complete publication payload before any GitHub write."""
+    result = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+        )
+        .values(
+            state="delivering",
+            delivery_kind=kind,
+            delivery_payload=payload,
+            delivery_result_state=result_state,
+            delivery_expires_at=now + timedelta(hours=24),
+            reserved_usd=Decimal(0),
+            lease_owner=None,
+            lease_expires_at=None,
+        )
+    )
+    return bool(cast(CursorResult[Any], result).rowcount)
 
 
 async def month_spent(session: AsyncSession, *, now: datetime) -> tuple[Decimal, Decimal]:
@@ -342,7 +400,9 @@ async def charge_reserve(
     await session.flush()
 
 
-async def put_back(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
+async def put_back(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, keep_run: bool = False
+) -> bool:
     """Let a running ask wait again; False when it is not this runner's. What it spent stays."""
     back = await session.execute(
         update(GithubAsk)
@@ -352,8 +412,8 @@ async def put_back(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID
             reserved_usd=0,
             lease_owner=None,
             lease_expires_at=None,
-            environment_id=None,
-            run_id=None,
+            environment_id=GithubAsk.environment_id if keep_run else None,
+            run_id=GithubAsk.run_id if keep_run else None,
         )
     )
     return bool(cast(CursorResult[Any], back).rowcount)
@@ -368,6 +428,7 @@ async def finish(
     note: str | None = None,
     result_url: str | None = None,
     owner: uuid.UUID | None = None,
+    delivering: bool = False,
 ) -> bool:
     """End an ask that has not ended; False when it already had. Its question is not kept."""
     done = await session.execute(
@@ -375,7 +436,8 @@ async def finish(
         .where(
             GithubAsk.id == ask_id,
             (GithubAsk.state == "queued")
-            | ((GithubAsk.state == "running") & (GithubAsk.lease_owner == owner)),
+            | ((GithubAsk.state == "running") & (GithubAsk.lease_owner == owner))
+            | ((GithubAsk.state == "delivering") & delivering),
         )
         .values(
             state=state,
@@ -391,10 +453,8 @@ async def finish(
     return bool(cast(CursorResult[Any], done).rowcount)
 
 
-async def take_lost(
-    session: AsyncSession, *, now: datetime, markup: Decimal = Decimal(1)
-) -> list[GithubAskRow]:
-    """End asks whose process went away, each charged all it had reserved."""
+async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRow]:
+    """Requeue known provider runs; end only work that never saved a run id."""
     rows = (
         await session.scalars(
             select(GithubAsk)
@@ -406,17 +466,12 @@ async def take_lost(
         )
     ).all()
     for ask in rows:
-        before = ask.cost_usd
         if ask.run_id is not None:
-            ask.cost_usd = max(ask.cost_usd, ask.reserved_usd)
-            ask.cost_estimated = True
-            await _debit(
-                session,
-                ask,
-                ask.cost_usd - before,
-                key=f"lost:{ask.run_id}",
-                markup=markup,
-            )
+            ask.state = "queued"
+            ask.reserved_usd = Decimal(0)
+            ask.lease_owner = None
+            ask.lease_expires_at = None
+            continue
         ask.state = "failed"
         ask.note = "the process running it went away"
         ask.question = ""
@@ -425,7 +480,7 @@ async def take_lost(
         ask.lease_owner = None
         ask.lease_expires_at = None
     await session.flush()
-    return [GithubAskRow.model_validate(row) for row in rows]
+    return [GithubAskRow.model_validate(row) for row in rows if row.state == "failed"]
 
 
 async def request_stop(session: AsyncSession, *, repo_id: int, pr_number: int) -> int:

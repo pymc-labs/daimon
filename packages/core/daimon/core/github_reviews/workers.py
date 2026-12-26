@@ -73,6 +73,10 @@ class Answer:
 class Worker(Protocol):
     async def run(self, order: Order) -> Answer: ...
 
+    async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
+        """Follow an existing provider run after a process restart."""
+        ...
+
     async def clear(self, environment: str, run_id: str | None) -> None:
         """End what a process that died left: its run, and the sandbox with the code."""
         ...
@@ -110,6 +114,7 @@ class NeonWorker:
             if order.files is None
             else {"allowlist": [{"domain": site} for site in PACKAGE_SITES]}
         )
+        keep_environment = False
         try:
             environment = await transport.create_environment({"network": network})
         except ProviderError as error:
@@ -150,8 +155,44 @@ class NeonWorker:
                     raise
                 raise _unpaid(error) from error
             return await self._follow(transport, order, environment, str(made["id"]), started)
+        except asyncio.CancelledError:
+            keep_environment = True
+            raise
         finally:
-            await self._delete(transport, environment)
+            if not keep_environment:
+                await self._delete(transport, environment)
+
+    async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
+        transport = self.transport
+        if transport is None:
+            raise NotStarted("the deployment has no Gemini key")
+        assert isinstance(transport, EnvironmentTransport)
+        try:
+            try:
+                await transport.get(run_id)
+            except ProviderError as error:
+                if error.category != "not_found":
+                    raise
+                return Answer(
+                    "failed",
+                    "",
+                    RunCost(
+                        step=order.step,
+                        provider="gemini",
+                        model=MODEL,
+                        native_id=run_id,
+                        outcome="failed",
+                        cost_usd=order.max_usd,
+                        cost_estimated=True,
+                    ),
+                )
+            return await self._follow(transport, order, environment, run_id, time.monotonic())
+        except asyncio.CancelledError:
+            raise
+        finally:
+            task = asyncio.current_task()
+            if task is None or not task.cancelling():
+                await self._delete(transport, environment)
 
     async def clear(self, environment: str, run_id: str | None) -> None:
         transport = self.transport
@@ -243,6 +284,8 @@ class NeonWorker:
                     await asyncio.gather(watcher, return_exceptions=True)
                     run = await self._cancel(transport, run_id)
                     break
+        except asyncio.CancelledError:
+            raise
         except BaseException:
             # Nobody will read this run, so it must not go on spending.
             watcher.cancel()

@@ -116,7 +116,7 @@ async def test_neon_is_cancelled_with_its_stream_closed(
     assert answer.cost.cost_usd == Decimal("0.159"), "what the stream reported is charged"
 
 
-async def test_a_neon_run_is_cancelled_when_its_worker_is(
+async def test_a_neon_run_survives_its_worker_for_reattachment(
     committing_sessionmaker: Sessions,
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
@@ -126,8 +126,38 @@ async def test_a_neon_run_is_cancelled_when_its_worker_is(
     await attached(google)
     work.cancel()
     await asyncio.wait({work}, timeout=5)
-    assert work.cancelled() and google.cancelled == ["run-1"], "it does not go on spending"
-    assert google.deleted_environments == ["environment-1"], "and its copy of the code is deleted"
+    assert work.cancelled() and not google.cancelled, "the provider run stays available"
+    assert not google.deleted_environments, "its environment stays until the resumed run ends"
+
+
+async def test_a_neon_worker_reattaches_without_creating_a_second_run(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.reads["run-1"] = [
+        run("in_progress"),
+        run("completed", usage=USAGE, steps=SAID),
+    ]
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+        await order(sm), "environment-1", "run-1"
+    )
+    assert (answer.outcome, answer.text, answer.cost.native_id) == ("done", "Because.", "run-1")
+    assert not google.requests, "the existing provider run supplied the answer"
+
+
+async def test_a_gone_provider_run_is_estimated_without_starting_another(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+        await order(sm), "environment-1", "gone"
+    )
+    assert (answer.outcome, answer.cost.cost_usd, answer.cost.cost_estimated) == (
+        "failed",
+        Decimal(5),
+        True,
+    )
+    assert not google.requests
 
 
 async def test_neon_gets_no_network_for_an_outsiders_pull_request(

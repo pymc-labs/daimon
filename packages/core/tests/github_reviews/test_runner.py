@@ -66,6 +66,7 @@ class Model:
     error: Exception | None = None
     hangs: bool = False
     orders: list[Order] = field(default_factory=list[Order])
+    resumed: list[str] = field(default_factory=list[str])
     cleared: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
 
     async def clear(self, environment: str, run_id: str | None) -> None:
@@ -92,6 +93,24 @@ class Model:
                 model="m",
                 native_id=native_id,
                 outcome=outcome,
+                input_tokens=10,
+                cost_usd=self.cost,
+            ),
+        )
+
+    async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
+        self.resumed.append(run_id)
+        if self.error is not None:
+            raise self.error
+        return Answer(
+            self.outcome,
+            self.texts[0] if self.texts else "",
+            RunCost(
+                step=order.step,
+                provider="p",
+                model="m",
+                native_id=run_id,
+                outcome=self.outcome,
                 input_tokens=10,
                 cost_usd=self.cost,
             ),
@@ -350,11 +369,69 @@ async def test_a_paid_run_is_not_paid_for_again_when_its_post_fails(world: World
 
     runner = world.runner(Falls([]))
     await world.drain(runner)
+    pending = await world.row(ask_id)
+    assert pending.state == "delivering", "the paid result waits for GitHub"
     world.github.down = False
-    await world.drain(runner)
+    await world.drain(world.runner(Model([])))
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("failed", Decimal("1.20")), "it ends, and costs one run"
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.20")), "the saved result arrives"
     assert len(model.orders) == 1, "the model ran once"
+    assert len(world.github.reviews) == 1
+
+
+async def test_delivery_stops_after_a_day_and_keeps_the_paid_text(world: World) -> None:
+    ask_id = await world.ask()
+
+    class Falls(Model):
+        async def run(self, order: Order) -> Answer:
+            answer = await super().run(order)
+            world.github.down = True
+            return answer
+
+    await world.drain(world.runner(Falls([review_text()])))
+    pending = await world.row(ask_id)
+    assert pending.state == "delivering" and pending.delivery_payload
+    world.now += timedelta(hours=25)
+    await world.drain(world.runner(Model([])))
+    row = await world.row(ask_id)
+    assert row.state == "failed" and row.delivery_payload == pending.delivery_payload
+    assert row.cost_usd == Decimal("1.20")
+
+
+async def test_a_restart_between_github_post_and_finish_does_not_post_twice(world: World) -> None:
+    ask_id = await world.ask()
+    first = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=first.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        mark = f"<!-- daimon-ask:{ask_id} -->"
+        payload = {
+            "commit_id": SHA,
+            "event": "COMMENT",
+            "body": f"Saved.\n\n{mark}",
+            "comments": [],
+        }
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=first.owner,
+            kind="review",
+            payload={"primary": payload, "fallback": payload},
+            result_state="done",
+            now=world.now,
+        )
+    await first._client(claimed).post_review(12, payload, mark=mark)
+    await world.drain(world.runner(Model([])))
+    assert (await world.row(ask_id)).state == "done"
+    assert len(world.github.reviews) == 1, "the saved marker finds the first post"
 
 
 async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
@@ -395,34 +472,39 @@ async def test_a_stop_reaches_an_ask_that_still_waits(world: World) -> None:
     assert (await world.row(waiting)).state == "stopped" and not model.orders, "it never starts"
 
 
-async def test_a_restart_ends_the_run_and_the_next_process_starts_it_again(world: World) -> None:
+async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> None:
     ask_id = await world.ask()
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
     await world.started(runner, first)
     await runner.close()
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", Decimal("0.30"), 0), (
-        "it waits again and is charged only what it spent"
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, 0), (
+        "the existing run waits to be reattached"
     )
-    second = Model([review_text()])
+    second = Model([review_text()], cost=Decimal("0.30"))
     await world.drain(world.runner(second))
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("done", Decimal("1.50")), "both runs are on its bill"
-    assert second.orders[0].max_usd == Decimal("4.70"), "the second run gets what is left"
+    assert (row.state, row.cost_usd) == ("done", Decimal("0.30")), "one run is on its bill"
+    assert not second.orders and len(second.resumed) == 1, "no second model pass starts"
     assert len(world.github.comments) == 1, "the person sees one status comment"
 
 
-async def test_a_run_that_does_not_end_in_time_is_charged_in_full(world: World) -> None:
+async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
     ask_id = await world.ask()
     model = Model([], hangs=True)
     runner = world.runner(model)
     runner.grace_s = 0.05
     await world.started(runner, model)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
     await runner.close()
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown"
-    assert "failed on our side" in world.github.comments[100], "the person is told"
+    assert (row.state, row.cost_usd) == ("queued", 0), "its provider run remains available"
+    next_model = Model([review_text()])
+    await world.drain(world.runner(next_model))
+    assert (await world.row(ask_id)).state == "done"
+    assert len(next_model.resumed) == 1 and not next_model.orders
 
 
 async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -> None:
@@ -467,17 +549,21 @@ async def test_github_failing_before_the_model_starts_costs_nothing(world: World
     assert (row.state, row.cost_usd) == ("queued", 0), "it tries again and nothing is charged"
 
 
-async def test_an_ask_taken_for_lost_posts_nothing_more(world: World) -> None:
+async def test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner(world: World) -> None:
     ask_id = await world.ask()
     model = Model([], hangs=True)
     runner = world.runner(model)
     await world.started(runner, model)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
-    assert [ask.id for ask in lost] == [ask_id], "another process ended it"
+    assert not lost and (await world.row(ask_id)).state == "queued", "another process took it"
     await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
-    assert (await world.row(ask_id)).cost_usd == 5, "it is charged once"
     assert not world.github.reviews, "the first process stops working on it"
+    next_model = Model([review_text()])
+    await world.drain(world.runner(next_model))
+    assert len(world.github.reviews) == 1 and len(next_model.resumed) == 1
 
 
 async def test_a_lost_owner_cannot_settle_a_late_result(world: World) -> None:
@@ -514,7 +600,7 @@ async def test_a_lost_owner_cannot_settle_a_late_result(world: World) -> None:
             ),
         )
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("failed", Decimal(5))
+    assert (row.state, row.cost_usd) == ("queued", 0)
     async with world.sm() as db:
         assert await db.scalar(select(GithubAskRun.id).where(GithubAskRun.ask_id == ask_id)) is None
 
@@ -548,7 +634,7 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
         await asyncio.sleep(0.01)
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
-    assert [row.id for row in lost] == [ask_id]
+    assert not lost and (await world.row(ask_id)).state == "queued"
     release.set()
     await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
     assert not world.github.reviews
@@ -656,7 +742,7 @@ async def test_one_review_at_a_time_on_a_pull_request(world: World) -> None:
     await world.drain(runner)
 
 
-async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
+async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
     ask_id = await world.ask()
     async with world.sm.begin() as db:
         await store.claim(
@@ -669,7 +755,7 @@ async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
             max_running=6,
         )
         await store.note(db, ask_id, environment_id="e", run_id="r")
-    model = Model([])
+    model = Model([review_text()])
     runner = world.runner(model)
     await world.drain(runner)
     assert not model.cleared, "nor its run be touched"
@@ -677,10 +763,9 @@ async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
     world.now += store.LEASE + timedelta(seconds=1)
     await world.drain(runner)
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown, so all counts"
-    assert row.cost_estimated, "and is marked as a guess"
-    assert model.cleared == [("e", "r")], "its run and its copy of the code are ended"
-    assert "failed on our side" in world.github.comments[100], "the person is told"
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.20"))
+    assert model.resumed == ["r"] and not model.orders, "it reattaches instead of starting again"
+    assert len(world.github.reviews) == 1
 
 
 async def test_a_crash_before_a_run_starts_is_free_and_said(world: World) -> None:
@@ -770,7 +855,7 @@ async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> Non
     )
 
 
-async def test_spend_by_model_keeps_a_previous_run_when_the_next_never_started(
+async def test_spend_by_model_names_an_unread_run_after_reattachment_fails(
     world: World,
 ) -> None:
     await world.ask()
@@ -784,8 +869,8 @@ async def test_spend_by_model_keeps_a_previous_run_when_the_next_never_started(
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
         )
     assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
-        ("m", Decimal("0.30"), False),
-    ], "a failure before the second provider run cannot add a phantom charge"
+        ("unknown (the run was lost)", Decimal(5), True),
+    ], "an existing provider run whose usage cannot be read remains estimated"
 
 
 async def test_erasing_a_person_leaves_only_the_costs_and_disconnecting_changes_nothing(

@@ -64,6 +64,10 @@ def upgrade() -> None:
         sa.Column("run_id", sa.Text(), nullable=True),
         sa.Column("status_comment_id", sa.BigInteger(), nullable=True),
         sa.Column("result_url", sa.Text(), nullable=True),
+        sa.Column("delivery_payload", JSONB(), nullable=True),
+        sa.Column("delivery_kind", sa.Text(), nullable=True),
+        sa.Column("delivery_result_state", sa.Text(), nullable=True),
+        sa.Column("delivery_expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("findings", JSONB(), nullable=True),
         sa.Column("stop_requested", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("lease_owner", UUID(as_uuid=True), nullable=True),
@@ -76,8 +80,8 @@ def upgrade() -> None:
         sa.UniqueConstraint("comment_key", name="uq_github_asks_comment_key"),
         sa.CheckConstraint("kind IN ('review', 'question', 'stop')", name="ck_github_asks_kind"),
         sa.CheckConstraint(
-            "state IN ('queued', 'running', 'done', 'stopped', 'failed', 'over_budget', "
-            "'timed_out', 'refused', 'ignored')",
+            "state IN ('queued', 'running', 'delivering', 'done', 'stopped', 'failed', "
+            "'over_budget', 'timed_out', 'refused', 'ignored')",
             name="ck_github_asks_state",
         ),
     )

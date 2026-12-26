@@ -1904,8 +1904,8 @@ class GithubAsk(Base):
         UniqueConstraint("comment_key", name="uq_github_asks_comment_key"),
         CheckConstraint("kind IN ('review', 'question', 'stop')", name="ck_github_asks_kind"),
         CheckConstraint(
-            "state IN ('queued', 'running', 'done', 'stopped', 'failed', 'over_budget', "
-            "'timed_out', 'refused', 'ignored')",
+            "state IN ('queued', 'running', 'delivering', 'done', 'stopped', 'failed', "
+            "'over_budget', 'timed_out', 'refused', 'ignored')",
             name="ck_github_asks_state",
         ),
         Index("ix_github_asks_state_created", "state", "created_at"),
@@ -1939,6 +1939,11 @@ class GithubAsk(Base):
     run_id: Mapped[str | None]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]
+    # A finished model result or terminal notice is kept until GitHub accepts it.
+    delivery_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    delivery_kind: Mapped[str | None]
+    delivery_result_state: Mapped[str | None]
+    delivery_expires_at: Mapped[datetime | None]
     # What the review said, so the next one can say what was fixed.
     findings: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True))
     stop_requested: Mapped[bool] = mapped_column(server_default=text("false"))
