@@ -1636,7 +1636,6 @@ async def test_a_card_repaired_after_a_failure_retires_its_intent_when_the_turn_
     # A real admission names the channel it was admitted in; the pin card reads it.
     admission.origin_channel_id = "C_TEST"
     admission.turn_ceiling_s = TURN_CEILING_S
-    admission.agent.model.id = "claude-haiku-5-5"
     admission.account_id = tenant.account_id
     admission.agent.id = "agent_test_id"
     admission.agent.name = "test-agent"
@@ -1676,7 +1675,11 @@ async def test_a_card_repaired_after_a_failure_retires_its_intent_when_the_turn_
             new_callable=AsyncMock,
             return_value=_host_requester(team_id),
         ),
-        patch("daimon.adapters.slack.app.admit", new_callable=AsyncMock, return_value=admission),
+        patch(
+            "daimon.adapters.slack.app.admit",  # patch-ok: card-intent retirement, not admission
+            new_callable=AsyncMock,
+            return_value=admission,
+        ),
         patch(
             "daimon.adapters.slack.app.bind_session", new_callable=AsyncMock, return_value=prepared
         ),

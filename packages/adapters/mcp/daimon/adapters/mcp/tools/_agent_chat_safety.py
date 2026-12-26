@@ -788,25 +788,6 @@ async def owner_tools(
     return COMPUTE_APPROVAL_TOOLS if place is not None else frozenset()
 
 
-async def _off_tools(runtime: McpRuntime, auth: AuthIdentity) -> dict[str, str]:
-    """The words for each approval tool a feature turned off at the caller's places; none for
-    a caller limited to its room (`foreign_home_id` or a hold), as the gate has it."""
-    from daimon.adapters.mcp.middleware.capability_gate import caller_places
-    from daimon.core.features.surface import place_off_tool_refusals
-
-    held = auth.hold is not None or auth.foreign_home_id is not None
-    try:
-        places = [] if held else await caller_places(runtime, auth, None)
-    except Exception:  # named boundary: the proxy's own words are true enough
-        return {}
-    found: dict[str, str] = {}
-    for place in places:
-        found |= await place_off_tool_refusals(
-            runtime.session_factory, runtime.settings, place, held=held
-        )
-    return found
-
-
 async def _answer(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -816,7 +797,6 @@ async def _answer(
     rules_channel_id: str | None,
     annotations_for: AnnotationLookup | None,
 ) -> None:
-    off_tools = await _off_tools(runtime, auth)
     posture = unattended_posture(
         runtime.settings.tool_safety,
         session=session,
@@ -827,7 +807,6 @@ async def _answer(
         annotations_for=annotations_for,
         entry_point="mcp_chat",
         owner_tools=await owner_tools(runtime, auth, session),
-        off_tools=off_tools,
     )
     async with runtime.session_factory() as db:
         read = await session_settle_state.has_read_company_data(db, managed_session_id=session.id)

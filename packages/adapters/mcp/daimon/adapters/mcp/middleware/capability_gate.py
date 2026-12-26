@@ -40,7 +40,7 @@ from daimon.core.door_registration import personal_registrations
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
-from daimon.core.features.surface import absent_text, not_set_up_text, turned_off_text
+from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
     MERGED_TOOL_FEATURES,
@@ -87,11 +87,17 @@ UNSET_REASON: Final = "capability_unset"
 
 
 def _refusal(tool: str, key: str) -> str:
-    return turned_off_text(tool, FEATURES[key])
+    return (
+        f"{FEATURES[key].name} is turned off here, so {tool} can't run. Nothing was done. "
+        f"{ask_to_turn_on(FEATURES[key])}"
+    )
 
 
 def _unset_refusal(tool: str, key: str) -> str:
-    return not_set_up_text(tool, FEATURES[key])
+    return (
+        f"{FEATURES[key].name} isn't set up here yet, so {tool} can't run. Nothing was done. "
+        "Ask whoever runs Daimon to set it up."
+    )
 
 
 def _pageless(settings: Settings, tenant_id: uuid.UUID) -> bool:
@@ -107,7 +113,7 @@ def _watchless(settings: Settings, auth: AuthIdentity) -> bool:
 
 def absent_refusal(tool: str) -> str:
     """A tool whose feature does not exist in the caller's workspace (`in_workspace`)."""
-    return absent_text(tool)
+    return f"{tool} isn't available here. Nothing was done."
 
 
 _UNREADABLE: Final = (

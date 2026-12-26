@@ -24,7 +24,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import structlog
@@ -463,34 +462,21 @@ def _skips_daimon_rules(
     )
 
 
-#: No tool is hidden here by a feature: `call_tool` is told to call an approval tool directly.
-NO_OFF_TOOLS: Mapping[str, str] = MappingProxyType({})
-
-
 def _proxied_approval_refusal(
-    call: ToolCall,
-    sent_as: str,
-    *,
-    attended: bool,
-    off_tools: Mapping[str, str] = NO_OFF_TOOLS,
+    call: ToolCall, sent_as: str, *, attended: bool
 ) -> ToolConfirmationResult | None:
     """A tool that waits for the person's Approve, sent through `call_tool`.
 
     The server refuses it too (`proxy_refusal`); a card here would approve
-    nothing, so the model is told at once to call it directly. A tool that a feature
-    hid here is not listed, so it gets the words in `off_tools` instead
-    (`features.surface.off_tool_refusals`).
+    nothing, so the model is told at once to call it directly.
     """
     if call.tool_name == sent_as or (message := proxy_refusal(call.tool_name)) is None:
         return None
-    off = call.tool_name in off_tools
-    if off:
-        message = off_tools[call.tool_name]
     log.info(
         "tool_safety.decided",
         tool=call.key,
         outcome="deny",
-        reason="feature_off" if off else "proxied_approval_tool",
+        reason="proxied_approval_tool",
         attended=attended,
         via=sent_as,
     )
@@ -1195,7 +1181,6 @@ def unattended_decider(
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
     routine_approval: Callable[[ToolCall], Awaitable[bool]] | None = None,
-    off_tools: Mapping[str, str] = NO_OFF_TOOLS,
 ) -> ToolCallDecider:
     """Decider for runs nobody is watching: reads run, writes are refused
     unless the operator allowed them there. `owner_tools` run as their owner's
@@ -1207,9 +1192,7 @@ def unattended_decider(
             return _unseen_refusal(call)
         sent_as = call.tool_name
         call = unwrap_daimon_call(call, trusted_servers)
-        if (
-            refusal := _proxied_approval_refusal(call, sent_as, attended=False, off_tools=off_tools)
-        ) is not None:
+        if (refusal := _proxied_approval_refusal(call, sent_as, attended=False)) is not None:
             return refusal
         rule, read_error = await rule_for(
             policy,
@@ -1289,7 +1272,6 @@ def interactive_decider(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     page_publish_for: PagePublishLookup | None = None,
-    off_tools: Mapping[str, str] = NO_OFF_TOOLS,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1306,9 +1288,7 @@ def interactive_decider(
             return _unseen_refusal(call)
         sent_as = call.tool_name
         call = unwrap_daimon_call(call, trusted_servers)
-        if (
-            refusal := _proxied_approval_refusal(call, sent_as, attended=True, off_tools=off_tools)
-        ) is not None:
+        if (refusal := _proxied_approval_refusal(call, sent_as, attended=True)) is not None:
             return refusal
         rule, read_error = await rule_for(
             policy, call, rules_for, skip=_skips_daimon_rules(call, trusted_servers, daimon_rules)
@@ -1502,7 +1482,6 @@ def chat_tool_confirmation(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     page_publish_for: PagePublishLookup | None = None,
-    off_tools: Mapping[str, str] = NO_OFF_TOOLS,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1533,7 +1512,6 @@ def chat_tool_confirmation(
             server_urls=server_urls,
             skill_update_for=skill_update_for,
             page_publish_for=page_publish_for,
-            off_tools=off_tools,
         )
         if attended
         else unattended_decider(
@@ -1543,7 +1521,6 @@ def chat_tool_confirmation(
             rules_for=rules_for,
             annotations_for=annotations_for,
             daimon_rules=daimon_rules,
-            off_tools=off_tools,
         )
     )
     if not policy.enabled and not provider_permissions:

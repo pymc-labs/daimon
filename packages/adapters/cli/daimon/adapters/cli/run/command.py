@@ -26,8 +26,6 @@ from daimon.core.agent_mcp_credentials import sync_session_vault
 from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
-from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.features.surface import place_off_tool_refusals
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
 from daimon.core.ma_identity import derive_agent_uuid
@@ -175,13 +173,6 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                     channel_id=rules_channel,
                     fernet=build_multifernet(keys) if keys else None,
                     entry_point="cli_run",
-                    off_tools=await place_off_tool_refusals(
-                        rt.sessionmaker,
-                        settings,
-                        FeaturePlace.of(
-                            tenant_id, platform, rules_channel, agent_id=snapshot.agent.id
-                        ),
-                    ),
                     # No workspace or session credential here, so no relay entry is read;
                     # the catalogue still keeps an entry's name from trusting a server
                     # attached elsewhere.

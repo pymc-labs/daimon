@@ -3386,16 +3386,6 @@ async def run_prepared_turn_impl(
             also_urls=daimon_endpoint(deps.public_url),
             channel_id=rules_channel,
         )
-        # A held or foreign caller learns nothing of the workspace's settings.
-        from daimon.core.features.surface import off_tool_refusals
-
-        off_tools = (
-            off_tool_refusals(
-                prepared.admission.toolset.hidden_daimon_tools, prepared.admission.features
-            )
-            if prepared.admission.hold is None and prepared.admission.features is not None
-            else {}
-        )
         if unattended:
             # A wake nobody asked for just now: the one
             # unattended decider, policy on or off, with Daimon's card-only actions
@@ -3408,7 +3398,6 @@ async def run_prepared_turn_impl(
                     daimon_rules=True,
                     annotations_for=annotations_for,
                     rules_for=rule_lookup,
-                    off_tools=off_tools,
                 )
             )
 
@@ -3425,7 +3414,6 @@ async def run_prepared_turn_impl(
                 requester_platform_user_id=external_user_id,
                 confirm=confirm_write,
                 trusted_servers=trusted_servers,
-                off_tools=off_tools,
                 asks_before_publishing=prepared.admission.asks_before_publishing,
                 page_publish_for=lambda call: admitted_page_publish(
                     deps.sessionmaker, prepared.admission, call
