@@ -137,3 +137,15 @@ def test_an_unknown_place_is_nobody_nowhere() -> None:
         True,
     )
     assert spaces.PATHS[place.path].kind == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("reach", "attended"), [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_the_spaces_call_carries_whether_a_person_started_the_turn(
+    reach: bool, attended: bool
+) -> None:
+    """Only a person's attended chat with own-DM reach lifts a limit set by hand."""
+    place = _turn(_origin("discord", "D1", "dm:u-ana", own_dm_reach=reach, attended=attended))
+    call = place.spaces_call("u-ana")
+    assert (call.reach, call.attended) == (reach, attended)

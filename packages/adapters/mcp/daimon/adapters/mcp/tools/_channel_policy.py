@@ -706,7 +706,9 @@ class ChannelReadPolicy:
             or not self.origin.own_dm_reach
         ):
             return decision
-        reached = decide(OwnDmRead(self.origin.platform, frozenset({channel_id})))
+        reached = decide(
+            OwnDmRead(self.origin.platform, frozenset({channel_id}), self.origin.attended)
+        )
         if reached:
             self.reached.add(channel_id)
         return reached

@@ -128,21 +128,26 @@ above when checking memory access.
 Only people inside a narrow room can read it through Daimon. On Discord, a routine that
 posts to a narrow room, or to a thread in it, also reads that room, as a chat there does. It
 reads no other narrow room. A routine with no destination, one that reports to a DM, or one
-on another platform gets only the exception below. That exception: in
-your own DM, Daimon reads a narrow room for you when Discord lets you view it
-and read its history. This covers your DM chats and your own DM routines.
+on another platform gets only the exception below.
 
-Daimon checks your access on every read, so a removed person loses it at once.
-Private threads need membership. Watches, timers, helpers, agent keys and Slack
+The exception is your own DM chat on Discord. There Daimon reads a limited room for
+you when Discord lets you view it and read its history. The limit may come from the
+room's Discord permissions or from `readers: inside` set by an admin. The same holds
+for a room pinned to a Space, and for the chat history Daimon copies into your private
+answers. Your own DM routines read only rooms that Discord's permissions made narrow.
+
+Live reads check your access each time. Copied history follows Daimon's stored view
+of the server, so a person who loses a room loses its copy within 60 seconds. A room
+the bot cannot read is left out of the copy, and the rest stays.
+
+Rooms kept to their own agents (`readers: own`), excluded rooms, and rooms under an
+excluded room stay shut. So does the copied history of a private thread, which needs
+membership for a live read. Watches, timers, helpers, agent keys, clients and Slack
 get no exception.
 
 <!-- knowledge: web -->
 Web chat gets no exception either.
 <!-- /knowledge -->
-
-The exception covers only rooms that this feature made narrow. A room whose
-readers an admin limited by hand ([Permissions](permissions.md)) keeps its rule:
-only conversations inside it read it.
 
 ## After a narrow read
 

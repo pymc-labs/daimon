@@ -540,13 +540,14 @@ def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
     facts = {**TEAM, "policy": inside}
     assert key(SMALL) not in ask(facts, "alice").chat_rooms
     assert key(SMALL) in ask(facts, "alice", SMALL).chat_rooms
-    # The automatic room rule from the room facts while the hold is on, and own-DM reach lifts
-    # only a limit the facts made.
+    # The automatic room rule from the room facts while the hold is on. Own-DM reach lifts
+    # it for a job and a person's chat alike; a limit set by hand only for the person's chat.
     held = world(PEOPLE, ROOMS, TEAM_POLICY, hold="on", room_facts={GENERAL: False, SMALL: True})
     assert key(SMALL) not in ask(held, "alice").chat_rooms
     assert key(SMALL) in ask(held, "alice", reach=True).chat_rooms
     by_hand = {**held, "policy": inside}
-    assert key(SMALL) not in ask(by_hand, "alice", reach=True).chat_rooms
+    assert key(SMALL) not in ask(by_hand, "alice", reach=True).chat_rooms, "a job"
+    assert key(SMALL) in ask(by_hand, "alice", reach=True, attended=True).chat_rooms
     # A room kept to its own agents reads only its own chat and opens no Space.
     own = {
         **TEAM,
@@ -557,6 +558,26 @@ def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
     # The entry point's own read context is asked too.
     refused = ask(TEAM, "alice", SMALL, reads=lambda c, p, **_: c != GENERAL)
     assert key(GENERAL) not in refused.chat_rooms
+
+
+def test_a_persons_own_chat_reads_pinned_and_hand_limited_rooms_it_can_open_and_no_other() -> None:
+    inside = {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "inside"}}}
+    facts = {**TEAM, "policy": inside}
+    chat = ask(facts, "dual", reach=True, attended=True).chat_rooms
+    assert {key(ACME_ROOM), key(GLOBEX_ROOM)} <= set(chat), "pinned, and the person can open both"
+    assert key(SMALL) not in ask(facts, "ben", reach=True, attended=True).chat_rooms, "cannot open"
+    assert key(SMALL) in ask(facts, "alice", reach=True, attended=True).chat_rooms
+    # Nothing new: a job, a call without reach, the comparison a room makes, an excluded room.
+    for call in (
+        Call(DM, "dual", reach=True),
+        Call(DM, "dual", attended=True),
+        Call(("routine", "discord", "dm"), "dual", reach=True),
+    ):
+        assert not {key(ACME_ROOM), key(GLOBEX_ROOM)} & set(decide(facts, call).chat_rooms), call
+    assert key(EXCLUDED) not in chat
+    # A room kept to its own agents stays shut, and so does a private thread's history.
+    own = {**facts, "policy": {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "own"}}}}
+    assert key(SMALL) not in ask(own, "alice", reach=True, attended=True).chat_rooms
 
 
 def test_the_room_fact_rule_reads_narrow_rooms_inside_and_unusable_facts_know_none() -> None:

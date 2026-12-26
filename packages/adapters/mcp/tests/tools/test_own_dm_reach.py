@@ -496,24 +496,79 @@ async def test_a_policy_with_no_limited_room_never_uses_reach(
     assert not await _latched(sessionmaker, who), "an open room needs no reach and no latch"
 
 
+_BY_HAND = [
+    pytest.param(TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS), id="sealed"),
+    pytest.param(
+        TenantAccessPolicy(
+            channel_rules={r: ChannelRule(readers="inside") for r in _LIMITED_ROOMS}
+        ),
+        id="readers-inside",
+    ),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("narrow", [True, False], ids=["narrow-too", "sealed-only"])
-async def test_a_room_an_admin_sealed_by_hand_keeps_its_rule(
+@pytest.mark.parametrize("narrow", [True, False], ids=["narrow-too", "by-hand-only"])
+@pytest.mark.parametrize("policy", _BY_HAND)
+@pytest.mark.parametrize(("tool", "arguments"), _READS, ids=_READ_IDS)
+async def test_a_person_reads_a_room_limited_by_hand_in_their_own_chat_when_they_can_open_it(
     monkeypatch: pytest.MonkeyPatch,
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
+    tool: str,
+    arguments: dict[str, object],
+    policy: TenantAccessPolicy,
     narrow: bool,
 ) -> None:
-    sealed = TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS)
-    who = await _caller(db_session, reach=True, policy=sealed, narrow=narrow)
+    who = await _caller(db_session, reach=True, policy=policy, narrow=narrow)
     room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+
+    payload = await _call(_app(sessionmaker), who, tool, arguments)
+
+    assert not payload.get("isError"), f"got {payload!r}"
+    assert await _latched(sessionmaker, who), "a read through reach latches the turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [_VIEW, _HISTORY], ids=["no-view", "no-history"])
+async def test_a_room_limited_by_hand_stays_shut_to_a_person_who_cannot_open_it(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    missing: int,
+) -> None:
+    who = await _caller(
+        db_session, reach=True, policy=TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS)
+    )
+    room = _Room()
+    room.deny[_LIMITED] = missing
     patch_discord_http(monkeypatch, room.handler)
 
     payload = await _call(_app(sessionmaker), who, "read_channel", {"channel_id": _LIMITED})
 
-    assert payload.get("isError") and "limited to conversations inside it" in _text(payload)
-    assert room.fetched == []
+    assert payload.get("isError") and "sealed words" not in _text(payload)
     assert not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", _BY_HAND)
+async def test_a_persons_search_reads_a_room_limited_by_hand(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    policy: TenantAccessPolicy,
+) -> None:
+    who = await _caller(db_session, reach=True, policy=policy, narrow=False)
+    room = _Room()
+    room.deny[_LIMITED_TOO] = _VIEW
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+
+    found = await _call(app, who, "search_messages", {"content": "x"})
+    assert not found.get("isError") and "limited, readable" in _text(found)
+    assert "caller blocked" not in _text(found)
+    assert await _latched(sessionmaker, who)
 
 
 # --- A routine run in a room ---------------------------------------------------------
