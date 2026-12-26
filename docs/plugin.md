@@ -26,13 +26,15 @@ manage [pages](artifacts.md) as you, under the daimon you name. On Discord a
 login also reaches the [connections](connections.md) you can use.
 
 Reading company data from the Spaces you belong to requires a Discord sign-in and
-[connections](connections.md) turned on. Where they are off, no app or agent reads it. An agent reads it for you there only while nobody but you and the admins can change that agent. To read it through an agent, start a fresh
+[connections](connections.md) turned on. Where they are off, no app or agent reads it. To read it through an agent, start a fresh
 conversation without attaching a file. You can reopen it only with the same Discord
 sign-in. After reading company
 data, the agent can keep reading and working with company data. Start a new
 conversation for other work, or ask in a Daimon chat. If an admin enables
 `monitor_mcp`, workspace admins can read these answers, including company data.
 Monitoring is off by default.
+
+An agent reads it for you there only while nobody but you and the admins can change that agent.
 
 If you see no daimons, the plugin is rarely the cause. You may not have
 authenticated that server with `/mcp`, Daimon may not be installed in any of
