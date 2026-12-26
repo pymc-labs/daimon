@@ -539,9 +539,14 @@ class AgentUse:
             return f"{IN_A_RUN} {self._waiting if private else ONE_WAITS} {THEY_ARE_ASKED}"
         if not private or self.closed not in (None, ASK_FIRST):
             return self.closed
-        if self.lacking:
-            return f"{self._waiting} {ASK_FOR_ONE}"
-        return None if self.usable or self.spaces_unread else OFFER_ONE
+        return self.waiting or (None if self.usable or self.spaces_unread else OFFER_ONE)
+
+    @property
+    def waiting(self) -> str | None:
+        """What waits for a yes and how to ask for it, for an agent alone with its person."""
+        if self.room.kind != "private" or self.closed not in (None, ASK_FIRST) or not self.lacking:
+            return None
+        return f"{self._waiting} {ASK_FOR_ONE}"
 
     @property
     def _waiting(self) -> str:
