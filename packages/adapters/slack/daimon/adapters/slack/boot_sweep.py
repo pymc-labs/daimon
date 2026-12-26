@@ -588,9 +588,7 @@ async def retire_orphaned_turns(
     for it to finish, so this process cannot register a new active marker in
     the snapshot window. A database failure is retried with capped backoff by
     ``SlackApp``, and admission stays gated until a complete pass succeeds.
-    The whole sweep ends at one time budget. A card Slack cannot be asked about
-    (a rate limit, an outage) is asked again a few times while it lasts, then
-    treated as unreadable. Rows still open when time is up have only their marker
+    The whole sweep ends at one time budget. Rows still open when time is up have only their marker
     cleared, and their sessions are marked dead so that the next turn starts a fresh
     one; the rows returned are those whose sessions the caller should still try to stop.
 
@@ -705,7 +703,7 @@ async def _clear_open_rows(
                 session, id=row.id, expected_message_id=row.active_turn_message_id
             ):
                 continue
-            if not sweep.turns.get(row.id, _RUNNING).finished:
+            if not sweep.turns.get(row.id, _NOT_ASKED).finished:
                 await mark_dead(session, id=row.id)
                 to_stop.append(row)
     return to_stop
@@ -727,7 +725,7 @@ async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessi
             )
 
 
-_RUNNING = OrphanTurn(finished=False)
+_NOT_ASKED = OrphanTurn(finished=False, known=False)
 
 
 class _Sweep:
@@ -774,24 +772,24 @@ async def _retire_orphan_row(
 ) -> None:
     """Settle one orphaned turn.
 
-    The provider's answer (`sweep.turns`) alone decides about the session: a finished
-    turn is never interrupted, whatever Slack says or does. A turn that has not finished
-    gets the cut-off notice, with no read of its card. The card of a finished turn is read
-    first: one that already holds an answer or a notice is left as it is, a working one
-    gets the finished answer, and one that is gone, or that Slack will not (or, in time,
-    cannot) let us read, is never written to.
+    The provider's answer (`sweep.turns`) decides about the session: a finished turn is
+    never interrupted, whatever Slack says or does. A turn it says has not finished gets the
+    cut-off notice, with no read of its card. Any other card (a finished turn, or no answer
+    from the provider) is read first: one that already holds an answer or a notice is left as
+    it is, a working one gets the finished answer or the notice, and one that is gone, or that
+    Slack will not (or, in time, cannot) let us read, is never written to.
     """
     message_id = row.active_turn_message_id
     if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
         return
     channel_id = row.active_turn_channel_id
-    turn = sweep.turns.get(row.id, _RUNNING)
+    turn = sweep.turns.get(row.id, _NOT_ASKED)
     if not turn.finished and sweep.has_time():
         # It may have finished since the first question; ask again before cutting it off.
         turn = sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
     if client is None or channel_id is None:
         card = CardRead.GONE
-    elif not turn.finished:
+    elif turn.known and not turn.finished:
         # Its answer cannot be on the card, so the notice goes there without a read: Slack
         # allows some apps one read a minute, and a read here would cost another card its notice.
         card = CardRead.WORKING
@@ -806,7 +804,7 @@ async def _retire_orphan_row(
         return turn
 
     if card in (CardRead.GONE, CardRead.UNREADABLE, CardRead.UNKNOWN):
-        # A finished turn whose card cannot be read is left alone; the card recovery marks it.
+        # A card that cannot be read is left alone; the card recovery marks it.
         decision = OrphanCardDecision("cut_off")
     else:
         async with runtime.sessionmaker() as session:

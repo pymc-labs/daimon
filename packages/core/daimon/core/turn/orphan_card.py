@@ -41,11 +41,13 @@ class OrphanTurn:
     """What the provider says of a dead process's turn.
 
     `finished`: its session is idle and waits for nothing, so there is nothing to interrupt.
-    `text`: the answer of a successful current turn, if it holds one.
+    `text`: the answer of a successful current turn, if it holds one. `known`: false when
+    the provider did not answer; the turn then counts as not finished.
     """
 
     finished: bool
     text: str | None = None
+    known: bool = True
 
 
 async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionRow) -> OrphanTurn:
@@ -119,7 +121,7 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
             error_type=type(err).__name__,
             causes=backend_refusal_causes(err),
         )
-        return OrphanTurn(False)
+        return OrphanTurn(False, known=False)
 
 
 @dataclass(frozen=True)

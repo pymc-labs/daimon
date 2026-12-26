@@ -594,6 +594,30 @@ async def test_a_delivered_answer_is_not_overwritten_by_the_sweep(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
+async def test_a_delivered_answer_stays_when_the_provider_does_not_answer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """Only a provider that says the turn still runs lets the notice go out without a read."""
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(db_session_factory, fernet_key, team_id="T_NO_WORD", message_id="1111.9")
+    fake_slack_web_client.mock.clear()
+    _show_card(fake_slack_web_client.mock, "1111.9", working=False)
+
+    def refused(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"type": "api_error", "message": "no"}})
+
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(refused)
+    )
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    assert not fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
 async def test_a_finished_answer_takes_the_place_of_a_working_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
