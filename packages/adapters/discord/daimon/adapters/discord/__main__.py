@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import os
 import signal
-import sys
 from datetime import UTC, datetime
 from typing import cast
 
@@ -137,8 +136,13 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
 async def main() -> None:
     settings = load_settings()
     if settings.discord is None:
+        # Stays up, answering the health check: an exit, even a clean one, is restarted
+        # for ever by the compose file, which starts this service for every deployment.
         log.info("discord adapter disabled", reason="no bot token")
-        sys.exit(0)
+        health_port = int(os.environ.get("DAIMON_DISCORD__HEALTH_PORT", "8081"))
+        async with await start_liveness_responder(health_port):
+            await asyncio.Event().wait()
+        return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
     configure_logging(settings.log.level)

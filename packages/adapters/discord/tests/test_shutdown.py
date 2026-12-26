@@ -606,3 +606,17 @@ async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) 
         assert bot._room_write_recovery_task is None
     finally:
         await bot.close()
+
+
+async def test_without_a_bot_token_the_process_stays_up_instead_of_exiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compose restarts a service that exits, even cleanly, so a deployment without
+    Discord would see a restart loop."""
+    from daimon.adapters.discord import __main__ as entry
+
+    monkeypatch.setenv("DAIMON_DISCORD__HEALTH_PORT", "0")
+    monkeypatch.setattr(entry, "load_settings", lambda: SimpleNamespace(discord=None))
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(entry.main(), timeout=0.3)
