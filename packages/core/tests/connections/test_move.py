@@ -1044,21 +1044,34 @@ async def test_a_declared_change_asks_first_whatever_tool_safety_says(
     """Neither a name that reads like a read nor tool safety off lets a change run alone."""
     async with install.sessions.begin() as session:
         await connection_moves.hold(session, tenant_id=install.tenant_id)
-    await _declare(install, changes=("book", "get_booked"))
+    await _declare(install, changes=("book", "get_booked", "wipe"))
     settings = install.deps.settings
     tool_safety = settings.tool_safety.model_copy(update={"enabled": safety})
     settings = settings.model_copy(update={"tool_safety": tool_safety})
     install.deps = dataclasses.replace(install.deps, settings=settings)
     install.agent("agent_1", name="docs", url=URL)
+    async with install.sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session,
+            tenant_id=install.tenant_id,
+            agent_id="agent_1",
+            agent_name="docs",
+            tool_key="ledger/wipe",
+            server_url="https://ledger.example.com/mcp",
+            rule="deny",
+            set_by="101",
+            actor=Subject(is_admin=True),
+        )
 
     await move_sweep.open_data_servers(install.deps)
 
     async with install.sessions.begin() as session:
         rows = await store.list_connections(session, tenant_id=install.tenant_id)
         [ledger] = [conn for conn in rows if conn.signed_server == "ledger"]
-        listed = [{"name": name} for name in ("summary", "book", "get_booked")]
+        listed = [{"name": name} for name in ("summary", "book", "get_booked", "wipe")]
         await review.note_listing(session, ledger, listed, now=install.now)
-    assert await install.levels(ledger) == {"summary": "full", "book": "ask", "get_booked": "ask"}
+    changes = {"book": "ask", "get_booked": "ask", "wipe": "none"}
+    assert await install.levels(ledger) == {"summary": "full", **changes}
 
 
 @pytest.mark.parametrize("troubled", [0, 1])

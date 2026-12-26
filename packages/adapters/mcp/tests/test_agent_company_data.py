@@ -26,11 +26,17 @@ from daimon.adapters.mcp.personal_decision import PersonalRefused
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import agent_chat, agent_company_data
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
-from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION, NOT_A_PERSON
+from daimon.adapters.mcp.tools.agent_company_data import (
+    BUSY,
+    NEW_CONVERSATION,
+    NOT_A_PERSON,
+)
+from daimon.core._models import AgentOwner
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.company_data_calls import CallLog
 from daimon.core.connections import calls, declared, review
+from daimon.core.connections.agent_use import NOT_YOURS_ALONE
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
@@ -63,7 +69,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -516,22 +522,42 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
     bearer = await chat.token()
     ids = {"tenant_id": chat.room.tenant_id, "agent_id": chat.agent}
     async with chat.room.sessions.begin() as db:
-        await agent_owners.record_creator(db, **ids, account_id=chat.person.account_id)
-    assert await chat.read(bearer) == (False, "9 clicks"), "the person's own agent"
-    async with chat.room.sessions.begin() as db:
         tenant = await get_tenant(db, chat.room.tenant_id)
         assert tenant is not None
         principal = await make_platform_principal(
             db, platform="discord", external_id="730000000000005003", tenant=tenant
         )
-        await agent_owners.add_co_owner(
-            db, **ids, account_id=principal.account_id, added_by_account_id=None
-        )
-    refused, said = await chat.read(bearer)
-    assert refused and "9 clicks" not in said, "a member can change it"
+        member = principal.account_id
+        await agent_owners.record_creator(db, **ids, account_id=member)
+
+    async def refused_with_a_next_step() -> bool:
+        change = {"tool": "edit", "arguments": {"title": "Plan"}}
+        said = [
+            await chat.read(bearer),
+            await chat.call("prepare_company_data_change", bearer, **change),
+        ]
+        return all(refused and NOT_YOURS_ALONE in text for refused, text in said)
+
+    assert await refused_with_a_next_step(), "a member can change it"
+    stamp = chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM)
+    assert await refused_with_a_next_step(), "a conversation begun since has no stamp"
+    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
+
+    async def give_to(owner: uuid.UUID | None) -> None:
+        async with chat.room.sessions.begin() as db:
+            row = update(AgentOwner).where(AgentOwner.agent_id == chat.agent)
+            await db.execute(row.values(owner_account_id=owner))
+
+    await give_to(None)
+    assert await refused_with_a_next_step(), "nobody can say who can change it"
+    assert "tools/call" not in chat.seen
+
+    await give_to(chat.person.account_id)
+    assert await chat.read(bearer) == (False, "9 clicks"), "the person's own agent"
     async with chat.room.sessions.begin() as db:
-        await set_role(db, principal.account_id, Role.ADMIN)
-    assert await chat.read(bearer) == (False, "9 clicks"), "an admin can"
+        await set_role(db, member, Role.ADMIN)
+    await give_to(member)
+    assert await chat.read(bearer) == (False, "9 clicks"), "an admin's"
 
 
 async def test_listed_reads_include_inputs_and_a_change_waits_for_its_own_tools(

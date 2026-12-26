@@ -112,6 +112,10 @@ SIGN_IN_FIRST: Final = (
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who would read this. Try again in a moment."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
+NOT_YOURS_ALONE: Final = (
+    "Someone else can change this agent, so it can't read company data for you here. "
+    "Ask it in a Daimon chat, or use another agent."
+)
 IN_A_RUN: Final = (
     "Only what the person this runs for has, and allowed for it, works here. Ask them, or an admin."
 )
@@ -626,7 +630,7 @@ async def _read(
     named, channel = await _yeses(sessions, turn, room, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
-    theirs_alone = changers is not None and changers <= {person.account_id}
+    theirs_alone = only_theirs(changers, person.account_id)
     on = on and features.get("agent_connections").value == "on"
     have = await reached(sessions, person, now=now)
     reaches = _called(have.reaches, rows, own)
@@ -664,6 +668,9 @@ async def _read(
         )
     )
     closed = _closed(turn, room, on=on)
+    held = any(r.connection.kept_to_spaces and r.connection.id not in known for r in reaches)
+    if closed == YOUR_OWN and turn.where == "app" and held and not theirs_alone:
+        closed = NOT_YOURS_ALONE
     return AgentUse(room, (*usable, *more), closed, lacking, have.spaces_unread)
 
 
@@ -860,6 +867,11 @@ async def room_at(
     return room_of(place, audience, decision, ids.named)
 
 
+def only_theirs(changers: frozenset[uuid.UUID] | None, account_id: uuid.UUID) -> bool:
+    """Whether nobody but the person and the admins can change the agent (`member_owners`)."""
+    return changers is not None and changers <= {account_id}
+
+
 async def member_owners(
     sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str
 ) -> frozenset[uuid.UUID] | None:
@@ -929,6 +941,7 @@ async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> N
 
 __all__ = [
     "ASK_FIRST",
+    "NOT_YOURS_ALONE",
     "ROOM_RULE",
     "YOUR_OWN",
     "AgentTurn",
@@ -940,6 +953,7 @@ __all__ = [
     "end_on_for_owner",
     "for_yes",
     "member_owners",
+    "only_theirs",
     "named_for_yes",
     "own_turn",
     "owner_turn",
