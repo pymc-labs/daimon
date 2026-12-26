@@ -225,9 +225,25 @@ async def note(session: AsyncSession, ask_id: uuid.UUID, **values: object) -> No
 
 
 async def record_run(
-    session: AsyncSession, ask_id: uuid.UUID, *, tenant_id: uuid.UUID, run: RunCost
-) -> None:
-    """Save one model run and add its cost to the ask, once."""
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID,
+    owner: uuid.UUID,
+    run: RunCost,
+) -> bool:
+    """Save one model run only while its runner still owns the ask."""
+    ask = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+        )
+        .with_for_update()
+    )
+    if ask is None:
+        return False
     added = await session.execute(
         pg_insert(GithubAskRun)
         .values(ask_id=ask_id, tenant_id=tenant_id, **run.model_dump())
@@ -235,14 +251,34 @@ async def record_run(
         .returning(GithubAskRun.id)
     )
     if added.scalar_one_or_none() is not None:
-        await session.execute(
-            update(GithubAsk)
-            .where(GithubAsk.id == ask_id)
-            .values(
-                cost_usd=GithubAsk.cost_usd + run.cost_usd,
-                cost_estimated=GithubAsk.cost_estimated | run.cost_estimated,
+        if ask.cost_estimated and not run.cost_estimated:
+            recorded = await session.scalar(
+                select(func.coalesce(func.sum(GithubAskRun.cost_usd), 0)).where(
+                    GithubAskRun.ask_id == ask_id
+                )
             )
+            ask.cost_usd = Decimal(recorded or 0)
+            ask.cost_estimated = False
+        else:
+            ask.cost_usd += run.cost_usd
+            ask.cost_estimated = ask.cost_estimated or run.cost_estimated
+        await session.flush()
+    return True
+
+
+async def owned(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
+    """Lock a running ask through publication so recovery cannot take it mid-post."""
+    return (
+        await session.scalar(
+            select(GithubAsk.id)
+            .where(
+                GithubAsk.id == ask_id,
+                GithubAsk.state == "running",
+                GithubAsk.lease_owner == owner,
+            )
+            .with_for_update()
         )
+    ) is not None
 
 
 async def charge_reserve(session: AsyncSession, ask_id: uuid.UUID) -> None:
@@ -275,11 +311,16 @@ async def finish(
     now: datetime,
     note: str | None = None,
     result_url: str | None = None,
+    owner: uuid.UUID | None = None,
 ) -> bool:
     """End an ask that has not ended; False when it already had. Its question is not kept."""
     done = await session.execute(
         update(GithubAsk)
-        .where(GithubAsk.id == ask_id, GithubAsk.state.in_(("queued", "running")))
+        .where(
+            GithubAsk.id == ask_id,
+            (GithubAsk.state == "queued")
+            | ((GithubAsk.state == "running") & (GithubAsk.lease_owner == owner)),
+        )
         .values(
             state=state,
             note=note[:500] if note else None,

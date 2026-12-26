@@ -52,6 +52,10 @@ _MIN_USD: Final = Decimal("0.10")
 _DIFF_MAX, _FILES_MAX, _FILE_MAX = 400_000, 600_000, 120_000
 
 
+class _LostLease(Exception):
+    """The ask was taken by recovery while its worker was ending."""
+
+
 @dataclass(frozen=True)
 class _Material:
     """What the worker gets, for one commit."""
@@ -178,7 +182,15 @@ class ReviewRunner:
         self, ask: GithubAskRow, state: State, *, note: str | None = None, url: str | None = None
     ) -> None:
         async with self.sm.begin() as db:
-            await store.finish(db, ask.id, state=state, now=self.clock(), note=note, result_url=url)
+            await store.finish(
+                db,
+                ask.id,
+                state=state,
+                now=self.clock(),
+                note=note,
+                result_url=url,
+                owner=self.owner,
+            )
             ended = await store.get(db, ask.id)
         if ended is not None:
             log.info(
@@ -195,6 +207,8 @@ class ReviewRunner:
     async def _guarded(self, ask: GithubAskRow) -> None:
         try:
             await self._take(ask)
+        except _LostLease:
+            return
         except asyncio.CancelledError:
             await self._broke(ask, None)
             raise
@@ -398,8 +412,16 @@ class ReviewRunner:
             self._spending.discard(order.ask_id)
             raise
         async with self.sm.begin() as db:
-            await store.record_run(db, order.ask_id, tenant_id=order.tenant_id, run=answer.cost)
+            owned = await store.record_run(
+                db,
+                order.ask_id,
+                tenant_id=order.tenant_id,
+                owner=self.owner,
+                run=answer.cost,
+            )
         self._spending.discard(order.ask_id)
+        if not owned:
+            raise _LostLease
         return answer
 
     async def _restarting(self, ask: GithubAskRow) -> bool:
@@ -486,15 +508,18 @@ class ReviewRunner:
             earlier=earlier,
             unread=unread(changed, review),
         )
-        try:
-            url = await client.post_review(ask.pr_number, request.payload(), mark=request.mark)
-        except LineRefused:
-            flat = publish.without_lines(request, review)
-            url = await client.post_review(ask.pr_number, flat.payload(), mark=flat.mark)
         async with self.sm.begin() as db:
+            if not await store.owned(db, ask.id, owner=self.owner):
+                return
+            try:
+                url = await client.post_review(ask.pr_number, request.payload(), mark=request.mark)
+            except LineRefused:
+                flat = publish.without_lines(request, review)
+                url = await client.post_review(ask.pr_number, flat.payload(), mark=flat.mark)
             await store.note(db, ask.id, findings=_standing(review, earlier))
-        # Ended before its comment is edited: a process that dies here has still delivered it.
-        await self._finish(ask, "done", url=url)
+            await store.finish(
+                db, ask.id, state="done", now=self.clock(), result_url=url, owner=self.owner
+            )
         await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha[:8]}`]({url})."))
 
     async def _answer(
@@ -534,15 +559,20 @@ class ReviewRunner:
         async with self.sm() as db:
             current = await store.get(db, ask.id)
         status = current.status_comment_id if current is not None else None
-        if ask.reply_to is not None:
-            url = await client.reply(ask.pr_number, ask.reply_to, body, mark=mark)
-            if status is not None:
-                await self._quietly(ask, client.delete_comment(status))
-        elif status is not None:
-            url = await client.edit_comment(status, body)
-        else:
-            url = await client.answer(ask.pr_number, body, mark=mark)
-        await self._finish(ask, "done", url=url)
+        async with self.sm.begin() as db:
+            if not await store.owned(db, ask.id, owner=self.owner):
+                return
+            if ask.reply_to is not None:
+                url = await client.reply(ask.pr_number, ask.reply_to, body, mark=mark)
+                if status is not None:
+                    await self._quietly(ask, client.delete_comment(status))
+            elif status is not None:
+                url = await client.edit_comment(status, body)
+            else:
+                url = await client.answer(ask.pr_number, body, mark=mark)
+            await store.finish(
+                db, ask.id, state="done", now=self.clock(), result_url=url, owner=self.owner
+            )
 
 
 def _standing(review: Review, earlier: list[Finding]) -> list[Mapping[str, object]]:

@@ -15,7 +15,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from daimon.core._models import AccountGitHubLink, GitHubUserLink
+from daimon.core._models import AccountGitHubLink, GithubAskRun, GitHubUserLink
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -32,6 +32,7 @@ from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub
 from pydantic import PostgresDsn, SecretStr
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -404,6 +405,101 @@ async def test_an_ask_taken_for_lost_posts_nothing_more(world: World) -> None:
     await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
     assert (await world.row(ask_id)).cost_usd == 5, "it is charged once"
     assert not world.github.reviews, "the first process stops working on it"
+
+
+async def test_a_lost_owner_cannot_settle_a_late_result(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+    assert isinstance(claimed, GithubAskRow)
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    async with world.sm.begin() as db:
+        await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="late",
+                outcome="done",
+                cost_usd=Decimal("1.20"),
+            ),
+        )
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", Decimal(5))
+    async with world.sm() as db:
+        assert await db.scalar(select(GithubAskRun.id).where(GithubAskRun.ask_id == ask_id)) is None
+
+
+async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
+    ask_id = await world.ask()
+    release = asyncio.Event()
+
+    class Late(Model):
+        async def run(self, order: Order) -> Answer:
+            await release.wait()
+            return await super().run(order)
+
+    model = Late([review_text()])
+    runner = world.runner(model)
+    await runner.sweep()
+    while not world.github.comments:
+        await asyncio.sleep(0.01)
+    async with world.sm.begin() as db:
+        lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    assert [row.id for row in lost] == [ask_id]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
+    assert not world.github.reviews
+
+
+async def test_a_measured_run_replaces_an_estimate(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        await store.charge_reserve(db, ask_id)
+    async with world.sm.begin() as db:
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="measured",
+                outcome="done",
+                cost_usd=Decimal("1.20"),
+            ),
+        )
+    row = await world.row(ask_id)
+    assert (row.cost_usd, row.cost_estimated) == (Decimal("1.20"), False)
 
 
 async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -> None:
