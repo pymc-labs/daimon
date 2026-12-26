@@ -57,10 +57,25 @@ class Earlier(BaseModel):
     status: Standing
 
 
+def _earlier(value: object) -> list[Earlier]:
+    if not isinstance(value, list):
+        return []
+    items: list[Earlier] = []
+    for item in value:
+        try:
+            items.append(Earlier.model_validate(item))
+        except ValidationError:
+            continue
+    return items
+
+
+type EarlierItems = Annotated[list[Earlier], BeforeValidator(_earlier)]
+
+
 class Review(BaseModel):
     summary: Text = ""
     findings: list[Finding] = Field(default_factory=list[Finding])
-    earlier: list[Earlier] = Field(default_factory=list[Earlier])
+    earlier: EarlierItems = Field(default_factory=list[Earlier])
     files_read: Paths = Field(default_factory=list[str])
     ran: Texts = Field(default_factory=list[str])
     not_checked: Texts = Field(default_factory=list[str])

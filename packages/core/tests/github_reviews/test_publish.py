@@ -197,6 +197,27 @@ def test_only_the_last_json_block_counts_and_odd_values_are_survived() -> None:
     assert read_review("All good!") is None, "prose is not a review"
 
 
+def test_bad_earlier_items_do_not_discard_a_review() -> None:
+    review = read_review(json.dumps({
+        "summary": "Read the change",
+        "findings": [{"title": "Keep this finding"}],
+        "earlier": None,
+    }))
+    assert review is not None and review.earlier == []
+    review = read_review(json.dumps({
+        "summary": "Read the change",
+        "findings": [{"title": "Keep this finding"}],
+        "earlier": [
+            {"index": 0, "status": "fixed"},
+            {"index": 1, "status": "unknown"},
+            {"index": "bad", "status": "open"},
+            None,
+        ],
+    }))
+    assert review is not None and review.findings[0].title == "Keep this finding"
+    assert review.earlier == [Earlier(index=0, status="fixed")]
+
+
 def test_unread_names_the_files_the_review_left_out() -> None:
     assert unread(["a.py", "b.py"], Review(files_read=["./a.py"])) == ["b.py"], "b.py was missed"
 
