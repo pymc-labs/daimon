@@ -771,6 +771,7 @@ async def test_turning_reviews_off_stops_and_settles_a_waiting_run(world: World)
         async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
             self.resumed.append(run_id)
             assert order.stop.is_set(), "the disabled feature stops the live run"
+            next_runner.closing = True  # shutdown after the provider settles the stop
             return Answer(
                 "stopped",
                 "",
@@ -785,7 +786,8 @@ async def test_turning_reviews_off_stops_and_settles_a_waiting_run(world: World)
             )
 
     worker = Stopped([])
-    await world.drain(world.runner(worker))
+    next_runner = world.runner(worker)
+    await world.drain(next_runner)
     await world.drain(world.runner(worker))  # saved notice may finish on the next sweep
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("stopped", Decimal("0.30"))

@@ -708,21 +708,10 @@ class ReviewRunner:
             raise _LostLease
         return answer
 
-    async def _restarting(self, ask: GithubAskRow) -> bool:
-        """Whether a stopped run was stopped by this process going away, not by a person."""
-        async with self.sm() as db:
-            current = await store.get(db, ask.id)
-        return self.closing and current is not None and not current.stop_requested
-
     async def _ended(self, ask: GithubAskRow, sha: str, outcome: Outcome) -> bool:
         """Say why a run gave no result, and end the ask. False when it gave one."""
         if outcome == "done":
             return False
-        if outcome == "stopped" and await self._restarting(ask):
-            log.info("github_reviews.put_back", ask_id=str(ask.id))
-            async with self.sm.begin() as db:
-                await store.put_back(db, ask.id, owner=self.owner)
-            return True
         what = "review" if ask.kind == "review" else "answer"
         limits = self.settings.github_reviews
         why = {
