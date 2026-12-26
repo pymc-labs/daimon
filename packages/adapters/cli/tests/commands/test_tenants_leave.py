@@ -194,3 +194,15 @@ async def test_an_archived_workspace_keeps_its_archive_time_and_cannot_come_back
             workspace_id=_GUILD,
             allowed=AllowedWorkspaces(discord=frozenset({_LISTED})),
         )
+
+
+async def test_a_server_with_no_workspace_record_is_left_without_claiming_an_archive(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    discord = _Discord()
+    console = await _leave(_rt(db_session_factory), discord, confirm=_GUILD)
+    assert len(discord.left) == 1
+    shown = _out(console)
+    assert "Workspace record: none" in shown
+    assert "the bot left the server" in shown
+    assert "archived" not in shown.replace("Archived:", "")

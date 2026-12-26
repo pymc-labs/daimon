@@ -739,7 +739,8 @@ async def tenants_leave(
     if review is not None and not review.archived:
         await set_provision_status(rt.sessionmaker, tenant_id=tenant_id, archive=True)
     left = "the bot left the server" if outcome == "left" else "the bot was not in the server"
-    console.print(f"✓ {left}; its workspace is archived", style="green", markup=False)
+    archived = "; its workspace is archived" if review is not None else ""
+    console.print(f"✓ {left}{archived}", style="green", markup=False)
 
 
 @tenants_app.command("funding-mode")
