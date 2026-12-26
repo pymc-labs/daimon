@@ -1,7 +1,8 @@
 """What Daimon posts on GitHub. Pure.
 
-The model's text is data here, never a command: it notifies no one, links nowhere, loads
-nothing, starts no other bot and cannot look like Daimon's own hidden mark."""
+The model's text is data here, never a command: it notifies no one, links only
+repository commit hashes, loads nothing, starts no other bot and cannot look like
+Daimon's own hidden mark."""
 
 from __future__ import annotations
 
