@@ -68,6 +68,7 @@
             "kind": "thread",
             "person": null,
             "platform": "discord",
+            "private_run": false,
             "public_thread": false,
             "reach": false,
             "room_id": "room",
