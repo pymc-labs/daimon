@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -12,6 +12,7 @@ from daimon.core import agent_ownership
 from daimon.core._models import TaskContinuation, Watch, WatchFiring, WebPerson
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import ChannelAudience
+from daimon.core.config import HubSettings, Settings
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
 from daimon.core.connections.model import Person, Reach, Refused
@@ -51,6 +52,7 @@ from daimon.testing.factories import (
     mark_principal_foreign,
 )
 from daimon.testing.shared_helpers import settings as make_settings
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -244,6 +246,16 @@ def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
             replace(nobody_there, own=True)
 
 
+def coding_tools_sign_in() -> Settings:
+    """A Daimon that coding tools sign in to with Discord."""
+    hub = HubSettings(
+        public_url=HttpUrl("https://daimon.example.com"),
+        discord_client_id="id",
+        discord_client_secret=SecretStr("secret"),
+    )
+    return make_settings().model_copy(update={"hub": hub})
+
+
 @dataclass
 class World:
     """An asker who added `mine`, with `all` shared with everyone and `named` with them by name;
@@ -254,6 +266,7 @@ class World:
     asker: Any
     ids: dict[str, uuid.UUID]
     platform: str = "discord"
+    settings: Settings = field(default_factory=make_settings)
 
     @property
     def agent_id(self) -> uuid.UUID:
@@ -272,6 +285,11 @@ class World:
         fields["own"] = own and fields["asked"]
         return AgentTurn(place, AGENT, self.person, **fields)
 
+    def in_an_app(self, **more: Any) -> AgentTurn:
+        """The asker's message through their own app, where no card reaches them."""
+        place = replace(DM, entry="handle", kind="personal", room_id=None)
+        return self.turn(place, own=False, conversation="", asked=False, **more)
+
     def run(self, place: CallPlace = DM, **more: Any) -> AgentTurn:
         """A run for the asker that nobody attends."""
         place = replace(place, entry="routine", attended=False)
@@ -279,7 +297,7 @@ class World:
 
     async def use(self, turn: AgentTurn | None = None) -> AgentUse | Refused:
         return await rule.agent_use(
-            self.sessions, make_settings(), turn or self.turn(), now=datetime.now(UTC)
+            self.sessions, self.settings, turn or self.turn(), now=datetime.now(UTC)
         )
 
     async def ready(self, turn: AgentTurn | None = None) -> AgentUse:
@@ -504,6 +522,32 @@ async def test_a_yes_is_asked_for_one_connection_the_person_has(world: World) ->
         use = await world.ready(turn)
         assert rule.named_for_yes(use, "mine") == Refused(says)
         assert rule.named_for_yes(use, "nothing") == Refused(says)
+
+
+@pytest.mark.parametrize("signs_in", [True, False])
+async def test_a_persons_own_app_is_told_what_it_can_do_itself(
+    world: World, signs_in: bool
+) -> None:
+    """There no card reaches them, so asking the agent the same again would change nothing; and
+    a sign-in is named only where this Daimon has one. A page someone publishes is asked the
+    same way, and is nobody's own app."""
+    if signs_in:
+        world.settings = coding_tools_sign_in()
+    says = rule.IN_AN_APP if signs_in else rule.NO_CARD
+    app = await world.ready(world.in_an_app())
+    assert (_keys(app), app.closed) == (["all", "named"], says)
+    assert _says(app, "mine") == _says(app, "nothing") == says
+    page = await world.ready(world.in_an_app(common=True, page="open"))
+    assert page.closed == rule.YOUR_OWN
+
+
+@pytest.mark.parametrize("platform", ["slack", "teams"])
+def test_a_sign_in_is_named_only_for_the_chat_platform_that_has_one(platform: str) -> None:
+    person = Person(uuid.uuid4(), uuid.uuid4(), platform, "u1")
+    place = replace(DM, entry="handle", platform=platform, tenant_id=person.tenant_id,
+                    person=person.account_id)  # fmt: skip
+    turn = AgentTurn(place, AGENT, person)
+    assert rule.ask_in_person(coding_tools_sign_in(), turn) == rule.NO_CARD
 
 
 async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:

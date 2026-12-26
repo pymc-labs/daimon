@@ -26,9 +26,9 @@ Daimon asks the server how people sign in, then posts one card with the server's
 
 If the server needs a key or a sign-in, the form or the link follows. The same press is [your yes](#use-connections-through-an-agent), and the agent goes on. Where people from outside read there is no card: ask in a private chat.
 
-A server they can already use needs no card. A server someone else added for themselves alone gets a card of its own.
+A server they can already use needs no card. A server someone else added for themselves alone gets its own card.
 
-A coding tool adds a connection for the person alone, without a card, if the server answers.
+A signed-in coding tool adds one with `add_connection`, for the person alone, without a card, if the server answers.
 
 <!-- knowledge: web -->
 In the web app, open Integrations, then Connections, press **Add connection** and give a name and an address. If the server wants a key, the panel that opens asks for it. A server that does not answer is not added.
