@@ -354,7 +354,7 @@ async def test_known_message_id_uses_its_bounded_timestamp_window_after_expiry(
 async def test_recovery_leaves_the_connection_every_slack_call_uses_open(
     db_session_factory: async_sessionmaker[AsyncSession], fake_slack_web_client: Any, ends: str
 ) -> None:
-    """Every client of the process shares it: closed, the bot answers nobody until a restart."""
+    """Every client of the process shares it: closing it fails the calls under way."""
     intent = await _create_intent(db_session_factory)
     clock = _Clock(intent.created_at + dt.timedelta(seconds=1))
     key = Fernet.generate_key()
