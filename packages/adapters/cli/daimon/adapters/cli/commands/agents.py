@@ -966,6 +966,17 @@ def _print_rename_plan(console: Console, plan: AgentRenamePlan, *, tenant_label:
         out(f"  {label}: {count}")
     if plan.policy_keys:
         out(f"Access policy keys to move: {', '.join(plan.policy_keys)}")
+    if plan.relay_servers_configured == 0:
+        out(
+            "No signed-identity server is configured in this process, so no server agent list "
+            "was checked. Run this where DAIMON_MCP_IDENTITY__SERVERS is set."
+        )
+    else:
+        out(
+            f"Checked the agent lists of {plan.relay_lists_checked} of "
+            f"{plan.relay_servers_configured} configured servers (the others list no agents or "
+            "serve other workspaces)."
+        )
 
 
 async def agents_rename(
@@ -991,6 +1002,7 @@ async def agents_rename(
         old=old,
         new=new,
         replace_seeded=replace_seeded,
+        relay_servers=rt.settings.mcp_identity.ordinary_servers,
         dry_run=True,
     )
     _print_rename_plan(console, preview.plan, tenant_label=tenant_label)
@@ -1005,6 +1017,7 @@ async def agents_rename(
         old=old,
         new=new,
         replace_seeded=replace_seeded,
+        relay_servers=rt.settings.mcp_identity.ordinary_servers,
     )
     console.print(f"[green]✓ renamed agent {old!r} -> {new!r}[/green]")
     if result.unarchived:

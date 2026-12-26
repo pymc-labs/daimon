@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -33,7 +33,7 @@ import typer
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core.config import Settings, load_settings
+from daimon.core.config import Settings, SignedIdentityServer, load_settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.domain import WorkspaceMoveMapRow
@@ -51,7 +51,11 @@ from daimon.core.stores.workspace_move import (
 )
 from daimon.core.workspace_move import IdMap, WorkspaceMoveError
 from daimon.core.workspace_move_copy import Workspace, copy_deployment, read_inventory
-from daimon.core.workspace_move_external_ids import AgentIdChange, external_agent_id_changes
+from daimon.core.workspace_move_external_ids import (
+    AgentIdChange,
+    external_agent_id_changes,
+    listed_agent_id_changes,
+)
 from rich.console import Console
 
 move_workspace_app = typer.Typer(
@@ -145,6 +149,7 @@ def _remind_servers(
     changes: Mapping[str, Sequence[AgentIdChange]],
     *,
     undo: bool,
+    identity_servers: Iterable[SignedIdentityServer],
     checking: bool = False,
 ) -> None:
     """One line naming the signed-identity servers whose agent UUIDs must follow the database.
@@ -176,6 +181,35 @@ def _remind_servers(
             "before the bots start."
         )
     console.print(line, markup=False)
+    # A server's `agents` list may hold an agent's UUID: that entry moves with the agent.
+    identity_servers = list(identity_servers)
+    listed = listed_agent_id_changes(identity_servers, changes)
+    if checking:
+        # A check does not know which way the move last went, so it states both ids and
+        # changes nothing the operator already corrected.
+        swapped = {
+            name: tuple(AgentIdChange(c.workspace, old=c.new, new=c.old) for c in found)
+            for name, found in changes.items()
+        }
+        held = [(name, c.old, c.old, c.new) for name, found in listed.items() for c in found] + [
+            (name, c.old, c.new, c.old)
+            for name, found in listed_agent_id_changes(identity_servers, swapped).items()
+            for c in found
+        ]
+        for name, entry, before, after in sorted(held):
+            console.print(
+                f"Server {name} lists an agent by id in its agents: {entry}. After `rewrite` the "
+                f"list must hold {after}; after `rewrite --undo`, {before}.",
+                markup=False,
+            )
+        return
+    for name, old, new in sorted(
+        (name, c.old, c.new) for name, found in listed.items() for c in found
+    ):
+        console.print(
+            f"Server {name} lists an agent by id in its agents: replace {old} with {new}.",
+            markup=False,
+        )
 
 
 @move_workspace_app.command("plan")
@@ -330,7 +364,12 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
             return
         await session.commit()
     console.print("Committed. No mapped ID remains.")
-    _remind_servers(console, await _external_changes(rt, undo=undo), undo=undo)
+    _remind_servers(
+        console,
+        await _external_changes(rt, undo=undo),
+        undo=undo,
+        identity_servers=rt.settings.mcp_identity.ordinary_servers,
+    )
 
 
 @move_workspace_app.command("check")
@@ -350,7 +389,13 @@ async def _check(rt: CliRuntime, console: Console) -> None:
     for token, columns in sorted(left.items()):
         console.print(f"{token}: {', '.join(sorted(columns))}", markup=False)
     # Those servers are out of sight here, so the reminder never fails the check.
-    _remind_servers(console, await _external_changes(rt, undo=False), undo=False, checking=True)
+    _remind_servers(
+        console,
+        await _external_changes(rt, undo=False),
+        undo=False,
+        identity_servers=rt.settings.mcp_identity.ordinary_servers,
+        checking=True,
+    )
     if left:
         raise typer.Exit(code=1)
 

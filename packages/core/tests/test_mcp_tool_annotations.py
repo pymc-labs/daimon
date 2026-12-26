@@ -18,7 +18,7 @@ import pytest
 from cryptography.fernet import MultiFernet
 from daimon.core import mcp_tool_annotations
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
-from daimon.core.config import DoorServer, McpIdentitySettings
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_server_url import canonical_mcp_url
@@ -43,7 +43,7 @@ from daimon.core.tool_safety import (
     classify_tool,
 )
 from daimon.core.turn.approvals import AnnotationLookup, interactive_decider, unattended_decider
-from pydantic import JsonValue
+from pydantic import JsonValue, SecretStr
 from structlog.testing import capture_logs
 
 _ON = ToolSafetyPolicy(enabled=True, trusted_annotations=("bridge",))
@@ -1742,3 +1742,34 @@ def test_no_session_relay_token_without_a_signing_secret() -> None:
         )
         is None
     )
+
+
+def test_a_relay_entry_listed_by_id_is_kept_under_any_name_and_dropped_for_another_agent() -> None:
+    agent_id = uuid.uuid4()
+    identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example/mcp",
+                auth="bearer",
+                workspaces=frozenset({"discord:1"}),
+                agents=(str(agent_id),),
+            )
+        ],
+        bearers={"tools": SecretStr("key")},
+    )
+
+    def entries(name: str, who: uuid.UUID | None) -> int:
+        return len(
+            relay_catalogues(
+                identity,
+                public_url="https://app.example/mcp",
+                workspace="discord:1",
+                agent_name=name,
+                agent_id=who,
+            ).entries
+        )
+
+    assert entries("renamed", agent_id) == 1, "the id outlives a rename"
+    assert entries(str(agent_id), uuid.uuid4()) == 0, "a name is never an id"
+    assert entries("renamed", None) == 0, "no id known: closed"

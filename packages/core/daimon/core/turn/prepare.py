@@ -2179,6 +2179,9 @@ async def bind_session_impl(
                 public_url=deps.public_url,
                 workspace=None,
                 agent_name=admission.agent.name,
+                agent_id=derive_agent_uuid(
+                    tenant_id=tenant_id, ma_agent_id=str(admission.agent.id)
+                ),
                 own_reads=False,
             )
             if deps.settings is not None
