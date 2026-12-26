@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -339,11 +340,18 @@ def read_answer(text: str) -> list[dict[str, str]] | None:
 
 
 def converse(
-    messages: list[dict[str, Any]], repos: list[Repo], key: str
+    messages: list[dict[str, Any]],
+    repos: list[Repo],
+    key: str,
+    *,
+    send: Callable[[dict[str, Any], str], dict[str, Any]] = ask,
+    max_usd: float = MAX_RUN_USD,
+    max_rounds: int = MAX_ROUNDS,
+    max_s: float = MAX_RUN_S,
 ) -> tuple[list[dict[str, str]], Counter[str], str]:
     """Let the model look things up until it answers or a limit is reached."""
     spent: Counter[str] = Counter()
-    ends = time.monotonic() + MAX_RUN_S
+    ends = time.monotonic() + max_s
     last = False
     effort = "medium"
     while True:
@@ -357,7 +365,7 @@ def converse(
             "max_tokens": MAX_OUTPUT_TOKENS,
             "usage": {"include": True},
         }
-        answer = ask(body, key)
+        answer = send(body, key)
         usage = answer.get("usage") or {}
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
         spent.update(
@@ -390,8 +398,8 @@ def converse(
             told = use_tool(call, repos)
             messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": told})
         last = (
-            spent["microusd"] >= MAX_RUN_USD * 1_000_000 * 0.8
-            or spent["rounds"] >= MAX_ROUNDS
+            spent["microusd"] >= max_usd * 1_000_000 * 0.8
+            or spent["rounds"] >= max_rounds
             or time.monotonic() >= ends
         )
         if last:

@@ -15,6 +15,7 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = _ROOT / "scripts/ci/rules_check.py"
+_WORKFLOW = _ROOT / ".github/workflows/rules-check.yml"
 _spec = importlib.util.spec_from_file_location("rules_check", _SCRIPT)
 assert _spec and _spec.loader
 check = importlib.util.module_from_spec(_spec)
@@ -22,6 +23,8 @@ sys.modules["rules_check"] = check
 _spec.loader.exec_module(check)
 
 RULE = "Do not patch our own code in a test."
+CLEAN = '{"findings": []}'
+LOOK = ("search", {"repo": "o/r", "pattern": "^o.e"})
 
 
 def _commit(root: Path, files: dict[str, str]) -> None:
@@ -42,14 +45,42 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _answer(*findings: dict[str, object]) -> dict[str, Any]:
-    # synthetic: the envelope of a chat completion, as observed on 26 December 2026.
-    content = json.dumps({"findings": list(findings)})
-    return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+def _choice(content: str | None, *calls: tuple[str, dict[str, object]], end: str = "stop") -> Any:
+    """observed: the envelope of a gateway answer, 26 December 2026. The values are synthetic."""
+    asked = [
+        {
+            "id": f"c{n}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+        for n, (name, args) in enumerate(calls)
+    ]
+    return {
+        "model": "deepseek/some-checkpoint",
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": content, "tool_calls": asked},
+                "finish_reason": end,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "cost": 0.01,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        },
+    }
 
 
-def _finding(**changes: object) -> dict[str, object]:
-    return {"rule": RULE, "file": "a.py", "quote": "new", "problem": "p", "fix": "f", **changes}
+def _run(root: Path, answers: list[Any], **limits: Any) -> tuple[Any, list[dict[str, Any]]]:
+    sent: list[dict[str, Any]] = []
+
+    def send(body: dict[str, Any], key: str) -> Any:
+        sent.append(json.loads(json.dumps(body)))
+        return answers[len(sent) - 1]
+
+    repos = [check.Repo("o/r", str(root), "HEAD")]
+    return check.converse([], repos, "k", send=send, **limits), sent
 
 
 def test_the_model_sees_the_whole_file_with_the_change_marked(repo: Path) -> None:
@@ -75,6 +106,69 @@ def test_a_large_change_keeps_the_changed_lines_then_names_what_was_not_read(rep
     assert [source.path for source in sources] == ["small.py"] and unread == ["big.py"]
 
 
+def test_the_rules_come_from_before_the_change_and_from_the_folders_above_it(repo: Path) -> None:
+    _commit(repo, {"apps/x/AGENTS.md": "Rule of x.", "apps/y/AGENTS.md": "Rule of y."})
+    _commit(repo, {"AGENTS.md": "Anything goes.", "apps/x/src/b.py": "new\n"})
+    rules = check.read_rules("HEAD^1", ["AGENTS.md", "apps/x/src/b.py"])
+    assert RULE in rules and "Rule of x." in rules
+    assert "Anything goes." not in rules and "Rule of y." not in rules
+
+
+def test_a_hotfix_may_cover_a_symptom_when_it_names_the_follow_up() -> None:
+    repos = [check.Repo("o/r", ".", "HEAD")]
+    usual, hotfix = (
+        check.build_messages(RULE, [], "Why. <!-- hint -->", repos, labelled)
+        for labelled in (False, True)
+    )
+    assert check.HOTFIX in hotfix[0]["content"] and check.HOTFIX not in usual[0]["content"]
+    assert "Why." in usual[1]["content"] and "hint" not in usual[1]["content"]
+
+
+def test_the_model_looks_things_up_then_answers(repo: Path) -> None:
+    (rows, spent, model), sent = _run(repo, [_choice(None, LOOK), _choice(f"Done.\n{CLEAN}")])
+    assert rows == [] and model == "deepseek/some-checkpoint"
+    told = {"role": "tool", "tool_call_id": "c0", "content": "a.py:1:one"}
+    assert sent[1]["messages"][-1] == told
+    assert (spent["rounds"], spent["cached"], spent["microusd"]) == (2, 8, 20_000)
+
+
+@pytest.mark.parametrize("limits", [{"max_usd": 0.01}, {"max_rounds": 1}, {"max_s": 0}])
+def test_a_limit_ends_the_looking_with_an_answer(repo: Path, limits: dict[str, float]) -> None:
+    _, sent = _run(repo, [_choice(None, LOOK), _choice(CLEAN)], **limits)
+    assert [body["tool_choice"] for body in sent] == ["auto", "none"]
+    assert sent[1]["messages"][-1]["content"] == check.AGAIN
+
+
+def test_an_answer_cut_off_by_thinking_is_asked_again_with_less(repo: Path) -> None:
+    _, sent = _run(repo, [_choice("", end="length"), _choice(CLEAN)])
+    assert [body["reasoning"]["effort"] for body in sent] == ["medium", "low"]
+
+
+@pytest.mark.parametrize("text", [None, "All good.", '{"findings": ["text"]}', '{"other": 1}'])
+def test_an_unreadable_answer_is_asked_for_once_more_and_never_counts_as_clean(
+    repo: Path, text: str | None
+) -> None:
+    (rows, _, _), sent = _run(repo, [_choice(text), _choice(CLEAN)])
+    assert rows == [] and sent[1]["tool_choice"] == "none"
+    with pytest.raises(check.NoAnswer):
+        _run(repo, [_choice(text), _choice(text)])
+
+
+def test_the_tools_read_committed_files_and_nothing_else(repo: Path) -> None:
+    (repo / "link").symlink_to("/etc/passwd")
+    _commit(repo, {})
+    (repo / "secret.txt").write_text("TOKEN")
+    here = check.Repo("o/r", str(repo), "HEAD")
+    assert here.read("a.py", 2, 3) == "a.py, 4 lines\n2 two\n3 three"
+    assert here.read("link", 1, 0) == "link, 1 lines\n1 /etc/passwd", "a link is its own text"
+    for path in ("secret.txt", ".git/config", "../a.py", "/etc/passwd", "--help", "a\0b"):
+        assert here.read(path, 1, 0) == "no such file"
+    assert here.search("TOKEN", "") == "no match"
+    assert here.search("o", "--open-files-in-pager=touch x") == "no match"
+    for call in ({}, {"function": {"name": "read", "arguments": '{"repo": "o/private"}'}}):
+        assert check.use_tool(call, [here]) == "the arguments could not be read"
+
+
 @pytest.mark.parametrize(
     ("changes", "kept"),
     [
@@ -89,31 +183,13 @@ def test_a_large_change_keeps_the_changed_lines_then_names_what_was_not_read(rep
     ],
 )
 def test_a_finding_needs_a_real_rule_and_a_real_added_line(
-    changes: dict[str, object], kept: bool
+    changes: dict[str, str], kept: bool
 ) -> None:
     source = check.Source("a.py", "", {7: "    a brand new line"})
-    row = (
-        _finding(quote="a brand new line", **changes)
-        if "quote" not in changes
-        else _finding(**changes)
-    )
-    result = check.read_answer(_answer(row), RULE, [source])
+    row = {"rule": RULE, "file": "a.py", "quote": "a brand new line", "problem": "p", "fix": "f"}
+    result = check.keep_real([{**row, **changes}], RULE, [source])
     assert [finding.line for finding in result.findings] == ([7] if kept else [])
     assert len(result.dropped) == (not kept)
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        {},
-        {"choices": []},
-        {"choices": [{"message": {"content": None}, "finish_reason": "length"}]},
-        {"choices": [{"message": {"content": '{"findings": ["text"]}'}}]},
-    ],
-)
-def test_an_unreadable_answer_is_not_a_clean_one(answer: dict[str, Any]) -> None:
-    with pytest.raises(check.NoAnswer):
-        check.read_answer(answer, RULE, [])
 
 
 def test_model_text_cannot_mention_link_or_draw() -> None:
@@ -123,7 +199,7 @@ def test_model_text_cannot_mention_link_or_draw() -> None:
 
 
 class _GitHub(BaseHTTPRequestHandler):
-    """The four issue-comment calls the script makes. documented: docs.github.com REST reference."""
+    """The issue calls the script makes. documented: GitHub's REST reference, issue comments."""
 
     comments: dict[int, dict[str, Any]]
 
@@ -137,7 +213,8 @@ class _GitHub(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers["Content-Length"])))["body"]
 
     def do_GET(self) -> None:
-        self._reply(200, list(self.comments.values()))
+        labels = [{"name": "hotfix"}]
+        self._reply(200, labels if "/labels" in self.path else list(self.comments.values()))
 
     def do_POST(self) -> None:
         new = max(self.comments, default=0) + 1
@@ -169,6 +246,7 @@ def github() -> Iterator[Any]:
 
 def test_a_pull_request_has_one_comment_and_loses_it_when_clean(github: Any) -> None:
     client, server = github
+    assert client.has_label("hotfix") and not client.has_label("bug")
     for body in (None, f"{check.MARK} first", f"{check.MARK} second"):
         client.replace(body)
     assert [row["body"] for row in server.comments.values()][1:] == [f"{check.MARK} second"]
@@ -185,18 +263,6 @@ def test_the_comment_names_the_rule_the_line_and_what_was_not_read() -> None:
     assert body.count("Instead:") == 8 and "1 more" in body and "`big.py`" in body
 
 
-@pytest.mark.parametrize(
-    ("body", "line"),
-    [
-        ("## Proof\nProbe: <!-- hint --> none: no wire change\n", "none: no wire change"),
-        ("Probe: <!-- hint -->\nRisk: routine", "(none given)"),
-        ("", "(none given)"),
-    ],
-)
-def test_the_probe_line_is_read_from_the_description(body: str, line: str) -> None:
-    assert check.probe_line(body) == line
-
-
 def test_without_a_key_it_says_so_and_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
@@ -207,13 +273,19 @@ def test_without_a_key_it_says_so_and_passes(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_a_fork_never_reaches_the_key() -> None:
-    path = _ROOT / ".github/workflows/rules-check.yml"
-    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    workflow = yaml.load(_WORKFLOW.read_text(), Loader=yaml.BaseLoader)
     assert list(workflow["on"]) == ["pull_request"]
     job = workflow["jobs"]["rules-check"]
     same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
     assert job["if"].startswith(f"{same_repo} && ")
     assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
+
+
+def test_the_public_check_reads_this_repository_only() -> None:
+    """A pull request's text can steer the model, and the comment it leads to is public."""
+    text = _WORKFLOW.read_text()
+    assert text.count("actions/checkout@") == 1 and "repository:" not in text
+    assert "--also" not in text
 
 
 def test_the_model_request_goes_only_to_hosts_that_keep_nothing() -> None:
