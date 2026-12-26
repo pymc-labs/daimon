@@ -509,7 +509,7 @@ async def test_sweep_never_recreates_an_unbound_or_malformed_vault(db_session_fa
     def handler(req):
         requests.append((req.method, req.url.path))
         if req.method == "GET" and req.url.path == "/v1/sessions":
-            return httpx.Response(200, json={"data": [], "has_more": False})
+            return httpx.Response(200, json={"data": [], "next_page": None})
         if req.method == "POST" and req.url.path == "/v1/vaults/vlt_retired/archive":
             return httpx.Response(
                 200,
@@ -618,7 +618,7 @@ async def test_retired_vault_is_not_archived_while_any_live_session_mounts_it(
                 200,
                 json={
                     "data": [live.model_dump(mode="json"), archived.model_dump(mode="json")],
-                    "has_more": False,
+                    "next_page": None,
                 },
             )
         assert req.method == "POST" and req.url.path == "/v1/vaults/vlt_old/archive"
@@ -635,5 +635,78 @@ async def test_retired_vault_is_not_archived_while_any_live_session_mounts_it(
         assert report.failures == []
         assert report.in_use_vault_ids == (["vlt_old"] if mounted else [])
         assert archives == ([] if mounted else ["/v1/vaults/vlt_old/archive"])
+    finally:
+        await client.close()
+
+
+async def test_the_session_list_is_read_once_for_all_retired_vaults(db_session_factory):
+    from mux.testing.drivers.anthropic.ma_models import ma_session
+
+    names = {"vlt_a": f"daimon-mcp:{uuid.uuid4()}", "vlt_b": f"daimon-mcp:{uuid.uuid4()}"}
+    session_reads: list[str] = []
+    archives: list[str] = []
+
+    def handler(req):
+        if req.method == "GET" and req.url.path == "/v1/vaults":
+            return httpx.Response(
+                200,
+                json={"data": [_vault_wire(i, n) for i, n in names.items()], "has_more": False},
+            )
+        if req.method == "GET" and req.url.path == "/v1/sessions":
+            session_reads.append(str(req.url))
+            live = ma_session(id="sess_live", vault_ids=["vlt_a"])
+            return httpx.Response(
+                200, json={"data": [live.model_dump(mode="json")], "next_page": None}
+            )
+        assert req.method == "POST" and req.url.path.endswith("/archive")
+        archives.append(req.url.path)
+        vault_id = req.url.path.split("/")[3]
+        return httpx.Response(
+            200, json={**_vault_wire(vault_id, names[vault_id]), "archived_at": _NOW.isoformat()}
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    try:
+        report = await _sweep_stale_admin_credentials(
+            client, session_factory=db_session_factory, dry_run=False
+        )
+        assert report.failures == []
+        assert report.in_use_vault_ids == ["vlt_a"]
+        assert report.archived_vault_ids == ["vlt_b"]
+        assert archives == ["/v1/vaults/vlt_b/archive"]
+        assert len(session_reads) == 1
+    finally:
+        await client.close()
+
+
+async def test_one_failed_session_list_is_not_repeated_for_each_retired_vault(db_session_factory):
+    names = {"vlt_a": f"daimon-mcp:{uuid.uuid4()}", "vlt_b": f"daimon-mcp:{uuid.uuid4()}"}
+    session_reads: list[str] = []
+    archives: list[str] = []
+
+    def handler(req):
+        if req.method == "GET" and req.url.path == "/v1/vaults":
+            return httpx.Response(
+                200,
+                json={"data": [_vault_wire(i, n) for i, n in names.items()], "has_more": False},
+            )
+        if req.method == "GET" and req.url.path == "/v1/sessions":
+            session_reads.append(str(req.url))
+            return httpx.Response(200, content=b"<html>not a page</html>")
+        archives.append(req.url.path)
+        raise AssertionError(f"unexpected call: {req.method} {req.url}")
+
+    client = _make_client(httpx.MockTransport(handler))
+    try:
+        report = await _sweep_stale_admin_credentials(
+            client, session_factory=db_session_factory, dry_run=False
+        )
+        assert report.failures == [
+            ("vlt_a", "APIResponseValidationError"),
+            ("vlt_b", "APIResponseValidationError"),
+        ]
+        assert report.archived_vault_ids == [] and report.in_use_vault_ids == []
+        assert archives == []
+        assert len(session_reads) == 1
     finally:
         await client.close()
