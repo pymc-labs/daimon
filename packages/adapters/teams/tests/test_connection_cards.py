@@ -30,7 +30,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.posted_controls import card_for_request
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG, build_adaptive_card
-from daimon.core.stores import agent_owners, connection_moves
+from daimon.core.stores import agent_owners
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
@@ -63,7 +63,6 @@ from daimon.testing.connection_server import (
     ready_turns,
 )
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.shared_connections import moved_row
 from daimon.testing.sim.teams import answered_in_time
 from daimon.testing.workflows import make_settings
 from mux.testing.drivers.anthropic.ma import (
@@ -554,34 +553,6 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
     assert "already decided" in (await decide("admin", approve))["value"]
     async with scene.deps.upstream.sessions() as session:
         assert await queue.list_open(session, tenant_id=TENANT) == []
-
-
-async def test_an_admin_is_told_what_moved_and_picks_who_may_use_it(scene: Scene) -> None:
-    await scene.press("member", await asked(scene, "member"), ME)
-    [conn] = await scene.connections()
-    member = Actor(scene.person("member"), admin=False)
-    await requests.share(scene.deps.changes, member, conn.id, audience="everyone")
-    note = moved_row(tenant_id=TENANT, agent_id=AGENT, connection_id=conn.id)
-    async with scene.deps.upstream.sessions.begin() as session:
-        await session.execute(
-            text("""UPDATE connection_requests SET payload = '{"moved": true}'""")
-        )
-        await connection_moves.save(session, note)
-    before = len(scene.teams.activity_requests)
-    await scene.round()
-    ask, told = scene.teams.activity_requests[before:]
-    for sent in (ask, told):
-        assert DIRECT_CHAT_ID in sent.url, "to the admin's own chat"
-        assert_teams_accepts(sent)
-    assert "Your agents' servers are connections now" in _words(_card_of(told.body))
-    assert "helper used Tracker. Who may use it?" in _words(_card_of(ask.body))
-    [everyone] = [a for a in _actions(_card_of(ask.body)) if a["title"] == "Everyone here"]
-    press: dict[str, object] = {"action": everyone, "trigger": "manual"}
-    decided = await scene.send("adaptiveCard/action", press, "admin", DIRECT_CHAT_ID)
-    assert decided["type"].endswith("card.adaptive"), "the card shows what was decided"
-    async with scene.deps.upstream.sessions() as session:
-        shares = await store.list_shares(session, tenant_id=TENANT)
-    assert [(s.audience, s.state) for s in shares] == [("everyone", "approved")]
 
 
 async def test_a_person_signs_in_and_their_work_goes_on(scene: Scene) -> None:

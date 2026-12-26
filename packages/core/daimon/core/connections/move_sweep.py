@@ -8,14 +8,14 @@ import uuid
 from collections.abc import Collection, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
-from daimon.core.connections import definitions, moved, review
+from daimon.core.connections import definitions, move_runs, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
 from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
@@ -43,15 +43,17 @@ from daimon.core.mcp_oauth.urls import McpUrlError
 from daimon.core.mcp_tool_call import McpCallError, pinned_http_client
 from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connections as store
-from daimon.core.stores import connector_tokens
+from daimon.core.stores import connector_tokens, identity
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.connection_moves import Need
 from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.tenants import background_tenant_ids
 from pydantic import JsonValue
 from sqlalchemy import text
 
 log = structlog.get_logger(__name__)
+
+Need = Literal["https", "key"]
+"""What an admin has to do: the server has no `https` address, or its key has to be entered."""
 
 #: Between two agents of a sweep, so it never uses up what the provider allows a minute.
 PACE_S: Final = 0.5
@@ -194,11 +196,6 @@ async def list_moved(deps: CallDeps) -> bool:
                 return Look(None, "none")
 
     looks = await asyncio.gather(*(one(*each) for each in left))
-    # All in one go, so a workspace's admins get one message.
-    async with sessions.begin() as session:
-        for (_, connection_id), look in zip(left, looks, strict=True):
-            if look is not None:
-                await moves.set_needs(session, connection_id=connection_id, needs=look.needs)
     return all(look is None or look.listed is not None for look in looks)
 
 
@@ -277,7 +274,6 @@ async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> bool | None:
             any_left = any_left or bool(left)
             if not left or (until is not None and until <= now):
                 over.append(tenant_id)
-        # Listed first, so that what needs an admin is in the one message a workspace gets.
         listed = await list_moved(deps)
         async with sessions.begin() as session:
             for tenant_id in over:
@@ -333,6 +329,8 @@ class Planned:
     sign_in_again: tuple[str, ...]
     """The people, by platform user id, whose sign-in only the provider holds."""
     needs: Need | None
+    stops: tuple[str, ...]
+    """The routines, watches and workflows that lose it: who they run for may not use it."""
 
 
 async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
@@ -372,6 +370,25 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
     return [each for planned in found for each in planned]
 
 
+async def _stops(place: Place, agent: BetaManagedAgentsAgent, asked: CouldAsk) -> tuple[str, ...]:
+    """What runs for someone who may not use a server of the agent once it moved."""
+    tasks = await move_runs.tasks_of(
+        place.session, place.settings, place.tenant, agent, now=place.now
+    )
+    may = {
+        row.account_id
+        for row in await identity.list_principals_by_external_ids(
+            place.session, tenant_id=place.tenant_id, external_ids=set(asked.people or ())
+        )
+        if row.platform == place.tenant.platform
+    }
+    return tuple(
+        task.name
+        for task in tasks
+        if task.owner is None or (asked.people is not None and task.owner not in may)
+    )
+
+
 async def _planned(
     deps: CallDeps,
     tenant_id: uuid.UUID,
@@ -384,11 +401,13 @@ async def _planned(
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
     async with deps.upstream.sessions() as session:
         saved = await read_saved(session, tenant_id, ours, server.url)
-        says = (await Place.read(session, deps, tenant_id, agent)).said(server)
+        place = await Place.read(session, deps, tenant_id, agent)
+        says = place.said(server)
         lost = [
             (await get_account_with_tenant(session, account_id=account_id), account_id)
             for account_id in (saved.lost if saved.sign_in == "person" else ())
         ]
+        stops = await _stops(place, agent, asked)
     if server.declared is not None:  # only a call for a person can ask it
         look = Look(None, "signed")
     else:
@@ -429,4 +448,6 @@ async def _planned(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)
         ),
         needs=look.needs,
+        # With a sign-in of their own, each is asked for theirs.
+        stops=() if look.sign_in == "person" else stops,
     )

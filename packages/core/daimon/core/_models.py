@@ -9133,10 +9133,7 @@ class ConnectionMove(Base):
     held them, to put back; empty for an operator's server that was never in it. `safety` is what
     the agent's tool rules and the operator's tool safety said of it. `connection_id` holds its
     key, or people's sign-ins where it had no key; `own_connection_id` the sign-ins beside a key.
-    `needs` is what an admin has to do: the server has no `https` address, or its key has to be
-    entered again. `stopped` names the routines, watches and workflows that used it for someone
-    who may not use the connection. `told_at` is when the admins' message was claimed and
-    `retry_at` stays until it went out (a claim not sent in time is claimed again)."""
+    `stopped`, `needs`, `told_at` and `retry_at` are unused and go with the move."""
 
     __tablename__ = "connection_moves"
     __table_args__ = (

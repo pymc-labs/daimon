@@ -147,34 +147,23 @@ async def test_the_press_of_a_guest_of_another_workspace_decides_nothing(world: 
     assert isinstance(home, PostedCard) and "Approved by" in home.facts[-1]
 
 
-async def test_a_server_nobody_can_decide_about_asks_who_may_use_it(world: World) -> None:
-    """The move opened the request, so the card names the agents and one press shares it."""
+async def test_the_move_of_servers_messages_nobody(world: World) -> None:
+    """What moved, and the request it opened where nobody can say who may use a server, wait
+    where an admin looks: the operator who starts the move tells people."""
     chat = await _chat(world)
     request_id = await _share_request(world)
     async with world.deps.sessions.begin() as session:
         request = await session.get_one(ConnectionRequest, request_id)
         request.payload, request.requested_by = {"moved": True}, None
-        for agent in ("helper", "reader"):
-            row = moved_row(
-                tenant_id=world.tenant_id,
-                agent_id=f"agent_{agent}",
-                agent_name=agent,
-                name="docs",
-                connection_id=request.connection_id,
-            )
-            await connection_moves.save(session, row)
+        row = moved_row(tenant_id=world.tenant_id, connection_id=request.connection_id)
+        await connection_moves.save(session, row)
 
-    assert await chat.round() == 4, "each admin, the question and the list of what moved"
-    asked = "helper and reader used Docs. Who may use it?"
-    [card, _] = [card for _, card in chat.sent if card.headline == asked]
-    assert card.buttons[-1].label == "Everyone here"
-    assert chat_cards.parse_custom_id(card.buttons[-1].custom_id or "") == (request_id, "approve")
-
-    said = await chat_cards.press(
-        world.deps, make_settings(), world.admin, card.buttons[-2].custom_id or ""
-    )
-    assert card.buttons[-2].label == "Not now" and isinstance(said, PostedCard)
-    assert said.facts[-1] == "Nobody can use it until an admin shares it."
+    assert (await chat.round(), await chat.round(NOW + timedelta(days=8))) == (0, 0)
+    assert not chat.sent
+    async with world.deps.sessions() as session:
+        assert [r.id for r in await queue.list_open(session, tenant_id=world.tenant_id)] == [
+            request_id
+        ]
 
 
 async def test_a_failed_round_is_tried_again(world: World) -> None:

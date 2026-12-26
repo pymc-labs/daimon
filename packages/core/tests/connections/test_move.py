@@ -610,25 +610,25 @@ async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider:
     assert back.account_id == ana.account_id, "the agent has the sign-in back"
 
 
-async def test_a_lost_sign_in_is_asked_for_once(install: Install) -> None:
+async def test_the_dry_run_says_who_signs_in_again_and_the_move_messages_nobody(
+    install: Install,
+) -> None:
     ana, ben = install.people
     install.agent()
     await install.signed_in(ana)
     await install.signed_in(ben)
     async with install.sessions.begin() as session:
-        for user_id in ("101", "somebody else"):
-            await make_routine(
-                session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id=user_id
-            )
+        await make_routine(
+            session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id="101"
+        )
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert "101" in planned.sign_in_again and planned.stops == ()
     await install.sweep()
 
     [conn] = await install.held()
     assert conn.sign_in == "person", "each person signs in themselves, as before"
     async with install.sessions() as session:
-        found = await session.execute(select(Routine.created_by_user_id, Routine.owner_notice))
-    notices = {owner: notice for owner, notice in found}
-    assert notices["somebody else"] is None
-    assert "docs" in notices["101"]["body"], "the owner hears of it before the next run"
+        assert await session.scalar(select(Routine.owner_notice)) is None
 
 
 async def test_who_manages_it(install: Install) -> None:
@@ -680,12 +680,12 @@ async def test_rules_and_names_go_on(install: Install) -> None:
 async def test_a_server_that_gives_no_tools(install: Install, trouble: str) -> None:
     install.agent(tools={"wipe": OFF})
     install.down, install.refuses = trouble == "down", 401 if trouble == "refuses" else None
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
     assert not await install.sweep(), "it is asked again later"
     [conn] = await install.held()
     assert await install.levels(conn) == {}
-    async with install.sessions() as session:
-        [row] = await connection_moves.list_moves(session, tenant_id=install.tenant_id)
-    assert (conn.sign_in, row.needs) == (("none", None) if trouble == "down" else ("key", "key"))
+    needs = ("none", None) if trouble == "down" else ("key", "key")
+    assert (planned.sign_in, planned.needs) == (conn.sign_in, planned.needs) == needs
 
     if trouble == "down":
         install.down, install.now = False, NOW + timedelta(days=6)
@@ -927,7 +927,7 @@ async def test_a_relayed_turn_keeps_its_servers_until_it_ends(install: Install, 
     assert said == ["auto", "ask", "disabled"]
 
 
-async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Install) -> None:
+async def test_runs_keep_the_server_and_the_dry_run_says_which_do_not(install: Install) -> None:
     ana, _ = install.people
     install.agent()
     async with install.sessions.begin() as session:
@@ -936,16 +936,16 @@ async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Instal
         )
         await make_routine(session, tenant=install.tenant, agent_id=AGENT_ID)
         await make_routine(session, tenant=install.tenant, agent_id="agent_other")
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert planned.stops == ("Agent One",), "nobody is asked for it, so nobody could allow it"
     await install.sweep()
 
     [conn] = await install.held()
     async with install.sessions() as session:
-        [row] = await connection_moves.list_moves(session, tenant_id=install.tenant_id)
         yes = await list_for_place(session, kind="routine", place_id=str(kept.id))
     assert [(each.account_id, each.connection_id) for each in yes] == [(ana.account_id, conn.id)], (
         "it runs on with no press"
     )
-    assert row.stopped == ["Agent One"], "nobody is asked for it, so nobody could allow it"
 
 
 async def _declare(install: Install, *others: Install, agent: str = "agent_1") -> None:

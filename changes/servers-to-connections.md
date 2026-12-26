@@ -1,6 +1,7 @@
 - **Outside servers on agents become connections**, once an operator starts it. After the
   upgrade agents keep their servers. Read what would move with `daimon connections move
-  --dry-run`, then run it without the option within days. Those who could ask the agent
+  --dry-run`, then run it without the option within days. The move messages nobody: the dry
+  run says who has to do something, so you can tell them. Those who could ask the agent
   keep the server, under its old name, with its key and their sign-ins. Where nobody can
   tell for 7 days, an admin picks. Tools found in those days are approved as they are. A
   workflow goes on for the person who published it. A run someone else starts by a mention

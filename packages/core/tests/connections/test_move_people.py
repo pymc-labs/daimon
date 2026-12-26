@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.connections import chat_cards, inbox, move, move_sweep, requests
+from daimon.core.connections import move, move_sweep, requests
 from daimon.core.connections.model import Actor
 from daimon.core.stores import (
     connection_consents,
@@ -175,13 +175,6 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
 
     async with install.sessions() as session:
         [asked] = await connection_requests.list_open(session, tenant_id=install.tenant_id)
-    entry = await inbox.asked(install.sessions, install.tenant_id, asked.id)
-    assert entry is not None
-    [card] = chat_cards.request_cards(
-        entry, asker=None, who=None, owner=None, web=None, used_by=["Payroll helper"]
-    )
-    assert card.headline == "Payroll helper used docs. Who may use it?"
-    assert [button.label for button in card.buttons] == ["Not now", "Everyone here"]
     await requests.decide(
         install.deps.changes,
         Actor(install.people[0], admin=True),
