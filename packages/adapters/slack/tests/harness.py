@@ -6,6 +6,7 @@ tests that drive `_orchestrate` / `_run_thread_turn`.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock
@@ -64,6 +65,7 @@ def make_orchestrate_app(
     deployment_default: DeploymentDefault | None = None,
     crypto_key: str | None = None,
     app_root_url: str | None = None,
+    provider: Callable[[httpx.Request], httpx.Response] | None = None,
 ) -> tuple[SlackApp, AsyncAnthropic]:
     """Build a SlackApp for orchestration tests.
 
@@ -82,6 +84,9 @@ def make_orchestrate_app(
 
     ``app_root_url`` is None by default; pass the app root URL when a test needs the
     deployment to be able to mint links (a real signing secret is set alongside it).
+
+    ``provider`` replaces the echo handler as the fake AI service when a test needs
+    the turn itself to run against it.
     """
     settings = mock_settings()
     settings.crypto.keys = (SecretStr(crypto_key),) if crypto_key is not None else ()
@@ -97,7 +102,7 @@ def make_orchestrate_app(
     settings.defaults_root = MagicMock()
     settings.billing.markup = Decimal("1.0")
 
-    anthropic_client = build_fake_anthropic(make_agent_env_echo_handler())
+    anthropic_client = build_fake_anthropic(provider or make_agent_env_echo_handler())
     resolved_deployment_default = (
         deployment_default
         if deployment_default is not None

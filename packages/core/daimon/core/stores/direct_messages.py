@@ -150,24 +150,10 @@ async def get_conversation(
     return None if row is None else DirectMessageRow.model_validate(row)
 
 
-@dataclass(frozen=True, slots=True)
-class PrivateChat:
-    """A private chat with the time its row last changed and its workspace's platform id.
-
-    `changed_at` is when the conversation started if no message has been claimed in it
-    since: only starting, claiming and finishing change the row, and finishing needs a
-    claim.
-    """
-
-    row: DirectMessageRow
-    changed_at: datetime
-    workspace_external_id: str
-
-
 async def list_recent_private_chats(
     session: AsyncSession, *, platform: str, cutoff: datetime, limit: int
-) -> list[PrivateChat]:
-    """The private chats of workspaces that are not archived, active since `cutoff`, newest first.
+) -> list[tuple[DirectMessageRow, str]]:
+    """Chats, with their workspace's platform id, of unarchived workspaces changed since `cutoff`.
 
     A chat of an archived workspace is left out before `limit` applies, so it never takes
     the place of a live one.
@@ -183,10 +169,7 @@ async def list_recent_private_chats(
         .order_by(DirectMessageConversation.updated_at.desc())
         .limit(limit)
     )
-    return [
-        PrivateChat(DirectMessageRow.model_validate(row), row.updated_at, external_id)
-        for row, external_id in rows
-    ]
+    return [(DirectMessageRow.model_validate(row), external_id) for row, external_id in rows]
 
 
 async def note_handled_message(

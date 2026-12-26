@@ -13,7 +13,7 @@ from dataclasses import replace
 from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -2690,11 +2690,15 @@ async def _private_chat(
     route_key: str,
     user_id: str,
     workspace_id: str,
-    handled: tuple[int, ...] = (),
+    handled: tuple[int, ...] | None = None,
     idle_minutes: float = 1,
     archived: bool = False,
 ) -> None:
-    """One private chat, last active `idle_minutes` ago, that has claimed and answered `handled`."""
+    """One private chat, last active `idle_minutes` ago, that has claimed and answered `handled`.
+
+    By default it has answered one message from ten minutes ago; `handled=()` is a chat
+    that has answered nothing.
+    """
     from datetime import UTC, datetime, timedelta
 
     from daimon.core.stores.direct_messages import OwnerDmFence, claim_message, finish_message
@@ -2713,7 +2717,7 @@ async def _private_chat(
             workspace_id=workspace_id,
             scope_id=f"dm:{route_key}",
         )
-        for message_id in handled:
+        for message_id in (_minutes_ago(10),) if handled is None else handled:
             claimed = await claim_message(
                 session,
                 fence=OwnerDmFence("discord", user_id),
@@ -2743,11 +2747,9 @@ async def _switch_private_chat(
     route_key: str,
     user_id: str,
     workspace_id: str,
-    started_minutes_ago: float,
 ) -> None:
-    """The person moves the same private chat to another workspace, `started_minutes_ago`."""
+    """The person moves the same private chat to another workspace."""
     from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
-    from sqlalchemy import text
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, workspace_id=workspace_id)
@@ -2760,13 +2762,6 @@ async def _switch_private_chat(
             external_user_id=user_id,
             workspace_id=workspace_id,
             scope_id=f"dm:{route_key}:moved",
-        )
-        await session.execute(
-            text(
-                "UPDATE direct_message_conversations SET updated_at = now() - :ago * interval '1 minute' "
-                "WHERE route_key = :route"
-            ),
-            {"ago": started_minutes_ago, "route": route_key},
         )
 
 
@@ -2859,11 +2854,7 @@ async def test_a_chat_moved_to_another_workspace_replays_nothing_from_before_the
         workspace_id="801100031",
     )
     await _switch_private_chat(
-        db_session_factory,
-        route_key="9031",
-        user_id="73",
-        workspace_id="801100032",
-        started_minutes_ago=5,
+        db_session_factory, route_key="9031", user_id="73", workspace_id="801100032"
     )
     channel = _private_channel(
         _private_message(before_one, user_id=73),
@@ -2873,7 +2864,8 @@ async def test_a_chat_moved_to_another_workspace_replays_nothing_from_before_the
 
     live_path = await _replay_private(db_session_factory, {9031: channel})
 
-    assert _arrived(live_path) == [after], "the old conversation's messages stay with it"
+    assert _arrived(live_path) == []
+    channel.history.assert_not_called()  # a new conversation holds no message to continue from
 
 
 async def test_a_chat_with_more_than_fifty_answered_messages_replays_only_the_newer_one(
@@ -2929,24 +2921,25 @@ async def test_a_message_that_answered_a_workflow_question_is_not_replayed(
     assert _arrived(live_path) == [missed]
 
 
-async def test_a_new_chat_with_nothing_claimed_reads_from_the_moment_it_started(
+async def test_a_chat_that_has_answered_nothing_replays_nothing(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    earlier, later = _minutes_ago(9), _minutes_ago(2)
     await _private_chat(
         db_session_factory,
         route_key="9061",
         user_id="76",
+        handled=(),
         workspace_id="801100061",
         idle_minutes=5,
     )
     channel = _private_channel(
-        _private_message(earlier, user_id=76), _private_message(later, user_id=76)
+        _private_message(_minutes_ago(9), user_id=76), _private_message(_minutes_ago(2), user_id=76)
     )
 
     live_path = await _replay_private(db_session_factory, {9061: channel})
 
-    assert _arrived(live_path) == [later]
+    assert _arrived(live_path) == []
+    channel.history.assert_not_called()
 
 
 async def test_startup_scan_leaves_private_chats_outside_the_window_and_over_the_cap(
@@ -3026,6 +3019,102 @@ async def test_one_unreadable_private_chat_does_not_stop_the_next(
     live_path = await _replay_private(db_session_factory, channels)
 
     assert _arrived(live_path) == [missed]
+
+
+async def _replayed_into(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    *,
+    route_key: str,
+    user_id: int,
+    change: str,
+) -> tuple[list[dict[str, Any]], AsyncMock, list[str]]:
+    """Replay one message through the real cog, after `change` is made to its chat.
+
+    The chat is read first, as the catch-up reads it; then the chat is deleted (as when
+    its source is sealed) or switched to a new conversation, before the message arrives.
+    """
+    import httpx
+    from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+    from daimon.core.stores.direct_messages import get_conversation
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+    from sqlalchemy import text
+    from structlog.testing import capture_logs
+
+    async with db_session_factory() as session:
+        read = await get_conversation(
+            session, platform="discord", route_key=route_key, external_user_id=str(user_id)
+        )
+    assert read is not None
+    if change == "deleted":
+        async with db_session_factory.begin() as session:
+            await session.execute(
+                text("DELETE FROM direct_message_conversations WHERE route_key = :r"),
+                {"r": route_key},
+            )
+    else:
+        await _switch_private_chat(
+            db_session_factory,
+            route_key=route_key,
+            user_id=str(user_id),
+            workspace_id="801100092",
+        )
+    provider_calls: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        provider_calls.append(request.url.path)
+        return httpx.Response(404, json={"error": {"type": "not_found_error", "message": "none"}})
+
+    runtime = replace(_make_runtime(db_session_factory), anthropic=build_fake_anthropic(provider))
+    bot = make_bot(runtime)
+    cog = DirectMessageCog(bot)
+    message = MagicMock(spec=discord.Message)
+    message.id = _minutes_ago(1)
+    message.author = SimpleNamespace(id=user_id, bot=False, mutual_guilds=[])
+    message.channel = MagicMock(spec=discord.DMChannel)
+    message.channel.id = int(route_key)
+    message.channel.send = AsyncMock()
+    message.content = "hello again"
+    try:
+        with capture_logs() as logs:
+            async with asyncio.timeout(5):
+                await cog.on_message(message, replay_of=read)
+    finally:
+        await cog.cog_unload()
+    return logs, message.channel.send, provider_calls
+
+
+@pytest.mark.parametrize("change", ["deleted", "switched"])
+async def test_a_replayed_message_is_dropped_when_its_chat_was_removed_or_switched(
+    db_session_factory: async_sessionmaker[AsyncSession], change: str
+) -> None:
+    """A sealed source removes the chat, or the person switches, while the replay runs."""
+    from daimon.core.stores.direct_messages import get_conversation
+
+    await _private_chat(
+        db_session_factory, route_key="9091", user_id="95", workspace_id="801100091"
+    )
+
+    logs, send, provider_calls = await _replayed_into(
+        db_session_factory, route_key="9091", user_id=95, change=change
+    )
+
+    assert any(
+        entry.get("event") == "discord.dm.suppressed"
+        and entry.get("reason") == "replay_conversation_changed"
+        for entry in logs
+    )
+    send.assert_not_awaited()
+    assert provider_calls == []
+    async with db_session_factory() as session:
+        now = await get_conversation(
+            session, platform="discord", route_key="9091", external_user_id="95"
+        )
+    if change == "deleted":
+        assert now is None, "the message must not open a conversation"
+    else:
+        assert now is not None
+        assert now.scope_id == "dm:9091:moved"
+        assert now.recent_message_ids == [], "nothing was claimed in the new conversation"
 
 
 async def test_a_replayed_private_message_meets_the_live_checks_and_costs_nothing_when_access_is_gone(

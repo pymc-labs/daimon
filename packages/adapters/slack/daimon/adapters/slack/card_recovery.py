@@ -57,7 +57,7 @@ def _as_mapping(value: object) -> dict[str, object] | None:
     return cast(dict[str, object], value)
 
 
-def _has_cancel_key(message: dict[str, object], *, cancel_key: str) -> bool:
+def _has_cancel_key(message: dict[str, object], *, cancel_key: str | None) -> bool:
     blocks = message.get("blocks")
     if not isinstance(blocks, list):
         return False
@@ -74,7 +74,7 @@ def _has_cancel_key(message: dict[str, object], *, cancel_key: str) -> bool:
                 element is not None
                 and element.get("type") == "button"
                 and element.get("action_id") == "cancel_turn"
-                and element.get("value") == cancel_key
+                and (cancel_key is None or element.get("value") == cancel_key)
             ):
                 return True
     return False
@@ -256,22 +256,6 @@ def retry_after_of(error: BaseException) -> float | None:
         return None
 
 
-def _has_cancel_button(message: dict[str, object]) -> bool:
-    blocks = message.get("blocks")
-    if not isinstance(blocks, list):
-        return False
-    for raw_block in cast(list[object], blocks):
-        block = _as_mapping(raw_block)
-        elements = block.get("elements") if block is not None else None
-        if block is None or block.get("type") != "actions" or not isinstance(elements, list):
-            continue
-        for raw_element in cast(list[object], elements):
-            element = _as_mapping(raw_element)
-            if element is not None and element.get("action_id") == "cancel_turn":
-                return True
-    return False
-
-
 async def read_turn_card(
     client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
 ) -> CardReading:
@@ -305,6 +289,6 @@ async def read_turn_card(
     for raw_message in cast(list[object], messages):
         message = _as_mapping(raw_message)
         if message is not None and message.get("ts") == message_ts:
-            working = _has_cancel_button(message)
+            working = _has_cancel_key(message, cancel_key=None)
             return CardReading(CardRead.WORKING if working else CardRead.FINISHED)
     return CardReading(CardRead.GONE)
