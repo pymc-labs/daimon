@@ -114,7 +114,9 @@ class ReviewRunner:
     closing: bool = False
     _running: dict[uuid.UUID, asyncio.Event] = field(default_factory=dict[uuid.UUID, asyncio.Event])
     """The asks this process works on, each with what stops it."""
-    _claim_locks: dict[uuid.UUID, asyncio.Lock] = field(default_factory=dict[uuid.UUID, asyncio.Lock])
+    _claim_locks: dict[uuid.UUID, asyncio.Lock] = field(
+        default_factory=dict[uuid.UUID, asyncio.Lock]
+    )
     """Serialize this process's heartbeat and delivery claim for a running ask."""
     _spending: set[uuid.UUID] = field(default_factory=set[uuid.UUID])
     """Asks with a model run whose cost is not saved yet."""

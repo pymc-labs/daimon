@@ -76,6 +76,7 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation as Observation
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -84,7 +85,6 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from mux.testing.drivers.gemini.fake import FakeTransport
-from mux.errors import ProviderError
 from pydantic import SecretStr
 from sqlalchemy import Numeric, delete, event, func, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -951,7 +951,8 @@ async def test_a_stuck_item_is_passed_over_and_given_up_after_its_tries(
 
 
 async def test_review_cleanup_missing_key_uses_a_counted_error(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     async with ScriptedTransport(router=MARouter()).client() as client, httpx.AsyncClient() as http:
@@ -979,9 +980,9 @@ async def test_unconfirmed_review_cleanup_counts_tries_and_continues(
     tenant_id = uuid.uuid4()
     bad = json.dumps({"environment": "bad", "run": None})
     good = json.dumps({"environment": "good", "run": None})
-    db_session.add(TenantRetirement(
-        tenant_id=tenant_id, pending={"github_review_resources": [bad, good]}
-    ))
+    db_session.add(
+        TenantRetirement(tenant_id=tenant_id, pending={"github_review_resources": [bad, good]})
+    )
     await db_session.flush()
     review = Unconfirmed()
     review.environment_files["good"] = {}

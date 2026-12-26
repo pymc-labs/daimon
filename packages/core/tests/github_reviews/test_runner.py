@@ -393,7 +393,9 @@ async def test_an_outsiders_code_is_not_checked_out(world: World) -> None:
 
 
 @pytest.mark.parametrize(("owner", "ran"), [(6, True), (8, False)])
-async def test_code_from_someone_elses_fork_is_not_checked_out(world: World, owner: int, ran: bool) -> None:
+async def test_code_from_someone_elses_fork_is_not_checked_out(
+    world: World, owner: int, ran: bool
+) -> None:
     world.github.head_owner = owner  # bo, who can push, opened the pull request
     ask_id = await world.ask()
     await world.drain(world.runner(Model([review_text()])))
@@ -1167,9 +1169,9 @@ async def test_two_sweeps_start_one_cleanup_per_ask(world: World) -> None:
     ask_id = await world.ask()
     async with world.sm.begin() as db:
         await db.execute(
-            update(GithubAsk).where(GithubAsk.id == ask_id).values(
-                state="done", environment_id="e", cleanup_pending=True
-            )
+            update(GithubAsk)
+            .where(GithubAsk.id == ask_id)
+            .values(state="done", environment_id="e", cleanup_pending=True)
         )
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1336,8 +1338,13 @@ async def test_a_stop_passes_the_off_switch(world: World) -> None:
     stop_id = await world.ask("stop")
     async with world.sm.begin() as db:
         await feature_values.set_feature_value(
-            db, tenant_id=world.tenant_id, target=FeatureTarget("workspace"),
-            key="github_reviews", value="off", set_by=None, surface="system",
+            db,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
         )
     await world.drain(world.runner(Model([])))
     assert (await world.row(stop_id)).state == "done"

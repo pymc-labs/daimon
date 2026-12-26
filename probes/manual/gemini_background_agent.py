@@ -44,16 +44,20 @@ def empty_tools_command(client: httpx.Client, environment: str) -> bool:
         {
             "agent": "antigravity-preview-05-2026",
             "agent_config": {
-                "type": "antigravity", "model": "gemini-4-neon", "max_total_tokens": 10_000,
+                "type": "antigravity",
+                "model": "gemini-4-neon",
+                "max_total_tokens": 10_000,
             },
             "tools": [],
             "environment": environment,
             "background": True,
             "store": True,
-            "input": [{
-                "type": "user_input",
-                "content": [{"type": "text", "text": "Run `printf 4` in bash, then say done."}],
-            }],
+            "input": [
+                {
+                    "type": "user_input",
+                    "content": [{"type": "text", "text": "Run `printf 4` in bash, then say done."}],
+                }
+            ],
         },
     )
     if started.status_code != 200:

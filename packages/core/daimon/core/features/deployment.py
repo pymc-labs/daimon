@@ -110,8 +110,7 @@ _IN_WORKSPACE: Mapping[Requirement, Callable[[Settings | None, uuid.UUID], bool]
     ).has_workspace(tenant_id),
     "github_reviews_workspace": lambda s, tenant_id: (
         (s.github_reviews if s is not None else _env_github_reviews()).on
-        and (s.github_reviews if s is not None else _env_github_reviews()).workspace_id
-        == tenant_id
+        and (s.github_reviews if s is not None else _env_github_reviews()).workspace_id == tenant_id
     ),
 }
 """A requirement the workspace itself meets or not. Unmet, the feature does not exist there:

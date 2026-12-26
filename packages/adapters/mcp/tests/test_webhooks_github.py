@@ -882,15 +882,21 @@ async def test_a_stop_comment_passes_the_off_switch(
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(session)
         await feature_values.set_feature_value(
-            session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
-            key="github_reviews", value="off", set_by=None, surface="system",
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
         )
     app = _build_app(
         sessionmaker,
         reviews=GithubReviewsSettings(workspace_id=tenant.id, owners=("acme",)),
     )
     response = await _post_github(
-        app, payload_dict=comment_event(repo="acme/model", body="@pymc-daimon stop"),
+        app,
+        payload_dict=comment_event(repo="acme/model", body="@pymc-daimon stop"),
         event="issue_comment",
     )
     assert response.status_code == 200

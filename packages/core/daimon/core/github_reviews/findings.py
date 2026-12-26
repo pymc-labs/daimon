@@ -1,7 +1,7 @@
 """What a review worker answers, read from its last message. Pure.
 
-The answer is always the model's own message and never a file: code from the pull request
-runs in the worker and can write files."""
+The answer is always the model's own message and never a file. When repository files are
+checked out, code run in the worker can write files."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _earlier(value: object) -> list[Earlier]:
     if not isinstance(value, list):
         return []
     items: list[Earlier] = []
-    for item in value:
+    for item in cast(list[object], value):
         try:
             items.append(Earlier.model_validate(item))
         except ValidationError:

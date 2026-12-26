@@ -439,9 +439,7 @@ def deleters(
             if not key:
                 raise ProviderError("upstream", retryable=True, native_code="missing_key")
             transport = configured_transport(api_key=key)
-        if not await clear_provider_resources(
-            transport, environment, run_id, poll_s=review_poll_s
-        ):
+        if not await clear_provider_resources(transport, environment, run_id, poll_s=review_poll_s):
             raise ProviderError("upstream", retryable=True, native_code="cleanup_unconfirmed")
 
     return {

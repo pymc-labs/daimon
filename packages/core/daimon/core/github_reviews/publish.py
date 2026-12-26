@@ -99,11 +99,7 @@ def _unbreak_code(text: str) -> str:
             if fence is None:
                 if found[0] == "~" or "`" not in marker[2]:
                     fence = found
-            elif (
-                found[0] == fence[0]
-                and len(found) >= len(fence)
-                and not marker[2].strip(" \t")
-            ):
+            elif found[0] == fence[0] and len(found) >= len(fence) and not marker[2].strip(" \t"):
                 fence = None
             lines.append(line.replace(_BREAK, "") if fence is not None else line)
         elif fence is not None:

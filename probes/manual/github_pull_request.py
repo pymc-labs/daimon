@@ -82,8 +82,12 @@ if __name__ == "__main__":
             seen = look(client, number)
     except httpx.TransportError as error:
         cannot_ask(type(error).__name__)
-    compare(__file__, seen, skip={
-        "a stale commit with a line comment is refused",
-        "a stale commit without line comments is accepted",
-        "a review without a commit is accepted",
-    })
+    compare(
+        __file__,
+        seen,
+        skip={
+            "a stale commit with a line comment is refused",
+            "a stale commit without line comments is accepted",
+            "a review without a commit is accepted",
+        },
+    )
