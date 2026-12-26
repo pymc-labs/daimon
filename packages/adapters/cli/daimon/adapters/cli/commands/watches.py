@@ -397,7 +397,8 @@ def go_live_command(
     printed, and resumes unless it was paused where it came from. Each unpaused held
     timer still more than a minute away is scheduled once; a due one is skipped. Timers on
     a backend that cannot run them (OpenAI; a channel's own backend wins over the agent's)
-    never fire: they are listed by name, counted as not_scheduled and left held. A watch that cannot go live is listed with the reason and stays as it was.
+    never fire: they are listed by name, counted as not_scheduled and left held. A watch
+    that cannot go live is listed with the reason and stays as it was.
     """
 
     async def run() -> tuple[Counter[str], Counter[str]]:

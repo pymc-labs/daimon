@@ -249,13 +249,17 @@ async def test_a_channels_own_backend_wins_over_the_agents_for_its_timers(
                 agent_runs=agent_runs,
             )
 
-    assert await unrunnable(agent_runs=False) == ["t-room", "t-thread"], "no channel setting: the agent's"
+    assert await unrunnable(agent_runs=False) == ["t-room", "t-thread"], (
+        "no channel setting: the agent's"
+    )
     async with db_session_factory.begin() as session:
         await set_channel_backend(session, channel, BackendConfig())  # Managed Agents
     assert await unrunnable(agent_runs=False) == [], "the channel runs it though the agent won't"
     async with db_session_factory.begin() as session:
         await set_channel_backend(session, channel, BackendConfig(backend="openai", model="gpt-5"))
-    assert await unrunnable(agent_runs=True) == ["t-room", "t-thread"], "the channel's other backend wins"
+    assert await unrunnable(agent_runs=True) == ["t-room", "t-thread"], (
+        "the channel's other backend wins"
+    )
 
 
 async def test_the_migration_settles_due_dm_timers_and_no_others(
