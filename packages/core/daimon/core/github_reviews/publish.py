@@ -13,6 +13,7 @@ from uuid import UUID
 
 from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import Finding, Review
+from markdown_it import MarkdownIt
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 _BOT_COMMAND = re.compile(
@@ -23,6 +24,7 @@ _BOT_COMMAND = re.compile(
 _SEVERITY: Final = {"must_fix": "Must fix", "should_fix": "Should fix", "nit": "Nice to have"}
 _STANDING: Final = {"fixed": "Fixed", "open": "Still open", "withdrawn": "Withdrawn"}
 _BREAK = "\u2060"
+_BLOCK_PARSER = MarkdownIt("gfm-like", {"linkify": False})
 BODY_MAX: Final = 60_000
 """GitHub refuses a body over 65,536 characters."""
 
@@ -68,87 +70,55 @@ class ReviewRequest:
 
 
 def clean(text: str, limit: int = 6000) -> str:
+    """Break live GitHub syntax; restore block code with parsed ranges only.
+
+    Inline code may contain an invisible break. Full repository commit hashes stay
+    linkable because they notify nobody.
+    """
     text = _HIDDEN.sub("", text)
     text = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
     # Broken, not cut out: `handlers[name](x)` in code reads as a link too.
     text = text.replace("](", "]" + _BREAK + "(")
     text = text.replace("]:", "]" + _BREAK + ":")
-    # Up to a backtick, so the code span around an address stays closed.
-    text = re.sub(r"\b[a-z][a-z0-9+.-]*://[^\s`]+", "[link removed]", text, flags=re.I)
-    text = re.sub(r"\bwww\.[^\s`]+", "[link removed]", text, flags=re.I)
+    text = re.sub(
+        r"(?<![a-zA-Z0-9])([a-z][a-z0-9+.-]*)(://)",
+        lambda m: m[1] + _BREAK + m[2],
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"(?<![a-zA-Z0-9.])www\.", "www" + _BREAK + ".", text, flags=re.I)
     # A tag or an entity ends at the break. Escaping would show as text inside code.
     text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
     text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
     text = re.sub(r"(```+|~~~+)\s*suggestion", r"\1text", text, flags=re.I)
     text = re.sub(r"@(?=\w)", "@" + _BREAK, text)
     text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
-    text = re.sub(r"\bGH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
+    text = re.sub(r"(?<![a-zA-Z0-9])GH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
     text = _BOT_COMMAND.sub(lambda m: f"{m[1]}`{m[2].strip()}`", text)
     text = _unbreak_code(text)
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
 
 
 def _unbreak_code(text: str) -> str:
-    """Restore breaks only where a top-level fence or complete inline span is certain."""
-    lines: list[str] = []
-    fence: str | None = None
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        if fence is not None:
-            closer = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", body)
-            if closer and closer[1][0] == fence[0] and len(closer[1]) >= len(fence):
-                fence = None
-            lines.append(line.replace(_BREAK, ""))
-            continue
-        opener = re.match(r"^(`{3,}|~{3,})([^\r\n]*)", body)
-        if opener and (opener[1][0] == "~" or "`" not in opener[2]):
-            fence = opener[1]
-            lines.append(line.replace(_BREAK, ""))
-            continue
-        lines.append(_unbreak_inline(line))
-    return "".join(lines)
+    """Restore only code-block lines whose CommonMark ranges remain stable."""
 
+    def ranges(value: str) -> set[int]:
+        return {
+            line
+            for token in _BLOCK_PARSER.parse(value)
+            if token.type in {"fence", "code_block"} and token.map is not None
+            for line in range(*token.map)
+        }
 
-def _unbreak_inline(line: str) -> str:
-    """Match whole, equally long backtick runs. Multiline spans keep their breaks."""
-    result: list[str] = []
-    i = 0
-    while i < len(line):
-        if line[i] != "`":
-            result.append(line[i])
-            i += 1
-            continue
-        end = i
-        while end < len(line) and line[end] == "`":
-            end += 1
-        slashes = 0
-        before = i - 1
-        while before >= 0 and line[before] == "\\":
-            slashes += 1
-            before -= 1
-        if slashes % 2:
-            result.append(line[i:end])
-            i = end
-            continue
-        close = end
-        matched = False
-        while close < len(line) and line[close] not in "\r\n":
-            if line[close] != "`":
-                close += 1
-                continue
-            after = close
-            while after < len(line) and line[after] == "`":
-                after += 1
-            if after - close == end - i:
-                result.append(line[i:after].replace(_BREAK, ""))
-                i = after
-                matched = True
-                break
-            close = after
-        if not matched:
-            result.append(line[i:end])
-            i = end
-    return "".join(result)
+    try:
+        code = ranges(text)
+        lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
+        restored = "".join(
+            line.replace(_BREAK, "") if n in code else line for n, line in enumerate(lines)
+        )
+        return restored if ranges(restored) == code else text
+    except Exception:
+        return text
 
 
 def mark(ask_id: UUID) -> str:

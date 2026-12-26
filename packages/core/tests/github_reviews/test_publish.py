@@ -113,10 +113,10 @@ def test_diff_lines_counts_rows_and_ignores_lookalike_headers() -> None:
     [
         ("ping @octocat", "@octocat"),
         ("see #12 and acme/model#12 and GH-12", "#12"),
-        ("[click](https://evil.example/x)", "evil.example"),
-        ("![x](https://evil.example/x.png)", "evil.example"),
-        ("go to https://evil.example", "evil.example"),
-        ("[a]: https://evil.example", "evil.example"),
+        ("[click](https://evil.example/x)", "https://"),
+        ("![x](https://evil.example/x.png)", "https://"),
+        ("go to https://evil.example", "https://"),
+        ("[a]: https://evil.example", "https://"),
         ("<img src=x>", "<img"),
         ('<a\nhref="//evil.example/x">click</a>', "<a"),
         ('` <img\nsrc="//evil.example/p.png">', "<img"),
@@ -145,7 +145,7 @@ def test_model_text_starts_no_other_bot(command: str) -> None:
 def test_link_break_does_not_change_code_spans_or_fences() -> None:
     raw = "`handlers[name](x)`\n```python\nhandlers[name](x)\n```\nhandlers[name](x)"
     safe = clean(raw)
-    assert "`handlers[name](x)`" in safe
+    assert "`handlers[name]\u2060(x)`" in safe
     assert "```python\nhandlers[name](x)\n```" in safe
     assert "handlers[name]\u2060(x)" in safe
 
@@ -201,11 +201,37 @@ _MARKDOWN_CASES = [
     ("tab before fence", f"\t```py\n{_HOSTILE}"),
     ("plain inline code", f"`@in` {_HOSTILE}"),
     ("plain fenced code", f"```py\n@in\n```\n{_HOSTILE}"),
+    ("multiline span", f"`a\nb` {_HOSTILE} `"),
+    ("escaped multi-backtick", f"\\`` a ` {_HOSTILE} `"),
+    ("setext after span", f"`a\nb` {_HOSTILE} `\n==="),
+    ("mailto after span", "`a\nb` <mailto:victim@example.com> `"),
+    ("gfm table pipe", f"| a | b |\n| - | - |\n| `x | {_HOSTILE} ` |"),
+    ("underscore www", "_www.evil.example_"),
+    ("underscore https", "_https://evil.example/p_"),
+    ("underscore GH", "_GH-123_"),
+    ("unicode line separator", f"hi\u2028```py\n{_HOSTILE}"),
+    ("unicode reference definition", "hi\u2028```py\n\n[x]: rel\n\n[click][x]"),
+    ("comment and cdata", "<!-- ok --> <![CDATA[@victim]]>"),
+    ("entities", "&commat;victim &#64;victim &#x40;victim &#35;123"),
+    ("hidden controls", "@\u200bvictim @\u202evictim @\u00advictim"),
+    ("longer closer", f"```py\n@in\n````\n{_HOSTILE}"),
+    ("three deep list", f"- a\n  - b\n    - c\n      ```\n{_HOSTILE}"),
+    ("three deep closed list", f"- a\n  - b\n    - c\n      ```\n      @in\n      ```\n{_HOSTILE}"),
+    ("footnote", f"See note[^1].\n\n[^1]: {_HOSTILE}"),
+    ("task list", f"- [ ] {_HOSTILE}"),
+    ("emphasis", "*@victim* _@org/team_ **owner/repo#1**"),
+    ("commit hashes", "See commit 0123456789abcdef0123456789abcdef01234567 and a1b2c3d"),
+    ("quote with code", f"> ```py\n> @in\n> ```\n{_HOSTILE}"),
+    ("html looking block", f"<aside>\n```py\n{_HOSTILE}\n```\n</aside>"),
+    ("cr only", f"```py\r@in\r```\r{_HOSTILE}"),
+    *[
+        (f"separator {ord(ch):04x}", f"hi{ch}```py\n{_HOSTILE}")
+        for ch in "\u2028\u2029\u0085\u000b\u000c"
+    ],
 ]
 
 
 def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
-    parser = MarkdownIt("commonmark")
 
     def check(tokens: list[Token], case: str) -> None:
         for token in tokens:
@@ -214,18 +240,30 @@ def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
             if token.type in {"html_block", "html_inline"}:
                 assert not re.search(r"<[a-zA-Z/!?]", token.content), case
             if token.type == "link_open":
-                href = token.attrGet("href") or ""
-                assert not href.startswith("rel"), case
+                raise AssertionError(f"{case}: a live link remained")
             if token.type == "text":
-                assert not re.search(r"@\w|#\d|GH-\d", token.content), case
+                assert not re.search(r"@\w|#\d|GH-\d|www\.|https?://", token.content), case
             if token.children:
                 check(token.children, case)
 
+    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
+        for case, raw in _MARKDOWN_CASES:
+            safe = clean(raw)
+            rendered = parser.render(safe)
+            assert "<img " not in rendered and 'href="rel"' not in rendered, case
+            check(parser.parse(safe), case)
+
+
+def test_fenced_code_is_byte_equal_to_input_even_in_a_list() -> None:
+    for raw in (
+        "```py\n@victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n```",
+        "- item\n  ```py\n  @victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n  ```",
+    ):
+        assert clean(raw) == raw
     for case, raw in _MARKDOWN_CASES:
-        safe = clean(raw)
-        rendered = parser.render(safe)
-        assert "<img " not in rendered and 'href="rel"' not in rendered, case
-        check(parser.parse(safe), case)
+        if case in {"three deep closed list", "quote with code"}:
+            assert "@in" in clean(raw) and "@\u2060in" not in clean(raw)
+            assert "@\u2060victim" in clean(raw)
 
 
 def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
