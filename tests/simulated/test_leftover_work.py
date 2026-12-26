@@ -122,6 +122,6 @@ async def test_a_real_leftover_is_reported_and_cancelled_at_once_while_an_exit_i
                 held.release.set()
 
         leaked = asyncio.create_task(leak(), name="real-leak")
-        left = await _end_leftover_work(before, closing_s=0.05)
+        left = await _end_leftover_work(before)
         assert [name.split()[0] for name in left] == ["real-leak"], left
         assert leaked.cancelled()
