@@ -24,7 +24,7 @@ from typing import Any, Final, cast
 from uuid import UUID
 
 from daimon.core._models import AccountExternalId, PendingIdentityLink
-from sqlalchemy import CursorResult, Select, delete, func, select, text
+from sqlalchemy import CursorResult, Select, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -179,6 +179,26 @@ async def add_if_free(
         )
         if h.kind == tie.kind
     )
+
+
+async def correct_imported_chat_id(
+    session: AsyncSession, *, account_id: uuid.UUID, tie: ExternalId, wrong: str
+) -> bool:
+    """Name `tie`'s chat user on the account's tie of that kind and value, where an import
+    made it and it names the chat user `wrong` instead. Whether it did."""
+    done = await session.execute(
+        update(AccountExternalId)
+        .where(
+            AccountExternalId.account_id == account_id,
+            AccountExternalId.kind == tie.kind,
+            func.lower(AccountExternalId.value) == tie.value.lower(),
+            AccountExternalId.how == IMPORTED,
+            AccountExternalId.platform == tie.platform,
+            AccountExternalId.platform_user_id == wrong,
+        )
+        .values(platform_user_id=tie.platform_user_id)
+    )
+    return cast(CursorResult[Any], done).rowcount == 1
 
 
 async def get(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> ExternalId | None:

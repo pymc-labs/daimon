@@ -390,6 +390,8 @@ async def test_a_link_the_same_run_added_is_not_reported_as_removed(
     ("during", "counts", "why"),
     [
         ("one chat id writes", "2 0 0 0 0 0", None),
+        ("the second chat id writes", "2 0 0 0 0 0", None),
+        ("the second chat id wrote before", "2 0 0 0 0 0", None),
         ("both chat ids write", "1 0 0 1 0 0", "their chat ids are 2 accounts here"),
         ("joins another account", "1 0 0 1 0 0", "two people in the export are one account here"),
     ],
@@ -418,6 +420,7 @@ async def test_an_account_made_during_the_import_is_seen_when_its_link_is_writte
         }
     )
     opened: list[AsyncSession] = []
+    writers = {"both chat ids write": (1, 2), "one chat id writes": (1,)}.get(during, (2,))
 
     async def write_now() -> None:
         async with sessions.begin() as db:
@@ -426,7 +429,7 @@ async def test_an_account_made_during_the_import_is_seen_when_its_link_is_writte
                     db, platform="discord", external_id=_user(1), tenant=tenant, account=other
                 )
                 return
-            for user in (1, 2) if during == "both chat ids write" else (1,):
+            for user in writers:
                 await get_or_create_platform_principal(
                     db, tenant_id=tenant.id, platform="discord", external_id=_user(user)
                 )
@@ -434,11 +437,15 @@ async def test_an_account_made_during_the_import_is_seen_when_its_link_is_writte
     class WrittenDuring(AsyncSession):
         async def __aenter__(self) -> WrittenDuring:
             opened.append(self)
-            if len(opened) == 2:  # The import has looked everyone up, and now writes.
+            if (
+                len(opened) == 2 and "before" not in during
+            ):  # The import has looked everyone up, and now writes.
                 await write_now()
             await super().__aenter__()
             return self
 
+    if "before" in during:
+        await write_now()
     importing = async_sessionmaker(
         bind=sessions.kw["bind"], class_=WrittenDuring, expire_on_commit=False
     )
@@ -451,12 +458,67 @@ async def test_an_account_made_during_the_import_is_seen_when_its_link_is_writte
         holders = await external_ids.accounts_with(
             db, tenant_id=tenant.id, kind=EMAIL, value="a@example.com"
         )
-        writer = await find_platform_principal(
-            db, tenant_id=tenant.id, platform="discord", external_id=_user(1)
-        )
-        assert writer is not None
-        assert holders == ([writer.account_id] if why is None else [])
+        if why is None:
+            writer = await find_platform_principal(
+                db, tenant_id=tenant.id, platform="discord", external_id=_user(writers[0])
+            )
+            assert writer is not None and holders == [writer.account_id]
+            assert (
+                await external_ids.personal_email(
+                    db,
+                    tenant_id=tenant.id,
+                    account_id=writer.account_id,
+                    platform_user_id=_user(writers[0]),
+                )
+                == "a@example.com"
+            ), "readable for the chat id they write from"
+        else:
+            assert holders == []
         assert await external_ids.held_by_import(db, tenant_id=tenant.id, platform="discord") == []
+
+
+@pytest.mark.parametrize(
+    ("how", "stamped", "corrected"),
+    [("imported", 1, True), ("imported", 2, False), ("imported", 3, False), ("admin", 1, False)],
+)
+async def test_the_next_import_corrects_a_link_it_stamped_with_the_persons_other_chat_id(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], how: str, stamped: int, corrected: bool
+) -> None:
+    """The account is chat id 2's. Chat id 3 is not in the export."""
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+        account = await make_account(db, tenant=tenant)
+        await make_platform_principal(
+            db, platform="discord", external_id=_user(2), tenant=tenant, account=account
+        )
+        tie = ExternalId(EMAIL, "a@example.com", how, None, "discord", _user(stamped))
+        await external_ids.link(db, tenant_id=tenant.id, account_id=account.id, tie=tie)
+    export = links.parse_export(
+        {
+            "people": [_person("p1", email="a@example.com")],
+            "identities": [_identity("p1", "discord", _user(n)) for n in (1, 2)],
+        }
+    )
+
+    async def run(*, dry_run: bool = False) -> tuple[Lines, str | None]:
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant.id, export=export, dry_run=dry_run)
+        async with sessions() as db:
+            found = await external_ids.get(db, account_id=account.id, kind=EMAIL)
+        assert found is not None and (found.value, found.how) == ("a@example.com", how)
+        return out, found.platform_user_id
+
+    already = "people[0]: email: already there"
+    words = "people[0]: email: {}: it named another chat id of theirs"
+    dry, unchanged = await run(dry_run=True)
+    assert unchanged == _user(stamped)
+    assert (words.format("would be corrected") if corrected else already) in dry
+    out, now = await run()
+    assert now == _user(2 if corrected else stamped)
+    assert (words.format("corrected") if corrected else already) in out
+    assert (already in out) is not corrected
+    assert already in (await run())[0], "nothing twice"
 
 
 async def test_held_links_of_unnamed_people_without_a_numeric_id_are_counted_with_a_query(
