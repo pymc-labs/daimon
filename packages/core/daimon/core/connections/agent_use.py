@@ -560,32 +560,45 @@ class AgentUse:
     @property
     def away(self) -> str | None:
         """Where to use what does not work in this chat, for an agent alone with its person."""
-        if self.room.kind != "private" or not self.elsewhere:
+        open_there = _not_paused(self.elsewhere)
+        if not self._alone or not open_there:
             return None
-        return AWAY.format(names=", ".join(r.handle for r in self.elsewhere), app=self.app)
+        return AWAY.format(names=_named(open_there), app=self.app)
 
     @property
     def waiting(self) -> str | None:
         """What waits for a yes and how to ask for it, for an agent alone with its person."""
-        alone = self.room.kind == "private" and self.closed in (None, ASK_FIRST)
-        return f"{self._waiting} {ASK_FOR_ONE}" if alone and self._open_to_a_yes else None
+        return f"{self._waiting} {ASK_FOR_ONE}" if self._alone and self._open_to_a_yes else None
+
+    @property
+    def _alone(self) -> bool:
+        """Whether only the person reads the answer, in a turn of their own."""
+        return self.room.kind == "private" and self.closed in (None, ASK_FIRST)
 
     @property
     def _open_to_a_yes(self) -> tuple[Reach, ...]:
         """What a yes would open now: a paused one stays shut."""
-        return tuple(reach for reach in self.lacking if not reach.connection.paused)
+        return _not_paused(self.lacking)
 
     @property
     def _waiting(self) -> str:
-        names = [reach.handle for reach in self._open_to_a_yes]
-        rest = len(names) - _NAMED_AT_MOST
-        more = f" and {rest} more" if rest > 0 else ""
-        return WAITING.format(names=", ".join(names[:_NAMED_AT_MOST]) + more)
+        return WAITING.format(names=_named(self._open_to_a_yes))
 
     @property
     def unknown(self) -> str:
         """Why a name is nobody's here, once a yes was given or none is needed."""
         return SPACES_UNREAD if self.spaces_unread else UNKNOWN
+
+
+def _not_paused(reaches: Sequence[Reach]) -> tuple[Reach, ...]:
+    return tuple(reach for reach in reaches if not reach.connection.paused)
+
+
+def _named(reaches: Sequence[Reach]) -> str:
+    """A few by name, then how many more."""
+    rest = len(reaches) - _NAMED_AT_MOST
+    more = f" and {rest} more" if rest > 0 else ""
+    return ", ".join(reach.handle for reach in reaches[:_NAMED_AT_MOST]) + more
 
 
 def _said(*parts: str | None) -> str:
@@ -772,8 +785,8 @@ async def for_yes(
     """`named_for_yes` for the card that asks for the yes alone, here. Where the person signs in
     first, the sign-in card asks for both, so they answer once."""
     found = named_for_yes(use, wanted)
-    if use.away is not None and found in use.elsewhere:
-        return Refused(use.away)
+    if found in use.elsewhere:
+        return Refused(use.away or use.unknown)
     if isinstance(found, Refused) or found in use.usable or found.connection.sign_in != "person":
         return found
     assert turn.person is not None, "a yes is a person's"

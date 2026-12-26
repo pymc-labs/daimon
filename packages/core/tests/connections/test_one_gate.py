@@ -25,10 +25,13 @@ from daimon.core.connections import calls, model
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import (
+    UNKNOWN,
+    YOUR_OWN,
     AgentTurn,
     AgentUse,
     Room,
     agent_use,
+    for_yes,
     named_for_yes,
 )
 from daimon.core.connections.decide import decide_call
@@ -574,6 +577,13 @@ async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
 
     assert await card(web) == model.Refused(says)
     assert isinstance(named_for_yes(use, "ledger"), model.Reach), "for a routine"
+
+    handed_over = await agent_use(sessions, settings, replace(web, own=False), now=now)
+    assert isinstance(handed_over, AgentUse) and handed_over.missing == YOUR_OWN, "not named"
+    paused = use.elsewhere[0].connection.model_copy(update={"paused": True})
+    shut = replace(use, elsewhere=(replace(use.elsewhere[0], connection=paused),))
+    assert shut.away is None, "it works nowhere for now"
+    assert await for_yes(sessions, web, shut, "ledger") == model.Refused(UNKNOWN)
 
     in_discord = await agent_use(sessions, settings, chat, now=now)
     assert isinstance(in_discord, AgentUse) and not in_discord.elsewhere
