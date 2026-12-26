@@ -13,7 +13,6 @@ from unittest.mock import patch
 import httpx
 import pytest
 from daimon.adapters.web.cards import WebCards
-from daimon.core._models import WebThread
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.posted_controls.confirmation import NOT_READY_MESSAGE
 from daimon.core.posted_controls.tool_rule_confirmation import ONLY_ADMIN_MESSAGE
@@ -27,7 +26,7 @@ from daimon.testing.coordination import (
     intervening_rule,
 )
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -224,7 +223,6 @@ class _HeldSave:
         self.release = asyncio.Event()
         self.turns: Any = None
         self.thread_ids: list[uuid.UUID] = []
-        self._holders: list[asyncio.Task[None]] = []
 
     async def confirm(self, hook: Any, prompt: ConfirmationPrompt, _ws: Any) -> Any:
         locked = asyncio.Event()
@@ -232,14 +230,19 @@ class _HeldSave:
         async def hold() -> None:
             async with self.factory.begin() as db:
                 await db.execute(
-                    select(WebThread.id).where(WebThread.id == self.thread_ids[0]).with_for_update()
+                    text("SELECT id FROM web_threads WHERE id = :id FOR UPDATE"),
+                    {"id": self.thread_ids[0]},
                 )
                 locked.set()
                 await self.release.wait()
 
-        self._holders.append(asyncio.create_task(hold()))
-        await locked.wait()
-        return await hook(prompt)
+        holder = asyncio.create_task(hold())
+        try:
+            await locked.wait()
+            return await hook(prompt)
+        finally:  # a failed test must not leave the row locked
+            self.release.set()
+            await holder
 
     async def card_id(self) -> str:
         """The card as the browser first gets it: published, its save not yet through."""
