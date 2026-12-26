@@ -21,6 +21,10 @@ from daimon.core.purge import (
     sweep_privacy_session_deletes,
 )
 from daimon.core.stores import privacy_session_deletes
+from daimon.core.stores.agent_memory_stores import (
+    insert_personal_memory_store,
+    list_personal_memory_stores_for_account,
+)
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_cli_principal, make_tenant
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
@@ -89,6 +93,12 @@ class World:
     async def older_finish(self) -> None:
         async with self.sessions.begin() as db:
             await privacy_session_deletes.finish_work(db, account_id=self.account_id)
+
+    async def pending(self) -> dict[str, list[str]]:
+        async with self.sessions() as db:
+            work = await privacy_session_deletes.get_work(db, account_id=self.account_id)
+        assert work is not None, "the work is queued"
+        return work.pending_session_ids
 
     async def queued(self) -> bool:
         self.session.expire_all()
@@ -242,8 +252,10 @@ async def test_the_answer_does_not_wait_for_the_conversations(world: World) -> N
         "Daimon is still deleting your conversations from Anthropic. "
         "You do not need to do anything."
     ]
+    vaults.refusing = True
     await sweep_privacy_session_deletes(vaults.client(), world.sessions)
     assert asked and await world.queued(), "a list that fails is tried again"
+    assert await world.pending() == {"vaults": []}, "the vaults are gone: not listed again"
 
 
 async def test_a_slow_vault_list_is_left_to_the_queue(
@@ -262,6 +274,34 @@ async def test_a_slow_vault_list_is_left_to_the_queue(
     vaults.hold(world.account_id, _AGENT)
     await sweep_privacy_session_deletes(vaults.client(), world.sessions)
     assert not vaults.vaults and not await world.queued()
+
+
+async def test_slow_personal_memories_are_left_to_the_queue(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(purge, "MEMORY_WAIT_S", 0.1)
+    tenant = (await world.session.scalars(select(CliPrincipal.tenant_id))).one()
+    async with world.sessions.begin() as db:
+        await insert_personal_memory_store(
+            db,
+            tenant_id=tenant,
+            agent_id=_AGENT,
+            account_id=world.account_id,
+            memory_store_id="memstore_mine",
+        )
+    vaults = _vaults()
+
+    async def slow_memories(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/memory_stores"):
+            await asyncio.Event().wait()
+        return vaults.router.dispatch(request)
+
+    async with asyncio.timeout(3):
+        result = await world.delete(build_fake_anthropic(slow_memories))
+    assert result.memory_left and not result.vaults_left
+    async with world.sessions() as db:
+        left = await list_personal_memory_stores_for_account(db, account_id=world.account_id)
+    assert [store_id for _, _, store_id in left] == ["memstore_mine"], "the sweep finds it"
 
 
 async def test_a_sweep_lists_the_vaults_once_and_deletes_them_before_any_conversation(
@@ -345,6 +385,27 @@ async def test_two_sweeps_at_once_do_no_harm(
         assert not [entry for entry in logs if entry["log_level"] in ("warning", "error")]
 
 
+async def test_a_sweep_skips_an_account_that_another_one_holds(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """Another sweep can list for minutes; a statement may wait for a lock for one."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        world = World(db, sessions)
+        await world.open()
+        client = _vaults().client()
+        await world.delete(client)
+        with capture_logs() as logs:
+            async with sessions.begin() as other:
+                await privacy_session_deletes.lock_account(other, account_id=world.account_id)
+                async with asyncio.timeout(3):
+                    await sweep_privacy_session_deletes(client, sessions)
+            assert await world.queued(), "the one that holds it finishes it"
+            await sweep_privacy_session_deletes(client, sessions)
+        assert not await world.queued()
+        assert not [entry for entry in logs if entry["log_level"] in ("warning", "error")]
+
+
 async def test_a_version_without_vault_deletion_cannot_finish_owed_work(world: World) -> None:
     """A deploy or a rollback runs the older sweep beside this data: it finishes a row once
     its sessions are gone and `finish_work` finds nothing pending."""
@@ -359,19 +420,27 @@ async def test_a_version_without_vault_deletion_cannot_finish_owed_work(world: W
     assert not vaults.vaults and not await world.queued()
 
 
-async def test_work_an_older_version_queued_is_marked_once_its_vaults_are_owed(
-    world: World,
+@pytest.mark.parametrize("fault", ["refused", "unreadable"])
+async def test_work_an_older_version_queued_waits_until_its_vaults_are_checked(
+    world: World, fault: str
 ) -> None:
     async with world.sessions.begin() as db:  # as the older version queues it
         db.add(
             PrivacySessionDelete(account_id=world.account_id, tenant_ids=[], pending_session_ids={})
         )
-    vaults = _vaults()
+    router = MARouter()
+    if fault == "unreadable":  # synthetic: no APIError, so nothing marks the vaults as owed
+        router.add("GET", "/v1/vaults", lambda _r, _m: list_response([{"id": "vlt_odd"}]))
+    broken, vaults = _vaults(router), _vaults()
+    broken.refusing = True
     vaults.hold(world.account_id, _AGENT)
-    vaults.refusing = True
+    with capture_logs() as logs:
+        await sweep_privacy_session_deletes(broken.client(), world.sessions)
+    unexpected = "purge.vault_sweep_failed" in [entry["event"] for entry in logs]
+    assert unexpected == (fault == "unreadable")
+    assert await world.pending() == ({} if unexpected else {"vaults": ["owed"]})
     await sweep_privacy_session_deletes(vaults.client(), world.sessions)
-    await world.older_finish()
-    assert await world.queued()
+    assert not vaults.vaults and not await world.queued()
 
 
 async def test_an_account_whose_sign_ins_are_all_gone_still_loses_its_vaults(

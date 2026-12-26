@@ -26,9 +26,10 @@ async def look(
 ) -> dict[str, object]:
     async with recording_client(api_key, transport=transport) as client:
         name = f"contract-test-{uuid.uuid4().hex[:8]}"
-        agent = await client.beta.agents.create(name=name, model={"id": "claude-haiku-4-5"})
-        place = await client.beta.environments.create(name=name, config={"type": "cloud"})
+        agents, environments = client.beta.agents, client.beta.environments
         sessions = client.beta.sessions
+        agent = await agents.create(name=name, model={"id": "claude-haiku-4-5"})
+        place = await environments.create(name=name, config={"type": "cloud"})
         made = await sessions.create(agent=agent.id, environment_id=place.id)
         await sessions.archive(made.id)
         by_default = [each.id async for each in sessions.list(agent_id=agent.id)]

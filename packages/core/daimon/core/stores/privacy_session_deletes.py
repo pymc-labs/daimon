@@ -21,6 +21,11 @@ class PrivacySessionDeleteRow:
     tenant_ids: tuple[uuid.UUID, ...]
     pending_session_ids: dict[str, list[str]]
 
+    @property
+    def vaults_gone(self) -> bool:
+        """They were checked and none is left. A row of an older version has no mark."""
+        return self.pending_session_ids.get(_VAULTS) == []
+
 
 def _row(model: PrivacySessionDelete) -> PrivacySessionDeleteRow:
     return PrivacySessionDeleteRow(
@@ -65,6 +70,16 @@ async def lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> None:
     )
 
 
+async def try_lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> bool:
+    """Take `lock_account`'s lock if it is free, without waiting."""
+    return bool(
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:account_id, 0))"),
+            {"account_id": str(account_id)},
+        )
+    )
+
+
 async def get_work(
     session: AsyncSession, *, account_id: uuid.UUID
 ) -> PrivacySessionDeleteRow | None:
@@ -106,8 +121,9 @@ async def remove_pending(
 
 
 async def finish_work(session: AsyncSession, *, account_id: uuid.UUID) -> None:
+    """Remove the row once its vaults are gone and no session is pending."""
     row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
-    if row is not None and not any(row.pending_session_ids.values()):
+    if row is not None and _row(row).vaults_gone and not any(row.pending_session_ids.values()):
         await session.execute(
             delete(PrivacySessionDelete).where(PrivacySessionDelete.account_id == account_id)
         )

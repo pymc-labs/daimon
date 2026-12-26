@@ -932,11 +932,16 @@ async def retry_account_session_delete(
     account_id: uuid.UUID,
     legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
-    """Delete the account's sessions, and finish its work item once nothing is left."""
+    """Delete the account's sessions, and finish its work item once nothing is left.
+
+    Does nothing while another sweep holds the account: that one can list for longer than
+    a statement may wait for the lock, and the next sweep comes back to it.
+    """
     async with sm() as lock_session, lock_session.begin():
         # Listing the sessions can take longer than an idle transaction may live.
         await allow_provider_transaction_idle(lock_session)
-        await privacy_deletes_store.lock_account(lock_session, account_id=account_id)
+        if not await privacy_deletes_store.try_lock_account(lock_session, account_id=account_id):
+            return
         await _retry_account_session_delete_locked(
             anthropic, sm, account_id=account_id, legacy_anthropic=legacy_anthropic
         )
@@ -1017,12 +1022,12 @@ async def sweep_privacy_session_deletes(
         return
     async with sm() as session:
         work = await privacy_deletes_store.list_work(session)
-    if work:
+    if unchecked := [item.account_id for item in work if not item.vaults_gone]:
         try:
             await _delete_owed_vaults(
                 anthropic,
                 sm,
-                account_ids=[item.account_id for item in work],
+                account_ids=unchecked,
                 legacy_anthropic=legacy_anthropic,
             )
         except Exception:

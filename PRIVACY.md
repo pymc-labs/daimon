@@ -187,7 +187,8 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
   confirm.
 - **Shared agents.** Their memory may mention you. Records they own stay, with
   the link to your account cleared.
-- **Anthropic.** Uploaded skill files stay.
+- **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
+  keeps refusing to delete them; the operator can remove them.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.
   Blogs stay until deleted. Charts stay in the operator's object storage until
   its lifecycle rule removes them.
