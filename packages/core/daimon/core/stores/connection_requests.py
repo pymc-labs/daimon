@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 TABLES: Final[tuple[str, ...]] = ("connection_requests",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
-#: How long after its decision a requester who asked outside chat is still told it.
+#: How long after something came up or was decided a message about it still goes out.
 TELL_FOR = timedelta(days=1)
 
 RequestKind = Literal["share", "tools", "skills"]
@@ -65,9 +65,9 @@ async def open_request(
     requester_platform_user_id: str | None = None,
 ) -> ConnectionRequestRow:
     """Ask for a decision. `requested_by` is None when Daimon raised it. When the same request is
-    already open, its payload is replaced and, if that changed it, its card is claimable again
-    and it gets a new id, so a card or page that showed the old ask finds the request gone and a
-    press on it decides nothing."""
+    already open, its payload is replaced and, if that changed it, it is raised anew: its card is
+    claimable again and it gets a new id, so a card or page that showed the old ask finds the
+    request gone and a press on it decides nothing."""
     stmt = insert(ConnectionRequest).values(
         tenant_id=tenant_id,
         kind=kind,
@@ -87,6 +87,7 @@ async def open_request(
             "id": case((changed, func.gen_random_uuid()), else_=ConnectionRequest.id),
             "carded_at": case((changed, None), else_=ConnectionRequest.carded_at),
             "retry_at": case((changed, None), else_=ConnectionRequest.retry_at),
+            "created_at": case((changed, func.now()), else_=ConnectionRequest.created_at),
         },
     ).returning(ConnectionRequest)
     orm = await session.scalar(stmt)
@@ -222,12 +223,14 @@ def _on(platform: str) -> ColumnElement[bool]:
 async def claim_uncarded(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[ConnectionRequestRow]:
-    """Open requests on `platform` whose cards are not sent yet, claimed (`carded_at` set)."""
+    """Open requests on `platform` raised within `TELL_FOR` whose cards are not sent yet, claimed
+    (`carded_at` set)."""
     ids = locked_batch_ids(
         select(ConnectionRequest.id)
         .where(
             ConnectionRequest.state == "open",
             claimable(ConnectionRequest.carded_at, ConnectionRequest.retry_at, now),
+            ConnectionRequest.created_at >= func.now() - TELL_FOR,
             _on(platform),
         )
         .order_by(ConnectionRequest.created_at),

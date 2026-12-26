@@ -27,6 +27,7 @@ from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
 )
+from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.adapters.mcp.tools.connections import (
     YOUR_OWN,
@@ -202,6 +203,7 @@ class Scene:
         register_connection_use_tools(mcp, runtime)
         register_connection_chat_tools(mcp, runtime)
         register_connection_form_tools(mcp, runtime)
+        register_connection_message_tools(mcp, runtime)
         mcp.add_transform(AgentChatAwareBM25SearchTransform())
         mcp.add_middleware(_As(edge, identity or self.identity(), harness))
         sent = arguments or {}
@@ -829,6 +831,7 @@ async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
             "connection": "Tracker", "tools": {"list_issues": "ask", "create_issue": "full"},
         },
         "decide_connection_request": {"requests": [str(asked.id)], "approve": True},
+        "pick_message_admins": {"kind": "share", "people": ["77"]},
         "share_agent": {"everyone": True} | agent,
     }  # fmt: skip
 
@@ -946,6 +949,10 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
             "Share Wiki with everyone here.",
             "Asked by: the person with the user id 77.",
             nobody,
+        ],
+        "pick_message_admins": [
+            "Change who gets messages about share requests?",
+            "They get these by private message: the person with the user id 77.",
         ],
         "share_agent": [
             "Share the agent Analyst?",

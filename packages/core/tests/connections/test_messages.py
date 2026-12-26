@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from daimon.core._models import ConnectionRequest
 from daimon.core.connections import chat_cards, messages, requests
 from daimon.core.connections.messages import AdminKind, Kind
 from daimon.core.connections.model import ADMIN_ONLY, Actor, Decided, Done, Refused
 from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import message_choices
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
+from daimon.core.stores.workspace_members import replace_members
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import make_settings
 
 from .conftest import NOW, World
-from .test_chat_cards import _chat, _share_request
+from .test_chat_cards import _chat, _connections, _share_request
 from .test_run_cards import _ask, _routine, _state
 
 SETTINGS = make_settings()
@@ -63,14 +67,56 @@ async def test_only_the_picked_admins_get_only_the_kind_they_are_picked_for(worl
 
 
 async def test_a_request_made_while_nobody_is_picked_is_never_sent_later(world: World) -> None:
+    """Not before the first round, nor after one, nor once connections are on again."""
     chat = await _chat(world)
-    await _share_request(world)
-    assert await chat.round() == 0
+    request_id = await _share_request(world)
     await _pick(world, "share", world.admin)
+    await _connections(world, "off")
+    assert await chat.round() == 0, "held back while connections are off"
+    await _connections(world, "on")
 
     assert await chat.round(NOW + timedelta(days=8)) == 0 and not chat.sent
     async with world.deps.sessions() as session:
         assert len(await queue.list_open(session, tenant_id=world.tenant_id)) == 1
+
+    async with world.deps.sessions.begin() as session:
+        asked = await session.get_one(ConnectionRequest, request_id)
+        await queue.open_request(
+            session, tenant_id=world.tenant_id, kind="share", connection_id=asked.connection_id,
+            share_id=asked.share_id, payload={"more": True}, requested_by=asked.requested_by,
+        )  # fmt: skip
+    assert await chat.round(NOW + timedelta(days=8)) == 1, "what changed since the pick is new"
+
+
+async def test_what_cannot_go_out_is_not_tried_for_ever(world: World) -> None:
+    chat = await _chat(world)
+    await _pick(world, "share", world.admin)
+    request_id = await _share_request(world)
+    await _connections(world, "off")
+    assert await chat.round() == 0
+    async with world.deps.sessions.begin() as session:
+        asked = await session.get_one(ConnectionRequest, request_id)
+        asked.created_at -= queue.TELL_FOR
+    await _connections(world, "on")
+
+    assert await chat.round(NOW + timedelta(days=8)) == 0 and not chat.sent
+
+
+async def test_an_admin_who_left_the_workspace_gets_nothing(world: World) -> None:
+    chat = await _chat(world)
+    await _pick(world, "share", world.other_admin)
+    async with world.deps.sessions.begin() as session:
+        await replace_members(
+            session, tenant_id=world.tenant_id, members={"u0": True}, workspace_name="W", now=NOW
+        )
+    await _share_request(world)
+
+    assert await chat.round() == 0 and not chat.sent
+    async with world.deps.sessions() as session:
+        shown = await messages.overview(session, world.admin)
+        found = await messages.addable(session, world.admin, "share", query="", limit=9)
+    assert shown is not None and shown.who is not None and shown.who[0].people == []
+    assert world.other_admin.person.account_id not in {account_id for account_id, _ in found}
 
 
 async def test_a_persons_own_off_beats_being_picked_also_after_being_picked_again(
@@ -107,6 +153,19 @@ async def test_someone_who_is_no_admin_any_more_gets_nothing(world: World) -> No
     await _share_request(world)
 
     assert await chat.round() == 0 and not chat.sent
+
+
+async def test_an_admin_changes_nothing_in_another_workspace(world: World) -> None:
+    async with world.deps.sessions.begin() as session:
+        other = await make_tenant(session)
+        theirs = (await make_account(session, tenant=other)).id
+        await message_choices.change(
+            session, tenant_id=other.id, account_id=theirs, kind="share", picked=True
+        )
+        await messages.drop(session, world.admin, "share", theirs)
+        await messages.stop(session, world.tenant_id, theirs, "share")
+        [kept] = await message_choices.of_kind(session, tenant_id=other.id, kind="share")
+    assert (kept.account_id, kept.off) == (theirs, False)
 
 
 async def test_a_member_cannot_pick_and_only_an_admin_can_be_picked(world: World) -> None:

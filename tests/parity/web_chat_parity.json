@@ -59,7 +59,7 @@
    "exempt": "evals are web-only for now"
   },
   "DELETE /api/integrations/connections/messages/{kind}/people/{account_id}": {
-   "tool": "connection_messages"
+   "tool": "pick_message_admins"
   },
   "DELETE /api/integrations/connections/{connection_id}": {
    "tool": "remove_connection"
@@ -607,7 +607,7 @@
    "tool": "connection_messages"
   },
   "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": {
-   "tool": "connection_messages"
+   "tool": "pick_message_admins"
   },
   "PUT /api/integrations/connections/{connection_id}/key": {
    "tool": "set_connection_key"

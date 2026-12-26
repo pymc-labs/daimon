@@ -254,6 +254,7 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "now": "Check the time",
     "parse_link": "Read a message link",
     "pause_watch": "Pause a watch",
+    "pick_message_admins": "Choose which admins get messages",
     "post": "Post a message",
     "post_github_app_install_link": "Share the GitHub install link",
     "post_wizard": "Post a form",

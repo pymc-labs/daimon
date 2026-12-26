@@ -2,41 +2,44 @@
 
 Five kinds of message exist. Admins pick who gets the first three, and until they do nobody does;
 the last two reach the person they are about. Everyone can turn any kind off for themselves: that
-wins over being picked, and an admin cannot turn it back on for them. Whether a person is still an
-admin, and the workspace's and deployment's private-message policy, are checked at each send, so
-a message never goes to someone who left, was suspended or may not be messaged. What a message is
-about waits in the web app and in Daimon's list either way. The web app and the chat tool call the
-functions here.
+wins over being picked, and an admin cannot turn it back on for them. Whether a person is still here
+and an admin, and the workspace's and deployment's private-message policy, are checked at each
+send, so a message never goes to someone who left, was suspended or may not be messaged. Someone
+picked gets what comes up from then on, nothing older. What a message is about waits in the web app
+and in Daimon's list either way. The web app and the chat tools call the functions here.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Final, Literal, TypeGuard, get_args
+from datetime import datetime
+from typing import Final, TypeGuard, get_args
 
 from daimon.core.config import Settings
-from daimon.core.connections.model import ADMIN_ONLY, Actor, Done, Refused
+from daimon.core.connections.model import (
+    ADMIN_ONLY,
+    MESSAGE_LABELS,
+    Actor,
+    AdminKind,
+    Done,
+    MessageKind,
+    PersonalKind,
+    Refused,
+)
 from daimon.core.stores import message_choices as store
 from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores.workspace_members import list_chat_standings
 from daimon.core.workflows import publish_asks, views
 from daimon.core.workflows.access import may_decide_publish
 from sqlalchemy.ext.asyncio import AsyncSession
 
-AdminKind = Literal["share", "review", "ownerless"]
-PersonalKind = Literal["answers", "routines"]
-Kind = AdminKind | PersonalKind
+Kind = MessageKind
+LABELS: Final = MESSAGE_LABELS
 
 ADMIN_KINDS: Final[tuple[AdminKind, ...]] = get_args(AdminKind)
 KINDS: Final[tuple[Kind, ...]] = (*ADMIN_KINDS, *get_args(PersonalKind))
 
-LABELS: Final[dict[Kind, str]] = {
-    "share": "Share requests",
-    "review": "New and changed tools",
-    "ownerless": "Tasks with no owner",
-    "answers": "Answers to your requests",
-    "routines": "Your routines, watches and workflows",
-}
 #: The button "Stop these": its action on a card, by the kind it stops.
 STOPS: Final[dict[str, Kind]] = {f"stop-{kind}": kind for kind in KINDS}
 STOPPED: Final = "You won't get these any more. To turn them on again, ask Daimon{web}."
@@ -66,7 +69,7 @@ class Mine:
     label: str
     on: bool
     shown: bool
-    """False for an admin kind they are not picked for: nothing to switch."""
+    """False for an admin kind they do not get as an admin picked for it: nothing to switch."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +110,7 @@ async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
         choice = own.get(kind)
         off = choice is not None and choice.off
         if is_admin_kind(kind):
-            picked = choice is not None and choice.picked
+            picked = actor.admin and choice is not None and choice.picked_at is not None
             mine.append(Mine(kind, LABELS[kind], picked and not off, picked))
         else:
             mine.append(Mine(kind, LABELS[kind], not off, True))
@@ -118,7 +121,7 @@ async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
         chosen = [
             c
             for c in await store.of_kind(session, tenant_id=person.tenant_id, kind=kind)
-            if await may_decide_publish(session, person.tenant_id, c.account_id)
+            if await _admin_here(session, person.tenant_id, c.account_id)
         ]
         names = await publish_asks.names_of(
             session, person.tenant_id, [c.account_id for c in chosen]
@@ -156,11 +159,24 @@ async def stop(
     await store.change(session, tenant_id=person_tenant, account_id=account_id, kind=kind, off=True)
 
 
+async def left(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID) -> bool:
+    """The workspace's member list is known and no longer has them."""
+    key = (tenant_id, account_id)
+    standing = (await list_chat_standings(session, people=[key])).get(key)
+    return standing is not None and standing.synced and not standing.member
+
+
+async def _admin_here(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID) -> bool:
+    return await may_decide_publish(session, tenant_id, account_id) and not await left(
+        session, tenant_id, account_id
+    )
+
+
 async def _reachable(
     session: AsyncSession, settings: Settings, tenant_id: uuid.UUID, account_id: uuid.UUID
 ) -> str | None:
     """The chat id to message an admin at, where they may be one now and may be messaged."""
-    if not await may_decide_publish(session, tenant_id, account_id):
+    if not await _admin_here(session, tenant_id, account_id):
         return None
     return await views.requester_dm(
         session, settings.direct_message_policies, tenant_id, account_id
@@ -174,7 +190,7 @@ async def pick(
     tenant_id = actor.person.tenant_id
     if not actor.admin:
         return Refused(ADMIN_ONLY)
-    if not await may_decide_publish(session, tenant_id, account_id):
+    if not await _admin_here(session, tenant_id, account_id):
         return Refused(NOT_AN_ADMIN)
     (name,) = await publish_asks.names_of(session, tenant_id, [account_id])
     if await _reachable(session, settings, tenant_id, account_id) is None:
@@ -216,19 +232,25 @@ async def addable(
     for account_id, name in sorted(zip(ids, names, strict=True), key=lambda each: each[1].lower()):
         if len(found) == limit:
             break
-        if needle in name.lower() and await may_decide_publish(session, tenant_id, account_id):
+        if needle in name.lower() and await _admin_here(session, tenant_id, account_id):
             found.append((account_id, name))
     return found
 
 
 async def admins_to_tell(
-    session: AsyncSession, settings: Settings, tenant_id: uuid.UUID, kind: AdminKind
+    session: AsyncSession,
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    kind: AdminKind,
+    *,
+    raised: datetime,
 ) -> list[str]:
-    """The chat ids of the admins who get `kind` by private message: those picked who did not turn
-    it off, are an admin now, and may be messaged. Nobody until an admin picks."""
+    """The chat ids of the admins who get by private message what came up at `raised`: those
+    picked for `kind` by then who did not turn it off, are an admin here now, and may be messaged.
+    Nobody until an admin picks."""
     users: list[str] = []
     for choice in await store.of_kind(session, tenant_id=tenant_id, kind=kind):
-        if choice.off:
+        if choice.off or choice.picked_at is None or choice.picked_at > raised:
             continue
         user = await _reachable(session, settings, tenant_id, choice.account_id)
         if user is not None:
@@ -258,6 +280,7 @@ __all__ = [
     "available",
     "drop",
     "is_admin_kind",
+    "left",
     "overview",
     "pick",
     "stop",

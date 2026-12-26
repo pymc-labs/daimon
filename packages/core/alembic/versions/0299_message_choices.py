@@ -1,8 +1,8 @@
 """Message choices: who gets which private message of Connections, and who turned it off.
 
-One row per person and kind of message: `picked` where an admin chose them, `off` where they
-turned it off themselves. Nobody is picked until an admin picks, so the new table changes nothing
-for a release still running.
+One row per person and kind of message: `picked_at` since when an admin has them get it, `off`
+where they turned it off themselves. Nobody is picked until an admin picks, so the new table
+changes nothing for a release still running.
 
 downgrade: destructive
 schema: expand
@@ -24,9 +24,9 @@ def upgrade() -> None:
     op.create_table(
         "message_choices",
         sa.Column("account_id", sa.UUID(), nullable=False),
-        sa.Column("kind", sa.String(), nullable=False),
+        sa.Column("kind", sa.Text(), nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
-        sa.Column("picked", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("picked_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("off", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column(
             "updated_at",

@@ -52,7 +52,7 @@ export function Picker({ items, value, onPick, label, placeholder = "Search", di
  */
 export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = [], placeholder = "Search", unknown = "Unknown", addLabel = "Add", disabled, className }: {
   items: PickItem[]; value: string[]; onAdd: (id: string) => void; onRemove: (id: string) => void
-  /** Searching is the caller's: `items` are then the results for the typed text, and the list is not filtered here. */
+  /** Searching is the caller's: `items` are then the results for the typed text, and only the picked are filtered here. */
   onSearch?: (text: string) => void
   /** Chips that cannot be removed: their X is disabled. */
   locked?: string[]
@@ -62,6 +62,8 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
   const [text, setText] = useState("")
   const search = (t: string) => { setText(t); onSearch?.(t) }
   const byId = new Map(items.map((i) => [i.id, i]))
+  /** With `onSearch`, a caller keeps the picked in `items` for their chips: only those that match are listed. */
+  const listed = onSearch ? items.filter((i) => !value.includes(i.id) || i.label.toLowerCase().includes(text.trim().toLowerCase())) : items
   return (
     <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", className)}>
       {value.map((id) => {
@@ -86,7 +88,7 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
             <CommandList className="max-h-64">
               <CommandEmpty>No match</CommandEmpty>
               <CommandGroup>
-                {items.map((i) => {
+                {listed.map((i) => {
                   const picked = value.includes(i.id)
                   return (
                     <CommandItem key={i.id} value={`${i.label} ${i.id}`} onSelect={() => (picked ? onRemove(i.id) : onAdd(i.id))}>

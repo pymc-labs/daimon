@@ -1,6 +1,6 @@
 import { Bell, User } from "lucide-react"
 import { useState } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { PanelHead } from "@/components/panel"
 import { MultiPicker, type PickItem } from "@/components/picker"
@@ -13,7 +13,13 @@ import type { MessageKind, MessageSettings } from "./types"
 
 const path = (kind: MessageKind, rest = "") => `${BASE}/messages/${kind}${rest}`
 
-/** The drawer of Messages: what the person gets, and for an admin who gets the requests. */
+/** A change here answers with the settings as they stand, shown at once. */
+function useChange<V>(fn: (v: V) => Promise<MessageSettings>, inline?: boolean) {
+  const qc = useQueryClient()
+  return useWrite(fn, (r) => qc.setQueryData([...KEY, "messages"], r), inline)
+}
+
+/** The drawer of Messages: what the person gets, and for an admin who gets what is sent to admins. */
 export function ConnectionMessages() {
   const q = useMessages()
   return (
@@ -30,7 +36,7 @@ export function ConnectionMessages() {
 }
 
 function Mine({ d }: { d: MessageSettings }) {
-  const set = useWrite(({ kind, on }: { kind: MessageKind; on: boolean }) => api.put(path(kind), { on }))
+  const set = useChange(({ kind, on }: { kind: MessageKind; on: boolean }) => api.put<MessageSettings>(path(kind), { on }))
   return (
     <Block title="Sent to you">
       <ul className="-mx-2 divide-y">
@@ -52,7 +58,7 @@ function Mine({ d }: { d: MessageSettings }) {
 
 function Who({ d }: { d: MessageSettings }) {
   return (
-    <Block title="Who gets requests">
+    <Block title="Sent to admins">
       <ul className="-mx-2 divide-y">
         {d.who?.map((row) => <Row key={row.kind} row={row} />)}
       </ul>
@@ -65,8 +71,10 @@ function Row({ row }: { row: NonNullable<MessageSettings["who"]>[number] }) {
   const found = useQuery({
     queryKey: [...KEY, "messages", row.kind, "admins", text], queryFn: () => api.get<{ id: string; name: string }[]>(path(row.kind, `/admins?q=${encodeURIComponent(text)}`)), placeholderData: (p) => p,
   })
-  const add = useWrite((id: string) => api.put(path(row.kind, `/people/${id}`), {}))
-  const drop = useWrite((id: string) => api.del(path(row.kind, `/people/${id}`)))
+  const set = useChange(({ id, on }: { id: string; on: boolean }) => {
+    const person = path(row.kind, `/people/${id}`)
+    return on ? api.put<MessageSettings>(person, {}) : api.del<MessageSettings>(person)
+  }, true)
   const icon = <User className="size-3.5" />
   const items = new Map<string, PickItem>(row.people.map((p) => [p.id, { id: p.id, label: p.name, icon, node: <>{icon}<span className="truncate">{p.name}</span>{p.off && <span className="text-muted-foreground">Off</span>}</> }]))
   for (const a of found.data ?? []) if (!items.has(a.id)) items.set(a.id, { id: a.id, label: a.name, icon })
@@ -76,11 +84,11 @@ function Row({ row }: { row: NonNullable<MessageSettings["who"]>[number] }) {
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
         {row.people.length === 0 && <span className="text-faint">Nobody</span>}
         <MultiPicker
-          items={[...items.values()]} value={row.people.map((p) => p.id)} disabled={add.isPending || drop.isPending} placeholder="Search admins" onSearch={setText}
-          onAdd={(id) => add.mutate(id)} onRemove={(id) => drop.mutate(id)}
+          items={[...items.values()]} value={row.people.map((p) => p.id)} disabled={set.isPending} placeholder="Search admins" onSearch={setText}
+          onAdd={(id) => set.mutate({ id, on: true })} onRemove={(id) => set.mutate({ id, on: false })}
         />
       </div>
-      {(add.error ?? drop.error) && <p role="alert" className="text-xs text-destructive">{(add.error ?? drop.error)?.message}</p>}
+      {set.error && <p role="alert" className="text-xs text-destructive">{set.error.message}</p>}
     </li>
   )
 }

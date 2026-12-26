@@ -38,7 +38,7 @@ it("lets a member switch only the messages they get", async () => {
   const drawer = await screen.findByRole("dialog")
   expect(await within(drawer).findByText("Sent to you")).toBeInTheDocument()
   expect(within(drawer).getAllByRole("switch").map((s) => s.getAttribute("aria-label"))).toEqual(["Answers to your requests", "Your routines, watches and workflows"])
-  expect(within(drawer).queryByText("Who gets requests")).not.toBeInTheDocument()
+  expect(within(drawer).queryByText("Sent to admins")).not.toBeInTheDocument()
   await userEvent.click(within(drawer).getByRole("switch", { name: "Answers to your requests" }))
   expect(api.put).toHaveBeenCalledWith("/api/integrations/connections/messages/answers", { on: false })
 })
@@ -46,7 +46,7 @@ it("lets a member switch only the messages they get", async () => {
 it("shows an admin who gets each kind, with who turned it off, and lets them pick and drop", async () => {
   show(["connections.use", "integrations.manage"], { available: true, mine: mine(true), who: who([{ id: "a1", name: "Ada", off: true }]) })
   const drawer = await screen.findByRole("dialog")
-  expect(await within(drawer).findByText("Who gets requests")).toBeInTheDocument()
+  expect(await within(drawer).findByText("Sent to admins")).toBeInTheDocument()
   expect(within(drawer).getByText("Ada")).toBeInTheDocument()
   expect(within(drawer).getByText("Off")).toBeInTheDocument()
   expect(within(drawer).getAllByText("Nobody")).toHaveLength(2)

@@ -1,20 +1,11 @@
 {
   "description": [
     "Show which private messages about connections the person gets, and for an admin who gets",
-    "the ones admins pick, or turn a kind off or on for the person themselves. Nobody else's own",
-    "choice changes. Name people as in share_connection."
+    "the ones admins pick, or turn a kind off or on for the person themselves."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
-      "drop": {
-        "default": [],
-        "description": "Admin only, for the first three kinds: admins who stop getting it.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
       "kind": {
         "anyOf": [
           {
@@ -50,14 +41,6 @@
         ],
         "default": null,
         "description": "Turn this kind on or off for the person asking."
-      },
-      "pick": {
-        "default": [],
-        "description": "Admin only, for the first three kinds: admins who get it.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
       }
     },
     "type": "object"

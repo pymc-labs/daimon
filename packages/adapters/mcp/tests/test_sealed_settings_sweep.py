@@ -431,6 +431,7 @@ EXEMPT: dict[str, str] = {
     "add_connection": _CONNECTIONS,
     "change_connection": _CONNECTIONS,
     "connection_messages": _CONNECTIONS,
+    "pick_message_admins": _CONNECTIONS,
     "remove_connection": _CONNECTIONS,
     "share_connection": _CONNECTIONS,
     "unshare_connection": _CONNECTIONS,

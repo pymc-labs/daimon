@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
@@ -42,6 +42,20 @@ GONE: Final = "This connection is gone. Ask an admin."
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 #: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
+
+
+#: The private messages Connections sends (`messages`): to the admins picked for the kind, and
+#: to the person they are about.
+AdminKind = Literal["share", "review", "ownerless"]
+PersonalKind = Literal["answers", "routines"]
+MessageKind = AdminKind | PersonalKind
+MESSAGE_LABELS: Final[dict[MessageKind, str]] = {
+    "share": "Share requests",
+    "review": "New and changed tools",
+    "ownerless": "Tasks with no owner",
+    "answers": "Answers to your requests",
+    "routines": "Your routines, watches and workflows",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +229,7 @@ class Offered:
 __all__ = [
     "ADMIN_ONLY",
     "Actor",
+    "AdminKind",
     "Audience",
     "Decided",
     "Deps",
@@ -222,11 +237,14 @@ __all__ = [
     "GONE",
     "KEYS_OFF",
     "Level",
+    "MESSAGE_LABELS",
+    "MessageKind",
     "NOT_YOURS",
     "Offered",
     "Outcome",
     "RETRY_AFTER",
     "Person",
+    "PersonalKind",
     "Reach",
     "Refused",
     "ShareState",

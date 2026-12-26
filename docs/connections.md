@@ -67,7 +67,7 @@ The person who added a connection, or an admin, shares it with named people, a S
 
 Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them; a later joiner needs their own share.
 
-A member's share waits until an admin approves it. An admin asks an agent for the open connection requests, or [is messaged](connection-messages.md) when picked. The member hears the decision by private message.
+A member's share waits until an admin approves it. An admin asks an agent for the open connection requests, or [is messaged](connection-messages.md) when picked. The answer comes by private message, unless they turned those off.
 
 <!-- knowledge: web -->
 In the web app, admins also decide requests on the Connections tab.

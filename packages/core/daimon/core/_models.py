@@ -9131,10 +9131,10 @@ MESSAGE_KINDS: Final = ("share", "review", "ownerless", "answers", "routines")
 
 
 class MessageChoice(Base):
-    """One person's setting for one kind of private message Daimon may send them: `picked` where
-    an admin chose them to get it, `off` where they turned it off themselves, which wins over
-    being picked. A row with neither is deleted. Other kinds of message can join `kind` later. The
-    person's erasure deletes theirs."""
+    """One person's setting for one kind of private message Daimon may send them: `picked_at`
+    since when an admin has them get it (what came up before is not sent to them), `off` where
+    they turned it off themselves, which wins. A row with neither is deleted. Other kinds of
+    message can join `kind` later. The person's erasure deletes theirs."""
 
     __tablename__ = "message_choices"
     __table_args__ = (
@@ -9146,7 +9146,7 @@ class MessageChoice(Base):
     account_id: Mapped[AccountFK]
     kind: Mapped[str]
     tenant_id: Mapped[TenantFK]
-    picked: Mapped[FalseFlag]
+    picked_at: Mapped[datetime | None]
     off: Mapped[FalseFlag]
     updated_at: Mapped[TsNowOnUpdate]
 

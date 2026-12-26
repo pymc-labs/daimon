@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 
 from daimon.core._models import MessageChoice
-from sqlalchemy import and_, delete, func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,12 +20,12 @@ TABLES: Final[tuple[str, ...]] = ("message_choices",)
 class Choice:
     account_id: uuid.UUID
     kind: str
-    picked: bool
+    picked_at: datetime | None
     off: bool
 
 
 def _choice(row: MessageChoice) -> Choice:
-    return Choice(row.account_id, row.kind, row.picked, row.off)
+    return Choice(row.account_id, row.kind, row.picked_at, row.off)
 
 
 async def of_person(session: AsyncSession, account_id: uuid.UUID) -> dict[str, Choice]:
@@ -42,7 +43,7 @@ async def of_kind(session: AsyncSession, *, tenant_id: uuid.UUID, kind: str) -> 
         .where(
             MessageChoice.tenant_id == tenant_id,
             MessageChoice.kind == kind,
-            MessageChoice.picked,
+            MessageChoice.picked_at.is_not(None),
         )
         .order_by(MessageChoice.updated_at, MessageChoice.account_id)
     )
@@ -68,21 +69,28 @@ async def change(
     picked: bool | None = None,
     off: bool | None = None,
 ) -> None:
-    """Set what is given; the other stays. A row left with neither is deleted."""
-    given = {name: value for name, value in (("picked", picked), ("off", off)) if value is not None}
+    """Set what is given; the other stays, and one picked already keeps since when. A row left
+    with neither is deleted. A person of another workspace keeps theirs."""
+    given: dict[str, object] = {} if off is None else {"off": off}
+    first, again = dict(given), dict(given)
+    if picked is not None:
+        first["picked_at"] = func.now() if picked else None
+        again["picked_at"] = func.coalesce(MessageChoice.picked_at, func.now()) if picked else None
     await session.execute(
         insert(MessageChoice)
-        .values(tenant_id=tenant_id, account_id=account_id, kind=kind, **given)
+        .values(tenant_id=tenant_id, account_id=account_id, kind=kind, **first)
         .on_conflict_do_update(
             index_elements=[MessageChoice.account_id, MessageChoice.kind],
-            set_={**given, "updated_at": func.now()},
+            set_={**again, "updated_at": func.now()},
+            where=MessageChoice.tenant_id == tenant_id,
         )
     )
     await session.execute(
         delete(MessageChoice).where(
             MessageChoice.account_id == account_id,
             MessageChoice.kind == kind,
-            and_(~MessageChoice.picked, ~MessageChoice.off),
+            MessageChoice.picked_at.is_(None),
+            ~MessageChoice.off,
         )
     )
 

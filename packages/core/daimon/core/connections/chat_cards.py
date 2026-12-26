@@ -260,8 +260,8 @@ async def follow_connection_requests(
 ) -> int:
     """One round, by private message: what a run lacks to whom `run_cards.tell` says, each new
     request to the admins picked for it (`messages`), and each decision to its requester wherever
-    it was decided. A failed send is tried again next round, and one that cannot go out yet
-    (connections off) later; the others go on. Whoever turned a kind off gets none of it."""
+    it was decided. One that fails or cannot go out yet (connections off) is tried again for a
+    while (`queue.TELL_FOR`); the others go on. Whoever turned a kind off gets none of it."""
     sm = deps.sessions
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
@@ -352,7 +352,7 @@ async def _isolated(
     now: datetime,
 ) -> int:
     """One item's round. A failure gives its claim back for the next round, and None (it
-    cannot go out yet) for a try after `RETRY_AFTER`; neither stops the others. Done, the claim
+    did not go out) for a try after `RETRY_AFTER`; neither stops the others. Done, the claim
     is marked sent: one never marked, as the process ended, is claimed again after
     `CLAIM_LAPSES`."""
     try:
@@ -391,7 +391,11 @@ async def _send_request(
         return 0
     async with sm() as session:
         users = await messages.admins_to_tell(
-            session, settings, request.tenant_id, "share" if request.kind == "share" else "review"
+            session,
+            settings,
+            request.tenant_id,
+            "share" if request.kind == "share" else "review",
+            raised=request.created_at,
         )
         if not users:
             return 0
@@ -449,7 +453,7 @@ async def _tell_outcome(
         (),
         (run_cards.stop_button(request.tenant_id, "answers"),),
     )
-    return await _tell_requester(sm, settings, request, platform, send, card) or 0
+    return await _tell_requester(sm, settings, request, platform, send, card)
 
 
 async def _tell_requester(

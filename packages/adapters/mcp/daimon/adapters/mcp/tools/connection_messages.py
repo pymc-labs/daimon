@@ -1,8 +1,8 @@
-"""Chat tool for the private messages of Connections: what a person gets, turn a kind off or on for
+"""Chat tools for the private messages of Connections: what a person gets, turned off or on for
 themselves, and, for an admin, who gets the kinds admins pick. The rules are the core's
-(`daimon.core.connections.messages`); the tool works out who asks and words what changed.
-Nobody's choice is changed but the asker's own: an unattended turn may not change it
-(`never_tag` says why), and an admin never turns a kind back on for someone else.
+(`daimon.core.connections.messages`); the tools work out who asks and word what changed.
+An unattended turn changes nobody's choice (`never_tag` says why), and an admin picks people only
+on their own press.
 """
 
 from __future__ import annotations
@@ -19,8 +19,9 @@ from daimon.adapters.mcp.tools.connections import (
     _unknown,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.connections import messages
-from daimon.core.connections.messages import Kind
-from daimon.core.connections.model import Done, Refused
+from daimon.core.connections.manage_card import WHICH_ADMINS
+from daimon.core.connections.messages import AdminKind, Kind
+from daimon.core.connections.model import ADMIN_ONLY, Done, Refused
 from daimon.core.stores.identity import find_platform_principal
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -28,7 +29,6 @@ from pydantic import BaseModel, Field
 
 _OFF_HERE = "This team does not allow private messages from Daimon, so there are none to choose."
 _NAME_A_KIND = "Say which kind of message."
-_ONLY_THREE = "Only share requests, new and changed tools, and tasks with no owner are picked."
 
 
 class Gets(BaseModel):
@@ -61,7 +61,7 @@ class MessageSettings(BaseModel):
 async def _accounts(
     runtime: McpRuntime, auth: AuthIdentity, said: tuple[str, ...]
 ) -> list[uuid.UUID]:
-    """The accounts of the people named, as a share names them."""
+    """The accounts of the admins named, as a share names people."""
     platform = auth.platform or ""
     found = await _persons(runtime, auth, platform, said)
     ids: list[uuid.UUID] = []
@@ -77,34 +77,17 @@ async def _accounts(
 
 
 async def connection_messages_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    kind: Kind | None,
-    on: bool | None,
-    pick: tuple[str, ...],
-    drop: tuple[str, ...],
+    runtime: McpRuntime, auth: AuthIdentity, *, kind: Kind | None, on: bool | None
 ) -> MessageSettings:
-    deps, actor, _ = await _asker(runtime, auth)
-    changing = on is not None or bool(pick) or bool(drop)
-    if changing and kind is None:
+    _, actor, _ = await _asker(runtime, auth)
+    if on is not None and kind is None:
         raise ToolError(_NAME_A_KIND)
-    if (pick or drop) and not (kind is not None and messages.is_admin_kind(kind)):
-        raise ToolError(_ONLY_THREE)
-    picks, drops = await _accounts(runtime, auth, pick), await _accounts(runtime, auth, drop)
-    said: list[str] = []
+    done: str | None = None
     async with runtime.session_factory.begin() as session:
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
         if kind is not None and on is not None:
-            said.append((await messages.turn(session, actor, kind, on=on)).text)
-        if kind is not None and messages.is_admin_kind(kind):
-            for account_id in picks:
-                said.append(
-                    _say(await messages.pick(session, deps.settings, actor, kind, account_id))
-                )
-            for account_id in drops:
-                said.append(_say(await messages.drop(session, actor, kind, account_id)))
+            done = (await messages.turn(session, actor, kind, on=on)).text
         shown = await messages.overview(session, actor)
     assert shown is not None, "checked above"
     return MessageSettings(
@@ -119,8 +102,32 @@ async def connection_messages_impl(
             )
             for row in shown.who
         ],
-        done=" ".join(said) or None,
+        done=done,
     )
+
+
+async def pick_message_admins_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, kind: AdminKind, people: tuple[str, ...], stop: bool
+) -> str:
+    deps, actor, _ = await _asker(runtime, auth, card="pick_message_admins")
+    if not actor.admin:
+        raise ToolError(ADMIN_ONLY)
+    if not people:
+        raise ToolError(WHICH_ADMINS)
+    accounts = await _accounts(runtime, auth, people)
+    async with runtime.session_factory.begin() as session:
+        if not await messages.available(session, actor.person.tenant_id):
+            raise ToolError(_OFF_HERE)
+        return " ".join(
+            [
+                _say(
+                    await messages.drop(session, actor, kind, account_id)
+                    if stop
+                    else await messages.pick(session, deps.settings, actor, kind, account_id)
+                )
+                for account_id in accounts
+            ]
+        )
 
 
 def _say(outcome: Done | Refused) -> str:
@@ -144,18 +151,30 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
         on: Annotated[
             bool | None, Field(description="Turn this kind on or off for the person asking.")
         ] = None,
-        pick: Annotated[
-            tuple[str, ...],
-            Field(description="Admin only, for the first three kinds: admins who get it."),
-        ] = (),
-        drop: Annotated[
-            tuple[str, ...],
-            Field(description="Admin only, for the first three kinds: admins who stop getting it."),
-        ] = (),
     ) -> MessageSettings:
         """Show which private messages about connections the person gets, and for an admin who gets
-        the ones admins pick, or turn a kind off or on for the person themselves. Nobody else's own
-        choice changes. Name people as in share_connection."""
-        return await connection_messages_impl(
-            runtime, await _auth(ctx), kind=kind, on=on, pick=pick, drop=drop
+        the ones admins pick, or turn a kind off or on for the person themselves."""
+        return await connection_messages_impl(runtime, await _auth(ctx), kind=kind, on=on)
+
+    @mcp.tool()
+    async def pick_message_admins(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        kind: Annotated[
+            AdminKind,
+            Field(
+                description="share (requests to share), review (new and changed tools and "
+                "skills), ownerless (tasks with no owner)."
+            ),
+        ],
+        people: Annotated[
+            tuple[str, ...], Field(description="The admins, named as in share_connection.")
+        ],
+        stop: Annotated[
+            bool, Field(description="True for these admins to stop getting it.")
+        ] = False,
+    ) -> str:
+        """Choose which admins get a kind of private message about connections. Admin only. Nobody
+        gets these until picked, and an admin who turned a kind off stays without it."""
+        return await pick_message_admins_impl(
+            runtime, await _auth(ctx), kind=kind, people=people, stop=stop
         )
