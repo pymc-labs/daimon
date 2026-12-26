@@ -87,7 +87,7 @@ async def connection_messages_impl(
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
         if kind is not None and on is not None:
-            done = (await messages.turn(session, actor, kind, on=on)).text
+            done = _say(await messages.turn(session, actor, kind, on=on))
         shown = await messages.overview(session, actor)
     assert shown is not None, "checked above"
     return MessageSettings(

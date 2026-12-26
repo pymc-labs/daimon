@@ -539,6 +539,8 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
     assert [g.on for g in off.you_get if g.kind == "answers"] == [False]
     with pytest.raises(ToolError, match="Only an admin"):
         await pick(scene.member, "111")
+    with pytest.raises(ToolError, match="Only an admin"):
+        await ask(scene.member, kind="share", on=True)
     with pytest.raises(ToolError, match="Say which kind"):
         await ask(scene.member, on=False)
     with pytest.raises(ToolError, match="Say which admins"):

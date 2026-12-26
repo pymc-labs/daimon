@@ -136,11 +136,13 @@ async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
     return Overview(mine, rows)
 
 
-async def turn(session: AsyncSession, actor: Actor, kind: Kind, *, on: bool) -> Done:
+async def turn(session: AsyncSession, actor: Actor, kind: Kind, *, on: bool) -> Done | Refused:
     """Turn a kind off or on for the person themselves. An admin turning an admin kind on also
-    picks themselves; anyone else only takes back their own off."""
+    picks themselves; nobody else can get one."""
     person = actor.person
-    pick = on and actor.admin and is_admin_kind(kind)
+    pick = on and is_admin_kind(kind)
+    if pick and not actor.admin:
+        return Refused(ADMIN_ONLY)
     await store.change(
         session,
         tenant_id=person.tenant_id,

@@ -32,9 +32,9 @@ async def _pick(
         )
 
 
-async def _turn(world: World, who: Actor, kind: Kind, *, on: bool) -> None:
+async def _turn(world: World, who: Actor, kind: Kind, *, on: bool) -> Done | Refused:
     async with world.deps.sessions.begin() as session:
-        await messages.turn(session, who, kind, on=on)
+        return await messages.turn(session, who, kind, on=on)
 
 
 async def _tools_waiting(world: World) -> None:
@@ -161,6 +161,15 @@ async def test_a_persons_own_off_beats_being_picked_also_after_being_picked_agai
     await _turn(world, world.admin, "share", on=True)
     await _share_request(world)
     assert await chat.round() == 1
+
+
+async def test_a_member_who_turns_an_admin_kind_on_is_told_that_only_admins_get_it(
+    world: World,
+) -> None:
+    assert await _turn(world, world.member, "share", on=True) == Refused(messages.ADMIN_ONLY)
+    async with world.deps.sessions() as session:
+        shown = await messages.overview(session, world.member)
+    assert shown is not None and not any(m.on for m in shown.mine if m.kind == "share")
 
 
 async def test_someone_who_is_no_admin_any_more_gets_nothing(world: World) -> None:
