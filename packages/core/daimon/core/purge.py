@@ -970,8 +970,8 @@ async def _retry_account_session_delete_locked(
 ) -> None:
     async with sm() as session:
         work = await privacy_deletes_store.get_work(session, account_id=account_id)
-    if work is None:
-        return
+    if work is None or work.sessions_gone:
+        return  # listed completely already: another pass would list every session again
 
     deleted = 0
     failed = 0
@@ -1016,6 +1016,7 @@ async def _retry_account_session_delete_locked(
     log.info("purge.sessions_deleted", account_id=str(account_id), deleted=deleted, failed=failed)
     if not upstream_error and failed == 0:
         async with sm() as session, session.begin():
+            await privacy_deletes_store.set_sessions_gone(session, account_id=account_id)
             await privacy_deletes_store.finish_work(session, account_id=account_id)
 
 
@@ -1095,6 +1096,10 @@ async def sweep_privacy_session_deletes(
                 account_ids=unchecked,
                 legacy_anthropic=legacy_anthropic,
             )
+            # Conversations marked done by an earlier pass wait only for the vaults.
+            for account_id in (i.account_id for i in work if i.sessions_gone and not i.vaults_gone):
+                async with sm() as session, session.begin():
+                    await privacy_deletes_store.finish_work(session, account_id=account_id)
         except Exception:
             log.exception("purge.vault_sweep_failed")
     try:
@@ -1102,6 +1107,8 @@ async def sweep_privacy_session_deletes(
     except Exception:
         log.exception("purge.personal_memory_sweep_failed")
     for item in work:
+        if item.sessions_gone:
+            continue
         try:
             await retry_account_session_delete(
                 anthropic, sm, account_id=item.account_id, legacy_anthropic=legacy_anthropic

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from daimon.core._models import PrivacySessionDelete
 from daimon.core.stores.mux_erasure import ProviderSession
+from mux.profiles import PERSISTENT_WORKSPACE
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,12 @@ _VAULTS = "vaults"
 # each (`_session_entry`), saved in the transaction that erases the account because nothing
 # else names them afterwards. A version that does not know the key still keeps the row while
 # one is left, as for the vaults.
-_OPENAI = "openai"
+_OPENAI = PERSISTENT_WORKSPACE.provider
+# Another key that is no tenant's: Anthropic's conversations were all found and deleted. The
+# purge leaves it out (absent means not done), and the sweep sets it to an empty list, which
+# an older release reads as nothing left, so it never holds a row. A row written before the
+# mark has none, and finishes once a sweep has set it.
+_SESSIONS = "conversations"
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,11 @@ class PrivacySessionDeleteRow:
     def openai_sessions(self) -> tuple[ProviderSession, ...]:
         """The OpenAI conversations still to be deleted."""
         return tuple(_session(entry) for entry in self.pending_session_ids.get(_OPENAI, []))
+
+    @property
+    def sessions_gone(self) -> bool:
+        """Anthropic's conversations were listed completely and none is left."""
+        return self.pending_session_ids.get(_SESSIONS) == []
 
     @property
     def vaults_gone(self) -> bool:
@@ -88,7 +99,10 @@ async def ensure_work(
         )
     else:
         row.tenant_ids = sorted(set(row.tenant_ids) | {str(value) for value in tenant_ids})
-        row.pending_session_ids = row.pending_session_ids | {_VAULTS: ["owed"]}
+        # A new erasure has conversations the earlier listing could not have found.
+        row.pending_session_ids = {
+            key: value for key, value in row.pending_session_ids.items() if key != _SESSIONS
+        } | {_VAULTS: ["owed"]}
     await session.flush()
 
 
@@ -126,6 +140,15 @@ async def remove_provider_session(
         return
     left = set(row.pending_session_ids.get(_OPENAI, [])) - {_session_entry(item)}
     row.pending_session_ids = row.pending_session_ids | {_OPENAI: sorted(left)}
+    await session.flush()
+
+
+async def set_sessions_gone(session: AsyncSession, *, account_id: uuid.UUID) -> None:
+    """Anthropic's conversations were listed completely, with no failure, and none is left."""
+    row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
+    if row is None:
+        return
+    row.pending_session_ids = row.pending_session_ids | {_SESSIONS: []}
     await session.flush()
 
 
@@ -192,9 +215,15 @@ async def remove_pending(
 
 
 async def finish_work(session: AsyncSession, *, account_id: uuid.UUID) -> None:
-    """Remove the row once its vaults are gone and no session is pending."""
+    """Remove the row once its vaults are gone, its conversations were listed and deleted, and
+    nothing is pending. Before the listing nothing is pending, so the mark is what says so."""
     row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
-    if row is not None and _row(row).vaults_gone and not any(row.pending_session_ids.values()):
+    if (
+        row is not None
+        and _row(row).vaults_gone
+        and _row(row).sessions_gone
+        and not any(row.pending_session_ids.values())
+    ):
         await session.execute(
             delete(PrivacySessionDelete).where(PrivacySessionDelete.account_id == account_id)
         )

@@ -4,11 +4,12 @@ The local account transaction must retain enough information to delete MA sessio
 
 | Config | Verdict | States | Meaning |
 | --- | --- | ---: | --- |
-| `PrivacyDeleteSafe` | clean | 273 | A still-live session, and the conversations kept at OpenAI, always have a queued deletion target after local commit. |
+| `PrivacyDeleteSafe` | clean | 341 | A still-live session, and the conversations kept at OpenAI, always have a queued deletion target after local commit. |
 | `PrivacyDeleteUnsafe` | violates `LocalDeletionTracked` | 2 | The old commit loses its target immediately. |
-| `PrivacyDeleteProgress` | clean | 273 | With fair restarts and eventual successful API calls, the session and the OpenAI conversations are deleted. |
+| `PrivacyDeleteEarlyFinish` | violates `NoPrematureFinish` | 41 | The code before the conversations mark: either step clears the row once no key holds anything, which is true before Anthropic's conversations are listed, so the OpenAI step could end the work with them still undeleted. |
+| `PrivacyDeleteProgress` | clean | 341 | With fair restarts and eventual successful API calls, the session and the OpenAI conversations are deleted. |
 
-Run through `formal/check.sh`; CI pins these counts in `formal/expected.tsv`. The model has one account, one tenant, one upstream session, one set of OpenAI conversations, at most one crash and one transient failure of each kind. The crash may occur after upstream deletion and before acknowledgement, or after acknowledgement and before queue removal. On restart, a saved ID is retried; MA 404 counts as gone. Its `queued` state stands for the `privacy_session_deletes` row. `pending` stands for a discovered session ID in its JSON map. This is a scaled-down check of the transaction and retry order, not a proof of complete MA enumeration.
+Run through `formal/check.sh`; CI pins these counts in `formal/expected.tsv`. The first model, which had `Finish` follow discovery, assumed the listing was done, and so could not see an earlier `Finish` from the OpenAI step. The model has one account, one tenant, one upstream session, one set of OpenAI conversations, at most one crash and one transient failure of each kind. The crash may occur after upstream deletion and before acknowledgement, or after acknowledgement and before queue removal. On restart, a saved ID is retried; MA 404 counts as gone. Its `queued` state stands for the `privacy_session_deletes` row. `pending` stands for a discovered session ID in its JSON map. This is a scaled-down check of the transaction and retry order, not a proof of complete MA enumeration.
 
 | Model action | Code boundary |
 | --- | --- |
@@ -19,11 +20,12 @@ Run through `formal/check.sh`; CI pins these counts in `formal/expected.tsv`. Th
 | `Remember` | `delete_sessions_for_account` calls the `remember` callback, which commits discovered IDs before MA deletion. |
 | `DeleteFailure`, `DeleteSuccess` | `delete_sessions_for_account` counts non-404 status errors; success and 404 both count as deleted. |
 | `Acknowledge` | The `forget` callback removes a confirmed deleted ID in its own transaction. |
-| `Finish` | `finish_work` clears the work row only after all tenant scans succeed with no failed or pending IDs, and the OpenAI entries are gone. |
+| `MarkSessionsDone` | `retry_account_session_delete` sets the `conversations` key to an empty list after every tenant scan succeeded with nothing failed or pending. A row without it is not done, and its next pass lists again. |
+| `Finish` | `finish_work`, called by each step: the vaults are gone, `conversations` is marked, and no key holds anything. Without the mark, a row whose conversations were never listed holds nothing, which `PrivacyDeleteEarlyFinish` replays. |
 | `OaiDeleteFailure`, `OaiDelete` | `retry_account_provider_delete` in `purge.py` deletes each saved OpenAI conversation through `delete_provider_session`; a 404 counts as gone, a failure or a missing key keeps the entry. It runs whether or not Anthropic has a key, and under its own lock, so neither provider holds back the other. |
 | `OaiAcknowledge` | `remove_provider_session` takes the entry out of the `openai` key of the JSON map; `finish_work` waits for that key as for the others. |
 
-`CommitLocal` also saves the OpenAI entries (`add_provider_sessions`), because nothing names them once the bindings are erased. The OpenAI steps need no enumeration, so they have no `Enumerate` or `Remember`. Gemini stored interactions have no delete and are not modelled.
+`CommitLocal` also saves the OpenAI entries (`add_provider_sessions`), and `ensure_work` clears the `conversations` mark, because nothing names them once the bindings are erased. The OpenAI steps need no enumeration, so they have no `Enumerate` or `Remember`. Gemini stored interactions have no delete and are not modelled.
 
 Only the scheduler's sweep takes the steps from `Enumerate` to `Finish`, and the OpenAI steps. The request that deletes the account ends after `CommitLocal`, the vaults and the personal memories. For the model that is the same as a crash after `CommitLocal`.
 

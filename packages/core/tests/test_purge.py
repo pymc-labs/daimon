@@ -1842,6 +1842,9 @@ async def test_privacy_sweep_continues_after_repeated_item_exception(
         if account_id == failing_id:
             raise RuntimeError("permanent upstream error")
         async with sm() as session, session.begin():
+            await purge_module.privacy_deletes_store.set_sessions_gone(
+                session, account_id=account_id
+            )
             await purge_module.privacy_deletes_store.finish_work(session, account_id=account_id)
 
     monkeypatch.setattr(purge_module, "retry_account_session_delete", retry)

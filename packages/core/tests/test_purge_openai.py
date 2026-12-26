@@ -28,11 +28,22 @@ from daimon.core.stores import privacy_session_deletes
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.mcp_sign_ins import SignInVaults
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.drivers.openai import deployment
-from mux.testing.drivers.anthropic.ma import MARouter
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    MARouter,
+    NotHandled,
+    build_fake_anthropic,
+    combine_handlers,
+    list_response,
+    ma_agent,
+    make_fake_ma_handler,
+)
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -230,20 +241,6 @@ async def test_anthropic_failing_does_not_hold_back_openai(world: World, openai:
     assert not await world.queued()
 
 
-async def test_a_version_that_does_not_know_openai_work_keeps_the_row(
-    world: World, openai: OpenAI
-) -> None:
-    """A rollback runs the older sweep beside this data: its `finish_work` finds a key it does
-    not read, and keeps the row until a version that does has deleted them."""
-    vaults = _anthropic()
-    await world.delete(vaults.client())
-    openai.fail_deletes = 99
-    await sweep_privacy_session_deletes(vaults.client(), world.sessions)
-    async with world.sessions.begin() as db:
-        await privacy_session_deletes.finish_work(db, account_id=world.account_id)
-    assert await world.queued() and await world.left_at_openai() == 2
-
-
 async def test_with_no_anthropic_key_openai_is_still_swept(world: World, openai: OpenAI) -> None:
     keyless = _anthropic().client().with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
     result = await world.delete(keyless)
@@ -295,3 +292,152 @@ def test_what_is_left_at_openai_is_said_on_its_own_line() -> None:
         "You do not need to do anything.",
         *only.still_deleting("Daimon"),
     ]
+
+
+class Anthropic:
+    """The account's one conversation at Anthropic, found only by listing the agents."""
+
+    def __init__(self, tenant_id: uuid.UUID, account_id: uuid.UUID) -> None:
+        agent = ma_agent(id="agent_a", metadata={"daimon_tenant": str(tenant_id)})
+        self.state = FakeSessionsState(
+            ma=FakeMAState(agents={"agent_a": agent.model_dump(mode="json")})
+        )
+        self.account_id = account_id
+        self.listings = 0
+        self.refusing = False
+        self.created: str | None = None
+        self.handler = combine_handlers(
+            self._no_vaults,
+            make_fake_sessions_handler(self.state),
+            make_fake_ma_handler(self.state.ma),
+        )
+        self.client = build_fake_anthropic(self._answer)
+
+    @staticmethod
+    def _no_vaults(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/vaults":
+            raise NotHandled
+        return list_response([])
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            self.listings += 1
+            if self.refusing:
+                return httpx.Response(403, json={"type": "error"})
+        return self.handler(request)
+
+    async def converse(self) -> None:
+        made = await self.client.beta.sessions.create(
+            agent="agent_a",
+            environment_id="env",
+            metadata={"daimon_account": str(self.account_id)},
+        )
+        self.created = made.id
+
+    @property
+    def deleted(self) -> bool:
+        return self.created is not None and self.created in self.state.deleted_sessions
+
+
+async def _converse(world: World) -> Anthropic:
+    anthropic = Anthropic(world.tenant_id, world.account_id)
+    await anthropic.converse()
+    return anthropic
+
+
+async def test_the_vaults_gone_in_the_request_one_sweep_deletes_both_providers(
+    world: World, openai: OpenAI
+) -> None:
+    anthropic = await _converse(world)
+    result = await world.delete(anthropic.client)
+    assert not result.vaults_left and not anthropic.deleted, "only the sweep lists conversations"
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert openai.sessions == set() and anthropic.deleted
+    assert not await world.queued()
+
+
+async def test_a_waiting_openai_conversation_does_not_list_anthropic_again(
+    world: World, openai: OpenAI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    anthropic = await _converse(world)
+    await world.delete(anthropic.client)
+    monkeypatch.delenv(_KEY_ENV)
+    for _ in range(3):
+        await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert anthropic.deleted and anthropic.listings == 1, "listed once, then done"
+    assert await world.queued() and await world.left_at_openai() == 2
+    monkeypatch.setenv(_KEY_ENV, "offline")
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert not await world.queued() and anthropic.listings == 1
+
+
+async def test_anthropic_failing_while_openai_finishes_keeps_the_row(
+    world: World, openai: OpenAI
+) -> None:
+    anthropic = await _converse(world)
+    await world.delete(anthropic.client)
+    anthropic.refusing = True
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert openai.sessions == set() and not anthropic.deleted
+    assert await world.queued(), "its conversations are still to be found"
+    anthropic.refusing = False
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert anthropic.deleted and not await world.queued()
+
+
+async def test_with_no_anthropic_key_the_row_waits_and_loses_nothing_when_a_key_comes(
+    world: World, openai: OpenAI
+) -> None:
+    anthropic = await _converse(world)
+    keyless = anthropic.client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    await world.delete(keyless)
+    await sweep_privacy_session_deletes(keyless, world.sessions)
+    assert openai.sessions == set() and await world.left_at_openai() == 0
+    assert await world.queued(), "what Anthropic holds is unknown without a key: the row waits"
+    assert not anthropic.deleted
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert anthropic.deleted and not await world.queued()
+
+
+async def test_work_the_previous_release_queued_still_finishes(world: World) -> None:
+    """The previous release wrote no mark for the conversations, only the vaults' one."""
+    anthropic = await _converse(world)
+    async with world.sessions.begin() as db:
+        db.add(
+            PrivacySessionDelete(
+                account_id=world.account_id,
+                tenant_ids=[str(world.tenant_id)],
+                pending_session_ids={"vaults": []},
+            )
+        )
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert anthropic.deleted and not await world.queued()
+
+
+async def _previous_release_finishes(world: World) -> None:
+    """The previous release's `finish_work`: vaults checked and no key holds anything."""
+    async with world.sessions.begin() as db:
+        row = await db.get(PrivacySessionDelete, world.account_id)
+        assert row is not None
+        pending = row.pending_session_ids
+        if pending.get("vaults") == [] and not any(pending.values()):
+            await db.execute(
+                text("DELETE FROM privacy_session_deletes WHERE account_id = :a"),
+                {"a": world.account_id},
+            )
+
+
+async def test_the_previous_release_never_holds_a_row_for_ever_on_the_mark(
+    world: World, openai: OpenAI
+) -> None:
+    """The mark is an empty list, which the previous release reads as nothing left. A row
+    with OpenAI work is kept by it, which loses nothing and waits for this release."""
+    anthropic = await _converse(world)
+    await world.delete(anthropic.client)
+    openai.fail_deletes = 99
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    await _previous_release_finishes(world)
+    assert await world.queued() and await world.left_at_openai() == 2
+    openai.fail_deletes = 0
+    await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert not await world.queued()
