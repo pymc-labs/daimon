@@ -33,7 +33,7 @@ from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
-from daimon.core.config import DirectMessagePolicy, Settings
+from daimon.core.config import DirectMessagePolicy, McpIdentitySettings, Settings
 from daimon.core.direct_messages import (
     admit_cold_dm,
     reply_to_dm_result,
@@ -80,6 +80,9 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.shared_connections import FakeServer, share_connection
+from daimon.testing.shared_connections import tool as listed_tool
+from daimon.testing.shared_helpers import door_settings
 from daimon.testing.stored_rows import mark_flow_completed
 from daimon.testing.turn_router import turn_events
 from mux.testing.drivers.anthropic.ma import (
@@ -2433,6 +2436,32 @@ async def test_a_private_job_on_another_provider_is_refused_before_any_session(
     assert not harness.upstream.state.sessions
     assert after is not None and after.last_error == "backend_unsupported"
     assert after.delivery_status is None
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_a_private_job_is_told_only_of_the_attached_server(harness: Harness, private: bool):
+    """`use_tool` refuses it every other connection, one with the attached server's name too."""
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json") | {"channel_scoped": False}
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    settings = harness.settings.model_copy(update={"mcp_identity": identity})
+    harness.settings, harness.deps = settings, replace(harness.deps, settings=settings)
+    server = FakeServer([listed_tool("summary", reads=True)])
+    for name in ("docs", "library"):
+        await share_connection(
+            harness.factory, settings, tenant_id=harness.tenant.id, server=server, name=name,
+            url=f"https://{name}.example.com/mcp",
+        )  # fmt: skip
+    async with harness.factory.begin() as db:
+        await db.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'library'")
+        )
+    row = await (_private_row if private else _routine_row)(harness)
+    await harness.fire(row)
+    [sid] = harness.upstream.state.sessions
+    sent = json.dumps(harness.upstream.events(sid, "user.message"))
+    told = "library" if private else "docs, library and slack"
+    assert f"You have {told}: use_tool" in sent, sent.partition("<connections>")[2][:200] or sent
 
 
 async def test_a_private_job_that_would_report_to_a_channel_never_runs(harness: Harness):

@@ -836,7 +836,7 @@ async def _connections(
             log.warning("mcp_context.failed", server=None, error=type(err).__name__)
             return ""
 
-    line = await connections_line(deps.sessionmaker, settings, turn)
+    line = await connections_line(deps.sessionmaker, settings, turn, private=dm_private_run.get())
     return line, None if ask is None else asked
 
 

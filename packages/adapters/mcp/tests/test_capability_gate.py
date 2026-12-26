@@ -42,6 +42,7 @@ from daimon.core.features.tool_gate import SELF_KNOWLEDGE_TOOLS, STOP_TOOLS, ser
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
+from daimon.core.private_job import ONLY_TO_OWNER
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
@@ -57,6 +58,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
@@ -795,6 +797,49 @@ async def test_the_skill_loader_follows_the_calling_sessions_recorded_skills(
     lists = [listed for _, _, listed in seen.values()]
     assert all(listed == lists[0] for listed in lists), "the chat tool list never changes"
     assert not (lists[0] | cli) & SKILL_LOADER_TOOLS, "the loader is behind search for everyone"
+
+
+async def _routine_of(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *, private: bool
+) -> uuid.UUID:
+    async with sessionmaker() as session, session.begin():
+        row = await new_routine(session, tenant_id, created_by_user_id="u-owner")
+        await set_routine_private(session, row.id, private=private)
+    return row.id
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
+async def test_a_private_job_lists_the_skill_loader_where_it_has_skills_to_load(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, private: bool
+) -> None:
+    """It has no search to find the loader by."""
+    mcp = await _app(sessionmaker)
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    await _live_session(sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"),))
+    await _live_session(sessionmaker, tenant_id, account, "grant-none", ())
+    routine_id = str(await _routine_of(sessionmaker, tenant_id, private=private))
+    for grant, loads in (("grant-a", True), ("grant-none", False)):
+        _chat(monkeypatch, tenant_id, account, grant, routine_id=routine_id)
+        async with Client(mcp) as client:
+            listed = {t.name for t in await client.list_tools()}
+        expected = SKILL_LOADER_TOOLS if private and loads else set[str]()
+        assert listed & SKILL_LOADER_TOOLS == expected, grant
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
+async def test_a_private_job_calls_no_tool_off_its_list_whatever_started_it(
+    sessionmaker: async_sessionmaker[AsyncSession], private: bool
+) -> None:
+    """By the job alone: no fire is recorded here, so there is no proof either."""
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    run = auth_identity(
+        account, tenant_id, role=Role.USER, platform="discord", chat_agent_id=uuid.uuid4(),
+        routine_id=await _routine_of(sessionmaker, tenant_id, private=private),
+        execution_id=uuid.uuid4(),
+    )  # fmt: skip
+    for tool in ("report_routine_problem", "memory_create", "search_tools", "call_tool"):
+        assert await _gate(sessionmaker, run, tool) == (ONLY_TO_OWNER if private else "ran"), tool
+    assert await _gate(sessionmaker, run, "where_am_i") == "ran"
 
 
 async def test_the_loader_serves_only_the_calling_sessions_skills(

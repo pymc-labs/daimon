@@ -40,7 +40,7 @@ from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, is_private
+from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, is_private, private_use
 from daimon.core.stores import connection_consents
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
@@ -112,11 +112,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     attached: Mapping[str, frozenset[str]] = {}
     if private:
         attached = attached_reads(runtime.settings)
-        usable, lacking = (
-            tuple(r for r in reaches if r.connection.signed_server in attached)
-            for reaches in (use.usable, use.lacking)
-        )
-        use = replace(use, usable=usable, lacking=lacking)
+        use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
@@ -126,7 +122,6 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
         elif private:
-            # By its registered name: a handle can be an older name, or a person's own.
             only = attached[reach.connection.signed_server or ""]
         if only is None or only:
             using = _Approved(

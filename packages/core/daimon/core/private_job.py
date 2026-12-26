@@ -13,6 +13,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 from daimon.core.door_registration import eligible_door_registrations
@@ -24,10 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.connections.agent_use import AgentUse
 
 #: Daimon's own tools it keeps. None sends, writes, or runs another tool by name, and
 #: `use_tool` reaches only `attached_reads`.
-_DAIMON_TOOLS: Final = frozenset(
+PRIVATE_DAIMON_TOOLS: Final = frozenset(
     {
         "where_am_i", "now", "convert", "parse_link", "list_channels", "list_threads",
         "read_channel", "read_thread", "read_window", "get_message", "search_messages",
@@ -59,7 +61,7 @@ def private_tools(*, builtins: bool) -> StepTools:
     agent does not offer is not added."""
     return StepTools(
         builtins=_BUILTINS if builtins else frozenset(),
-        tool_allowlist=frozenset(ServerTool(DAIMON_SERVER_NAME, t) for t in _DAIMON_TOOLS),
+        tool_allowlist=frozenset(ServerTool(DAIMON_SERVER_NAME, t) for t in PRIVATE_DAIMON_TOOLS),
         refusal=ONLY_TO_OWNER,
     )
 
@@ -76,12 +78,30 @@ def attached_reads(settings: Settings | None) -> Mapping[str, frozenset[str]]:
     }
 
 
+def private_use(use: AgentUse, attached: Mapping[str, frozenset[str]]) -> AgentUse:
+    """What a private job is told of and may reach of `use`: the `attached_reads` servers with a
+    read, by registered name. A handle can be an older name, or a person's own."""
+    usable, lacking = (
+        tuple(r for r in reaches if attached.get(r.connection.signed_server or ""))
+        for reaches in (use.usable, use.lacking)
+    )
+    return replace(use, usable=usable, lacking=lacking)
+
+
 def tools_digest(settings: Settings | None) -> str:
     """What containment rests on, as one value: Daimon's names, the built-ins and the attached
     servers' names. A read a server adds or drops does not change it; each is checked against
     the declaration when it is called."""
-    held = [sorted(_DAIMON_TOOLS), sorted(_BUILTINS), sorted(attached_reads(settings))]
+    held = [sorted(PRIVATE_DAIMON_TOOLS), sorted(_BUILTINS), sorted(attached_reads(settings))]
     return hashlib.sha256(json.dumps(held).encode()).hexdigest()
 
 
-__all__ = ["ONLY_TO_OWNER", "attached_reads", "is_private", "private_tools", "tools_digest"]
+__all__ = [
+    "ONLY_TO_OWNER",
+    "PRIVATE_DAIMON_TOOLS",
+    "attached_reads",
+    "is_private",
+    "private_tools",
+    "private_use",
+    "tools_digest",
+]

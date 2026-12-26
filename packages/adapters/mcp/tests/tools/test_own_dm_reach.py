@@ -789,8 +789,9 @@ async def test_only_a_proven_private_job_reads_a_room_limited_by_hand(
     for tool, arguments in _READS:
         payload = await _call(app, who, tool, arguments)
         assert bool(payload.get("isError")) is not reads, f"{tool}: {payload!r}"
-    for payload in await _both_ways(app, who, _window(_LIMITED)):
-        assert bool(payload.get("isError")) is not reads, f"got {payload!r}"
+    direct, proxied = await _both_ways(app, who, _window(_LIMITED))
+    assert bool(direct.get("isError")) is not reads, f"got {direct!r}"
+    assert proxied.get("isError"), "a private job has no proxy, and a shared one no reach"
     assert await _latched(sessionmaker, who) is reads
     closed = await _call(app, who, "read_channel", {"channel_id": _LIMITED_TOO})
     assert closed.get("isError"), "a room its owner cannot open stays shut"
