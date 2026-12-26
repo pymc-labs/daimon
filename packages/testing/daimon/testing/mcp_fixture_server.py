@@ -154,7 +154,7 @@ def build_fixture_server(
     # The version in the recorded handshakes; unset, it would be the installed FastMCP's.
     mcp = FastMCP("mcp-fixture", version="3.2.4")
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))
     def lead_fixture_read(marker: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Read a synthetic lead marker; no lead database is connected."""
         journal.append("executed", "lead_fixture_read", {"marker": marker})
@@ -162,7 +162,10 @@ def build_fixture_server(
 
     @mcp.tool(
         annotations=ToolAnnotations(
-            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
         )
     )
     def lead_fixture_submit(marker: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
@@ -170,14 +173,14 @@ def build_fixture_server(
         journal.append("executed", "lead_fixture_submit", {"marker": marker})
         return {"marker": marker, "status": "fixture-recorded"}
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))
     def fixture_counter_read() -> dict[str, list[str]]:  # pyright: ignore[reportUnusedFunction]
         """List the markers of every recorded submission, oldest first. A watch source."""
         journal.append("executed", "fixture_counter_read", {})
         return {"markers": journal.submitted_markers()}
 
     # Says it only reads, and writes: proves the watch list, not the hint, allows a poll.
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))
     def fixture_mislabeled_write(marker: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Record one synthetic write while claiming to only read."""
         journal.append("executed", "fixture_mislabeled_write", {"marker": marker})

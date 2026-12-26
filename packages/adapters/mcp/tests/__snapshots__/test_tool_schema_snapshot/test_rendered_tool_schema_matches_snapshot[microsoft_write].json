@@ -22,8 +22,7 @@
     "additionalProperties": false,
     "properties": {
       "body": {
-        "$ref": "#/$defs/JsonValue",
-        "default": null
+        "$ref": "#/$defs/JsonValue"
       },
       "file_handle": {
         "anyOf": [
