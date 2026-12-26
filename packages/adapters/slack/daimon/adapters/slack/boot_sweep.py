@@ -276,182 +276,174 @@ async def recover_slack_card_intents(
     team_id_by_tenant = {tenant.id: tenant.external_id for tenant in tenants}
     clients: dict[uuid.UUID, AsyncWebClient | None] = {}
 
-    try:
-        for intent in intents:
-            tenant_id = intent.tenant_id
-            team_id = team_id_by_tenant.get(tenant_id)
-            if team_id is None:
-                log.info(
-                    "slack.turn_card_intent_tenant_unavailable",
-                    intent_id=str(intent.id),
-                )
-                continue
-            if tenant_id not in clients:
-                try:
-                    client = await resolve_web_client(runtime, team_id=team_id)
-                except (InvalidToken, SQLAlchemyError) as error:
-                    log.warning(
-                        "slack.turn_card_intent_client_unavailable",
-                        tenant_id=str(tenant_id),
-                        error=str(error),
-                    )
-                    client = None
-                if client is not None:
-                    # A built-in 429 retry waits inside the SDK where the
-                    # finder cannot enforce its bounded run deadline. Keep
-                    # connection retries but surface rate limits and headers.
-                    client.retry_handlers = [
-                        handler
-                        for handler in client.retry_handlers
-                        if not isinstance(handler, AsyncRateLimitErrorRetryHandler)
-                    ]
-                clients[tenant_id] = client
-            client = clients[tenant_id]
-            if client is None:
-                continue
-            if intent.channel_id is None:
+    # The clients share the process's one HTTP connection pool: never close it here.
+    for intent in intents:
+        tenant_id = intent.tenant_id
+        team_id = team_id_by_tenant.get(tenant_id)
+        if team_id is None:
+            log.info(
+                "slack.turn_card_intent_tenant_unavailable",
+                intent_id=str(intent.id),
+            )
+            continue
+        if tenant_id not in clients:
+            try:
+                client = await resolve_web_client(runtime, team_id=team_id)
+            except (InvalidToken, SQLAlchemyError) as error:
                 log.warning(
-                    "slack.turn_card_intent_channel_missing",
+                    "slack.turn_card_intent_client_unavailable",
+                    tenant_id=str(tenant_id),
+                    error=str(error),
+                )
+                client = None
+            if client is not None:
+                # A built-in 429 retry waits inside the SDK where the
+                # finder cannot enforce its bounded run deadline. Keep
+                # connection retries but surface rate limits and headers.
+                client.retry_handlers = [
+                    handler
+                    for handler in client.retry_handlers
+                    if not isinstance(handler, AsyncRateLimitErrorRetryHandler)
+                ]
+            clients[tenant_id] = client
+        client = clients[tenant_id]
+        if client is None:
+            continue
+        if intent.channel_id is None:
+            log.warning(
+                "slack.turn_card_intent_channel_missing",
+                intent_id=str(intent.id),
+            )
+            continue
+
+        for _attempt in range(_CARD_RECOVERY_MAX_ATTEMPTS):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                log.info("slack.turn_card_recovery_budget_exhausted")
+                return
+            previous_lookup_at = last_lookup_at.get(tenant_id)
+            if previous_lookup_at is not None:
+                elapsed = monotonic() - previous_lookup_at
+                delay = max(
+                    _CARD_RECOVERY_RETRY_DELAY_SECONDS,
+                    next_delay.get(tenant_id, 0.0),
+                )
+                if elapsed < delay:
+                    await sleep(min(delay - elapsed, remaining))
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                log.info("slack.turn_card_recovery_budget_exhausted")
+                return
+            try:
+                time_window: tuple[datetime, datetime] | None = None
+                if intent.message_id is not None:
+                    try:
+                        known_message_time = datetime.fromtimestamp(
+                            float(intent.message_id), tz=dt.UTC
+                        )
+                    except (ValueError, OverflowError, OSError):
+                        log.warning(
+                            "slack.turn_card_intent_timestamp_invalid",
+                            intent_id=str(intent.id),
+                        )
+                        break
+                    time_window = (
+                        known_message_time - dt.timedelta(seconds=60),
+                        known_message_time + dt.timedelta(seconds=300),
+                    )
+                async with asyncio.timeout(remaining):
+                    lookup = await find_turn_card_by_key(
+                        client,
+                        channel=intent.channel_id,
+                        thread_ts=intent.thread_id,
+                        cancel_key=intent.id.hex,
+                        intent_created_at=intent.created_at,
+                        sleep=sleep,
+                        now=now(),
+                        time_window=time_window,
+                    )
+            except TimeoutError:
+                log.info(
+                    "slack.turn_card_recovery_budget_exhausted",
                     intent_id=str(intent.id),
                 )
-                continue
+                return
+            last_lookup_at[tenant_id] = monotonic()
+            next_delay[tenant_id] = lookup.retry_after_seconds or 0.0
 
-            for _attempt in range(_CARD_RECOVERY_MAX_ATTEMPTS):
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    log.info("slack.turn_card_recovery_budget_exhausted")
-                    return
-                previous_lookup_at = last_lookup_at.get(tenant_id)
-                if previous_lookup_at is not None:
-                    elapsed = monotonic() - previous_lookup_at
-                    delay = max(
-                        _CARD_RECOVERY_RETRY_DELAY_SECONDS,
-                        next_delay.get(tenant_id, 0.0),
-                    )
-                    if elapsed < delay:
-                        await sleep(min(delay - elapsed, remaining))
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    log.info("slack.turn_card_recovery_budget_exhausted")
-                    return
-                try:
-                    time_window: tuple[datetime, datetime] | None = None
-                    if intent.message_id is not None:
-                        try:
-                            known_message_time = datetime.fromtimestamp(
-                                float(intent.message_id), tz=dt.UTC
-                            )
-                        except (ValueError, OverflowError, OSError):
-                            log.warning(
-                                "slack.turn_card_intent_timestamp_invalid",
-                                intent_id=str(intent.id),
-                            )
-                            break
-                        time_window = (
-                            known_message_time - dt.timedelta(seconds=60),
-                            known_message_time + dt.timedelta(seconds=300),
-                        )
-                    async with asyncio.timeout(remaining):
-                        lookup = await find_turn_card_by_key(
-                            client,
-                            channel=intent.channel_id,
-                            thread_ts=intent.thread_id,
-                            cancel_key=intent.id.hex,
-                            intent_created_at=intent.created_at,
-                            sleep=sleep,
-                            now=now(),
-                            time_window=time_window,
-                        )
-                except TimeoutError:
-                    log.info(
-                        "slack.turn_card_recovery_budget_exhausted",
-                        intent_id=str(intent.id),
-                    )
-                    return
-                last_lookup_at[tenant_id] = monotonic()
-                next_delay[tenant_id] = lookup.retry_after_seconds or 0.0
-
-                if lookup.status in (CardLookupStatus.FOUND, CardLookupStatus.MULTIPLE):
-                    timestamps = lookup.message_timestamps or (
-                        (lookup.message_ts,) if lookup.message_ts is not None else ()
-                    )
-                    if not timestamps:
-                        break
-
-                    async def record(message_id: str, intent: TurnCardIntentRow = intent) -> bool:
-                        return await _record_card_intent_message(
-                            runtime, intent, message_id=message_id
-                        )
-
-                    async def edit(
-                        intent: TurnCardIntentRow = intent,
-                        timestamps: tuple[str, ...] = timestamps,
-                        client: AsyncWebClient = client,
-                        channel_id: str = intent.channel_id,
-                    ) -> bool:
-                        edits_succeeded = True
-                        for message_ts in timestamps:
-                            try:
-                                await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                                    channel=channel_id,
-                                    ts=message_ts,
-                                    **notice_update_fields(
-                                        INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()
-                                    ),
-                                )
-                            except _SLACK_UPDATE_ERRORS as error:
-                                edits_succeeded = False
-                                log.warning(
-                                    "slack.turn_card_recovery_edit_failed",
-                                    intent_id=str(intent.id),
-                                    message_ts=message_ts,
-                                    error=str(error),
-                                )
-                        return edits_succeeded
-
-                    async def retire(message_id: str, intent: TurnCardIntentRow = intent) -> None:
-                        await _retire_card_intent(runtime, intent, expected_message_id=message_id)
-
-                    await reconcile_found_card(
-                        expected_message_id=intent.message_id,
-                        recovered_message_id=timestamps[0],
-                        record=record,
-                        edit=edit,
-                        retire=retire,
-                    )
+            if lookup.status in (CardLookupStatus.FOUND, CardLookupStatus.MULTIPLE):
+                timestamps = lookup.message_timestamps or (
+                    (lookup.message_ts,) if lookup.message_ts is not None else ()
+                )
+                if not timestamps:
                     break
 
-                if lookup.status is CardLookupStatus.NOT_FOUND:
-                    if intent.message_id is not None:
-                        # The exact known card no longer has its own Cancel key,
-                        # so it is terminal or gone. Leave its content as-is.
-                        await _retire_card_intent(
-                            runtime,
-                            intent,
-                            expected_message_id=intent.message_id,
-                        )
-                        break
-                    first_no_match = no_match_at.get(intent.id)
-                    if (
-                        first_no_match is not None
-                        and monotonic() - first_no_match >= _CARD_RECOVERY_RETRY_DELAY_SECONDS
-                    ):
-                        await _retire_card_intent(runtime, intent, expected_message_id=None)
-                        break
-                    no_match_at.setdefault(intent.id, monotonic())
-                    continue
+                async def record(message_id: str, intent: TurnCardIntentRow = intent) -> bool:
+                    return await _record_card_intent_message(runtime, intent, message_id=message_id)
 
-                if lookup.retry_after_seconds is not None:
-                    next_delay[tenant_id] = max(
-                        _CARD_RECOVERY_RETRY_DELAY_SECONDS,
-                        lookup.retry_after_seconds,
+                async def edit(
+                    intent: TurnCardIntentRow = intent,
+                    timestamps: tuple[str, ...] = timestamps,
+                    client: AsyncWebClient = client,
+                    channel_id: str = intent.channel_id,
+                ) -> bool:
+                    edits_succeeded = True
+                    for message_ts in timestamps:
+                        try:
+                            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+                                channel=channel_id,
+                                ts=message_ts,
+                                **notice_update_fields(
+                                    INTERRUPTED_NOTICE, blocks=to_interrupted_blocks()
+                                ),
+                            )
+                        except _SLACK_UPDATE_ERRORS as error:
+                            edits_succeeded = False
+                            log.warning(
+                                "slack.turn_card_recovery_edit_failed",
+                                intent_id=str(intent.id),
+                                message_ts=message_ts,
+                                error=str(error),
+                            )
+                    return edits_succeeded
+
+                async def retire(message_id: str, intent: TurnCardIntentRow = intent) -> None:
+                    await _retire_card_intent(runtime, intent, expected_message_id=message_id)
+
+                await reconcile_found_card(
+                    expected_message_id=intent.message_id,
+                    recovered_message_id=timestamps[0],
+                    record=record,
+                    edit=edit,
+                    retire=retire,
+                )
+                break
+
+            if lookup.status is CardLookupStatus.NOT_FOUND:
+                if intent.message_id is not None:
+                    # The exact known card no longer has its own Cancel key,
+                    # so it is terminal or gone. Leave its content as-is.
+                    await _retire_card_intent(
+                        runtime,
+                        intent,
+                        expected_message_id=intent.message_id,
                     )
-    finally:
-        for client in clients.values():
-            if client is not None:
-                session = client.session
-                if session is not None:
-                    await session.close()
+                    break
+                first_no_match = no_match_at.get(intent.id)
+                if (
+                    first_no_match is not None
+                    and monotonic() - first_no_match >= _CARD_RECOVERY_RETRY_DELAY_SECONDS
+                ):
+                    await _retire_card_intent(runtime, intent, expected_message_id=None)
+                    break
+                no_match_at.setdefault(intent.id, monotonic())
+                continue
+
+            if lookup.retry_after_seconds is not None:
+                next_delay[tenant_id] = max(
+                    _CARD_RECOVERY_RETRY_DELAY_SECONDS,
+                    lookup.retry_after_seconds,
+                )
 
 
 async def _retire_card_intent(
