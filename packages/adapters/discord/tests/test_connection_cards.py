@@ -15,6 +15,7 @@ from daimon.core.connections.model import Actor, Deps, Done, Person, Waiting
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import message_choices
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -177,3 +178,23 @@ async def test_stop_these_answers_the_presser_alone_and_leaves_the_card_to_decid
     assert card.said[0] == card.said[1], "a second press says the same"
     await card.press(ADMIN, "approve")
     assert await card.state() == "approved", "the card still decides"
+
+
+async def test_stop_these_on_a_publish_request_turns_off_publish_requests(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    card = await _card(db_session_factory)
+    async with db_session_factory.begin() as session:
+        workspace = await queue.tenant_of(session, card.request_id)
+        assert workspace is not None
+        admin = await get_or_create_platform_principal(
+            session, tenant_id=workspace, platform="discord", external_id=str(ADMIN)
+        )
+        assert not await message_choices.is_off(
+            session, account_id=admin.account_id, kind="publish"
+        )
+    await card.press(ADMIN, "stop-publish", workspace)
+    assert [text.split(".")[0] for text in card.said] == ["You won't get these any more"]
+    async with db_session_factory() as session:
+        assert await message_choices.is_off(session, account_id=admin.account_id, kind="publish")
+        assert not await message_choices.is_off(session, account_id=admin.account_id, kind="share")

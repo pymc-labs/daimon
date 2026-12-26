@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from daimon.core._models import ConnectionRequest
 from daimon.core.connections import chat_cards, messages, requests
@@ -64,6 +64,29 @@ async def test_only_the_picked_admins_get_only_the_kind_they_are_picked_for(worl
     got = sorted((user, card.headline) for user, card in chat.sent)
     assert got == [("u0", "🔐 Share a connection"), ("u1", "🔐 Review new tools")]
     assert all(card.buttons[-1].label == "Stop these" for _, card in chat.sent)
+
+
+async def test_a_publish_request_goes_to_the_admins_picked_and_never_to_the_person_it_is_from(
+    world: World,
+) -> None:
+    await _chat(world)
+    assert isinstance(await _pick(world, "publish", world.admin), Done)
+    later = datetime.now(UTC) + timedelta(days=1)
+    mine = world.admin.person.account_id
+    async with world.deps.sessions() as session:
+        told = await messages.admins_to_tell(
+            session, SETTINGS, world.tenant_id, "publish", raised=later
+        )
+        own = await messages.admins_to_tell(
+            session, SETTINGS, world.tenant_id, "publish", raised=later, leaving=mine
+        )
+        other = await messages.admins_to_tell(
+            session, SETTINGS, world.tenant_id, "share", raised=later
+        )
+    assert told == [messages.Recipient(mine, "u0")], "the admin picked for it"
+    assert own == [], "not the person who asked"
+    assert other == [], "picked for one kind is not picked for another"
+    assert messages.LABELS["publish"] == "Publish requests"
 
 
 async def test_a_request_made_while_nobody_is_picked_is_never_sent_later(world: World) -> None:
@@ -240,7 +263,8 @@ async def test_stop_these_turns_the_kind_off_for_the_presser_only(world: World) 
         mine = await messages.overview(session, world.admin)
     assert mine is not None
     assert {m.kind: m.on for m in mine.mine} == {
-        "share": False, "review": False, "ownerless": False, "answers": True, "routines": True,
+        "share": False, "review": False, "ownerless": False, "publish": False, "answers": True,
+        "routines": True,
     }  # fmt: skip
 
 

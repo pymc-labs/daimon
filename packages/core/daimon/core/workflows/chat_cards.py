@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfoNotFoundError
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.config import Settings
+from daimon.core.connections import messages, run_cards
 from daimon.core.cron_words import once_words, schedule_words
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.posted_controls.cards import BOX_LIMIT
@@ -371,8 +372,15 @@ def draft_card(
     )
 
 
-def request_card(request: PublishRequestRow, requester: str, web: TenantLinks | None) -> PostedCard:
-    """An admin's card for a member's publish request: what it does, what approving allows."""
+def request_card(
+    request: PublishRequestRow,
+    requester: str,
+    web: TenantLinks | None,
+    *,
+    stop: CardButton | None = None,
+) -> PostedCard:
+    """An admin's card for a member's publish request: what it does, what approving allows.
+    `stop` is the last button of one sent by private message (`stop_button`)."""
     spec = request.spec
     grants = [views.Grant.model_validate(g) for g in request.grants]
     goal = (_clip(str(spec["goal"]), _LIMIT_CHARS),) if spec.get("goal") else ()
@@ -383,18 +391,24 @@ def request_card(request: PublishRequestRow, requester: str, web: TenantLinks | 
             *_open("Open in web", _page(web, request.workflow_id)),
             _press("Decline", _id(request.id, "decline")),
             _press("Approve", _id(request.id, "approve"), primary=True),
+            *([stop] if stop else []),
         ),
         box=COMMENT_LABEL,
     )
 
 
 def outcome_card(
-    request: PublishRequestRow, decider: str, web: TenantLinks | None, *, requester: bool = False
+    request: PublishRequestRow,
+    decider: str,
+    web: TenantLinks | None,
+    *,
+    requester: bool = False,
+    stop: CardButton | None = None,
 ) -> PostedCard:
     """A decided or replaced request, on each admin's card and the `requester`'s, who alone
-    reads what to do after a decline."""
+    reads what to do after a decline. `stop` ends a private message to the requester."""
     name = request.spec.get("name") or "Workflow"
-    buttons = _open("Open in web", _page(web, request.workflow_id))
+    buttons = (*_open("Open in web", _page(web, request.workflow_id)), *([stop] if stop else []))
     if request.status == "replaced":
         return _card(f"🔁 {name}: a newer request replaced this one", (), buttons)
     if request.status == "approved":
@@ -979,7 +993,7 @@ async def post_request(
         )
         if request is None or request.status != "pending":
             raise service.Refused("This request is not waiting. List the requests again.")
-        (requester,) = await publish_asks.names_of(
+        (requester,) = await views.names_of(
             session, request.tenant_id, [request.requested_by_account_id]
         )
     place = await post(request_card(request, requester, web))
@@ -988,14 +1002,19 @@ async def post_request(
 
 
 async def _outcome(
-    sm: Sessions, request: PublishRequestRow, links: WebAt, *, requester: bool = False
+    sm: Sessions,
+    request: PublishRequestRow,
+    links: WebAt,
+    *,
+    requester: bool = False,
+    stop: CardButton | None = None,
 ) -> PostedCard:
     async with sm() as session:
-        (decider,) = await publish_asks.names_of(
+        (decider,) = await views.names_of(
             session, request.tenant_id, [request.decided_by_account_id]
         )
     web = await links(request.tenant_id, None, None)
-    return outcome_card(request, decider, web, requester=requester)
+    return outcome_card(request, decider, web, requester=requester, stop=stop)
 
 
 async def follow_requests(
@@ -1008,11 +1027,12 @@ async def follow_requests(
     links: WebAt,
     now: datetime,
 ) -> int:
-    """Send each new publish request's card to its admins (`publish_asks.reviewers`); show
-    each decision, or that a newer request replaced it, on every admin's card and the
+    """Send each new publish request's card to the admins picked for it (`publish_asks.recipients`);
+    show each decision, or that a newer request replaced it, on every admin's card and the
     member's, wherever it was decided. A member who asked outside chat gets the decision by
-    private message (`views.requester_dm`). A request whose round fails is tried again next
-    round, and the others go on."""
+    private message (`views.requester_dm`) unless they turned answers off. Each private
+    message ends with "Stop these". A request whose round fails is tried again next round, and
+    the others go on."""
     async with sm.begin() as session:
         fresh = await publish_requests.claim_uncarded(session, platform=platform)
         decided = await publish_requests.claim_untold(session, platform=platform, now=now)
@@ -1049,17 +1069,20 @@ async def _send_request(
     sm: Sessions, settings: Settings, request: PublishRequestRow, send: CardSender, links: WebAt
 ) -> int:
     async with sm() as session:
-        admins = await publish_asks.reviewers(
-            session, settings, request.tenant_id, request.requested_by_account_id
-        )
-        (requester,) = await publish_asks.names_of(
+        admins = await publish_asks.recipients(session, settings, request)
+        (requester,) = await views.names_of(
             session, request.tenant_id, [request.requested_by_account_id]
         )
-    card = request_card(request, requester, await links(request.tenant_id, None, None))
+    card = request_card(
+        request,
+        requester,
+        await links(request.tenant_id, None, None),
+        stop=run_cards.stop_button(request.tenant_id, "publish"),
+    )
     places: list[dict[str, str]] = []
     for admin in admins:
         try:
-            place = await send(request.tenant_id, admin.platform_user_id, card)
+            place = await send(request.tenant_id, admin.user, card)
         except Exception as err:
             # Boundary: a chat API call; the request still waits in the web inbox.
             log.warning("workflow.request_card_failed", error=type(err).__name__)
@@ -1091,9 +1114,14 @@ async def _tell_outcome(
                 request.tenant_id,
                 request.requested_by_account_id,
             )
+            if not await messages.wants(session, request.requested_by_account_id, "answers"):
+                user = None
         try:
-            if user is not None and await send(request.tenant_id, user, member) is not None:
-                told += 1
+            if user is not None:
+                stop = run_cards.stop_button(request.tenant_id, "answers")
+                private = await _outcome(sm, request, links, requester=True, stop=stop)
+                if await send(request.tenant_id, user, private) is not None:
+                    told += 1
         except Exception as err:
             # Boundary: a chat API call; the workflow still shows the answer.
             log.warning("workflow.request_answer_failed", error=type(err).__name__)

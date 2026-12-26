@@ -1,4 +1,5 @@
-"""People's settings for the private messages of Connections (`daimon.core.connections.messages`):
+"""People's settings for the private messages about connections and workflow publish requests
+(`daimon.core.connections.messages`):
 who an admin picked to get a kind, and who turned it off themselves."""
 
 from __future__ import annotations
