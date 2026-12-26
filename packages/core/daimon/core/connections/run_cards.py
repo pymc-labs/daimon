@@ -5,7 +5,8 @@ this card, once: `follow` sends it by private message with the other connection 
 (`chat_cards.follow_connection_requests`), and the press comes back through `chat_cards.press`
 into `press` here. Only the person it runs for may answer; a second press shows what the first
 decided. When they cannot use the connection any more, they are told once, and with no owner left
-the people `admins_to_tell` names are.
+the admins picked for it are (`messages.admins_to_tell`). A person who turned the message off is
+told nothing. Every message ends with the button "Stop these".
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import structlog
 from daimon.core.config import Settings
-from daimon.core.connections import standing
+from daimon.core.connections import messages, standing
 from daimon.core.connections.access import reachable
 from daimon.core.connections.model import Actor, Deps, Person, Refused
 from daimon.core.connections.people import person_of
@@ -36,9 +37,6 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 RunAction = Literal["allow", "later"]
-AdminNote = Literal["share", "review", "ownerless"]
-"""What admins may be told: a request to share, tools or skills to review, or a task that lost a
-connection with nobody left it runs for."""
 GONE: Final = "This is gone. Nothing changed."
 NOT_YOURS: Final = "Only the person this runs for can answer this."
 ASK_AN_ADMIN: Final = "Ask an admin to share it with you again."
@@ -69,6 +67,15 @@ def custom_id(card_id: uuid.UUID, action: str) -> str:
     return f"{CARD_PREFIX}{card_id}:{action}"
 
 
+def stop_button(card_id: uuid.UUID, kind: messages.Kind) -> CardButton:
+    """The last button of every message: it turns that kind off for the person who presses it."""
+    return CardButton(
+        label="Stop these",
+        style="secondary",
+        custom_id=custom_id(card_id, next(a for a, k in messages.STOPS.items() if k == kind)),
+    )
+
+
 def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
     """The card a run's owner gets: what to allow, and where its answers go."""
     return card(
@@ -77,15 +84,18 @@ def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
         (
             CardButton(label="Allow", style="primary", custom_id=custom_id(ask_id, "allow")),
             CardButton(label="Not now", style="secondary", custom_id=custom_id(ask_id, "later")),
+            stop_button(ask_id, "routines"),
         ),
     )
 
 
-def lost_card(task: Task, connection: str, *, owner: bool) -> PostedCard:
-    """What the owner, or `admins_to_tell` where there is none, are told once: it cannot use it."""
+def lost_card(ask_id: uuid.UUID, task: Task, connection: str, *, owner: bool) -> PostedCard:
+    """What the owner, or the admins picked for it where there is none, are told once: it cannot
+    use it."""
     return card(
         f"🔐 {task.name} cannot use {connection} any more",
         (standing.LOST.format(name=connection), ASK_AN_ADMIN if owner else ASK_THEM),
+        (stop_button(ask_id, "routines" if owner else "ownerless"),),
     )
 
 
@@ -169,12 +179,6 @@ async def _left(session: AsyncSession, person: Person) -> bool:
     return standing_of is not None and standing_of.synced and not standing_of.member
 
 
-async def admins_to_tell(session: AsyncSession, tenant_id: uuid.UUID, note: AdminNote) -> list[str]:
-    """The chat ids of the admins who get `note` by private message. Nobody, until a workspace
-    can choose who: what it is about waits in the web app and in Daimon's list of requests."""
-    return []
-
-
 async def tell(
     deps: Deps,
     settings: Settings,
@@ -183,8 +187,9 @@ async def tell(
     send: CardSender,
 ) -> int | None:
     """One ask's message: the card to its owner while they wait to answer, and once they cannot
-    use the connection any more, the notice to them, or to `admins_to_tell` with no owner left.
-    0 where nobody can be reached or the task is gone, None to try again later."""
+    use the connection any more, the notice to them, or to the admins picked for it with no owner
+    left. 0 where nobody is to be told or can be reached or the task is gone, None to try again
+    later."""
     sm = deps.sessions
     async with sm() as session:
         task = await task_of(session, ask, platform)
@@ -218,13 +223,14 @@ async def tell(
             user = await views.requester_dm(
                 session, settings.direct_message_policies, ask.tenant_id, owner.account_id
             )
-            users = [] if user is None else [user]
+            wanted = await messages.wants(session, owner.account_id, "routines")
+            users = [] if user is None or not wanted else [user]
         else:
-            users = await admins_to_tell(session, ask.tenant_id, "ownerless")
+            users = await messages.admins_to_tell(session, settings, ask.tenant_id, "ownerless")
     card = (
         ask_card(ask.id, task, conn.name)
         if state == "pending"
-        else lost_card(task, conn.name, owner=owner is not None)
+        else lost_card(ask.id, task, conn.name, owner=owner is not None)
     )
     sent = 0
     for user in users:
@@ -238,17 +244,16 @@ async def tell(
 
 __all__ = [
     "ASK_AN_ADMIN",
-    "AdminNote",
     "GONE",
     "NOT_YOURS",
     "RunAction",
     "Task",
-    "admins_to_tell",
     "ask_card",
     "custom_id",
     "lost_card",
     "outcome_card",
     "press",
+    "stop_button",
     "task_of",
     "tell",
 ]

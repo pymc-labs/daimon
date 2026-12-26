@@ -1,0 +1,269 @@
+"""Who gets the private messages of Connections, and how anyone stops them.
+
+Five kinds of message exist. Admins pick who gets the first three, and until they do nobody does;
+the last two reach the person they are about. Everyone can turn any kind off for themselves: that
+wins over being picked, and an admin cannot turn it back on for them. Whether a person is still an
+admin, and the workspace's and deployment's private-message policy, are checked at each send, so
+a message never goes to someone who left, was suspended or may not be messaged. What a message is
+about waits in the web app and in Daimon's list either way. The web app and the chat tool call the
+functions here.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Final, Literal, TypeGuard, get_args
+
+from daimon.core.config import Settings
+from daimon.core.connections.model import ADMIN_ONLY, Actor, Done, Refused
+from daimon.core.stores import message_choices as store
+from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.workflows import publish_asks, views
+from daimon.core.workflows.access import may_decide_publish
+from sqlalchemy.ext.asyncio import AsyncSession
+
+AdminKind = Literal["share", "review", "ownerless"]
+PersonalKind = Literal["answers", "routines"]
+Kind = AdminKind | PersonalKind
+
+ADMIN_KINDS: Final[tuple[AdminKind, ...]] = get_args(AdminKind)
+KINDS: Final[tuple[Kind, ...]] = (*ADMIN_KINDS, *get_args(PersonalKind))
+
+LABELS: Final[dict[Kind, str]] = {
+    "share": "Share requests",
+    "review": "New and changed tools",
+    "ownerless": "Tasks with no owner",
+    "answers": "Answers to your requests",
+    "routines": "Your routines, watches and workflows",
+}
+#: The button "Stop these": its action on a card, by the kind it stops.
+STOPS: Final[dict[str, Kind]] = {f"stop-{kind}": kind for kind in KINDS}
+STOPPED: Final = "You won't get these any more. To turn them on again, ask Daimon{web}."
+NOT_AN_ADMIN: Final = (
+    "That person is not an admin here, so they cannot be picked. An admin can pick another."
+)
+CANNOT_BE_MESSAGED: Final = (
+    "{name} cannot get private messages from Daimon here. An admin can pick another."
+)
+TURNED_OFF: Final = "{name} turned these off, so they get nothing until they turn them on."
+
+
+def is_admin_kind(kind: str) -> TypeGuard[AdminKind]:
+    return kind in ADMIN_KINDS
+
+
+def stopped(*, web: bool) -> str:
+    """What the button "Stop these" answers, to the person who pressed it."""
+    return STOPPED.format(web=" or open Connections in the web app" if web else "")
+
+
+@dataclass(frozen=True, slots=True)
+class Mine:
+    """A kind as one person sees it: whether they get it, and whether they can choose."""
+
+    kind: Kind
+    label: str
+    on: bool
+    shown: bool
+    """False for an admin kind they are not picked for: nothing to switch."""
+
+
+@dataclass(frozen=True, slots=True)
+class Picked:
+    account_id: uuid.UUID
+    name: str
+    off: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    kind: AdminKind
+    label: str
+    people: list[Picked]
+
+
+@dataclass(frozen=True, slots=True)
+class Overview:
+    mine: list[Mine]
+    who: list[Row] | None
+    """Who gets each admin kind; only an admin sees it."""
+
+
+async def available(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace allows Daimon's private messages at all."""
+    return await views.dm_platform(session, tenant_id) is not None
+
+
+async def _admins(session: AsyncSession, tenant_id: uuid.UUID) -> list[uuid.UUID]:
+    """The admins Daimon can message, by account."""
+    platform = await views.dm_platform(session, tenant_id)
+    if platform is None:
+        return []
+    found = await publish_requests.list_admin_candidates(
+        session, tenant_id=tenant_id, platform=platform, exclude=None
+    )
+    return [a for a, _ in found if await may_decide_publish(session, tenant_id, a)]
+
+
+async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
+    """What the person gets and, for an admin, who gets each admin kind. None where the
+    workspace allows no private messages."""
+    person = actor.person
+    if not await available(session, person.tenant_id):
+        return None
+    own = await store.of_person(session, person.account_id)
+    mine: list[Mine] = []
+    for kind in KINDS:
+        choice = own.get(kind)
+        off = choice is not None and choice.off
+        if is_admin_kind(kind):
+            picked = choice is not None and choice.picked
+            mine.append(Mine(kind, LABELS[kind], picked and not off, picked))
+        else:
+            mine.append(Mine(kind, LABELS[kind], not off, True))
+    if not actor.admin:
+        return Overview(mine, None)
+    admins = set(await _admins(session, person.tenant_id))
+    rows: list[Row] = []
+    for kind in ADMIN_KINDS:
+        chosen = [
+            c
+            for c in await store.of_kind(session, tenant_id=person.tenant_id, kind=kind)
+            if c.account_id in admins
+        ]
+        names = await publish_asks.names_of(
+            session, person.tenant_id, [c.account_id for c in chosen]
+        )
+        rows.append(
+            Row(
+                kind,
+                LABELS[kind],
+                [Picked(c.account_id, n, c.off) for c, n in zip(chosen, names, strict=True)],
+            )
+        )
+    return Overview(mine, rows)
+
+
+async def turn(session: AsyncSession, actor: Actor, kind: Kind, *, on: bool) -> Done:
+    """Turn a kind off or on for the person themselves. An admin turning an admin kind on also
+    picks themselves; anyone else only takes back their own off."""
+    person = actor.person
+    pick = on and actor.admin and is_admin_kind(kind)
+    await store.change(
+        session,
+        tenant_id=person.tenant_id,
+        account_id=person.account_id,
+        kind=kind,
+        off=not on,
+        picked=True if pick else None,
+    )
+    return Done(f"{LABELS[kind]}: {'on' if on else 'off'}.")
+
+
+async def stop(
+    session: AsyncSession, person_tenant: uuid.UUID, account_id: uuid.UUID, kind: Kind
+) -> None:
+    """The button "Stop these": that kind off, for the person who pressed it."""
+    await store.change(session, tenant_id=person_tenant, account_id=account_id, kind=kind, off=True)
+
+
+async def _reachable(
+    session: AsyncSession, settings: Settings, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> str | None:
+    """The chat id to message an admin at, where they may be one now and may be messaged."""
+    if not await may_decide_publish(session, tenant_id, account_id):
+        return None
+    return await views.requester_dm(
+        session, settings.direct_message_policies, tenant_id, account_id
+    )
+
+
+async def pick(
+    session: AsyncSession, settings: Settings, actor: Actor, kind: AdminKind, account_id: uuid.UUID
+) -> Done | Refused:
+    """An admin picks an admin, themselves or another, to get a kind."""
+    tenant_id = actor.person.tenant_id
+    if not actor.admin:
+        return Refused(ADMIN_ONLY)
+    if account_id not in await _admins(session, tenant_id):
+        return Refused(NOT_AN_ADMIN)
+    (name,) = await publish_asks.names_of(session, tenant_id, [account_id])
+    if await _reachable(session, settings, tenant_id, account_id) is None:
+        return Refused(CANNOT_BE_MESSAGED.format(name=name))
+    await store.change(session, tenant_id=tenant_id, account_id=account_id, kind=kind, picked=True)
+    if await store.is_off(session, account_id=account_id, kind=kind):
+        return Done(TURNED_OFF.format(name=name))
+    return Done(f"{name} gets {LABELS[kind].lower()}.")
+
+
+async def drop(
+    session: AsyncSession, actor: Actor, kind: AdminKind, account_id: uuid.UUID
+) -> Done | Refused:
+    """An admin takes a person off a kind."""
+    if not actor.admin:
+        return Refused(ADMIN_ONLY)
+    tenant_id = actor.person.tenant_id
+    await store.change(session, tenant_id=tenant_id, account_id=account_id, kind=kind, picked=False)
+    (name,) = await publish_asks.names_of(session, tenant_id, [account_id])
+    return Done(f"{name} does not get {LABELS[kind].lower()}.")
+
+
+async def addable(
+    session: AsyncSession, actor: Actor, kind: AdminKind, *, query: str, limit: int
+) -> list[tuple[uuid.UUID, str]]:
+    """The admins whose name holds `query` who are not picked for `kind` yet."""
+    tenant_id = actor.person.tenant_id
+    if not actor.admin:
+        return []
+    taken = {c.account_id for c in await store.of_kind(session, tenant_id=tenant_id, kind=kind)}
+    ids = [a for a in await _admins(session, tenant_id) if a not in taken]
+    names = await publish_asks.names_of(session, tenant_id, ids)
+    needle = query.strip().lower()
+    return [(a, n) for a, n in zip(ids, names, strict=True) if needle in n.lower()][:limit]
+
+
+async def admins_to_tell(
+    session: AsyncSession, settings: Settings, tenant_id: uuid.UUID, kind: AdminKind
+) -> list[str]:
+    """The chat ids of the admins who get `kind` by private message: those picked who did not turn
+    it off, are an admin now, and may be messaged. Nobody until an admin picks."""
+    users: list[str] = []
+    for choice in await store.of_kind(session, tenant_id=tenant_id, kind=kind):
+        if choice.off:
+            continue
+        user = await _reachable(session, settings, tenant_id, choice.account_id)
+        if user is not None:
+            users.append(user)
+    return users
+
+
+async def wants(session: AsyncSession, account_id: uuid.UUID | None, kind: PersonalKind) -> bool:
+    """Whether the person it is about has not turned `kind` off."""
+    return account_id is None or not await store.is_off(session, account_id=account_id, kind=kind)
+
+
+__all__ = [
+    "ADMIN_KINDS",
+    "KINDS",
+    "LABELS",
+    "STOPS",
+    "AdminKind",
+    "Kind",
+    "Mine",
+    "Overview",
+    "PersonalKind",
+    "Picked",
+    "Row",
+    "addable",
+    "admins_to_tell",
+    "available",
+    "drop",
+    "is_admin_kind",
+    "overview",
+    "pick",
+    "stop",
+    "stopped",
+    "turn",
+    "wants",
+]

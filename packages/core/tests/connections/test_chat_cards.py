@@ -132,7 +132,7 @@ async def test_the_card_of_a_request_has_its_buttons(world: World) -> None:
     entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
     assert entry is not None
     [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
-    assert [b.label for b in card.buttons] == ["Decline", "Approve"]
+    assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"]
     assert all(str(request_id) in (b.custom_id or "") for b in card.buttons)
 
 
@@ -278,7 +278,7 @@ async def test_a_card_cuts_a_list_too_long_to_send_and_says_how_many_are_left(
     assert sum(map(len, card.facts)) < 4000 and "…" not in shown
     left = 60 - shown.count("read_item_")
     assert left > 0 and f"And {left} more tools." in card.facts
-    assert [b.label for b in card.buttons] == ["Decline", "Approve"], (
+    assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"], (
         "none of them gets full access"
     )
 
@@ -299,12 +299,12 @@ async def test_a_card_that_cannot_show_a_tool_with_full_access_offers_approval_o
     [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=web)
 
     assert chat_cards.CANNOT_SHOW_ALL in card.facts
-    assert [b.label for b in card.buttons] == ["Open in web", "Decline"], "no Approve"
+    assert [b.label for b in card.buttons] == ["Open in web", "Decline", "Stop these"], "no Approve"
 
     cards = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
 
     assert len(cards) > 1 and all(len(_card_text(c)) < 4000 for c in cards)
-    assert [b.label for c in cards for b in c.buttons] == ["Decline", "Approve"]
+    assert [b.label for c in cards for b in c.buttons] == ["Decline", "Approve", "Stop these"]
     assert cards[-1].buttons and not any(c.buttons for c in cards[:-1]), "on the last"
     every = "\n".join(map(_card_text, cards))
     assert all(tool.name in every for tool in [*safe, *full]), "all of them are shown"

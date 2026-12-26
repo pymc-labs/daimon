@@ -9125,6 +9125,32 @@ class ConnectionConsent(Base):
     allowed_at: Mapped[TsNow]
 
 
+#: The private messages a person may choose to get. Admins pick who gets the first three; the last
+#: two reach the person they are about unless that person turned them off.
+MESSAGE_KINDS: Final = ("share", "review", "ownerless", "answers", "routines")
+
+
+class MessageChoice(Base):
+    """One person's setting for one kind of private message Daimon may send them: `picked` where
+    an admin chose them to get it, `off` where they turned it off themselves, which wins over
+    being picked. A row with neither is deleted. Other kinds of message can join `kind` later. The
+    person's erasure deletes theirs."""
+
+    __tablename__ = "message_choices"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "kind", name="pk_message_choices"),
+        Index("ix_message_choices_kind", "tenant_id", "kind"),
+        _one_of("kind", MESSAGE_KINDS, "message_choices"),
+    )
+
+    account_id: Mapped[AccountFK]
+    kind: Mapped[str]
+    tenant_id: Mapped[TenantFK]
+    picked: Mapped[FalseFlag]
+    off: Mapped[FalseFlag]
+    updated_at: Mapped[TsNowOnUpdate]
+
+
 class ConnectionMove(Base):
     """A server an agent had that became a connection. `agent_id` is the Managed Agents id, `name`
     and `url` what the agent had. `entry` is the server and its tool settings as its definition

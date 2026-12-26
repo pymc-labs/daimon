@@ -557,8 +557,12 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
         invoke = make_invoke("adaptiveCard/action", value, user=user, chat=DIRECT_CHAT_ID)
         return await answered_in_time(post_activity(scene.service, invoke))
 
-    approve, *_, decline = buttons
+    approve, decline = "Approve", "Decline"
     assert "Only an admin" in (await decide("member", decline))["value"]
+    stopped = await decide("admin", "Stop these")
+    assert "You won't get these any more" in stopped["value"], "shown to the presser alone"
+    async with scene.deps.upstream.sessions() as session:
+        assert len(await queue.list_open(session, tenant_id=TENANT)) == 1, "the card still decides"
     decided = await decide("admin", decline)
     assert decided["type"].endswith("card.adaptive"), "the decided card replaces the pressed one"
     assert "already decided" in (await decide("admin", approve))["value"]

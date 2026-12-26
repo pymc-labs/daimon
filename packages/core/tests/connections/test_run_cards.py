@@ -72,8 +72,8 @@ async def test_the_owner_is_asked_once_and_their_press_is_the_yes(world: World) 
     ((user, card),) = chat.sent
     assert user == "u2", "the owner only"
     assert card.headline == "🔐 Let Weekly report use your Linear?"
-    assert [b.label for b in card.buttons] == ["Allow", "Not now"]
-    allow, later = (b.custom_id or "" for b in card.buttons)
+    assert [b.label for b in card.buttons] == ["Allow", "Not now", "Stop these"]
+    allow, later, _ = (b.custom_id or "" for b in card.buttons)
     assert await _yes(world, place) == 0
 
     other = await chat_cards.press(world.deps, None, world.other_member, allow)
@@ -93,7 +93,7 @@ async def test_not_now_leaves_it_unallowed_and_allow_still_works_after(world: Wo
     chat = await _chat(world)
     place = await _routine(world, world.member)
     await chat.round()
-    allow, later = (b.custom_id or "" for b in chat.sent[0][1].buttons)
+    allow, later, _ = (b.custom_id or "" for b in chat.sent[0][1].buttons)
 
     declined = await chat_cards.press(world.deps, None, world.member, later)
     assert not isinstance(declined, Refused) and declined.headline.startswith("🚫")
@@ -152,7 +152,7 @@ async def test_an_owner_who_lost_the_connection_is_told_once(world: World) -> No
         "The person this runs for cannot use Linear any more.",
         "Ask an admin to share it with you again.",
     )
-    assert not card.buttons
+    assert [b.label for b in card.buttons] == ["Stop these"]
 
 
 async def test_with_no_owner_left_nobody_is_told(world: World) -> None:

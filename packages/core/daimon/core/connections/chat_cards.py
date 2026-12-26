@@ -1,5 +1,5 @@
-"""Connection requests as cards in chat: one to each person `run_cards.admins_to_tell` names, and
-the answer to the person who asked.
+"""Connection requests as cards in chat: one to each admin picked for it (`messages`), and the
+answer to the person who asked. Each card ends with a "Stop these" button.
 
 The words and the rules live here once. `follow_connection_requests` sends the cards and the
 answers by private message; an adapter hands each press to `press`, which
@@ -15,11 +15,11 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
-from typing import Final, Literal, Protocol
+from typing import Final, Protocol
 
 import structlog
 from daimon.core.config import Settings, env_admits
-from daimon.core.connections import inbox, requests, run_cards, words
+from daimon.core.connections import inbox, messages, requests, run_cards, words
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
@@ -37,12 +37,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-#: A card button: `cnr:<request id>:<action>`.
+#: A card button: `cnr:<request or ask id>:<action>`; the last action of each card is "Stop these".
+_ACTIONS: Final = "|".join(["approve", "decline", "allow", "later", *messages.STOPS])
 CUSTOM_ID_PATTERN: Final[str] = (
-    rf"{run_cards.CARD_PREFIX}(?P<id>[0-9a-f-]{{36}}):(?P<action>approve|decline|allow|later)"
+    rf"{run_cards.CARD_PREFIX}(?P<id>[0-9a-f-]{{36}}):(?P<action>{_ACTIONS})"
 )
 _CUSTOM_ID = re.compile(CUSTOM_ID_PATTERN)
-Action = Literal["approve", "decline", "allow", "later"]
 
 OFF: Final = "Connections are off here. An admin can turn them on."
 UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in the web app."
@@ -65,11 +65,11 @@ CANNOT_SHOW_ALL: Final = (
 )
 
 
-def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, Action] | None:
+def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, str] | None:
     match = _CUSTOM_ID.fullmatch(custom_id)
     if match is None:
         return None
-    return uuid.UUID(match["id"]), match["action"]  # pyright: ignore[reportReturnType]
+    return uuid.UUID(match["id"]), match["action"]
 
 
 def _ask(entry: Asked) -> str:
@@ -157,6 +157,7 @@ def request_cards(
     with one left out, Approve is only in the web app, and with no web app the card is several
     messages that show all, the buttons on the last."""
     rid = entry.request.id
+    stop = run_cards.stop_button(rid, "share" if entry.request.kind == "share" else "review")
     url = None if web is None else web.connections()
     headline = f"🔐 {_ask(entry)}"
     make = partial(_facts, entry, asker=asker, who=who, owner=owner)
@@ -169,11 +170,11 @@ def request_cards(
         label="Decline", style="secondary", custom_id=run_cards.custom_id(rid, "decline")
     )
     if not cut:
-        return [run_cards.card(headline, tuple(facts), (*lead, decline, approve))]
+        return [run_cards.card(headline, tuple(facts), (*lead, decline, approve, stop))]
     if url is not None:
-        return [run_cards.card(headline, (*facts, CANNOT_SHOW_ALL), (*lead, decline))]
+        return [run_cards.card(headline, (*facts, CANNOT_SHOW_ALL), (*lead, decline, stop))]
     facts, _ = make(whole=True)
-    return _in_parts(headline, facts, (decline, approve))
+    return _in_parts(headline, facts, (decline, approve, stop))
 
 
 def outcome_card(
@@ -215,6 +216,11 @@ async def press(
     actor = await actor_of(deps.sessions, presser)
     request_id, action = parsed
     tenant_id = actor.person.tenant_id
+    if (kind := messages.STOPS.get(action)) is not None:
+        async with deps.sessions.begin() as session:
+            await messages.stop(session, tenant_id, actor.person.account_id, kind)
+        web = settings is not None and settings.web is not None
+        return Refused(messages.stopped(web=web), notice=True)
     if not await enabled(deps.sessions, settings, tenant_id, actor.person.platform):
         return Refused(OFF)
     if action in ("allow", "later"):
@@ -250,9 +256,9 @@ async def follow_connection_requests(
     now: datetime,
 ) -> int:
     """One round, by private message: what a run lacks to whom `run_cards.tell` says, each new
-    request to `run_cards.admins_to_tell`, and each decision to its requester wherever it was
-    decided. A failed send is tried again next round, and one that cannot go out yet
-    (connections off) later; the others go on."""
+    request to the admins picked for it (`messages`), and each decision to its requester wherever
+    it was decided. A failed send is tried again next round, and one that cannot go out yet
+    (connections off) later; the others go on. Whoever turned a kind off gets none of it."""
     sm = deps.sessions
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
@@ -381,8 +387,8 @@ async def _send_request(
     if entry is None or entry.request.state != "open":
         return 0
     async with sm() as session:
-        users = await run_cards.admins_to_tell(
-            session, request.tenant_id, "share" if request.kind == "share" else "review"
+        users = await messages.admins_to_tell(
+            session, settings, request.tenant_id, "share" if request.kind == "share" else "review"
         )
         if not users:
             return 0
@@ -431,8 +437,15 @@ async def _tell_outcome(
     entry = await inbox.asked(sm, request.tenant_id, request.id)
     if entry is None:
         return 0
+    async with sm() as session:
+        if not await messages.wants(session, request.requested_by, "answers"):
+            return 0
     mark = "✅" if request.state == "approved" else "🚫"
-    card = run_cards.card(f"{mark} {inbox.told(request, entry.name)}")
+    card = run_cards.card(
+        f"{mark} {inbox.told(request, entry.name)}",
+        (),
+        (run_cards.stop_button(request.id, "answers"),),
+    )
     return await _tell_requester(sm, settings, request, platform, send, card) or 0
 
 
@@ -468,7 +481,6 @@ __all__ = [
     "OFF",
     "RETRY_AFTER",
     "UNAVAILABLE",
-    "Action",
     "CardSender",
     "enabled",
     "follow_connection_requests",

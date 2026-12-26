@@ -161,3 +161,17 @@ async def test_an_admins_press_decides_and_the_card_shows_it_and_a_second_press_
     await card.press(ADMIN, "decline")
     assert card.said == ["Someone already decided this. Nothing changed."]
     assert await card.state() == "approved"
+
+
+async def test_stop_these_answers_the_presser_alone_and_leaves_the_card_to_decide(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    card = await _card(db_session_factory)
+    await card.press(ADMIN, "stop-share")
+    assert [text.split(".")[0] for text in card.said] == ["You won't get these any more"]
+    assert not card.edited and await card.state() == "open"
+
+    await card.press(ADMIN, "stop-share")
+    assert card.said[0] == card.said[1], "a second press says the same"
+    await card.press(ADMIN, "approve")
+    assert await card.state() == "approved", "the card still decides"
