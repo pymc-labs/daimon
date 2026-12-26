@@ -10,7 +10,9 @@ A self-hosted request on a model priced by report is billed the cost its gateway
 
 With no cost reported, the price when the turn was admitted bills: cache writes with no listed rate at the input rate. A search with no listed rate stays pending, or bills 0.05 USD in an estimate. Every spend that holds such an estimate is marked "(estimate)" wherever it is shown. A free model bills only the infrastructure cost.
 
-A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. These reads never take a place in the harness that a reply could need, except in that day's last hour. A request the harness closed with its own estimate is read ten minutes more. It reads those of a reply nobody pays for too, which still bill nothing.
+A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. These reads never take a place in the harness that a reply could need, except in that day's last hour.
+
+A request the harness closed with its own estimate is read ten minutes more. The scheduler reads those of a reply nobody pays for too, which still bill nothing.
 
 A self-hosted request billed by an estimate that a record may still replace is read a few times over the day, and starts its conversation's container only while the harness has a free slot.
 

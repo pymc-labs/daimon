@@ -2,7 +2,7 @@
 
 Run turns through a `daimon-harness/0` service that you operate, instead of
 Anthropic, OpenAI or Gemini. See [model providers](providers.md) for how it
-compares and how a model is chosen.
+compares.
 
 Each conversation gets its own persistent session. A self-hosted agent's
 memory stays in Daimon's database.
@@ -14,7 +14,7 @@ Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
 step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
 joined a server, which creates the team.
 
-1. Add two lines to `.env`. Generate the token yourself. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
+1. Add two lines to `.env`. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
    reaches, not the quickstart's `http://localhost:8765/mcp`.
 
    ```bash
@@ -38,13 +38,13 @@ joined a server, which creates the team.
    ```
 
 4. Mention the bot in a channel. A team with no provider key has its default
-   agents on the harness, so it answers. Otherwise its own agents still answer:
+   agents on the harness. Otherwise its own agents still answer:
    add `--agent <name>` to step 3, or pick a model with `/model` or the agent's panel.
 
 Only the Compose services reach `http://harness:8088`, so plain HTTP is safe
 there. `--allow-insecure-http` permits it for internal names and private
 addresses only. With more than one team, add `--tenant-id <uuid>`.
-Azure OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and
+For Azure OpenAI, set `AZURE_OPENAI_ENDPOINT` and
 `AZURE_OPENAI_API_KEY` instead of the gateway key.
 
 ## Connect Daimon to a harness
@@ -220,10 +220,10 @@ web_search_price = "0.01"
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which
   keeps up to 20 MiB of working files within one account scope.
-- **Unreadable conversations.** When the harness keeps refusing one
-  conversation while it serves others, the thread's next message goes on in a new
-  session with the thread's messages; working files that can't be read stay behind.
-- **Files.** Files a person attaches, or that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
+- **Unreadable conversations.** When the harness keeps refusing only one
+  conversation, its thread goes on in a new session with its messages;
+  unreadable working files stay behind.
+- **Files.** Attached files, and those that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its
   `outputs` folder are attached to its reply, and again after a change. A file
@@ -231,7 +231,7 @@ web_search_price = "0.01"
 
 The pool adds these limits:
 
-- **Root on the host.** Whoever takes over the manager, which starts containers, is root on the host. Rootless Docker narrows it.
+- **Root on the host.** Whoever takes over the manager is root on the host. Rootless Docker narrows it.
 - **Public internet.** A container can send data to any public address
   on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
   proxy variables, SSH git remotes and raw sockets get no network. A container
@@ -241,8 +241,7 @@ The pool adds these limits:
 - **Restarts.** Stopping the manager removes every container and ends running
   replies as `restart`; waiting approvals survive. After a crash it
   keeps containers on its own image. A second manager refuses to start.
-  A timer or watch report that comes due while the harness is away or full
-  runs once it can.
+  Timers and watch reports due while it is away or full wait.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
   sit outside the Postgres backup. Checkpoints restore a conversation only
   when its volume is gone. A waiting approval then ends its reply: the next
@@ -250,19 +249,19 @@ The pool adds these limits:
 
 ## Upgrade the harness
 
-Nothing changes until you enable the profile. After that, `docker compose
---profile harness up -d --build`, or a new image tag, restarts the manager.
-Running replies are interrupted and conversations resume on the new image.
+`docker compose --profile harness up -d --build`, or a new image tag, restarts
+the manager. Running replies are interrupted and conversations resume on the new
+image.
 `up -d` afterwards without `--profile harness` leaves the manager running.
 
 An install set up before models came from the harness has three steps:
 
 1. Run `daimon selfhosted init` again for each team, so its model list and
-   setup are read from the harness. It replaces the team's model catalog.
+   setup are read from the harness.
 2. Pick again any agent, conversation or channel pin saved with a model id that
    lacks its provider, such as a bare Azure deployment name. Its replies say
    the model is not offered until you pick `<provider>/<model>`.
-3. Reach the harness with a bearer token, set as in the steps above. Entra
+3. Reach the harness with a bearer token, set as above. Entra
    sign-in, Foundry and session pools are not used.
 
 Daimon ignores `selfhosted.loop` rows in the runtime file,
