@@ -221,17 +221,24 @@ def _some(names: Sequence[str]) -> str:
     return f"{shown} and {more} more" if more > 0 else shown
 
 
-async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None) -> Outcome:
+async def add_alone(
+    deps: CallDeps, actor: Actor, *, url: str, name: str | None, once: bool = False
+) -> Outcome:
     """Add the server at `url` for the person alone, from the web app and from a person's own
     coding tool (`add_connection`): no agent asks and there is no card. A server that does not
-    answer adds nothing; the server says how people sign in."""
+    answer adds nothing; the server says how people sign in. A coding tool may send a call
+    again while the first still runs, so it adds a server `once`."""
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
     found = await look.look(deps, url)
     if isinstance(found, Refused):
         return found
-    return await requests.add(deps.changes, actor, name=wanted, url=url, sign_in=found.sign_in)
+    if found.sign_in == "person" and deps.app_root_url is None:
+        return Refused(sign_in.SIGN_IN_NOT_SET_UP)
+    return await requests.add(
+        deps.changes, actor, name=wanted, url=url, sign_in=found.sign_in, once=once
+    )
 
 
 async def still_needs(

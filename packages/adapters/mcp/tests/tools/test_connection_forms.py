@@ -4,6 +4,7 @@ are the core's; the presses are tested in the Discord adapter."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from dataclasses import dataclass, field, replace
@@ -24,7 +25,7 @@ from daimon.core.connections.agent_use import IN_AN_APP, NO_CARD, YOUR_OWN
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import NO_KEY
 from daimon.core.connections.model import NOT_YOURS, Deps
-from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
+from daimon.core.connections.sign_in import NO_OWN_SIGN_IN, SIGN_IN_NOT_SET_UP
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
@@ -362,6 +363,36 @@ async def test_a_coding_tool_adds_it_and_never_has_to_say_which_sign_in(
         panel = page in heard and str(conn.id) in heard
         assert panel is (wants == "key"), "the panel that asks for it"
     assert await scene.requests() == [] and scene.posts == []
+
+
+async def test_a_call_a_coding_tool_sends_twice_at_once_adds_one_connection(scene: Scene) -> None:
+    both = asyncio.Barrier(2)
+
+    async def together(request: httpx.Request) -> httpx.Response:
+        """The server answers neither call before both have asked it."""
+        async with asyncio.timeout(10):
+            await both.wait()
+        return scene.server(request)
+
+    deps = scene.turns.runtime.connections
+    assert deps is not None
+    upstream = replace(deps.upstream, wire=httpx.MockTransport(together))
+    scene.turns.runtime = replace(scene.turns.runtime, connections=replace(deps, upstream=upstream))
+    said = await asyncio.gather(*(scene.add(None, scene.coding_tool()) for _ in range(2)))
+    [conn] = await scene.connections()
+    assert said[0] == said[1] and said[0].startswith(f"{conn.name} is added. ")
+
+
+async def test_a_coding_tool_adds_no_server_whose_sign_in_this_daimon_cannot_offer(
+    scene: Scene,
+) -> None:
+    scene.server.wants = "person"
+    deps = scene.turns.runtime.connections
+    assert deps is not None
+    scene.turns.runtime = replace(scene.turns.runtime, connections=replace(deps, app_root_url=None))
+    with pytest.raises(ToolError, match=re.escape(SIGN_IN_NOT_SET_UP)):
+        await scene.add(None, scene.coding_tool())
+    assert await scene.connections() == []
 
 
 async def test_a_coding_tool_is_never_told_to_enter_a_key_its_person_does_not_manage(

@@ -167,7 +167,7 @@ async def add_connection_impl(
         if have is not None:
             next_step = await _next_step(runtime, auth, deps, actor, have)
             raise ToolError(f"They have this server already: {have.name}. {next_step}")
-        outcome = await connect.add_alone(deps, actor, url=url, name=name)
+        outcome = await connect.add_alone(deps, actor, url=url, name=name, once=True)
         text = _say(outcome)
         if not isinstance(outcome, Done) or outcome.connection is None:
             return text
