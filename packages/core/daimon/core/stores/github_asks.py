@@ -79,6 +79,7 @@ class GithubAskRow(BaseModel):
     """Part of it is a guess: a run's limit, for a run nobody could ask what it spent."""
     environment_id: str | None
     run_id: str | None
+    run_context: dict[str, Any] | None
     cleanup_pending: bool
     status_comment_id: int | None
     result_url: str | None
@@ -227,14 +228,22 @@ async def month_spent(session: AsyncSession, *, now: datetime) -> tuple[Decimal,
     """What this UTC month's asks spent, and that plus all that running ones may still spend."""
     start = month_start(now)
     most = case(
-        (GithubAsk.state == "running", func.greatest(GithubAsk.cost_usd, GithubAsk.reserved_usd)),
+        (
+            (GithubAsk.state == "running")
+            | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None)),
+            func.greatest(GithubAsk.cost_usd, GithubAsk.reserved_usd),
+        ),
         else_=GithubAsk.cost_usd,
     )
     spent, held = (
         await session.execute(
             select(
                 func.coalesce(func.sum(GithubAsk.cost_usd), 0), func.coalesce(func.sum(most), 0)
-            ).where((GithubAsk.started_at >= start) | (GithubAsk.state == "running"))
+            ).where(
+                (GithubAsk.started_at >= start)
+                | (GithubAsk.state == "running")
+                | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None))
+            )
         )
     ).one()
     return Decimal(spent), Decimal(held)
@@ -260,7 +269,14 @@ async def claim(
         return None
     if ask.stop_requested:
         return "stopped"
-    running = (await session.scalars(select(GithubAsk).where(GithubAsk.state == "running"))).all()
+    running = (
+        await session.scalars(
+            select(GithubAsk).where(
+                (GithubAsk.state == "running")
+                | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None))
+            )
+        )
+    ).all()
     if ask.kind == "review" and any(
         other.kind == "review" and other.repo_id == ask.repo_id and other.pr_number == ask.pr_number
         for other in running
@@ -279,6 +295,24 @@ async def claim(
     ask.lease_owner, ask.lease_expires_at = owner, now + LEASE
     await session.flush()
     return GithubAskRow.model_validate(ask)
+
+
+async def claim_resume(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow | None:
+    """Take an existing paid run without another admission or monthly reservation."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(GithubAsk.id == ask_id, GithubAsk.state == "queued", GithubAsk.run_id.is_not(None))
+        .with_for_update(skip_locked=True)
+    )
+    if row is None:
+        return None
+    row.state = "running"
+    row.lease_owner = owner
+    row.lease_expires_at = now + LEASE
+    await session.flush()
+    return GithubAskRow.model_validate(row)
 
 
 async def heartbeat(
@@ -429,11 +463,16 @@ async def put_back(
         .where(GithubAsk.id == ask_id, GithubAsk.state == "running", GithubAsk.lease_owner == owner)
         .values(
             state="queued",
-            reserved_usd=0,
+            reserved_usd=case((GithubAsk.run_id.is_not(None), GithubAsk.reserved_usd), else_=0),
             lease_owner=None,
             lease_expires_at=None,
-            environment_id=GithubAsk.environment_id if keep_run else None,
-            run_id=GithubAsk.run_id if keep_run else None,
+            environment_id=GithubAsk.environment_id
+            if keep_run
+            else case((GithubAsk.run_id.is_not(None), GithubAsk.environment_id), else_=None),
+            run_id=GithubAsk.run_id,
+            run_context=GithubAsk.run_context
+            if keep_run
+            else case((GithubAsk.run_id.is_not(None), GithubAsk.run_context), else_=None),
         )
     )
     return bool(cast(CursorResult[Any], back).rowcount)
@@ -489,7 +528,7 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
     for ask in rows:
         if ask.run_id is not None:
             ask.state = "queued"
-            ask.reserved_usd = Decimal(0)
+            # The live run still holds its full monthly reservation.
             ask.lease_owner = None
             ask.lease_expires_at = None
             continue

@@ -1937,6 +1937,7 @@ class GithubAsk(Base):
     # The provider's sandbox and model run, for whoever cleans up after a dead process.
     environment_id: Mapped[str | None]
     run_id: Mapped[str | None]
+    run_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     cleanup_pending: Mapped[FalseFlag]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]

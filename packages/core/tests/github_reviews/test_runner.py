@@ -538,16 +538,103 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
     await world.started(runner, first)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
     await runner.close()
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, 0), (
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, Decimal(5)), (
         "the existing run waits to be reattached"
     )
+    async with world.sm() as db:
+        assert (await store.month_spent(db, now=world.now))[1] == Decimal(5)
+    newer = "b" * 40
+    world.github.head = newer
+    world.github.head_after_diff = "c" * 40
+    world.github.pushers.pop("ana")
     second = Model([review_text()], cost=Decimal("0.30"))
     await world.drain(world.runner(second))
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("0.30")), "one run is on its bill"
     assert not second.orders and len(second.resumed) == 1, "no second model pass starts"
+    assert row.head_sha == SHA and SHA[:8] in world.github.reviews[0]["body"]
+    assert world.github.archives_read == [SHA], "resume reads no newer repository snapshot"
+
+
+async def test_a_waiting_provider_run_holds_its_month_slot_and_review_place(world: World) -> None:
+    first = await world.ask()
+    model = Model([], hangs=True)
+    runner = world.runner(model, monthly_usd=Decimal(5))
+    await world.started(runner, model)
+    while (await world.row(first)).run_id is None:
+        await asyncio.sleep(0.01)
+    await runner.close()
+    another_review = await world.ask()
+    another_repo = await world.ask(pr_number=13)
+    next_runner = world.runner(Model([]), monthly_usd=Decimal(5))
+    async with world.sm.begin() as db:
+        refused = await store.claim(
+            db,
+            another_review,
+            owner=next_runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(5),
+            max_running=6,
+        )
+        waiting = await store.claim(
+            db,
+            another_repo,
+            owner=next_runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(5),
+            max_running=6,
+        )
+    assert refused == "already_running"
+    assert waiting is None, "the other repository cannot consume the live run's reserve"
+
+
+async def test_turning_reviews_off_stops_and_settles_a_waiting_run(world: World) -> None:
+    ask_id = await world.ask()
+    first = Model([], hangs=True)
+    runner = world.runner(first)
+    await world.started(runner, first)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
+    await runner.close()
+    async with world.sm.begin() as db:
+        await feature_values.set_feature_value(
+            db,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
+        )
+
+    class Stopped(Model):
+        async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
+            self.resumed.append(run_id)
+            assert order.stop.is_set(), "the disabled feature stops the live run"
+            return Answer(
+                "stopped",
+                "",
+                RunCost(
+                    step=order.step,
+                    provider="p",
+                    model="m",
+                    native_id=run_id,
+                    outcome="stopped",
+                    cost_usd=Decimal("0.30"),
+                ),
+            )
+
+    worker = Stopped([])
+    await world.drain(world.runner(worker))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("stopped", Decimal("0.30"))
+    assert len(worker.resumed) == 1
     assert len(world.github.comments) == 1, "the person sees one status comment"
 
 
@@ -867,7 +954,22 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
             monthly_usd=Decimal(150),
             max_running=6,
         )
-        await store.note(db, ask_id, environment_id="e", run_id="r")
+        await store.note(
+            db,
+            ask_id,
+            environment_id="e",
+            run_id="r",
+            head_sha=SHA,
+            run_context={
+                "sha": SHA,
+                "prompt": "saved review prompt",
+                "diff": world.github.diff_text,
+                "changed": ["a.py"],
+                "unavailable": [],
+                "trusted": True,
+                "earlier": [],
+            },
+        )
     model = Model([review_text()])
     runner = world.runner(model)
     await world.drain(runner)
@@ -1063,22 +1165,31 @@ async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> Non
     )
 
 
-async def test_spend_by_model_names_an_unread_run_after_reattachment_fails(
+async def test_spend_waits_for_real_usage_when_reattachment_fails(
     world: World,
 ) -> None:
-    await world.ask()
+    ask_id = await world.ask()
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
     await world.started(runner, first)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
     await runner.close()
     await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
     async with world.sm() as db:
         rows = await store.spend(
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
         )
+    assert rows == [], "a temporary read error cannot settle a live run"
+    assert (await world.row(ask_id)).reserved_usd == Decimal(5)
+    await world.drain(world.runner(Model([review_text()], cost=Decimal("0.30"))))
+    async with world.sm() as db:
+        rows = await store.spend(
+            db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
+        )
     assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
-        ("unknown (the run was lost)", Decimal(5), True),
-    ], "an existing provider run whose usage cannot be read remains estimated"
+        ("m", Decimal("0.30"), False),
+    ]
 
 
 async def test_erasing_a_person_leaves_only_the_costs_and_disconnecting_changes_nothing(

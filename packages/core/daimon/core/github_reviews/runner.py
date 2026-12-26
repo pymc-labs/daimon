@@ -348,6 +348,9 @@ class ReviewRunner:
             current = await store.get(db, ask.id)
             if current is None or current.state not in ("queued", "running"):
                 return
+            if current.run_id is not None:
+                await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                return
             running = current.state == "running"
             again = error is None or (
                 (passing(error) or (isinstance(error, NotStarted) and error.later))
@@ -377,6 +380,17 @@ class ReviewRunner:
             await self._finish(ask, "failed", note=why)
 
     async def _take(self, ask: GithubAskRow) -> None:
+        if ask.run_id is not None:
+            async with self.sm.begin() as db:
+                resumed = await store.claim_resume(db, ask.id, owner=self.owner, now=self.clock())
+            if resumed is None:
+                return
+            async with self.sm() as db:
+                enabled = await reviews_on(db, self.settings, ask.tenant_id)
+            stop = asyncio.Event()
+            if not enabled or resumed.stop_requested:
+                stop.set()
+            return await self._drive(resumed, self._client(resumed), stop, resume=True)
         async with self.sm() as db:
             enabled = await reviews_on(db, self.settings, ask.tenant_id)
         if not enabled:
@@ -419,9 +433,21 @@ class ReviewRunner:
             await self._quietly(ask, self._say(ask, text))
             state: State = "stopped" if claimed == "stopped" else "refused"
             return await self._finish(ask, state, note=claimed)
-        stop = self._running[ask.id] = asyncio.Event()
+        await self._drive(claimed, client, asyncio.Event(), resume=False)
+
+    async def _drive(
+        self,
+        ask: GithubAskRow,
+        client: RepoClient,
+        stop: asyncio.Event,
+        *,
+        resume: bool,
+    ) -> None:
+        self._running[ask.id] = stop
         kept = self.clock()
-        work = asyncio.create_task(self._work(claimed, client, stop))
+        work = asyncio.create_task(
+            self._resume(ask, client, stop) if resume else self._work(ask, client, stop)
+        )
         try:
             while not work.done():
                 await asyncio.wait({work}, timeout=self.heartbeat_s)
@@ -510,6 +536,19 @@ class ReviewRunner:
             await self._review(ask, client, material, stop, deadline)
         else:
             await self._answer(ask, client, material, stop, deadline)
+
+    async def _resume(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
+        """Follow the saved run against the exact commit and line inventory it read."""
+        context = ask.run_context
+        if context is None or ask.head_sha is None:
+            raise ValueError("a provider run has no saved review context")
+        deadline = (ask.started_at or self.clock()) + timedelta(
+            minutes=self.settings.github_reviews.max_minutes
+        )
+        if ask.kind == "review":
+            await self._review(ask, client, None, stop, deadline, context=context)
+        else:
+            await self._answer(ask, client, None, stop, deadline, context=context)
 
     def _left(self, ask: GithubAskRow) -> Decimal:
         """What a started ask may spend: its limit less what it spent before a restart."""
@@ -654,29 +693,53 @@ class ReviewRunner:
         self,
         ask: GithubAskRow,
         client: RepoClient,
-        material: _Material,
+        material: _Material | None,
         stop: asyncio.Event,
         deadline: datetime,
+        *,
+        context: Mapping[str, object] | None = None,
     ) -> None:
-        sha, changed = material.pr.head_sha, material.changed()
-        async with self.sm() as db:
-            last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
-        earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
+        if material is not None:
+            sha, changed = material.pr.head_sha, material.changed()
+            async with self.sm() as db:
+                last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
+            earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
+            prompt = prompts.REVIEW.format(
+                places=material.places,
+                data_rule=prompts.DATA_RULE,
+                check=material.check,
+                earlier=prompts.EARLIER.format(findings=prompts.listed(earlier)) if earlier else "",
+            )
+            context = {
+                "sha": sha,
+                "prompt": prompt,
+                "diff": material.diff,
+                "changed": changed,
+                "unavailable": list(material.unavailable),
+                "trusted": material.trusted,
+                "earlier": [finding.model_dump() for finding in earlier],
+            }
+            async with self.sm.begin() as db:
+                await store.note(db, ask.id, run_context=context)
+            files = material.archive
+        else:
+            if context is None:
+                raise ValueError("missing saved review context")
+            sha = cast(str, context["sha"])
+            changed = cast(list[str], context["changed"])
+            prompt = cast(str, context["prompt"])
+            earlier = [
+                Finding.model_validate(item) for item in cast(list[object], context["earlier"])
+            ]
+            files = None
 
         result = await self._run(
             Order(
                 ask_id=ask.id,
                 tenant_id=ask.tenant_id,
                 step="review",
-                prompt=prompts.REVIEW.format(
-                    places=material.places,
-                    data_rule=prompts.DATA_RULE,
-                    check=material.check,
-                    earlier=prompts.EARLIER.format(findings=prompts.listed(earlier))
-                    if earlier
-                    else "",
-                ),
-                files=material.archive,
+                prompt=prompt,
+                files=files,
                 max_usd=self._left(ask),
                 deadline=deadline,
                 stop=stop,
@@ -702,13 +765,15 @@ class ReviewRunner:
             moved = False
         request = publish.build_review(
             review,
-            diff=material.diff,
+            diff=cast(str, context["diff"]),
             sha=sha,
             ask_id=ask.id,
-            ran_code=material.trusted,
+            ran_code=cast(bool, context["trusted"]),
             moved=moved,
             earlier=earlier,
-            unread=sorted(set(unread(changed, review)) | set(material.unavailable)),
+            unread=sorted(
+                set(unread(changed, review)) | set(cast(list[str], context["unavailable"]))
+            ),
         )
         flat = publish.without_lines(request, review)
         await self._save_and_deliver(
@@ -723,33 +788,48 @@ class ReviewRunner:
         self,
         ask: GithubAskRow,
         client: RepoClient,
-        material: _Material,
+        material: _Material | None,
         stop: asyncio.Event,
         deadline: datetime,
+        *,
+        context: Mapping[str, object] | None = None,
     ) -> None:
+        if material is not None:
+            sha = material.pr.head_sha
+            prompt = prompts.ASK.format(
+                places=material.places,
+                data_rule=prompts.DATA_RULE,
+                check=material.check,
+                question=ask.question,
+            )
+            context = {"sha": sha, "prompt": prompt}
+            async with self.sm.begin() as db:
+                await store.note(db, ask.id, run_context=context)
+            files = material.archive
+        else:
+            if context is None:
+                raise ValueError("missing saved answer context")
+            sha = cast(str, context["sha"])
+            prompt = cast(str, context["prompt"])
+            files = None
         answer = await self._run(
             Order(
                 ask_id=ask.id,
                 tenant_id=ask.tenant_id,
                 step="answer",
-                prompt=prompts.ASK.format(
-                    places=material.places,
-                    data_rule=prompts.DATA_RULE,
-                    check=material.check,
-                    question=ask.question,
-                ),
-                files=material.archive,
+                prompt=prompt,
+                files=files,
                 max_usd=self._left(ask),
                 deadline=deadline,
                 stop=stop,
                 holds=partial(self._holds, ask),
-                started=partial(self._under_way, ask, material.pr.head_sha),
+                started=partial(self._under_way, ask, sha),
             ),
         )
         outcome: Outcome = (
             "failed" if answer.outcome == "done" and not answer.text.strip() else answer.outcome
         )
-        if await self._ended(ask, material.pr.head_sha, outcome):
+        if await self._ended(ask, sha, outcome):
             return
         body = publish.build_answer(answer.text, ask.id)
         await self._save_and_deliver(
