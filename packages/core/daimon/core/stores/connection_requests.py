@@ -212,24 +212,6 @@ async def sent(session: AsyncSession, request_id: uuid.UUID) -> None:
     )
 
 
-async def mark_no_admin(session: AsyncSession, request_id: uuid.UUID, now: datetime) -> bool:
-    """Note that the requester is told no admin can get the card. False when they already were."""
-    found = await session.scalar(
-        update(ConnectionRequest)
-        .where(ConnectionRequest.id == request_id, ConnectionRequest.no_admin_at.is_(None))
-        .values(no_admin_at=now)
-        .returning(ConnectionRequest.id)
-    )
-    return found is not None
-
-
-async def unmark_no_admin(session: AsyncSession, request_id: uuid.UUID) -> None:
-    """Take back `mark_no_admin`, because the requester's card did not go out."""
-    await session.execute(
-        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values(no_admin_at=None)
-    )
-
-
 def _on(platform: str) -> ColumnElement[bool]:
     return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
 
@@ -237,7 +219,7 @@ def _on(platform: str) -> ColumnElement[bool]:
 async def claim_uncarded(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[ConnectionRequestRow]:
-    """Open requests on `platform` whose admins have no card yet, claimed (`carded_at` set)."""
+    """Open requests on `platform` whose cards are not sent yet, claimed (`carded_at` set)."""
     ids = locked_batch_ids(
         select(ConnectionRequest.id)
         .where(

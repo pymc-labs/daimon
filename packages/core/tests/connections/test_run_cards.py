@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 from daimon.core._models import ConnectionRunAsk
 from daimon.core.connections import chat_cards, requests, run_cards, standing
@@ -13,7 +14,7 @@ from daimon.core.stores.routines import create_routine
 from daimon.testing.stored_rows import list_for_place
 from sqlalchemy import select, update
 
-from .conftest import AGENT_ID, World
+from .conftest import AGENT_ID, NOW, World
 from .test_chat_cards import _chat
 
 
@@ -154,17 +155,16 @@ async def test_an_owner_who_lost_the_connection_is_told_once(world: World) -> No
     assert not card.buttons
 
 
-async def test_with_no_owner_left_the_admins_are_told(world: World) -> None:
+async def test_with_no_owner_left_nobody_is_told(world: World) -> None:
     chat = await _chat(world)
     place = await _routine(world, world.member)
     await chat.round()
     chat.sent.clear()
     await _state(world, place, "failed", owner=None)
 
-    assert await chat.round() == 2 and await chat.round() == 0
-    assert sorted(user for user, _ in chat.sent) == ["u0", "u1"]
-    assert all(card.headline.endswith("cannot use Linear any more") for _, card in chat.sent)
-    assert all(not card.buttons for _, card in chat.sent)
+    assert (await chat.round(), await chat.round(NOW + timedelta(days=8))) == (0, 0)
+    assert not chat.sent, "not the admins either"
+    assert (await _ask(world, place)).state == "failed", "the task's page still shows it"
 
 
 async def test_an_owner_who_reaches_it_again_is_asked_not_told(world: World) -> None:

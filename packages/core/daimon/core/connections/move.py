@@ -11,8 +11,8 @@ A new version moves nothing by itself: the workspaces it finds are held (`tenant
 and their agents go on as before, until an operator who read what would move starts it with
 `daimon connections move`. Then `move_sweep` runs it for every agent, and `before_turn` for one that
 still holds a server when a turn begins, without asking the server anything. `undo` puts all of it
-back and holds the workspace again. None of it messages anyone: the dry run says who is affected,
-and the operator tells them.
+back and holds the workspace again. Neither messages anyone, then or in a later run: the dry run
+says who is affected, and the operator tells them.
 
 **Goes with the next release.** An install passes through this one and starts the move, so by then
 no definition holds an outside server and no agent waits (`tenants.servers_held` is false and
@@ -69,6 +69,7 @@ from daimon.core.stores import (
     agent_owners,
     agent_tool_rules,
     connection_consents,
+    connection_run_asks,
     connector_tokens,
     identity,
     mcp_oauth_flows,
@@ -426,7 +427,9 @@ class Place:
         for each, share in ((conn, new["conn"]), (mine, new["mine"])):
             if each is not None:
                 holds = each.sign_in == "person"
-                await self._hand_over(each, saved.holders if holds else (), share=share)
+                await self._hand_over(
+                    each, saved.holders if holds else (), saved.lost if holds else (), share=share
+                )
                 await self._relevel(each, loosen=found is None and not self.late)
         if conn.url != server.url:
             await agent_tool_rules.follow_server(
@@ -626,10 +629,16 @@ class Place:
                 )
 
     async def _hand_over(
-        self, conn: ConnectionRow, holders: Sequence[ConnectorTokenRow], *, share: bool
+        self,
+        conn: ConnectionRow,
+        holders: Sequence[ConnectorTokenRow],
+        lost: Collection[uuid.UUID],
+        *,
+        share: bool,
     ) -> None:
         """Each person's sign-in, still sealed: of two of one person the newest stays. Then, where
-        `share`, who may use the connection and the yeses that keep what works working."""
+        `share`, who may use the connection and the yeses that keep what works working. The runs
+        of those who sign in again (`lost`) go on after it."""
         signed_in: set[uuid.UUID] = set()
         for held in holders:
             if held.account_id is None:
@@ -653,11 +662,13 @@ class Place:
                 now=self.now,
             )
         if conn.kept_to_spaces:
+            if share:  # as `keep_data_servers`
+                await self._allow_runs(conn, () if self.late else None)
             return
         if share:
             await self._share(conn)
         if share or signed_in:
-            await self._allow(conn, signed_in)
+            await self._allow(conn, signed_in, lost)
 
     async def _share(self, conn: ConnectionRow) -> None:
         """One share to everyone here, or one to each person; where nobody can tell who they are,
@@ -694,7 +705,9 @@ class Place:
                 self.session, tenant_id=self.tenant_id, connection_id=conn.id, outside=True
             )
 
-    async def _allow(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
+    async def _allow(
+        self, conn: ConnectionRow, signed_in: Collection[uuid.UUID], lost: Collection[uuid.UUID]
+    ) -> None:
         """The channel yeses of an agent kept to channels, for its people and with no person for
         those from outside, each known person's for their private chats, and the standing yes of
         its routines, watches and workflows. What uses a person's own sign-in is allowed only for
@@ -723,8 +736,11 @@ class Place:
                 tenant_id=self.tenant_id, account_id=account_id, agent_id=self.agent_id
             )
             await connection_consents.allow(self.session, key, conn.id)
+        await self._allow_runs(conn, {*signed_in, *lost} if own else owners)
+
+    async def _allow_runs(self, conn: ConnectionRow, owners: Collection[uuid.UUID] | None) -> None:
         await move_runs.allow(
-            self.session, self.tenant_id, self.agent_id, askers.tasks, conn.id, owners
+            self.session, self.tenant_id, self.agent_id, self.askers.tasks, conn.id, owners
         )
 
 
@@ -836,6 +852,8 @@ async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id:
     for share in await store.list_shares(session, tenant_id=tenant_id):
         if share.connection_id == connection_id and not (share.requested_by or share.decided_by):
             await store.drop_share(session, tenant_id=tenant_id, share_id=share.id)
+    # The definition holds the server again, so the runs that lose the connection lose nothing.
+    await connection_run_asks.silence(session, tenant_id=tenant_id, connection_id=connection_id)
     await store.set_outside(
         session, tenant_id=tenant_id, connection_id=connection_id, outside=False
     )

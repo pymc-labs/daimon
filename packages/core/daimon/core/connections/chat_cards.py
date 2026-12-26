@@ -1,8 +1,8 @@
-"""Connection requests as cards in chat: one to each admin who may decide, the answer to the
-person who asked, and a note to the person a share names.
+"""Connection requests as cards in chat: one to each person `run_cards.admins_to_tell` names, and
+the answer to the person who asked.
 
-The words and the rules live here once. `follow_connection_requests` sends the cards, the
-answers and the notes by private message; an adapter hands each press to `press`, which
+The words and the rules live here once. `follow_connection_requests` sends the cards and the
+answers by private message; an adapter hands each press to `press`, which
 decides as the person who pressed, so the core's rules and refusals apply unchanged. No card
 place is stored: the pressed card shows the outcome, and a card of a request someone else
 decided answers so on press.
@@ -13,28 +13,24 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.config import Settings, env_admits
 from daimon.core.connections import inbox, requests, run_cards, words
-from daimon.core.connections.access import NO_CODING_TOOL_SIGN_IN
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
 from daimon.core.connections.presser import Presser, actor_of
-from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connection_run_asks as run_asks
-from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connection_run_asks import RunAskRow
-from daimon.core.stores.connections import ConnectionToolRow, ShareRow
+from daimon.core.stores.connections import ConnectionToolRow
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import publish_asks, views
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -51,12 +47,6 @@ Action = Literal["approve", "decline", "allow", "later"]
 OFF: Final = "Connections are off here. An admin can turn them on."
 UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in the web app."
 GONE: Final = "This request is gone. Nothing changed."
-NO_ADMIN: Final = "Ask an admin to ask Daimon for the open connection requests."
-USE_IT: Final = "Use it from your coding tool."
-#: Where coding tools have no sign-in: a connection is used through an agent there.
-USE_IT_IN_CHAT: Final = "Ask an agent here to use it."
-#: How long a request waits for its cards before the requester is told no admin can get it.
-TELL_AFTER: Final = timedelta(hours=1)
 
 #: Sends a card to one person privately: `(workspace, chat user id, card)`, where it went.
 CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
@@ -259,15 +249,14 @@ async def follow_connection_requests(
     links: WebAt,
     now: datetime,
 ) -> int:
-    """One round, by private message: each new request to its admins
-    (`publish_asks.reviewers`), each decision to its requester wherever it was decided, and
-    each share to the one person it names. A failed send is tried again next round, and one that
-    cannot go out yet (connections off, no admin to reach) later; the others go on."""
+    """One round, by private message: what a run lacks to whom `run_cards.tell` says, each new
+    request to `run_cards.admins_to_tell`, and each decision to its requester wherever it was
+    decided. A failed send is tried again next round, and one that cannot go out yet
+    (connections off) later; the others go on."""
     sm = deps.sessions
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
         decided = await queue.claim_untold(session, platform=platform, now=now)
-        shares = await store.claim_untold_shares(session, platform=platform, now=now)
         runs = await run_asks.claim_uncarded(session, platform=platform, now=now)
     moved = 0
     for ask in runs:
@@ -281,7 +270,7 @@ async def follow_connection_requests(
     for request in fresh:
         moved += await _isolated(
             sm,
-            _send_request(sm, settings, request, platform, send, links, now),
+            _send_request(sm, settings, request, platform, send, links),
             partial(queue.unclaim, request_id=request.id, claim="carded_at"),
             partial(queue.sent, request_id=request.id),
             now,
@@ -292,14 +281,6 @@ async def follow_connection_requests(
             _tell_outcome(sm, settings, request, platform, send),
             partial(queue.unclaim, request_id=request.id, claim="told_at"),
             partial(queue.sent, request_id=request.id),
-            now,
-        )
-    for share in shares:
-        moved += await _isolated(
-            sm,
-            _tell_share(deps, settings, share, platform, send),
-            partial(store.unclaim_share, share_id=share.id),
-            partial(store.share_sent, share_id=share.id),
             now,
         )
     return moved
@@ -389,8 +370,9 @@ async def _send_request(
     platform: str,
     send: CardSender,
     links: WebAt,
-    now: datetime,
 ) -> int | None:
+    """A new request to the people to tell of it. With none it waits in the list, and is not
+    sent to anyone later."""
     if request.payload.get("moved"):  # the move messages nobody; it waits in the list
         return 0
     if not await enabled(sm, settings, request.tenant_id, platform):
@@ -399,9 +381,11 @@ async def _send_request(
     if entry is None or entry.request.state != "open":
         return 0
     async with sm() as session:
-        admins = await publish_asks.reviewers(
-            session, settings, request.tenant_id, request.requested_by
+        users = await run_cards.admins_to_tell(
+            session, request.tenant_id, "share" if request.kind == "share" else "review"
         )
+        if not users:
+            return 0
         asker, owner = None, None
         if request.requested_by is not None:
             (asker,) = await publish_asks.names_of(
@@ -420,28 +404,16 @@ async def _send_request(
         web=await links(request.tenant_id, None, None),
     )
     sent = 0
-    for admin in admins:
+    for user in users:
         try:
             for card in cards:
-                await send(request.tenant_id, admin.platform_user_id, card)
+                await send(request.tenant_id, user, card)
         except Exception as err:
             # Boundary: a chat API call; the request still waits in the web app.
             log.warning("connection.request_card_failed", error=type(err).__name__)
             continue
         sent += 1
-    if sent:
-        return sent
-    if admins and now - request.created_at < TELL_AFTER:
-        return None  # the cards go out on a later try
-    async with sm.begin() as session:
-        first = await queue.mark_no_admin(session, request.id, now)
-    if first:
-        headline = f"🔐 No admin can get your request about {entry.name} by private message."
-        card = run_cards.card(headline, (NO_ADMIN,))
-        if await _tell_requester(sm, settings, request, platform, send, card) is None:
-            async with sm.begin() as session:  # the send failed: tell them on a later try
-                await queue.unmark_no_admin(session, request.id)
-    return None
+    return sent or None  # tried again later
 
 
 async def _tell_outcome(
@@ -490,66 +462,9 @@ async def _tell_requester(
         return None
 
 
-def shared_card(
-    name: str, *, agent: bool, address: str | None, platform: str | None = None
-) -> PostedCard:
-    """What the person a share names reads: what is shared, and where they use it."""
-    what = "The agent" if agent else "The connection"
-    if platform in NO_CODING_TOOL_SIGN_IN:
-        return run_cards.card(
-            f"🔗 {what} {name} is shared with you.", () if agent else (USE_IT_IN_CHAT,)
-        )
-    facts = (USE_IT, *(() if address is None else (f"Address to add to it: {address}",)))
-    return run_cards.card(f"🔗 {what} {name} is shared with you.", facts)
-
-
-async def _tell_share(
-    deps: Deps, settings: Settings, share: ShareRow, platform: str, send: CardSender
-) -> int | None:
-    """A share, by private message, to the one person it names where one reaches them."""
-    sm, tenant_id = deps.sessions, share.tenant_id
-    if not await enabled(sm, settings, tenant_id, platform):
-        return None
-    async with sm() as session:
-        user = await views.requester_dm(
-            session, settings.direct_message_policies, tenant_id, share.person_id
-        )
-        conn = (
-            await store.get_connection(
-                session, tenant_id=tenant_id, connection_id=share.connection_id
-            )
-            if share.connection_id is not None
-            else None
-        )
-    agent = (
-        await find_agent_by_derived_uuid(
-            deps.client, tenant_id=tenant_id, agent_id=share.agent_id, records=sm
-        )
-        if share.agent_id is not None
-        else None
-    )
-    name = conn.name if conn is not None else agent.name if agent is not None else None
-    if user is None or name is None:
-        log.info("connection.share_untold", share_id=str(share.id), reached=user is not None)
-        return 0
-    card = shared_card(
-        name,
-        agent=agent is not None,
-        address=hub_address(settings, platform),
-        platform=platform,
-    )
-    try:
-        return int(await send(tenant_id, user, card) is not None)
-    except Exception as err:
-        # Boundary: a chat API call; the share works whether or not this arrives.
-        log.warning("connection.share_tell_failed", error=type(err).__name__)
-        return 0
-
-
 __all__ = [
     "CUSTOM_ID_PATTERN",
     "GONE",
-    "NO_ADMIN",
     "OFF",
     "RETRY_AFTER",
     "UNAVAILABLE",
@@ -562,5 +477,4 @@ __all__ = [
     "parse_custom_id",
     "press",
     "request_cards",
-    "shared_card",
 ]

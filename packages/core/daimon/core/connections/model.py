@@ -92,10 +92,7 @@ class Waiting:
     """An admin has to decide; `request` is theirs to find."""
 
     request: ConnectionRequestRow
-    text: str = (
-        "Waiting for an admin. An admin gets a private message to decide it, "
-        "and you get one with the decision."
-    )
+    text: str = "Waiting for an admin. An admin can approve it in the web app or by asking Daimon."
 
 
 @dataclass(frozen=True, slots=True)

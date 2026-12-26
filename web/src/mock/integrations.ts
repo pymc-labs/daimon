@@ -304,7 +304,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!a?.buttons.length) return invalid("This request is no longer valid.")
     const { choice } = (await request.json()) as { choice: string | null }
     const name = a.headline.slice("Connect ".length, -1)
-    const [headline, facts] = choice === "cancel" ? [`${name} is not connected.`, []] : [`${name} is connected.`, [choice === "me" ? "Connected for you." : "Connected. An admin was asked to share it."]]
+    const [headline, facts] = choice === "cancel" ? [`${name} is not connected.`, []] : [`${name} is connected.`, [choice === "me" ? "Connected for you." : "Connected. An admin has to share it, in the web app or by asking Daimon."]]
     asked[String(params.id)] = { ...a, headline, facts, buttons: [] }
     return HttpResponse.json({ link: null })
   }),

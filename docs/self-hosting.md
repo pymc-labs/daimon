@@ -248,7 +248,9 @@ In the web app, admins also decide on the Connections tab.
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
 
-Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to, or in a private chat with someone named or signed in. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
+Routines, watches and workflows need no new yes from the person they run for. One whose person may not use the connection, or never signed in where each person does, stops using it, and nobody is asked. The dry run lists it. A workflow that someone else starts by a mention cannot use the connection in that run.
+
+An agent needs no new yes in the channels it is kept to, or in a private chat with someone named or signed in. Elsewhere an agent may ask a person once in each conversation.
 
 Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 

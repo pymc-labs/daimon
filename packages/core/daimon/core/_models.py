@@ -8922,9 +8922,8 @@ class ConnectionShare(Base):
     """Who may reach a connection, or an agent: everyone, one person or a Space. A share
     waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
     agent, not a column of any table. A share to a Space that no longer exists grants
-    nothing, until a Space of that name returns. `told_at` is when the person an approved
-    share names was told; `retry_at` holds back the next try. Erasure, and leaving the
-    workspace, delete the shares made to a person."""
+    nothing, until a Space of that name returns. `told_at` and `retry_at` are unused. Erasure,
+    and leaving the workspace, delete the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
@@ -9024,9 +9023,8 @@ class ConnectionRequest(Base):
     new skills. `requested_by` is NULL when Daimon raised it (tools,
     skills). At most one is open per connection, kind and share. A declined share request keeps
     its row with `share_id` cleared, so the requester is still told. `retry_at` holds back a card
-    or an answer that could not go out yet; `no_admin_at` is when the requester was told no admin
-    could get the card. Erasure deletes the account's open requests and clears the chat user id
-    from the rest."""
+    or an answer that could not go out yet; `no_admin_at` is unused. Erasure deletes the
+    account's open requests and clears the chat user id from the rest."""
 
     __tablename__ = "connection_requests"
     __table_args__ = (
@@ -9169,10 +9167,9 @@ RUN_ASK_STATES: Final = ("pending", "allowed", "declined", "failed")
 class ConnectionRunAsk(Base):
     """A routine, watch or workflow that was refused a connection for want of its owner's yes
     (`pending`: the owner is asked once), that its owner allowed (`allowed`), whose owner said
-    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner or,
-    with none, the admins are told once). `carded_at`
-    is when that message was claimed; the row outlives its owner's account, which leaves
-    `account_id` empty. It ends with the task or the connection."""
+    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner is
+    told once). `carded_at` is when that message was claimed; the row outlives its owner's
+    account, which leaves `account_id` empty. It ends with the task or the connection."""
 
     __tablename__ = "connection_run_asks"
     __table_args__ = (

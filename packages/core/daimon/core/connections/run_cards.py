@@ -5,7 +5,7 @@ this card, once: `follow` sends it by private message with the other connection 
 (`chat_cards.follow_connection_requests`), and the press comes back through `chat_cards.press`
 into `press` here. Only the person it runs for may answer; a second press shows what the first
 decided. When they cannot use the connection any more, they are told once, and with no owner left
-the admins are, found the way a workflow request finds its reviewers.
+the people `admins_to_tell` names are.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from daimon.core.stores.routines import get_routine
 from daimon.core.stores.watches import get_watch
 from daimon.core.stores.workflows import get_workflow
 from daimon.core.stores.workspace_members import list_chat_standings
-from daimon.core.workflows import publish_asks, views
+from daimon.core.workflows import views
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 RunAction = Literal["allow", "later"]
+AdminNote = Literal["share", "review", "ownerless"]
+"""What admins may be told: a request to share, tools or skills to review, or a task that lost a
+connection with nobody left it runs for."""
 GONE: Final = "This is gone. Nothing changed."
 NOT_YOURS: Final = "Only the person this runs for can answer this."
 ASK_AN_ADMIN: Final = "Ask an admin to share it with you again."
@@ -79,7 +82,7 @@ def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
 
 
 def lost_card(task: Task, connection: str, *, owner: bool) -> PostedCard:
-    """What the owner, or the admins where there is none, are told once: it cannot use it."""
+    """What the owner, or `admins_to_tell` where there is none, are told once: it cannot use it."""
     return card(
         f"🔐 {task.name} cannot use {connection} any more",
         (standing.LOST.format(name=connection), ASK_AN_ADMIN if owner else ASK_THEM),
@@ -166,6 +169,12 @@ async def _left(session: AsyncSession, person: Person) -> bool:
     return standing_of is not None and standing_of.synced and not standing_of.member
 
 
+async def admins_to_tell(session: AsyncSession, tenant_id: uuid.UUID, note: AdminNote) -> list[str]:
+    """The chat ids of the admins who get `note` by private message. Nobody, until a workspace
+    can choose who: what it is about waits in the web app and in Daimon's list of requests."""
+    return []
+
+
 async def tell(
     deps: Deps,
     settings: Settings,
@@ -174,7 +183,7 @@ async def tell(
     send: CardSender,
 ) -> int | None:
     """One ask's message: the card to its owner while they wait to answer, and once they cannot
-    use the connection any more, the notice to them, or to the admins where there is no owner.
+    use the connection any more, the notice to them, or to `admins_to_tell` with no owner left.
     0 where nobody can be reached or the task is gone, None to try again later."""
     sm = deps.sessions
     async with sm() as session:
@@ -211,10 +220,7 @@ async def tell(
             )
             users = [] if user is None else [user]
         else:
-            users = [
-                admin.platform_user_id
-                for admin in await publish_asks.reviewers(session, settings, ask.tenant_id, None)
-            ]
+            users = await admins_to_tell(session, ask.tenant_id, "ownerless")
     card = (
         ask_card(ask.id, task, conn.name)
         if state == "pending"
@@ -232,10 +238,12 @@ async def tell(
 
 __all__ = [
     "ASK_AN_ADMIN",
+    "AdminNote",
     "GONE",
     "NOT_YOURS",
     "RunAction",
     "Task",
+    "admins_to_tell",
     "ask_card",
     "custom_id",
     "lost_card",

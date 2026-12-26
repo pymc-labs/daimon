@@ -655,20 +655,19 @@ async def _lose_share(scene: Scene) -> None:
 
 @pytest.mark.parametrize(
     ("loss", "told"),
-    [(_leave_workspace, "u-ana"), (_lose_share, "u-ben")],
+    [(_leave_workspace, None), (_lose_share, "u-ben")],
     ids=["left_the_workspace", "share_lost"],
 )
-async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_who_can_help(
-    scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str
+async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_its_owner_alone(
+    scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str | None
 ) -> None:
-    """Claim 5: once the owner is erased or has left, the admins hear which routine lost which
-    connection, once; when only the share ended, its owner hears it, and the run still cannot
-    use the connection."""
+    """Claim 5: when only the share ended, the owner hears once which routine lost which
+    connection; once the owner has left, nobody is messaged. Either way the run cannot use it."""
     routine, _ = await _owned_by_ben(scene)
     await loss(scene)
     await _runs_without_its_yes(scene, routine)
     message = "🔐 Weekly report cannot use Tracker any more"
-    assert await _told(scene) == [(told, message)]
+    assert await _told(scene) == ([(told, message)] if told else [])
     await _runs_without_its_yes(scene, routine)
     assert await _told(scene) == [], "nobody is told twice"
 

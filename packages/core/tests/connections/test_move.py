@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -18,17 +19,21 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core._models import Routine, Tenant
 from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.authz import Subject
+from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings, McpSettings, TeamsSettings
-from daimon.core.connections import declared, move, move_sweep, moved, review
+from daimon.core.connections import calls, chat_cards, declared, move, move_sweep, moved, review
+from daimon.core.connections.agent_use import owner_turn
 from daimon.core.connections.deps import build
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import Person, Refused
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.mux_backend import resource_scope
+from daimon.core.posted_controls import PostedCard
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import (
     agent_backends,
@@ -43,8 +48,10 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.domain import Platform
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import Platform, Role
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.crypto import make_fernet
 from daimon.testing.db import sibling_nullpool_engine
@@ -618,7 +625,7 @@ async def test_the_dry_run_says_who_signs_in_again_and_the_move_messages_nobody(
     await install.signed_in(ana)
     await install.signed_in(ben)
     async with install.sessions.begin() as session:
-        await make_routine(
+        routine = await make_routine(
             session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id="101"
         )
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
@@ -629,6 +636,8 @@ async def test_the_dry_run_says_who_signs_in_again_and_the_move_messages_nobody(
     assert conn.sign_in == "person", "each person signs in themselves, as before"
     async with install.sessions() as session:
         assert await session.scalar(select(Routine.owner_notice)) is None
+        yes = await list_for_place(session, kind="routine", place_id=str(routine.id))
+    assert [each.account_id for each in yes] == [ana.account_id], "it goes on once she signs in"
 
 
 async def test_who_manages_it(install: Install) -> None:
@@ -946,6 +955,80 @@ async def test_runs_keep_the_server_and_the_dry_run_says_which_do_not(install: I
     assert [(each.account_id, each.connection_id) for each in yes] == [(ana.account_id, conn.id)], (
         "it runs on with no press"
     )
+
+
+async def test_the_move_and_its_undo_message_nobody_then_or_later(install: Install) -> None:
+    """Ana's routine runs on a server only Ben signed in to; both servers list tools after the
+    days for it, one with skills; and an admin is there to be told."""
+    ana, ben = install.people
+    sent: list[str] = []
+
+    async def send(_: uuid.UUID, user: str, card: PostedCard) -> object:
+        sent.append(f"{user}: {card.headline}")
+        return card
+
+    async def links(*_: object) -> None:
+        return None
+
+    async def deliver() -> list[str]:
+        await chat_cards.follow_connection_requests(
+            install.deps.changes, install.deps.settings,
+            platform="discord", send=send, links=links, now=install.now,
+        )  # fmt: skip
+        return sent
+
+    async def run(person: Person, routine: uuid.UUID, conn: ConnectionRow) -> bool:
+        place = CallPlace(
+            install.tenant_id, "routine", "discord", "dm", person.account_id, None, None,
+            routine_id=routine,
+        )  # fmt: skip
+        async with install.sessions() as session:
+            caller = calls.ByAgent(await owner_turn(session, place, AGENT_ID), AsyncMock())
+        work = AsyncMock(return_value=None)
+        done = await calls.used(install.deps, caller, conn.key, "search", work)
+        return not isinstance(done, Refused)
+
+    install.agent()
+    await install.own(ben)
+    install.agent("agent_2", name="wiki", url="https://wiki.example.com/mcp")
+    async with install.sessions.begin() as session:
+        await set_role(session, ben.account_id, Role.ADMIN)
+        await set_dm_enabled(session, tenant_id=install.tenant_id, enabled=True)
+        theirs, bens = [
+            await make_routine(
+                session,
+                tenant=install.tenant,
+                agent_id=AGENT_ID,
+                agent_name=f"of {person.platform_user_id}",
+                created_by_user_id=person.platform_user_id,
+            )
+            for person in (ana, ben)
+        ]
+    planned = {
+        each.server: each for each in await move_sweep.plan(install.deps, [install.tenant_id])
+    }
+    assert (planned["docs"].stops, planned["wiki"].stops) == (("of 101",), ())
+
+    install.down = True
+    await install.sweep()
+    install.now = NOW + timedelta(days=8)
+    [docs], [wiki] = await install.held(), await install.held("agent_2")
+    async with install.sessions.begin() as session:
+        skill = SkillEntry(uri="skill://a", name="a", frontmatter={}, files=())
+        await review.note_skills(session, wiki, [skill])
+        for conn in (docs, wiki):
+            await review.note_listing(session, conn, [{"name": "search"}], now=install.now)
+    assert [await run(ana, theirs.id, docs), await run(ben, bens.id, docs)] == [False, True]
+    assert await deliver() == []
+    async with install.sessions() as session:
+        waiting = await connection_requests.list_open(session, tenant_id=install.tenant_id)
+    assert sorted(each.kind for each in waiting) == ["skills", "tools", "tools"], "in the list"
+
+    await move.undo(install.deps, install.tenant_id)
+    assert not await run(ben, bens.id, docs), "his agent has the server itself again"
+    await run(ana, theirs.id, docs)
+    install.now += timedelta(days=1)
+    assert await deliver() == []
 
 
 async def _declare(install: Install, *others: Install, agent: str = "agent_1") -> None:

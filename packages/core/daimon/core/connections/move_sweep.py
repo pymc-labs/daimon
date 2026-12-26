@@ -15,7 +15,7 @@ import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
-from daimon.core.connections import definitions, move_runs, moved, review
+from daimon.core.connections import declared, definitions, move_runs, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
 from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
@@ -24,6 +24,7 @@ from daimon.core.connections.move import (
     APPROVE_FOR,
     NotYet,
     Place,
+    Saved,
     keep_data_servers,
     move_agent,
     read_saved,
@@ -186,6 +187,13 @@ async def list_moved(deps: CallDeps) -> bool:
                         )
                     if look.listed is not None:
                         await review.note_listing(session, conn, look.listed, now=now)
+                if look.needs is not None:
+                    log.warning(
+                        "connection.move_needs",
+                        connection_id=str(connection_id),
+                        connection=conn.name,
+                        needs=look.needs,
+                    )
                 return look
             except Exception:  # named boundary: one server must not stop the others
                 log.warning(
@@ -330,7 +338,8 @@ class Planned:
     """The people, by platform user id, whose sign-in only the provider holds."""
     needs: Need | None
     stops: tuple[str, ...]
-    """The routines, watches and workflows that lose it: who they run for may not use it."""
+    """The routines, watches and workflows that lose it: who they run for may not use it, or
+    never signed in to it."""
 
 
 async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
@@ -370,8 +379,14 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
     return [each for planned in found for each in planned]
 
 
-async def _stops(place: Place, agent: BetaManagedAgentsAgent, asked: CouldAsk) -> tuple[str, ...]:
-    """What runs for someone who may not use a server of the agent once it moved."""
+async def _stops(
+    place: Place, agent: BetaManagedAgentsAgent, asked: CouldAsk, saved: Saved
+) -> tuple[str, ...]:
+    """What runs for someone who may not use the server once it moved, or never signed in to one
+    where each person does (`Place._allow`). An agent whose people cannot be told loses nothing
+    yet."""
+    if asked.people is not None and not asked.people:
+        return ()
     tasks = await move_runs.tasks_of(
         place.session, place.settings, place.tenant, agent, now=place.now
     )
@@ -382,10 +397,13 @@ async def _stops(place: Place, agent: BetaManagedAgentsAgent, asked: CouldAsk) -
         )
         if row.platform == place.tenant.platform
     }
+    signed_in = {*saved.lost, *(row.account_id for row in saved.holders)}
     return tuple(
         task.name
         for task in tasks
-        if task.owner is None or (asked.people is not None and task.owner not in may)
+        if task.owner is None
+        or (asked.people is not None and task.owner not in may)
+        or (saved.sign_in == "person" and task.owner not in signed_in)
     )
 
 
@@ -407,7 +425,7 @@ async def _planned(
             (await get_account_with_tenant(session, account_id=account_id), account_id)
             for account_id in (saved.lost if saved.sign_in == "person" else ())
         ]
-        stops = await _stops(place, agent, asked)
+        stops = await _stops(place, agent, asked, saved)
     if server.declared is not None:  # only a call for a person can ask it
         look = Look(None, "signed")
     else:
@@ -434,6 +452,12 @@ async def _planned(
             (note.name, note.kind, moved.level([says], note.name, review.hints_of(note.snapshot)))
             for note in review.tool_notes(review.one_per_name(look.listed))
         )
+    # Spaces say who reaches a data server, and nobody could use one that wants a sign-in nobody
+    # ever made.
+    in_spaces = {kept.name for kept, _ in declared.reads_of(deps.settings.mcp_identity)}
+    loses_nothing = server.declared in in_spaces or (
+        look.sign_in == "person" and saved.sign_in != "person"
+    )
     return Planned(
         tenant_id=tenant_id,
         agent_name=agent.name,
@@ -448,6 +472,5 @@ async def _planned(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)
         ),
         needs=look.needs,
-        # With a sign-in of their own, each is asked for theirs.
-        stops=() if look.sign_in == "person" else stops,
+        stops=() if loses_nothing else stops,
     )

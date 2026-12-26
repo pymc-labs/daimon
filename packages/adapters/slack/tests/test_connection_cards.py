@@ -27,9 +27,9 @@ from daimon.adapters.slack.direct_messages import handle_direct_message
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings, SlackSettings
-from daimon.core.connections import connect, requests
+from daimon.core.connections import connect, inbox, requests
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.chat_cards import follower
+from daimon.core.connections.chat_cards import follower, request_cards
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -609,7 +609,8 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     link = next(link for link in self_links(scene) if link.startswith(_ROOT))
     await finish_sign_in(scene.deps, link)
     assert await scene.goes_on() == [(scene.accounts[MEMBER], _THREAD, _WORK)]
-    assert [card["text"] for card in await scene.admin_cards()] == ["🔐 Review new tools"]
+    assert [request.kind for request in await scene.open_requests()] == ["tools"]
+    assert await scene.admin_cards() == [], "it waits, and messages nobody"
 
 
 async def test_a_card_that_ran_out_is_marked_and_never_opens_the_form(scene: Scene) -> None:
@@ -633,9 +634,15 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
         scene.deps.changes, Actor(member, admin=False), conn.id, audience="everyone"
     )
     [request] = await scene.open_requests()
-    [card] = await scene.admin_cards()
+    assert await scene.admin_cards() == [], "it waits, and messages nobody"
+    entry = await inbox.asked(scene.runtime.sessionmaker, scene.tenant_id, request.id)
+    assert entry is not None
+    [card] = request_cards(entry, asker=None, who=None, owner=None, web=None)
     scene.clear()
-    assert card["channel"] == ADMIN and f"cnr:{request.id}:" in str(card)
+    await card_sender(scene.runtime)(scene.tenant_id, ADMIN, card)
+    [sent] = scene.posted()
+    scene.clear()
+    assert sent["channel"] == ADMIN and f"cnr:{request.id}:" in str(sent)
     await scene.decide(MEMBER, request.id)
     assert "Only an admin" in scene.private() and not scene.card_now()
     scene.clear()

@@ -18,9 +18,11 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.teams.connection_cards import BUSY, WORKING
 from daimon.adapters.teams.http_service import TeamsHttpService
+from daimon.adapters.teams.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings
-from daimon.core.connections import connect, requests
+from daimon.core.connections import connect, inbox, requests
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.chat_cards import request_cards
 from daimon.core.connections.model import Actor, Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -533,8 +535,17 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
     [conn] = await scene.connections()
     member = Actor(scene.person("member"), admin=False)
     await requests.share(scene.deps.changes, member, conn.id, audience="everyone")
+    async with scene.deps.upstream.sessions() as session:
+        [request] = await queue.list_open(session, tenant_id=TENANT)
     before = len(scene.teams.activity_requests)
     await scene.round()
+    assert scene.teams.activity_requests[before:] == [], "it waits, and messages nobody"
+    entry = await inbox.asked(scene.deps.upstream.sessions, TENANT, request.id)
+    assert entry is not None
+    [card] = request_cards(entry, asker=None, who=None, owner=None, web=None)
+    chats = scene.service.turns._direct  # pyright: ignore[reportPrivateUsage]
+    assert chats is not None
+    await card_sender(scene.deps.upstream.sessions, chats, tenant_id=TENANT)(TENANT, ADMIN, card)
     [sent] = scene.teams.activity_requests[before:]
     assert DIRECT_CHAT_ID in sent.url, "to the admin's own chat"
     assert_teams_accepts(sent)

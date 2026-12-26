@@ -23,8 +23,7 @@ from daimon.core._models import (
     Tenant,
 )
 from daimon.core.errors import StoreError
-from daimon.core.stores import CLAIM_LAPSES, claimable, connection_consents, locked_batch_ids
-from daimon.core.stores.connection_requests import TELL_FOR
+from daimon.core.stores import connection_consents
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import CursorResult, delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
@@ -502,53 +501,6 @@ async def delete_shares_for_account(
     if tenant_id is not None:
         stmt = stmt.where(ConnectionShare.tenant_id == tenant_id)
     return cast(CursorResult[Any], await session.execute(stmt)).rowcount
-
-
-async def claim_untold_shares(
-    session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
-) -> list[ShareRow]:
-    """Shares to one person on `platform`, approved within `TELL_FOR` and not yet told to them,
-    claimed (`told_at` set; one not marked told by `share_sent` within `CLAIM_LAPSES` is claimed
-    again). The person who made or approved a share is never told it."""
-    ids = locked_batch_ids(
-        select(ConnectionShare.id)
-        .where(
-            ConnectionShare.state == "approved",
-            ConnectionShare.audience == "person",
-            claimable(ConnectionShare.told_at, ConnectionShare.retry_at, now),
-            ConnectionShare.decided_at >= now - TELL_FOR,
-            ConnectionShare.person_id.is_distinct_from(ConnectionShare.requested_by),
-            ConnectionShare.person_id.is_distinct_from(ConnectionShare.decided_by),
-            ConnectionShare.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
-        )
-        .order_by(ConnectionShare.decided_at),
-        limit,
-    )
-    rows = await session.scalars(
-        update(ConnectionShare)
-        .where(ConnectionShare.id.in_(ids))
-        .values(told_at=now, retry_at=now + CLAIM_LAPSES)
-        .returning(ConnectionShare)
-    )
-    return [ShareRow.model_validate(r) for r in rows]
-
-
-async def share_sent(session: AsyncSession, share_id: uuid.UUID) -> None:
-    """A claimed share's message went out: the claim is not claimed again."""
-    await session.execute(
-        update(ConnectionShare).where(ConnectionShare.id == share_id).values(retry_at=None)
-    )
-
-
-async def unclaim_share(
-    session: AsyncSession, share_id: uuid.UUID, *, retry_at: datetime | None = None
-) -> None:
-    """Give back a share's claim, to be tried again from `retry_at` (the next round if None)."""
-    await session.execute(
-        update(ConnectionShare)
-        .where(ConnectionShare.id == share_id)
-        .values(told_at=None, retry_at=retry_at)
-    )
 
 
 async def note_tools(

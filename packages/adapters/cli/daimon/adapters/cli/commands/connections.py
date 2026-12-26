@@ -83,7 +83,8 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
             lines.append(f"  {_NEEDS[each.needs]}")
         if each.stops:
             lines.append(
-                f"  runs that lose it, as their owner may not use it: {', '.join(each.stops)}"
+                "  runs that lose it, as their owner may not use it or never signed in: "
+                f"{', '.join(each.stops)}"
             )
     return lines
 

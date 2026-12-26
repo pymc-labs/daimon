@@ -81,7 +81,7 @@ async def test_move_shows_then_moves_then_puts_back(
     shown = await run(dry_run=True)
     assert f"helper: docs ({_URL}), no sign-in" in shown and "no answer now" in shown
     assert "who may use it: everyone here" in shown
-    assert "runs that lose it, as their owner may not use it: Agent One" in shown
+    assert "runs that lose it, as their owner may not use it or never signed in: Agent One" in shown
     assert all(f"--tenant {tenant.id}" in shown for tenant in tenants), "how to move one alone"
     assert held() == before, "a dry run changes nothing"
 

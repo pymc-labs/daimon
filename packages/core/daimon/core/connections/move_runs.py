@@ -12,7 +12,7 @@ from typing import Any
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import Settings
 from daimon.core.connections import standing
-from daimon.core.stores import identity, routines, watches, workflows
+from daimon.core.stores import connection_run_asks, identity, routines, watches, workflows
 from daimon.core.stores.connection_run_asks import TaskKind
 from daimon.core.stores.domain import TenantRow
 from daimon.core.workflows.catalog import agent_key
@@ -86,9 +86,23 @@ async def allow(
     connection_id: uuid.UUID,
     people: Collection[uuid.UUID] | None,
 ) -> None:
-    """The standing yes of each task whose owner is one of `people` (None: anyone)."""
+    """The standing yes of each task whose owner is one of `people` (None: anyone). The other
+    owners are noted as asked, so no run ever asks them."""
     for task in tasks:
-        if task.owner is not None and (people is None or task.owner in people):
+        if task.owner is None:
+            continue
+        if people is not None and task.owner not in people:
+            await connection_run_asks.open_ask(
+                session,
+                tenant_id=tenant_id,
+                account_id=task.owner,
+                agent_id=agent_id,
+                kind=task.kind,
+                place_id=task.id,
+                connection_id=connection_id,
+                state="declined",
+            )
+        else:
             await standing.allow(
                 session,
                 tenant_id=tenant_id,

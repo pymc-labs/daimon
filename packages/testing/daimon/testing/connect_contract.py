@@ -249,7 +249,8 @@ async def for_everyone_by_a_member(chat: ConnectChat) -> None:
     assert await chat.press("member", row, EVERYONE) == Told()
     left = await _left(chat, "member")
     assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
-    assert "An admin was asked to share it." in (await chat.card(row)).words
+    waits = "An admin has to share it, in the web app or by asking Daimon."
+    assert waits in (await chat.card(row)).words
 
 
 async def only_for_me(chat: ConnectChat) -> None:
