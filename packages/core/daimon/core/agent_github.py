@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -185,6 +185,13 @@ class ResyncResults(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     results: list[SyncedSkill]
+    moved: list[str] = []
+    """Sources skipped because their files changed after `approve` read them."""
+
+
+#: Told the agent's name, what each readable source would change and the sources that
+#: could not be read; False stops the resync before anything is changed.
+ApproveResync = Callable[[str, list[SourcePlan], list[SyncedSkill]], Awaitable[bool]]
 
 
 @dataclass(frozen=True)
@@ -809,12 +816,13 @@ async def resync(
     ma_agent_id: str,
     sync: SkillResyncDeps,
     audited: ChangeRecorder | None = None,
-    gate: SyncGate | None = None,
+    approve: ApproveResync | None = None,
 ) -> ResyncResults:
     """Sync the agent's repo skills now from their recorded sources; a no-op change is skipped.
 
-    A `gate` sees what each source would change before it does; a source it declines changes
-    nothing, and a run that declined any is not audited as a sync.
+    With `approve`, every source is read first and `approve` sees all of them before the first
+    upload; if it says no, nothing at all is changed. A source whose files changed between
+    that read and its sync is skipped and named in `moved`; the run is audited with it.
 
     Holds each source's push-queue lock throughout, so a push sync or another
     manual one of the same branch, in any process, gets a conflict instead.
@@ -830,21 +838,23 @@ async def resync(
         )
         sources = repo_sources(target.agent, rows, target.agent_id)
     results: list[SyncedSkill] = []
-    declined = False
-
-    async def watched(plan: SourcePlan) -> bool:
-        nonlocal declined
-        allowed = gate is None or await gate(plan)
-        declined = declined or not allowed
-        return allowed
-
+    moved: list[str] = []
+    gate: SyncGate | None = None
     refs = {(s.repo, f"refs/heads/{s.branch}") for s in sources}
     async with hold_resync_locks(deps.session_factory, refs) as free:
         if not free:
             raise AgentEditError("A sync is running. Try again when it ends.", kind="conflict")
-        for source in sources:
-            results.extend(
-                await _resync_one(
+        if approve is not None:
+            read: dict[tuple[str, str, str], SourcePlan] = {}
+            unreadable: list[SyncedSkill] = []
+            for source in sources:
+                seen: list[SourcePlan] = []
+
+                async def collect(plan: SourcePlan, seen: list[SourcePlan] = seen) -> bool:
+                    seen.append(plan)
+                    return False
+
+                outcome = await _resync_one(
                     deps,
                     actor,
                     target,
@@ -852,21 +862,39 @@ async def resync(
                     sync,
                     agent_name,
                     app=(app_id, app_key),
-                    gate=None if gate is None else watched,
+                    gate=collect,
+                )
+                if seen:
+                    read[(seen[0].repo_url, seen[0].branch, seen[0].path)] = seen[0]
+                else:
+                    unreadable.extend(r for r in outcome if r.action in ("skipped", "failed"))
+            if not await approve(agent_name, list(read.values()), unreadable):
+                return ResyncResults(results=[])
+
+            async def same_as_read(plan: SourcePlan) -> bool:
+                if read.get((plan.repo_url, plan.branch, plan.path)) == plan:
+                    return True
+                moved.append(plan.repo_url)
+                return False
+
+            gate = same_as_read
+        for source in sources:
+            results.extend(
+                await _resync_one(
+                    deps, actor, target, source, sync, agent_name, app=(app_id, app_key), gate=gate
                 )
             )
-    if declined:
-        return ResyncResults(results=results)
+    note = f"; {len(moved)} changed after approval and were skipped" if moved else ""
     async with deps.session_factory() as session, session.begin():
         await _audit(
             session,
             actor,
             target,
             tool="github_resync",
-            reason=f"{len(sources)} source(s) resynced",
+            reason=f"{len(sources) - len(moved)} source(s) resynced{note}",
             audited=audited,
         )
-    return ResyncResults(results=results)
+    return ResyncResults(results=results, moved=moved)
 
 
 async def _resync_one(

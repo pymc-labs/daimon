@@ -10,7 +10,6 @@ from __future__ import annotations
 import datetime
 import time
 import uuid
-from collections.abc import Awaitable, Callable
 from typing import Literal
 
 import anthropic
@@ -23,12 +22,18 @@ from anthropic.types.beta import (
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.resource_ports import mcp_scope, walk_skill_versions
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import (
     _auth,  # pyright: ignore[reportPrivateUsage]
     _require_admin,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._rule_view import CallerView, load_caller_view, load_skill_owners
+from daimon.adapters.mcp.tools._skill_change import (
+    Plan,
+    bind,
+    is_confirmed_write,
+    next_step,
+    refuse_if_changed,
+)
 from daimon.adapters.mcp.tools.agents import (
     _reject_system_agent,  # pyright: ignore[reportPrivateUsage]
 )
@@ -60,8 +65,8 @@ from daimon.core.skill_listing import find_library_row, library_rows, reads_cata
 from daimon.core.skills.attachments import delete_skill_unless_attached, still_attached_message
 from daimon.core.skills.discover import DiscoveredSkill
 from daimon.core.skills.fetch import GitHubFetchError
-from daimon.core.skills.pipeline import fetched_skills, run_skill_sync
-from daimon.core.skills.plan import confirmation_hash, digest, plan_import, plan_text
+from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.plan import package_digest, plan_import, plan_text
 from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.seeded_skills import list_seeded_skill_names, load_seeded_skill
@@ -228,10 +233,12 @@ async def _attach_synced_skills(
     return f"Attached to '{agent_name}'."
 
 
-_PREVIEW_AGAIN = (
-    "The repository changed since the preview, so nothing was imported. Call sync_skills "
-    "without content_hash to preview it again."
-)
+class _Previewed(Exception):
+    """Raised inside the import, after the repository is read and before anything is imported."""
+
+    def __init__(self, plan: Plan) -> None:
+        super().__init__("preview")
+        self.plan = plan
 
 
 async def _sync_plan(
@@ -244,7 +251,7 @@ async def _sync_plan(
     path: str,
     agent_name: str | None,
     agent_id: uuid.UUID | None,
-) -> tuple[str, str]:
+) -> Plan:
     """What importing `found` would do, in words, and the hash that names it and its files."""
     async with runtime.session_factory() as session:
         seeded = await list_seeded_skill_names(session, tenant_id=auth.tenant_id)
@@ -256,131 +263,11 @@ async def _sync_plan(
         seeded_skill_names=seeded,
     )
     text = (
-        f"Imports skills from {url}, branch {branch}, folder {path or 'the top of the repo'}. "
-        f"{plan_text(items)} "
-        + (f"Attaches the imported skills to {agent_name}." if agent_name else "Attaches none.")
+        (f"Attaches the imported skills to {agent_name}. " if agent_name else "Attaches none. ")
+        + f"{plan_text(items)} "
+        + f"From {url}, branch {branch}, folder {path or 'the top of the repo'}."
     )
-    bound = confirmation_hash(
-        url, branch, path, str(agent_id or ""), text, digest(skill.skill_dir for skill in found)
-    )
-    return text, bound
-
-
-def _must_match_preview(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    content_hash: str,
-    shown: str | None,
-    url: str,
-    branch: str,
-    path: str,
-    agent_name: str | None,
-    agent_id: uuid.UUID | None,
-) -> Callable[[list[DiscoveredSkill]], Awaitable[None]]:
-    async def verify(found: list[DiscoveredSkill]) -> None:
-        text, bound = await _sync_plan(
-            runtime,
-            auth,
-            found,
-            url=url,
-            branch=branch,
-            path=path,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-        if bound != content_hash or shown != text:
-            raise ToolError(_PREVIEW_AGAIN)
-
-    return verify
-
-
-async def _sync_preview_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    url: str,
-    branch: str,
-    path: str,
-    agent_name: str | None,
-    expected_ma_agent_id: str | None,
-    origin_context_id: str | None,
-) -> SkillSyncResult:
-    """Read the repository and say what an import would do. Nothing is imported."""
-    _require_admin(auth, action=DelegatedAction.SKILLS)
-    agent_id: uuid.UUID | None = None
-    if agent_name is not None:
-        agent = await resolve_setup_agent(
-            runtime, auth, name=agent_name, expected_ma_agent_id=expected_ma_agent_id
-        )
-        _reject_system_agent(agent)
-        await require_unsealed_agent(runtime, auth, agent)
-        agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
-    async with httpx.AsyncClient(timeout=30.0) as http:
-        token = await _resolve_sync_token(runtime, auth, url, http, agent_id=agent_id)
-        try:
-            async with fetched_skills(
-                http,
-                url=url,
-                branch=branch,
-                path=path,
-                token=token,
-                max_tarball_bytes=runtime.settings.github.max_tarball_bytes,
-                max_tarball_decompressed_bytes=(
-                    runtime.settings.github.max_tarball_decompressed_bytes
-                ),
-            ) as found:
-                text, bound = await _sync_plan(
-                    runtime,
-                    auth,
-                    found,
-                    url=url,
-                    branch=branch,
-                    path=path,
-                    agent_name=agent_name,
-                    agent_id=agent_id,
-                )
-        except GitHubFetchError as exc:
-            if exc.status_code == 404 and token is None:
-                if agent_name is not None and origin_context_id is not None:
-                    await _github_connect_impl(
-                        runtime,
-                        auth,
-                        origin_context_id=origin_context_id,
-                        agent_name=agent_name,
-                        expected_ma_agent_id=expected_ma_agent_id,
-                        repo_name=url.removeprefix("https://github.com/").removesuffix(".git"),
-                        required_ability="read",
-                    )
-                    raise ToolError(
-                        f"No active GitHub App grant for {url!r}. "
-                        "The Connect GitHub button was posted."
-                    ) from exc
-                raise ToolError(
-                    f"No GitHub credential was available for {url!r}, and an unauthenticated "
-                    "fetch got HTTP 404, which GitHub returns for a private repo as well as a "
-                    "missing one. If it is private, call `github_connect` for this agent and "
-                    "repo; if it is public, re-check the url and branch."
-                ) from exc
-            raise ToolError(str(exc)) from exc
-        except DaimonError as exc:
-            raise ToolError(str(exc)) from exc
-    return SkillSyncResult(
-        source_url=url,
-        branch=branch,
-        path=path,
-        outcomes=[],
-        registry_count=0,
-        attached_count=0,
-        status="preview",
-        plan=text,
-        content_hash=bound,
-        summary=(
-            f"Nothing is imported yet. {text} Show this to the person. Only after they say "
-            f"yes, call sync_skills again with the same arguments, content_hash='{bound}', "
-            "preview set to the plan above unchanged, and your origin_context_id; they approve "
-            "it once more on the card."
-        ),
-    )
+    return Plan(text, bind(url, branch, path, str(agent_id or ""), text, package_digest(found)))
 
 
 async def _sync_impl(
@@ -394,9 +281,12 @@ async def _sync_impl(
     origin_context_id: str | None = None,
     content_hash: str | None = None,
     shown: str | None = None,
+    *,
+    preview: bool = False,
 ) -> SkillSyncResult:
-    """Import the skills of a repository: all it holds now, or, with `content_hash`, exactly
-    what the preview showed (a changed repository imports nothing)."""
+    """Import the repository's skills. With `preview`, only say what that would do; with
+    `content_hash`, import exactly what that plan showed (a changed repository imports
+    nothing). The tool entry always passes one of the two."""
     _require_admin(auth, action=DelegatedAction.SKILLS)
     agent_id: uuid.UUID | None = None
     if agent_name is not None:
@@ -411,6 +301,23 @@ async def _sync_impl(
         agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     async with runtime.session_factory() as session:
         seeded_skill_names = await list_seeded_skill_names(session, tenant_id=auth.tenant_id)
+
+    async def verify(found: list[DiscoveredSkill]) -> None:
+        plan = await _sync_plan(
+            runtime,
+            auth,
+            found,
+            url=url,
+            branch=branch,
+            path=path,
+            agent_name=agent_name,
+            agent_id=agent_id,
+        )
+        if preview:
+            raise _Previewed(plan)
+        if content_hash is not None:
+            refuse_if_changed("sync_skills", plan, content_hash=content_hash, preview=shown)
+
     async with httpx.AsyncClient(timeout=30.0) as http:
         token = await _resolve_sync_token(
             runtime,
@@ -423,19 +330,7 @@ async def _sync_impl(
             outcomes = await run_skill_sync(
                 runtime.client,
                 http,
-                verify=None
-                if content_hash is None
-                else _must_match_preview(
-                    runtime,
-                    auth,
-                    content_hash=content_hash,
-                    shown=shown,
-                    url=url,
-                    branch=branch,
-                    path=path,
-                    agent_name=agent_name,
-                    agent_id=agent_id,
-                ),
+                verify=verify,
                 url=url,
                 branch=branch,
                 path=path,
@@ -483,6 +378,19 @@ async def _sync_impl(
                     "the url and branch."
                 ) from exc
             raise ToolError(str(exc)) from exc
+        except _Previewed as stop:
+            return SkillSyncResult(
+                source_url=url,
+                branch=branch,
+                path=path,
+                outcomes=[],
+                registry_count=0,
+                attached_count=0,
+                status="preview",
+                plan=stop.plan.text,
+                content_hash=stop.plan.hash,
+                summary=next_step("sync_skills", stop.plan),
+            )
         except DaimonError as exc:
             raise ToolError(str(exc)) from exc
 
@@ -691,19 +599,12 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         arguments, the preview's ``content_hash`` and its ``plan`` as ``preview``. The person
         approves it on a card. A repository that changed since the preview imports nothing."""
         auth = await _auth(ctx)
-        if content_hash is None:
-            return await _sync_preview_impl(
-                runtime,
-                auth,
-                url,
-                branch,
-                path,
-                agent_name,
-                expected_ma_agent_id,
-                origin_context_id,
-            )
-        await require_card(
-            runtime, auth, tool_name="sync_skills", origin_context_id=origin_context_id
+        await is_confirmed_write(
+            runtime,
+            auth,
+            tool="sync_skills",
+            content_hash=content_hash,
+            origin_context_id=origin_context_id,
         )
         return await _sync_impl(
             runtime,
@@ -716,6 +617,7 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id,
             content_hash=content_hash,
             shown=preview,
+            preview=content_hash is None,
         )
 
     @mcp.tool

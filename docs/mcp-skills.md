@@ -46,12 +46,18 @@ Self-hosted agents follow too, from Daimon's own library.
 ## Skills changed from chat ask first
 
 An agent that imports skills from GitHub, edits a skill's files or refreshes its
-repo skills first shows a preview. It names the repository, branch and folder,
-the skills it adds, the library skills it replaces and the agent that gets them.
+repo skills first shows a plan. It names the skills it replaces and removes, the
+agent that gets them, and the repository, branch and folder.
 
-You approve that same preview on a confirmation card. If the repository changed
-after the preview, nothing is imported and the agent must preview again.
+You approve that same plan on a confirmation card. A long plan is cut on the card,
+and the card says how much is not shown; the agent shows all of it in the chat.
+If the repository changed after the plan, nothing is imported and the agent must
+show it again.
 
-A routine, a scheduled run or an agent key is refused. The web app, the
-`daimon` command line and Daimon's own sync of a repository an admin connected
-work as before. With approval cards turned off, these tools do nothing from chat.
+A routine, a scheduled run or an agent key is refused. The `daimon` command line
+and Daimon's own sync of a repository an admin connected work as before. With
+approval cards turned off, these tools do nothing from chat.
+
+<!-- knowledge: web -->
+The web app works as before: you press the button yourself, so there is no card.
+<!-- /knowledge -->

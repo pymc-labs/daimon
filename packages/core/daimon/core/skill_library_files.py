@@ -51,6 +51,7 @@ __all__ = [
     "create_library_skill",
     "custom_skill_names",
     "fork_library_skill",
+    "library_save_target",
     "read_library_files",
     "restore_library_version",
     "save_library_files",
@@ -165,6 +166,13 @@ async def _publish(
         async with deps.session_factory() as session, session.begin():
             await audited(session, _target(name, version))
     return SkillRef(id=skill_id, name=name, version=version)
+
+
+async def library_save_target(
+    deps: AgentEditDeps, *, actor: AgentActor, skill_id: str
+) -> tuple[str, str]:
+    """The skill's name and latest version, refused unless the actor may edit the library."""
+    return await _custom(deps, actor, skill_id, verb="edited")
 
 
 async def save_library_files(

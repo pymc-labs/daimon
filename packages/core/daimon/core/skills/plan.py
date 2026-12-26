@@ -12,12 +12,12 @@ import hashlib
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Literal
 
 from anthropic import AsyncAnthropic
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.skill_listing import find_library_row
+from daimon.core.skill_zip import build_skill_zip
 from daimon.core.skills.discover import DiscoveredSkill
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -54,31 +54,63 @@ async def plan_import(
     return items
 
 
+def changes_text(
+    *,
+    adds: Sequence[str] = (),
+    replaces: Sequence[str] = (),
+    removes: Sequence[str] = (),
+    refused: Sequence[str] = (),
+) -> str:
+    """What a change does to skills, in plain words, the losses first.
+
+    Each group gives its count and every name, so a person who reads only the start of
+    the text has seen what is replaced and removed before what is added.
+    """
+    parts = [
+        f"{label} {len(names)}: {', '.join(names)}."
+        for label, names in (
+            ("Replaces", replaces),
+            ("Removes", removes),
+            ("Cannot take", refused),
+            ("Adds", adds),
+        )
+        if names
+    ]
+    return " ".join(parts) or "No skills found."
+
+
 def plan_text(items: Iterable[PlanItem]) -> str:
-    """The plan in plain words, as a person reads it on the card."""
+    """`changes_text` for the plan items of an import."""
     ordered = list(items)
-    parts: list[str] = []
-    for action, label in (("adds", "Adds"), ("replaces", "Replaces"), ("refused", "Cannot take")):
-        named = [
+
+    def named(action: PlanAction) -> list[str]:
+        return [
             f"{item.name} ({item.note})" if item.note else item.name
             for item in ordered
             if item.action == action
         ]
-        if named:
-            parts.append(f"{label}: {', '.join(named)}.")
-    return " ".join(parts) or "No skills found."
+
+    return changes_text(adds=named("adds"), replaces=named("replaces"), refused=named("refused"))
 
 
-def digest(skill_dirs: Iterable[Path]) -> str:
-    """A hash of every file under each directory, by relative path, in a fixed order."""
+def digest(parts: Iterable[tuple[str, str]]) -> str:
+    """One hash over skills given as (name, hash of the archive that is uploaded for it)."""
     h = hashlib.sha256()
-    for root in sorted(skill_dirs):
-        for path in sorted(root.rglob("*")):
-            if path.is_file():
-                h.update(str(path.relative_to(root)).encode())
-                h.update(b"\0")
-                h.update(hashlib.sha256(path.read_bytes()).digest())
+    for name, content in sorted(parts):
+        h.update(f"{name}\0{content}\0".encode())
     return h.hexdigest()
+
+
+def package_digest(skills: Iterable[DiscoveredSkill]) -> str:
+    """`digest` of the archives `sync_skills` uploads for `skills`."""
+    parts: list[tuple[str, str]] = []
+    for skill in skills:
+        package = build_skill_zip(skill.skill_dir, name=skill.spec.name)
+        try:
+            parts.append((skill.spec.name, package.content_hash))
+        finally:
+            package.path.unlink(missing_ok=True)
+    return digest(parts)
 
 
 def confirmation_hash(*parts: str) -> str:

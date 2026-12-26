@@ -11,9 +11,8 @@ from daimon.adapters.mcp.tools import _web_url as web_url
 from daimon.adapters.mcp.tools import agent_edits as edits
 from daimon.adapters.mcp.tools import skill_library_edits as library
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.agent_github import NOT_CONFIGURED, ResyncResults
+from daimon.core.agent_github import NOT_CONFIGURED
 from daimon.core.config import WebSettings
-from daimon.core.skill_library import SyncedSkill
 from daimon.core.skill_library_files import SkillRef
 from fastmcp.exceptions import ToolError
 
@@ -87,31 +86,21 @@ async def test_set_owners_when_admin_then_refs_reach_core(runtime, monkeypatch):
     assert out.changed is True
 
 
-async def test_save_skill_when_head_moved_then_saved_but_not_applied(runtime, monkeypatch):
-    async def fake_save(_deps, **_kw: Any):
-        return SimpleNamespace(skill_id="notes", version="7")
-
-    async def conflict(*_a: Any, **_k: Any):
-        raise AgentEditError("The agent changed meanwhile.", kind="conflict")
-
-    monkeypatch.setattr(edits.agent_skill_files, "save_skill_files", fake_save)
-    monkeypatch.setattr(edits.agent_changes, "apply_change", conflict)
-    files: dict[str, str | None] = {"a.md": "x"}
-    shown = await edits._save_skill_impl(runtime, make_auth(), "ag", "notes", "6", files)
-    assert shown.status == "preview", "a call with no hash saves nothing"
-    out = await edits._save_skill_impl(
-        runtime, make_auth(), "ag", "notes", "6", files, shown.content_hash, shown.plan
-    )
-    assert (out.skill_id, out.version, out.applied) == ("notes", "7", False), "a conflict is data"
-
-
 async def test_library_save_when_core_refuses_then_tool_error(runtime, monkeypatch):
+    async def target(*_a: Any, **_k: Any):
+        return "Notes", "1"
+
     async def refuse(*_a: Any, **_k: Any):
         raise AgentEditError("Only an admin can edit the library.", kind="forbidden")
 
+    monkeypatch.setattr(library.skill_library_files, "library_save_target", target)
     monkeypatch.setattr(library.skill_library_files, "save_library_files", refuse)
+    auth = make_auth(admin=False)
+    shown = await library._save_impl(runtime, auth, "notes", {"a.md": "x"}, "1")
     with pytest.raises(ToolError, match="admin"):
-        await library._save_impl(runtime, make_auth(admin=False), "notes", {"a.md": "x"}, "1")
+        await library._save_impl(
+            runtime, auth, "notes", {"a.md": "x"}, "1", shown.content_hash, shown.plan
+        )
 
 
 async def test_library_restore_when_admin_then_name_version_and_link(runtime, monkeypatch):
@@ -124,32 +113,13 @@ async def test_library_restore_when_admin_then_name_version_and_link(runtime, mo
     assert (out.name, out.version) == ("Notes", "9"), "the version written, not the one restored"
 
 
-async def test_resync_when_owner_then_results_and_agent_link(runtime, monkeypatch):
-    seen: dict[str, Any] = {}
-
-    async def fake_resync(_deps, **kw: Any):
-        seen.update(kw)
-        return ResyncResults(results=[SyncedSkill(name="notes", action="updated")])
-
-    monkeypatch.setattr(edits.agent_github, "resync", fake_resync)
-    auth = make_auth(admin=False)
-    shown = await edits._resync_impl(runtime, auth, "ag")
-    assert shown.status == "preview", "a call with no hash syncs nothing"
-    seen.clear()
-    out = await edits._resync_impl(runtime, auth, "ag", shown.content_hash, shown.plan)
-    assert seen["ma_agent_id"] == "ag", "the agent asked for reaches core"
-    assert seen["sync"].app_id == "1", "the sync reads the deployment's GitHub app settings"
-    assert [(r.name, r.action) for r in out.results] == [("notes", "updated")], "data, not text"
-    assert out.web_url == f"https://web.test/w/{auth.tenant_id}/agents/ag", "the agent's page"
-
-
 async def test_resync_when_not_owner_or_admin_then_tool_error(runtime, monkeypatch):
     async def forbidden(*_a: Any, **_k: Any):
         raise AgentEditError("Ask an admin or an owner.", kind="forbidden")
 
     monkeypatch.setattr(edits.agent_github, "resync", forbidden)
     with pytest.raises(ToolError, match="admin or an owner"):
-        await edits._resync_impl(runtime, make_auth(admin=False), "ag")  # the preview reads too
+        await edits._resync_impl(runtime, make_auth(admin=False), "ag")
 
 
 async def test_resync_when_github_not_configured_then_tool_error(runtime, monkeypatch):

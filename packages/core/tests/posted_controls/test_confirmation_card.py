@@ -294,6 +294,13 @@ async def test_pending_confirmations_expire() -> None:
             "Skills not refreshed",
         ),
         (
+            "save_library_skill_files",
+            {"skill_id": "sk", "preview": "x"},
+            "Save a change to a shared skill?",
+            "Every agent that has this skill follows the new text.",
+            "Skill not changed",
+        ),
+        (
             "save_agent_skill_files",
             {"agent_id": "ag", "preview": "x"},
             "Save a change to an agent's skill?",
@@ -609,3 +616,21 @@ def test_a_skill_import_card_says_what_comes_in_and_from_where() -> None:
         "Agent: Daimon",
         "What it does: Adds: beta. Replaces: alpha.",
     )
+
+
+def test_a_plan_too_long_for_the_card_says_how_much_is_not_shown() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    plan = "Replaces 1: old. " + "Adds 120: " + ", ".join(f"skill-{n}" for n in range(120)) + "."
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="sync_skills",
+        input={"url": "https://github.com/o/r", "preview": plan},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    line = prompt.detail_lines[-1]
+    assert line.startswith("What it does: Replaces 1: old. Adds 120:"), "the losses come first"
+    hidden = len(plan) - len(line.split(" ... ")[0].removeprefix("What it does: "))
+    assert f"{hidden} more characters of the plan are not shown here" in line
+    assert "Approving applies exactly that plan" in line

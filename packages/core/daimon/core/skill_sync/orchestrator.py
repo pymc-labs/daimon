@@ -330,17 +330,16 @@ class _PendingSkill:
     prebuilt_zip: bytes | None
 
 
+def _zip_of(pending: _PendingSkill) -> bytes:
+    """The archive that is uploaded for `pending`."""
+    if pending.prebuilt_zip is not None:
+        return pending.prebuilt_zip
+    return canonical_zip_bytes(pending.skill_dir, arcname_prefix=pending.name)
+
+
 def _pending_digest(items: list[_PendingSkill]) -> str:
-    """A hash of the skills' files, by name; a prebuilt zip counts by its bytes."""
-    h = hashlib.sha256()
-    for item in items:
-        h.update(item.name.encode())
-        h.update(b"\0")
-        if item.prebuilt_zip is not None:
-            h.update(hashlib.sha256(item.prebuilt_zip).digest())
-        else:
-            h.update(digest([item.skill_dir]).encode())
-    return h.hexdigest()
+    """One hash over the archives that would be uploaded for `items`."""
+    return digest((item.name, hashlib.sha256(_zip_of(item)).hexdigest()) for item in items)
 
 
 async def _process_one(
@@ -362,14 +361,7 @@ async def _process_one(
     Raises on unexpected errors — the caller's wait_for+except block catches.
     """
     # 1. Build deterministic zip bytes (in to_thread for split-mode CPU work).
-    if pending.prebuilt_zip is not None:
-        zip_bytes = pending.prebuilt_zip
-    else:
-        zip_bytes = await asyncio.to_thread(
-            canonical_zip_bytes,
-            pending.skill_dir,
-            arcname_prefix=pending.name,
-        )
+    zip_bytes = await asyncio.to_thread(_zip_of, pending)
 
     new_hash = hashlib.sha256(zip_bytes).hexdigest()
     display_title = tenant_scoped_display_title(

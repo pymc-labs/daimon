@@ -320,6 +320,42 @@ def _short(value: object, *, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+_PLAN_ON_CARD = 700
+
+#: Title, refusal and consequence of the cards whose detail is a plan the tool made.
+_SKILL_PLAN_CARDS = {
+    "sync_skills": ("Import skills from GitHub", "Skills not imported", ""),
+    "resync_agent_skills": (
+        "Refresh an agent's skills from GitHub",
+        "Skills not refreshed",
+        "The agent's skills are replaced by what its repos hold now.",
+    ),
+    "save_agent_skill_files": (
+        "Save a change to an agent's skill",
+        "Skill not changed",
+        "The agent follows the new text from its next reply.",
+    ),
+    "save_library_skill_files": (
+        "Save a change to a shared skill",
+        "Skill not changed",
+        "Every agent that has this skill follows the new text.",
+    ),
+}
+
+
+def _plan_on_card(plan: object) -> str:
+    """The plan as the card shows it; what does not fit is counted, never silently cut."""
+    text = str(plan or "")
+    if len(text) <= _PLAN_ON_CARD:
+        return text
+    shown = text[:_PLAN_ON_CARD].rsplit(" ", 1)[0]
+    hidden = len(text) - len(shown)
+    return (
+        f"{shown} ... {hidden} more characters of the plan are not shown here. The agent "
+        "showed all of it in the chat. Approving applies exactly that plan."
+    )
+
+
 def is_control_or_format(char: str) -> bool:
     return unicodedata.category(char) in {"Cc", "Cf"}
 
@@ -890,35 +926,27 @@ def prompt_for_tool_call(
             f"Agent: {_short(agent)}",
             f"Source: {source_label}",
         )
-    elif call.tool_name == "sync_skills" and own_server:
+    elif call.tool_name in _SKILL_PLAN_CARDS and own_server:
+        action, denied_action, consequence = _SKILL_PLAN_CARDS[call.tool_name]
         agent = str(data.get("agent_name") or "")
-        action = "Import skills from GitHub"
+        if call.tool_name == "sync_skills":
+            consequence = (
+                f"These skills become text {agent} follows."
+                if agent
+                else "These skills join the shared skill library."
+            )
         title = f"{action}?"
-        denied_action = "Skills not imported"
-        consequence = (
-            f"These skills become text {agent} follows."
-            if agent
-            else "These skills join the shared skill library."
+        source = (
+            (
+                f"Repo: {_short(str(data.get('url') or ''))}",
+                f"Branch: {_short(str(data.get('branch') or 'main'))}",
+                f"Folder: {_short(str(data.get('path') or '') or 'top of the repo')}",
+                f"Agent: {_short(agent) if agent else 'none, library only'}",
+            )
+            if call.tool_name == "sync_skills"
+            else ()
         )
-        detail_lines = (
-            f"Repo: {_short(str(data.get('url') or ''))}",
-            f"Branch: {_short(str(data.get('branch') or 'main'))}",
-            f"Folder: {_short(str(data.get('path') or '') or 'top of the repo')}",
-            f"Agent: {_short(agent) if agent else 'none, library only'}",
-            f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",
-        )
-    elif call.tool_name == "resync_agent_skills" and own_server:
-        action = "Refresh an agent's skills from GitHub"
-        title = f"{action}?"
-        denied_action = "Skills not refreshed"
-        consequence = "The agent's skills are replaced by what its repos hold now."
-        detail_lines = (f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",)
-    elif call.tool_name == "save_agent_skill_files" and own_server:
-        action = "Save a change to an agent's skill"
-        title = f"{action}?"
-        denied_action = "Skill not changed"
-        consequence = "The agent follows the new text from its next reply."
-        detail_lines = (f"What it does: {_short(str(data.get('preview') or ''), limit=700)}",)
+        detail_lines = (*source, f"What it does: {_plan_on_card(data.get('preview'))}")
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server

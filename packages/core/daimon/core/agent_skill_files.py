@@ -39,12 +39,14 @@ __all__ = [
     "with_skill",
     "MAX_EDIT_BYTES",
     "SkillFileDoc",
+    "SaveTarget",
     "SkillFilesDoc",
     "concrete_version",
     "download_files",
     "files_doc",
     "read_skill_files",
     "save_skill_files",
+    "save_target",
 ]
 
 log = structlog.get_logger()
@@ -205,6 +207,50 @@ async def read_skill_files(
     held = await concrete_version(deps, actor=actor, skill_id=skill_id, version=version or pinned)
     files = await download_files(deps, actor=actor, skill_id=skill_id, version=held)
     return files_doc(skill_id, held, files)
+
+
+class SaveTarget(BaseModel):
+    """What a save of skill files would change, by name, as the person approves it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    agent_name: str
+    skill_name: str | None
+    """None for a new skill."""
+    base_version: str | None
+    """The concrete version kept files come from; None when no file is kept."""
+
+
+async def save_target(
+    deps: AgentEditDeps,
+    *,
+    actor: AgentActor,
+    ma_agent_id: str,
+    skill_id: str | None,
+    version: str | None,
+    keeps_files: bool,
+) -> SaveTarget:
+    """Who may save, which agent and skill it is, and the version kept files come from.
+
+    Refused unless the actor may edit the agent, as `save_skill_files` refuses.
+    """
+    from daimon.core.skill_library import library_skill  # it imports this module
+
+    agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
+    name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
+    skill_name: str | None = None
+    base: str | None = None
+    if skill_id is not None:
+        try:
+            _row, skill_name = await library_skill(deps, actor, skill_id)
+        except AgentEditError:
+            skill_name = None
+        if keeps_files:
+            pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
+            base = await concrete_version(
+                deps, actor=actor, skill_id=skill_id, version=version or pinned
+            )
+    return SaveTarget(agent_name=name, skill_name=skill_name, base_version=base)
 
 
 async def save_skill_files(

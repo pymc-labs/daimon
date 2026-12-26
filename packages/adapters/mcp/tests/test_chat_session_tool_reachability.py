@@ -71,6 +71,7 @@ _ADMIN_CARDED_TOOLS = frozenset(
         "delete_allowance",
         "restore_library_skill_version",
         "revoke_web_link",
+        "save_library_skill_files",
         "sync_skills",
         "set_agent_owners",
         "set_agent_web_access",

@@ -320,6 +320,7 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "revoke_web_link",
                 "rotate_watch_key",
                 "save_agent_skill_files",
+                "save_library_skill_files",
                 "set_agent_owners",
                 "set_agent_web_access",
                 "share_agent",
@@ -477,6 +478,7 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
                 "resync_agent_skills",
                 "rotate_watch_key",
                 "save_agent_skill_files",
+                "save_library_skill_files",
                 "start_long_job",
                 "sync_skills",
                 "update_watch",
@@ -876,6 +878,7 @@ def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
         "resync_agent_skills",
         "rotate_watch_key",
         "save_agent_skill_files",
+        "save_library_skill_files",
         "start_long_job",
         "sync_skills",
         "update_watch",
@@ -911,6 +914,7 @@ def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
             "resync_agent_skills",
             "rotate_watch_key",
             "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
             "sync_skills",
             "update_watch",
@@ -973,6 +977,7 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "resync_agent_skills",
             "rotate_watch_key",
             "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
             "sync_skills",
             "update_watch",
@@ -1001,6 +1006,7 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "resync_agent_skills",
             "rotate_watch_key",
             "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
             "sync_skills",
             "update_watch",
@@ -1377,6 +1383,7 @@ _SKILL_WRITES = {
     "sync_skills": {"url": "https://github.com/o/r", "preview": "Adds: a."},
     "save_agent_skill_files": {"agent_id": "ag", "files": {"SKILL.md": "x"}},
     "resync_agent_skills": {"agent_id": "ag"},
+    "save_library_skill_files": {"skill_id": "sk", "files": {"SKILL.md": "x"}},
 }
 
 
@@ -1402,3 +1409,33 @@ def test_a_skill_write_asks_on_a_card_and_never_runs_unattended(tool: str, wrapp
     assert decide(make({}), attended=True)[0] == "allow", "the preview changes nothing"
     assert decide(make({"content_hash": "h"}), attended=True)[0] == "ask"
     assert decide(make({"content_hash": "h"}), attended=False) == ("deny", "unattended_write")
+
+
+@pytest.mark.parametrize("tool", sorted(CONFIRMED_DAIMON_TOOLS))
+def test_a_preview_never_asks_even_where_the_provider_asks_every_call(tool: str) -> None:
+    """A self-hosted harness asks each confirmed tool; only the call naming the confirming
+    field is a write that waits for a card."""
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    field = CONFIRMED_DAIMON_TOOLS[tool]
+    for wrapped in (False, True):
+        call = ToolCall(
+            tool_use_id="tu_p",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name=tool,
+            input={"x": 1},
+            permission="ask",
+        )
+        if wrapped:
+            call = call.model_copy(
+                update={"tool_name": "call_tool", "input": {"name": tool, "arguments": {"x": 1}}}
+            )
+        preview = decide_tool_call(_ON, call, attended=True, trusted_servers=trusted)
+        assert preview.outcome == "allow", (tool, wrapped, preview)
+    write = ToolCall(
+        tool_use_id="tu_w",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name=tool,
+        input={field: "v"},
+        permission="ask",
+    )
+    assert decide_tool_call(_ON, write, attended=True, trusted_servers=trusted).outcome == "ask"
