@@ -316,7 +316,8 @@ any other agent gets a 403.
 An `agents` entry is a name or an id. The id is the UUID under "id to list" in
 `daimon mcp signed-pairs`, not the `agent_...` id. A name does not follow a
 rename, so `daimon agents rename` refuses while a server lists the agent by name.
-An id changes when the deployment moves to another Anthropic workspace.
+An id changes when the deployment moves to another Anthropic workspace. A door
+takes names only.
 
 ```bash
 DAIMON_MCP_IDENTITY__SERVERS='[{"name": "tools", "url": "https://tools.example.com/mcp",
@@ -357,7 +358,7 @@ A DM that is not open yet is `{"place_type": "dm", "channel_id": null,
 
 A routine run is stamped only while its routine still exists, belongs to the
 same organisation and agent, and still has the owner signed into its
-credential when it started. A changed owner or agent means no stamp.
+credential when it started.
 `requester_conversation` is left out for a legacy thread with no recorded
 channel, or nowhere. A sender from another organisation, a replaced session and
 two turns at once carry none of the three fields, so a server must not treat a

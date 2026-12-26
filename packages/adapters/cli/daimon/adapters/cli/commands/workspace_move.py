@@ -183,23 +183,29 @@ def _remind_servers(
     console.print(line, markup=False)
     # A server's `agents` list may hold an agent's UUID: that entry moves with the agent.
     identity_servers = list(identity_servers)
-    lines = [
-        (name, change.old, change.new)
-        for name, found in listed_agent_id_changes(identity_servers, changes).items()
-        for change in found
-    ]
+    listed = listed_agent_id_changes(identity_servers, changes)
     if checking:
-        # A check cannot tell which IDs the list holds, so it names both directions.
+        # A check does not know which way the move last went, so it states both ids and
+        # changes nothing the operator already corrected.
         swapped = {
             name: tuple(AgentIdChange(c.workspace, old=c.new, new=c.old) for c in found)
             for name, found in changes.items()
         }
-        lines += [
-            (name, change.old, change.new)
+        held = [(name, c.old, c.old, c.new) for name, found in listed.items() for c in found] + [
+            (name, c.old, c.new, c.old)
             for name, found in listed_agent_id_changes(identity_servers, swapped).items()
-            for change in found
+            for c in found
         ]
-    for name, old, new in sorted(lines):
+        for name, entry, before, after in sorted(held):
+            console.print(
+                f"Server {name} lists an agent by id in its agents: {entry}. After `rewrite` the "
+                f"list must hold {after}; after `rewrite --undo`, {before}.",
+                markup=False,
+            )
+        return
+    for name, old, new in sorted(
+        (name, c.old, c.new) for name, found in listed.items() for c in found
+    ):
         console.print(
             f"Server {name} lists an agent by id in its agents: replace {old} with {new}.",
             markup=False,

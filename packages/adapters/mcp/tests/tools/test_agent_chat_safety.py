@@ -1402,10 +1402,16 @@ def test_a_relay_list_by_id_is_read_for_the_sessions_agent_not_the_caller(
             )
         ]
     )
-    monkeypatch.setattr(unattended, "agent_mcp_token_for", MagicMock())
+    monkeypatch.setattr(
+        unattended, "agent_mcp_token_for", MagicMock()
+    )  # patch-ok: the key it makes is not under test
     lookup_builder = MagicMock()
-    monkeypatch.setattr(unattended, "mcp_annotation_lookup", lookup_builder)
-    monkeypatch.setattr(safety, "session_relay_token", MagicMock())
+    monkeypatch.setattr(
+        unattended, "mcp_annotation_lookup", lookup_builder
+    )  # patch-ok: the test reads the catalogues it is given
+    monkeypatch.setattr(
+        safety, "session_relay_token", MagicMock()
+    )  # patch-ok: the token is not under test
     auth = replace(_auth(), agent_id=None if caller == "a signed-in person" else callers_agent)
 
     safety._annotations_for(runtime, auth, fake.model)  # pyright: ignore[reportPrivateUsage]

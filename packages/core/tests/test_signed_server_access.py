@@ -135,7 +135,12 @@ def test_only_the_canonical_36_character_form_is_an_id() -> None:
 
 
 @pytest.mark.parametrize(
-    "entry", ["agent_011CZkYpogX7uDKUyvBhD5PS", "sh_agent_abc", "dm_agent_abc"]
+    "entry",
+    [
+        "agent_011CZkYpogX7uDKUyvBhD5PS",
+        "sh_agent_01KD7Z3M9QH5W2X8B4N6R0T1VC",
+        "dm_agent_01KD7Z3M9QH5W2X8B4N6R0T1VC",
+    ],
 )
 def test_an_entry_that_is_a_provider_agent_id_stops_startup_and_names_the_id_wanted(
     entry: str,
@@ -144,7 +149,17 @@ def test_an_entry_that_is_a_provider_agent_id_stops_startup_and_names_the_id_wan
         _server(entry)
 
 
-@pytest.mark.parametrize("name", ["agent_researcher", "agent_infrastructure", "agent-01", "Agent"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "agent_researcher",
+        "agent_infrastructure",
+        "agent-01",
+        "Agent",
+        "dm_agent_helper",
+        "sh_agent_1",
+    ],
+)
 def test_an_agent_name_that_only_starts_like_a_provider_id_is_still_a_name(name: str) -> None:
     assert _server(name).lists_agent(name=name, agent_id=None)
 

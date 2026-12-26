@@ -233,6 +233,8 @@ async def test_the_reminder_names_the_agents_entries_that_hold_a_moved_id(
     check = StringIO()
     await workspace_move._check(rt, Console(file=check, width=400))  # pyright: ignore[reportPrivateUsage]
     undone = _runtime(db_nullpool_engine, [served.model_copy(update={"agents": (moved["new"],)})])
+    corrected = StringIO()
+    await workspace_move._check(undone, Console(file=corrected, width=400))  # pyright: ignore[reportPrivateUsage]
     undo = StringIO()
     await workspace_move._rewrite(  # pyright: ignore[reportPrivateUsage]
         undone, Console(file=undo, width=400), dry_run=False, undo=True
@@ -241,5 +243,8 @@ async def test_the_reminder_names_the_agents_entries_that_hold_a_moved_id(
     line = f"Server example lists an agent by id in its agents: replace {moved['old']} with {moved['new']}."
     assert line in rewrite.getvalue(), "after a rewrite the old id becomes the new one"
     assert "by-name" not in rewrite.getvalue(), "a name entry survives a move"
-    assert moved["old"] in check.getvalue() and moved["new"] in check.getvalue()
+    wanted = f"After `rewrite` the list must hold {moved['new']}; after `rewrite --undo`, {moved['old']}."
+    assert f"in its agents: {moved['old'].lower()}. {wanted}" in check.getvalue()
+    assert f"in its agents: {moved['new']}. {wanted}" in corrected.getvalue()
+    assert "replace" not in check.getvalue() + corrected.getvalue(), "a check never says to undo"
     assert f"replace {moved['new']} with {moved['old']}" in undo.getvalue(), "undo swaps them"

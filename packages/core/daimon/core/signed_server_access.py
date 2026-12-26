@@ -104,14 +104,16 @@ def rename_refusal(
                 f"The server {server.name!r} lists {listed[0]!r} by name. After this rename the "
                 f"agent would be refused there, and the next agent named {listed[0]!r} would be "
                 f"let in. In the agents of {server.name!r} in DAIMON_MCP_IDENTITY__SERVERS, "
-                f"replace {listed[0]!r} with {str(agent_id)!r}, then rename again."
+                f"replace {listed[0]!r} with {str(agent_id)!r}, restart Daimon with the "
+                "new setting, then rename again."
             )
         if new in names and not server.lists_agent(name="", agent_id=agent_id):
             return (
                 f"The server {server.name!r} lists {new!r} by name, for the agent that holds or "
                 f"held that name. This rename would let this agent in there. If that is meant, "
                 f"add {str(agent_id)!r} to the agents of {server.name!r} in "
-                f"DAIMON_MCP_IDENTITY__SERVERS and take {new!r} out, then rename again."
+                f"DAIMON_MCP_IDENTITY__SERVERS and take {new!r} out, restart Daimon with the "
+                "new setting, then rename again."
             )
     return None
 

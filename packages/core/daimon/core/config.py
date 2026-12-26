@@ -2522,10 +2522,11 @@ def env_admits(
 
 
 _CANONICAL_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-# What a provider names an agent (`agent_01...`) or Daimon names one it keeps (`sh_agent_...`,
-# `dm_agent_...`). No agent name looks like these: a name with an underscore or a letter after
-# `agent_` is still a name.
-_PROVIDER_AGENT_ID = re.compile(r"(?:agent_01[0-9A-Za-z]{18,}|(?:sh|dm)_agent_.*)")
+# The whole id a provider gives an agent (`agent_01...`) or Daimon gives one it keeps
+# (`sh_agent_` or `dm_agent_`, then a ULID). A name that only starts like one is still a name.
+_PROVIDER_AGENT_ID = re.compile(
+    r"(?:agent_01[0-9A-Za-z]{18,}|(?:sh|dm)_agent_[0-9A-HJKMNP-TV-Z]{26})"
+)
 
 
 def agent_entry_id(entry: str) -> str | None:
@@ -2608,7 +2609,8 @@ class SignedIdentityServer(BaseModel):
             if _PROVIDER_AGENT_ID.fullmatch(entry):
                 raise ValueError(
                     f"agents entry {entry!r} is a provider agent id. List the agent's name, or "
-                    "the id that `daimon mcp signed-pairs` prints under 'id to list' (a UUID)"
+                    "the id that `daimon mcp signed-pairs` prints under 'id to list' (a UUID); "
+                    "a door's list takes names only"
                 )
         return value
 
