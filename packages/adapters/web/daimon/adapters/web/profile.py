@@ -459,7 +459,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 ),
                 anthropic=runtime.anthropic,
                 legacy_anthropic=runtime.legacy_anthropic,
-                openai_project=runtime.settings.channel_openai_project,
             )
         except StalePurgeConfirmation as error:
             raise HTTPException(

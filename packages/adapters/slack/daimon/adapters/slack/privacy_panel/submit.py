@@ -207,7 +207,6 @@ async def run_purge_and_update(
                 confirmation=ChatConfirmation(tenant_id, "slack", platform_user_id),
                 anthropic=runtime.anthropic,
                 legacy_anthropic=runtime.turn_deps.legacy_anthropic,
-                openai_project=runtime.turn_deps.openai_project,
             )
             log.info(
                 "privacy.delete.completed",
