@@ -5,7 +5,9 @@ tests that drive `_orchestrate` / `_run_thread_turn`.
 
 from __future__ import annotations
 
+import asyncio
 import re
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock
@@ -64,6 +66,7 @@ def make_orchestrate_app(
     deployment_default: DeploymentDefault | None = None,
     crypto_key: str | None = None,
     app_root_url: str | None = None,
+    provider: Callable[[httpx.Request], httpx.Response] | None = None,
 ) -> tuple[SlackApp, AsyncAnthropic]:
     """Build a SlackApp for orchestration tests.
 
@@ -82,6 +85,9 @@ def make_orchestrate_app(
 
     ``app_root_url`` is None by default; pass the app root URL when a test needs the
     deployment to be able to mint links (a real signing secret is set alongside it).
+
+    ``provider`` replaces the echo handler as the fake AI service when a test needs
+    the turn itself to run against it.
     """
     settings = mock_settings()
     settings.crypto.keys = (SecretStr(crypto_key),) if crypto_key is not None else ()
@@ -97,7 +103,7 @@ def make_orchestrate_app(
     settings.defaults_root = MagicMock()
     settings.billing.markup = Decimal("1.0")
 
-    anthropic_client = build_fake_anthropic(make_agent_env_echo_handler())
+    anthropic_client = build_fake_anthropic(provider or make_agent_env_echo_handler())
     resolved_deployment_default = (
         deployment_default
         if deployment_default is not None
@@ -140,3 +146,56 @@ def register_conversations_info(mock: Any, *, is_ext_shared: bool) -> None:
         payload={"ok": True, "channel": {"id": "C_ANY", "is_ext_shared": is_ext_shared}},
         repeat=True,
     )
+
+
+_REPLIES_URL = re.compile(r"https://slack\.com/api/conversations\.replies.*")
+
+
+def register_thread(
+    mock: Any, *, parent: dict[str, Any], replies: list[dict[str, Any]], repeat: bool = True
+) -> None:
+    """Answer `conversations.replies` for one thread the way Slack does.
+
+    observed 26 Dec 2026 (probes/manual/slack_reply_read.py, a staging workspace):
+    asked for the thread's ts with `oldest` and `latest` set to a reply's ts, inclusive,
+    `limit=1`, Slack returns the thread's first message and then the reply, two messages;
+    if that reply is gone it returns the first message alone. Asked for a reply's own ts
+    it returns that reply alone. An unknown ts is `thread_not_found`.
+    """
+    from aioresponses import CallbackResult
+
+    def answer(url: Any, **_kwargs: Any) -> CallbackResult:
+        query = dict(url.query)
+        ts = query["ts"]
+        if ts == parent["ts"]:
+            low = float(query.get("oldest", 0))
+            high = float(query.get("latest", "inf"))
+            inclusive = query.get("inclusive") in ("1", "true", "True")
+            inside = [
+                reply
+                for reply in replies
+                if (low <= float(reply["ts"]) if inclusive else low < float(reply["ts"]))
+                and (float(reply["ts"]) <= high if inclusive else float(reply["ts"]) < high)
+            ]
+            found = [parent, *inside[: int(query.get("limit", 1000))]]
+        else:
+            found = [reply for reply in replies if reply["ts"] == ts]
+            if not found:
+                return CallbackResult(
+                    payload={"ok": False, "error": "thread_not_found"}, status=200
+                )
+        return CallbackResult(payload={"ok": True, "messages": found, "has_more": False})
+
+    mock.get(_REPLIES_URL, callback=answer, repeat=repeat)  # pyright: ignore[reportUnknownMemberType]
+
+
+class _NeverEnds(httpx.AsyncByteStream):
+    async def __aiter__(self) -> Any:
+        yield b""
+        await asyncio.Event().wait()
+
+
+def streaming_that_never_ends(started: asyncio.Event) -> httpx.Response:
+    """An event stream that opens and then says nothing: a turn left running at shutdown."""
+    started.set()
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_NeverEnds())

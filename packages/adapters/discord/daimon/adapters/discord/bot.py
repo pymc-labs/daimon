@@ -98,7 +98,6 @@ from daimon.adapters.discord.reactions import QUEUED, WORKING
 from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.startup_replay import completed_orphan_text
 from daimon.adapters.discord.thread_gone import ThreadStops, TurnThreadWatch, stop_reason_of
 from daimon.adapters.discord.thread_naming import generate_thread_name
 from daimon.adapters.discord.thread_participation import ThreadParticipant
@@ -250,7 +249,6 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     mark_turn_active,
     record_model_marks,
-    thread_had_receiver,
     update_watermark,
 )
 from daimon.core.stores.turn_card_intents import (
@@ -291,6 +289,7 @@ from daimon.core.turn.errors import (
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
+from daimon.core.turn.orphan_card import decide_orphan_card, read_orphan_turn
 from daimon.core.turn.outcomes import observe_turn, record_refusal
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.prepare import (
@@ -1419,16 +1418,13 @@ class DaimonBot(commands.Bot):
         # marker stays for the next process's orphan sweep, and a DM interrupts
         # its own session (`RunningTurns.is_drain_cancel`).
         self.turn_queue.stop_dispatch()
-        self.runtime.turn_deps.running_turns.begin_shutdown()
-        tasks = self._running_turn_tasks()
-        if tasks:
-            log.info("discord.drain_cancelling", turns=len(tasks))
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=_DRAIN_CLEANUP_S)
-            if pending:
-                log.warning("discord.drain_turn_cleanup_pending", remaining=len(pending))
+        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+            self._running_turn_tasks(), timeout=_DRAIN_CLEANUP_S
+        )
+        if cancelled:
+            log.info("discord.drain_cancelling", turns=cancelled)
+        if pending:
+            log.warning("discord.drain_turn_cleanup_pending", remaining=pending)
 
         # Both retained lifecycle writes and confirmation edits need the HTTP
         # client. Share one deadline so either kind cannot extend shutdown.
@@ -2160,7 +2156,15 @@ class DaimonBot(commands.Bot):
                             message = await channel.fetch_message(
                                 int(locked.active_turn_message_id)
                             )
-                            if not is_working_card(message):
+                            decision = await decide_orphan_card(
+                                session,
+                                locked,
+                                card_is_working=is_working_card(message),
+                                read=functools.partial(
+                                    read_orphan_turn, self.runtime.anthropic, locked
+                                ),
+                            )
+                            if decision.action == "leave":
                                 # Delivery can precede marker cleanup. Preserve
                                 # the final answer, attachments and feedback UI.
                                 await clear_active_turn_if_message_id(
@@ -2170,18 +2174,7 @@ class DaimonBot(commands.Bot):
                                 )
                                 await session.commit()
                                 return
-                            # The people a signed read was checked for are lost with the
-                            # process, so no answer that could hold one is posted.
-                            result = (
-                                None
-                                if await thread_had_receiver(
-                                    session,
-                                    tenant_id=locked.tenant_id,
-                                    platform=locked.platform,
-                                    thread_id=locked.thread_id,
-                                )
-                                else await completed_orphan_text(self.runtime.anthropic, locked)
-                            )
+                            result = decision.text
                             transport = DiscordPostTransport(
                                 self, channel, name="Daimon", avatar_url=None, builtin=False
                             )

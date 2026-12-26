@@ -26,6 +26,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 _PAGE_LIMIT = 15
 _PAGE_BUDGET = 3
 _PAGE_TIMEOUT_SECONDS = 8.0
+_CARD_READ_TIMEOUT_SECONDS = 4.0
 _PAGE_PACING_SECONDS = 60.0
 _INTENT_TIME_MARGIN_SECONDS = 60
 
@@ -57,7 +58,7 @@ def _as_mapping(value: object) -> dict[str, object] | None:
     return cast(dict[str, object], value)
 
 
-def _has_cancel_key(message: dict[str, object], *, cancel_key: str) -> bool:
+def _has_cancel_key(message: dict[str, object], *, cancel_key: str | None) -> bool:
     blocks = message.get("blocks")
     if not isinstance(blocks, list):
         return False
@@ -74,7 +75,7 @@ def _has_cancel_key(message: dict[str, object], *, cancel_key: str) -> bool:
                 element is not None
                 and element.get("type") == "button"
                 and element.get("action_id") == "cancel_turn"
-                and element.get("value") == cancel_key
+                and (cancel_key is None or element.get("value") == cancel_key)
             ):
                 return True
     return False
@@ -211,3 +212,78 @@ async def find_turn_card_by_key(
             return CardLookup(CardLookupStatus.INDETERMINATE, reason="scan_limit")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
+
+
+class CardRead(enum.StrEnum):
+    """What one look at a turn's own card found."""
+
+    WORKING = "working"
+    FINISHED = "finished"
+    #: Slack answered and the card is not there: deleted, or its thread is gone.
+    GONE = "gone"
+    #: Slack refused the read for good (a missing scope, a channel the app left). The
+    #: card may well be there, so nothing may be written to it.
+    UNREADABLE = "unreadable"
+    #: A rate limit, an outage or a timeout: ask again later.
+    UNKNOWN = "unknown"
+
+
+#: The errors `conversations.replies` gives when the thread or its channel is no longer there.
+_THREAD_GONE = frozenset({"thread_not_found", "message_not_found"})
+
+
+def is_transient_slack_error(error: BaseException) -> bool:
+    """Whether the same call may succeed later: a rate limit, a Slack outage, the network."""
+    if isinstance(error, SlackApiError):
+        status = cast(_SlackErrorResponse, error.response).status_code  # pyright: ignore[reportUnknownMemberType]
+        return status == 429 or status >= 500
+    return isinstance(error, SlackRequestError | aiohttp.ClientError | TimeoutError)
+
+
+def retry_after_of(error: BaseException) -> float | None:
+    """Slack's `Retry-After`, in seconds, when the error carries one."""
+    if not isinstance(error, SlackApiError):
+        return None
+    headers = cast(_SlackErrorResponse, error.response).headers  # pyright: ignore[reportUnknownMemberType]
+    try:
+        return float(headers.get("Retry-After", ""))
+    except ValueError:
+        return None
+
+
+async def read_turn_card(
+    client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
+) -> CardRead:
+    """Read the one message a turn marker names: working, finished, gone, unreadable or unknown.
+
+    Asked of Slack as the thread with `oldest` and `latest` both the card's own time:
+    Slack answers with the thread's first message, then the card if it is still there
+    (`probes/manual/slack_reply_read.py`). A card with a Cancel button is still working;
+    any other card holds an answer or a notice. Only a card that is not in the answer is
+    gone. A refusal that is not about the thread (a missing scope) leaves the card
+    unreadable, and a rate limit, an outage or a timeout leaves it unknown.
+    """
+    try:
+        async with asyncio.timeout(_CARD_READ_TIMEOUT_SECONDS):
+            response = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel,
+                ts=thread_ts,
+                oldest=message_ts,
+                latest=message_ts,
+                inclusive=True,
+                limit=1,
+            )
+    except (SlackApiError, SlackRequestError, aiohttp.ClientError, TimeoutError) as error:
+        if is_transient_slack_error(error):
+            return CardRead.UNKNOWN
+        code = cast(Mapping[str, object], error.response).get("error")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return CardRead.GONE if code in _THREAD_GONE else CardRead.UNREADABLE
+    messages = cast(Mapping[str, object], response).get("messages")
+    if not isinstance(messages, list):
+        return CardRead.UNKNOWN
+    for raw_message in cast(list[object], messages):
+        message = _as_mapping(raw_message)
+        if message is not None and message.get("ts") == message_ts:
+            working = _has_cancel_key(message, cancel_key=None)
+            return CardRead.WORKING if working else CardRead.FINISHED
+    return CardRead.GONE

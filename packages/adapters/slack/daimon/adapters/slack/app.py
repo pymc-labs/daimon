@@ -79,6 +79,7 @@ from daimon.adapters.slack.boot_sweep import (
     recover_slack_card_intents,
     retire_orphaned_turns,
     snapshot_slack_card_intents,
+    stop_orphan_sessions,
 )
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
@@ -337,6 +338,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
+from daimon.core.turn.bookkeeping import release_turn_markers
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
@@ -388,9 +390,10 @@ TENANT_CAP_NOTICE = (
 )
 
 # Grace window for graceful shutdown drain. Must be strictly less
-# than the deployment's 60s kill timeout to leave headroom for client.close()
-# and health-server cleanup after the drain completes.
+# than the deployment's 90s stop grace: the drain, the cleanup wait for
+# cancelled turns, client.close() and the health-server cleanup all follow it.
 _DRAIN_GRACE_S: float = 50.0
+_DRAIN_CLEANUP_S: float = 5.0
 
 # Recovery gates turn admission, so retry transient failures with a capped
 # delay instead of leaving the process permanently unable to turn.
@@ -1084,7 +1087,9 @@ class SlackApp:
         delay_s = _ORPHAN_RECOVERY_RETRY_DELAY_S
         while True:
             try:
-                await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                unstopped = await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                if unstopped:
+                    self._spawn(stop_orphan_sessions(self.runtime, unstopped))
                 intents = await snapshot_slack_card_intents(self.runtime.sessionmaker)
                 if intents:
                     self._card_recovery_task = self._spawn(
@@ -3499,11 +3504,15 @@ class SlackApp:
                         "slack.turn_card_intent.retire_failed",
                         intent_id=str(card_intent.id),
                     )
+            # A turn the shutdown drain cancelled keeps its marker: the next
+            # process reads the card and the provider's result through it.
             for _marker_id in _marker_mapping_ids:
                 with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=_marker_id)
-                        await _clear_session.commit()
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {_marker_id: None},
+                    )
 
     def _reply_people_cap(self, admission: Admission, attended: bool = True) -> int | None:
         """People an automatic reply may ping besides its author; None leaves it uncapped."""
@@ -4005,9 +4014,11 @@ class SlackApp:
                     )
             if follow_prepared.mapping_id is not None:
                 with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=follow_prepared.mapping_id)
-                        await _clear_session.commit()
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {follow_prepared.mapping_id: None},
+                    )
 
     async def _dispatch_continuations(
         self,
@@ -4142,8 +4153,8 @@ class SlackApp:
         Sets draining=True so new mentions are rejected, ends every direct
         message burst's wait so it is answered now, waits for acked
         mention handlers and ``_processing`` to drain (or the grace window to
-        elapse), then closes the WebSocket client. Stays within the
-        deployment's 60s kill timeout.
+        elapse), then closes the WebSocket client. Cancels what still runs
+        and waits for it to unwind, all within the deployment's 90s stop grace.
         """
         self.draining = True
         self.runtime.dm_bursts.stop()
@@ -4162,6 +4173,19 @@ class SlackApp:
             remaining_threads=len(self._processing),
             remaining_mentions=len(self._mention_tasks) + self._mention_acks_pending,
         )
+        # Whatever still runs now is cancelled with the process. Each such turn
+        # keeps its marker, so the next start finds its card and its result.
+        # The provider client is still open here, so a private chat can
+        # interrupt its session while it unwinds. Closing it first would turn
+        # that into a connection error and let a thread turn clear its marker.
+        self.turn_queue.stop_dispatch()
+        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+            timeout=_DRAIN_CLEANUP_S
+        )
+        if cancelled:
+            log.info("slack.drain_cancelled", turns=cancelled)
+        if pending:
+            log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
         if self._card_recovery_task is not None and not self._card_recovery_task.done():
             self._card_recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
