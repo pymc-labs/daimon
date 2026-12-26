@@ -11,7 +11,7 @@ Who owns what is on
 | Field | Value | Meaning |
 | --- | --- | --- |
 | `readers` | `any` | any turn, from anywhere (platform permissions still apply) |
-| | `inside` | only turns inside the channel, and a person's own DM chat when they can open it |
+| | `inside` | Daimon repeats it only inside the channel, and in a Discord private chat to a person who can open it |
 | | `own` | only the channel's own agents, inside it |
 | `writers` | `any` | any agent answers and posts |
 | | `own` | only the channel's own agents answer and post |
@@ -39,7 +39,7 @@ reaction and a DM naming the rule, so "not allowed here" does not look like
 | --- | --- | --- | --- |
 | Turns start | yes | own agents only | no |
 | Agents that answer and post | any | own | none |
-| Read from outside (channel, sessions, history) | only your own DM chat, if you can open it | no | yes |
+| Read from outside (channel, copied history) | your own Discord DM chat only, if you can open it | no | yes |
 | Sessions read and continued by | turns inside | own agents inside | anyone allowed |
 | Memory writable | no | own agents only | yes |
 | Content kept inside | no | yes | no |

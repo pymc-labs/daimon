@@ -123,24 +123,26 @@ agent sends with its own tools, have no Space check.
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.
 
-## Read a narrow room from your own DM
+## Read a limited room from your own DM
 
-Only people inside a narrow room can read it through Daimon. On Discord, a routine that
-posts to a narrow room, or to a thread in it, also reads that room, as a chat there does. It
-reads no other narrow room. A routine with no destination, one that reports to a DM, or one
-on another platform gets only the exception below.
+A limited room is a narrow room, or one an admin set to `readers: inside`. Daimon repeats
+a limited room only inside it, and on Discord also in a private chat to a person who can
+open it.
+
+On Discord, a routine that posts to a narrow room, or to a thread in it, also reads that
+room, as a chat there does. It reads no other narrow room. A routine with no destination,
+one that reports to a DM, or one on another platform gets only the exception below.
 
 The exception is your own DM chat on Discord. There Daimon reads a limited room for
-you when Discord lets you view it and read its history. The limit may come from the
-room's Discord permissions or from `readers: inside` set by an admin. The same holds
-for a room pinned to a Space, and for the chat history Daimon copies into your private
-answers. Your own DM routines read only rooms that Discord's permissions made narrow.
+you when Discord lets you view it and read its history. The same holds for a room
+pinned to a Space, and for the chat history Daimon copies into your private answers.
+Your own DM routines read only rooms that Discord's permissions made narrow.
 
 Live reads check your access each time. Copied history follows Daimon's stored view
 of the server, so a person who loses a room loses its copy within 60 seconds. A room
 the bot cannot read is left out of the copy, and the rest stays.
 
-Rooms kept to their own agents (`readers: own`), excluded rooms, and rooms under an
+Rooms kept to their own agents (`readers: own`), excluded rooms, and threads under an
 excluded room stay shut. So does the copied history of a private thread, which needs
 membership for a live read. Watches, timers, helpers, agent keys, clients and Slack
 get no exception.
@@ -149,9 +151,9 @@ get no exception.
 Web chat gets no exception either.
 <!-- /knowledge -->
 
-## After a narrow read
+## After a limited read
 
-For the rest of a turn that read a narrow room this way, Daimon:
+For the rest of a turn that read a limited room live this way, Daimon:
 
 - posts in no channel, and sends a direct message only to you;
 - saves no routine and no timer, because a later run would carry what it read.
@@ -163,4 +165,4 @@ nobody watches follows the [unattended rules](unattended.md). The limit does
 not seal the content: a person who can read a room can carry it out.
 
 A turn that you start later is your own act and has no such limit. DM memory
-stays read-only, so a narrow room's content does not enter shared memory.
+stays read-only, so a limited room's content does not enter shared memory.

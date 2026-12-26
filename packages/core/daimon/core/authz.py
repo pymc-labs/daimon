@@ -734,7 +734,7 @@ def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
     the room facts made. Everything else is refused as before.
     """
     evidence = req.own_dm_read
-    place = req.place
+    place = _placed(policy, req.place)
     ids = tuple(i for i in (place.channel_id, place.parent_channel_id) if i is not None)
     return (
         evidence is not None
@@ -1308,7 +1308,6 @@ __all__ = [
     "DenyReason",
     "OperationFamily",
     "OwnDmRead",
-    "own_read",
     "Place",
     "Request",
     "SessionFacts",

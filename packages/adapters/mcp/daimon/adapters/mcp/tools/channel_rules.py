@@ -302,11 +302,11 @@ def register_channel_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Set who can read a channel and who can post there. Requires an
         admin. Leave one out to keep it.
 
-        ``readers``: ``any``; ``inside``, only turns in this channel read its messages
-        and conversations; or ``own``, which also keeps it to its own agents: only they
-        run and show there, and they run and show nowhere else. ``writers``: ``any``;
-        ``own`` (only with readers ``own``); or ``none``, nothing posts there, daimon
-        included.
+        ``readers``: ``any``; ``inside``, Daimon repeats this channel only inside it,
+        and on Discord also in a private chat to a person who can open it; or ``own``,
+        which also keeps it to its own agents: only they run and show there, and they
+        run and show nowhere else. ``writers``: ``any``; ``own`` (only with readers
+        ``own``); or ``none``, nothing posts there, daimon included.
 
         To isolate a channel so nothing leaks in or out, set readers and writers
         ``own``. Its default agent becomes its own agent, by an agent rule naming the

@@ -184,3 +184,15 @@ def test_own_read_itself_refuses_a_client_and_a_held_turn(subject: Subject, hold
     )
     assert own_read(BY_HAND, replace(base, subject=PERSON, hold=None))
     assert not own_read(BY_HAND, base)
+
+
+def test_own_read_places_the_room_itself_and_refuses_an_own_room_called_directly() -> None:
+    """A request nobody placed gets its room's rule from the policy, so `own` stays shut."""
+    request = Request(
+        subject=PERSON,
+        action=Action.READ_CHANNEL,
+        place=Place(channel_id=ROOM),
+        own_dm_read=_seen(ROOM),
+    )
+    assert own_read(BY_HAND, request)
+    assert not own_read(OWN, request)

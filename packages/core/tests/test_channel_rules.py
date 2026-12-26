@@ -75,7 +75,7 @@ RULES = {"roamer": AgentRule(runs_in=("c6", "c7")), "homebody": AgentRule(runs_i
         (ChannelRule(), "Open: this channel adds no limits."),
         (
             ChannelRule(readers="inside"),
-            "Private: agents read it only while answering here.",
+            "Private: Daimon repeats this channel only inside it, and in a private chat to a person who can open it.",
         ),
         (OWN, "Own agents only: only this channel's agents read and post here."),
         (ChannelRule(writers="none"), "No replies: agents can't post here."),

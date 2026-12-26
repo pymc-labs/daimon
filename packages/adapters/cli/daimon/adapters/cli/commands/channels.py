@@ -67,6 +67,7 @@ from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.permissions import RuleRefused, thread_rule_key
+from daimon.core.platform_words import inside_meaning
 from daimon.core.stores import channel_budgets
 from daimon.core.stores.channel_skills import list_channel_skills, remove_channel_skill
 from daimon.core.stores.domain import ChannelBudgetRow, Platform
@@ -825,7 +826,7 @@ def channels_rule_set_command(
         str | None,
         typer.Option(
             help=(
-                "any; inside: only turns in the channel read it; own: also keep it to its "
+                f"any; inside: {inside_meaning()}; own: also keep it to its "
                 "own agents, its default agent becoming one."
             )
         ),

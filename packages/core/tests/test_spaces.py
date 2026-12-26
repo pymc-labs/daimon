@@ -575,9 +575,27 @@ def test_a_persons_own_chat_reads_pinned_and_hand_limited_rooms_it_can_open_and_
     ):
         assert not {key(ACME_ROOM), key(GLOBEX_ROOM)} & set(decide(facts, call).chat_rooms), call
     assert key(EXCLUDED) not in chat
-    # A room kept to its own agents stays shut, and so does a private thread's history.
-    own = {**facts, "policy": {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "own"}}}}
-    assert key(SMALL) not in ask(own, "alice", reach=True, attended=True).chat_rooms
+    # A room kept to its own agents stays shut; the rest of the private chat is unaffected.
+    own = {
+        **facts,
+        "policy": {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "own", "writers": "own"}}},
+    }
+    kept = ask(own, "alice", reach=True, attended=True)
+    assert kept.place == "private" and key(GENERAL) in kept.chat_rooms
+    assert key(SMALL) not in kept.chat_rooms
+
+
+def test_a_persons_own_chat_reads_the_public_threads_of_a_limited_room_and_never_a_private_one() -> (
+    None
+):
+    inside = {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "inside"}}}
+    facts = world(PEOPLE, ROOMS, inside, threads=THREADS)
+    got = ask(facts, "alice", reach=True, attended=True)
+    assert key(SMALL) in got.chat_rooms
+    assert _threads_read(got) == {PUB, ANNOUNCED, PUB_ACME}, "PRIV, in the same room, stays shut"
+    assert key(PRIV) in got.closed_threads
+    job = ask(facts, "alice", reach=True)
+    assert key(SMALL) not in job.chat_rooms and PUB not in _threads_read(job)
 
 
 def test_the_room_fact_rule_reads_narrow_rooms_inside_and_unusable_facts_know_none() -> None:
