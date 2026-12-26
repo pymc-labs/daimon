@@ -32,9 +32,12 @@ class _Chat:
     def __init__(self, world: World) -> None:
         self.world = world
         self.sent: list[tuple[str, PostedCard]] = []
+        self.failing = False
         self.settings = make_settings()
 
     async def _send(self, _: uuid.UUID, user: str, card: PostedCard) -> object:
+        if self.failing:
+            raise RuntimeError("chat is down")
         self.sent.append((user, card))
         return object()
 

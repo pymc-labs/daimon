@@ -88,6 +88,24 @@ async def test_a_request_made_while_nobody_is_picked_is_never_sent_later(world: 
     assert await chat.round(NOW + timedelta(days=8)) == 1, "what changed since the pick is new"
 
 
+async def test_a_picked_admins_card_that_fails_or_waits_is_tried_again_and_sent_once(
+    world: World,
+) -> None:
+    chat = await _chat(world)
+    await _pick(world, "share", world.admin)
+    await _share_request(world)
+    chat.failing = True
+    assert await chat.round() == 0
+    chat.failing = False
+    await _connections(world, "off")
+    assert await chat.round(NOW + chat_cards.RETRY_AFTER) == 0
+    await _connections(world, "on")
+
+    later = NOW + 2 * chat_cards.RETRY_AFTER
+    assert [await chat.round(later), await chat.round(later + timedelta(hours=1))] == [1, 0]
+    assert [user for user, _ in chat.sent] == ["u0"]
+
+
 async def test_what_cannot_go_out_is_not_tried_for_ever(world: World) -> None:
     chat = await _chat(world)
     await _pick(world, "share", world.admin)
