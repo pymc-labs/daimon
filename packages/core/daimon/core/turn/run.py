@@ -220,6 +220,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_respon
 from daimon.core.turn.template_mcp import origin_read_only
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn.unattended import (
+    dm_private_run,
     dm_routine_sandbox,
     dm_session_authority,
     grant_owner_check,
@@ -3177,13 +3178,18 @@ async def run_prepared_turn_impl(
                     ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")
-                    if (
+                    dm_turn = (
                         managed
                         and job_row is None
                         and watch_row is None
                         and admission.grant is not None
                         and admission.grant.is_dm
-                    ):
+                    )
+                    private = dm_private_run.get()
+                    if private and not dm_turn:
+                        # Only this path limits the session to a private job's tools.
+                        raise AdmissionDenied(reason="backend_unsupported")
+                    if dm_turn:
                         # An OpenAI or Gemini DM routine takes the native gate below.
                         if not gateable:
                             raise AdmissionDenied(reason="backend_unsupported")
@@ -3195,6 +3201,7 @@ async def run_prepared_turn_impl(
                             read_session=read_session,
                             entry_point=unattended_entry_point(origin),
                             sandbox=dm_routine_sandbox.get(),
+                            private=private,
                         )
                         host_builtins[0] = dm_builtins
                         stack.enter_context(unattended_sends(dm_gate))

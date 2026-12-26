@@ -56,6 +56,7 @@ async def new_routine_execution(
     routine_id: uuid.UUID,
     expires_at: datetime,
     revision: str | None,
+    tools_digest: str | None = None,
 ) -> uuid.UUID:
     execution_id = uuid.uuid4()
     session.add(
@@ -65,10 +66,18 @@ async def new_routine_execution(
             routine_id=routine_id,
             expires_at=expires_at,
             routine_revision=revision,
+            tools_digest=tools_digest,
         )
     )
     await session.flush()
     return execution_id
+
+
+async def set_routine_private(
+    session: AsyncSession, routine_id: uuid.UUID, *, private: bool = True
+) -> None:
+    """Set the kind by itself: no tool saves a private routine."""
+    await session.execute(update(Routine).where(Routine.id == routine_id).values(private=private))
 
 
 async def update_routine_execution(

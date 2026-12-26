@@ -78,6 +78,8 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import new_routine, set_routine_private
+from daimon.testing.shared_helpers import door_settings
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -552,6 +554,55 @@ async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
             with pytest.raises(ToolError):
                 await scene.call("use_tool", READ | {"connection": connection}, identity=run)
         assert await asked(routine) == [("pending", conn.id)], "the one it named, once"
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
+async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server(
+    scene: Scene, private: bool
+) -> None:
+    """By the job itself, so also for a run whose session never took the list. The server is
+    known by its registered name: here its handle is another."""
+    tenant = scene.turns.tenant
+    async with scene.sessions.begin() as session:
+        await store.create_connection(
+            session, tenant_id=tenant.id, key="library", name="Library", sign_in="none",
+            url="https://library.example.com/mcp", signed_server=None,
+            added_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+        made = await new_routine(
+            session, tenant.id, created_by_user_id="u-ana", agent_id=AGENT, agent_name="Analyst"
+        )
+        await session.execute(
+            text("UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id")
+        )
+        if private:
+            await set_routine_private(session, made.id)
+        for conn in await store.list_connections(session, tenant_id=tenant.id):
+            await standing.allow(
+                session, tenant_id=tenant.id, account_id=scene.turns.ana.id, agent_id=AGENT,
+                kind="routine", place_id=str(made.id), connection_ids=[conn.id],
+            )  # fmt: skip
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"], ["create_issue", "write"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+
+    async with _routine_run(scene, made.id) as run:
+        found = await connection_use.look(scene.turns.runtime, run)
+        used = {source.handle: source.only for source in found.sources}
+        if not private:
+            assert used.get("library", "not limited") is None, used
+            return
+        assert used == {"tracker": frozenset({"list_issues"})}
+        for call in (CHANGE, READ | {"connection": "library"}):
+            with pytest.raises(ToolError, match="This is a private job"):
+                await scene.call("use_tool", call, identity=run)
+    assert scene.server.called == []
 
 
 async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:

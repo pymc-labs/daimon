@@ -40,15 +40,18 @@ from daimon.core.config import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
+from daimon.core.private_job import tools_digest
+from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import Role
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import create_origin, get_live_origin, mark_reach_read
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import call_mcp_tool, mcp_session
-from daimon.testing.builders import new_routine, new_routine_execution
+from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from fastmcp.exceptions import ToolError
@@ -244,6 +247,7 @@ async def _caller(
     seals: frozenset[str] = frozenset(),
     run: Literal["live", "ended"] | None = None,
     hold: TurnHold | None = None,
+    private: Literal["proven", "list not noted", "list noted, shared"] | None = None,
 ) -> _Caller:
     """A Discord DM turn (or a turn in the limited room's neighbour) with its signed token.
 
@@ -251,7 +255,8 @@ async def _caller(
     set by hand, nothing by default. A routine run's credential is the session-specific one and a
     call of it names no turn origin (`_call(origin=False)`); `seals` signs its room into it
     (`ensure_agent_mcp_vault` with a `chat_session_id`). `run` signs a routine's fire into it,
-    which still runs or has ended, and `hold` the room a held run is kept to.
+    which still runs or has ended, and `hold` the room a held run is kept to. `private` is the
+    run of a private job: whether its session is noted to have taken a private job's list.
     """
     tenant = await make_tenant(db, platform="discord", workspace_id=_GUILD)  # pyright: ignore[reportArgumentType]
     principal = await make_platform_principal(
@@ -301,7 +306,15 @@ async def _caller(
     else:
         fire: tuple[uuid.UUID, uuid.UUID] | None = None
         if run is not None:
-            routine = await new_routine(db, tenant.id, created_by_user_id=_CALLER)
+            routine = await new_routine(
+                db, tenant.id, created_by_user_id=_CALLER,
+                destination_kind="dm" if private else None,
+            )  # fmt: skip
+            if private in ("proven", "list not noted"):
+                await set_routine_private(db, routine.id)
+                changed = await get_routine(db, routine.id, tenant_id=tenant.id)
+                assert changed is not None
+                routine = changed
             execution = uuid.uuid4()
             if run == "live":
                 execution = await new_routine_execution(
@@ -309,7 +322,8 @@ async def _caller(
                     tenant_id=tenant.id,
                     routine_id=routine.id,
                     expires_at=now + dt.timedelta(minutes=10),
-                    revision=None,
+                    revision=await revision_now(db, routine) if private else None,
+                    tools_digest=None if private == "list not noted" else tools_digest(None),
                 )
             fire = (routine.id, execution)
         token, _jti, _expiry = await mint_chat_mcp_token(
@@ -748,6 +762,38 @@ async def test_a_room_sealed_by_hand_is_refused_to_a_dm_run(
     for refused in await _both_ways(_app(sessionmaker), who, _window(_LIMITED)):
         assert refused.get("isError") and "limited to conversations inside it" in _text(refused)
     assert room.fetched == [] and not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("private", "reads"),
+    [("proven", True), ("list not noted", False), ("list noted, shared", False)],
+)
+async def test_only_a_proven_private_job_reads_a_room_limited_by_hand(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    private: Literal["proven", "list not noted", "list noted, shared"],
+    reads: bool,
+) -> None:
+    """As its owner's own private chat does. Without the proof it reads as a shared job."""
+    who = await _caller(
+        db_session, reach=True, attended=False, run="live", private=private,
+        policy=TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS),
+    )  # fmt: skip
+    room = _Room()
+    room.deny[_LIMITED_TOO] = _VIEW
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+
+    for tool, arguments in _READS:
+        payload = await _call(app, who, tool, arguments)
+        assert bool(payload.get("isError")) is not reads, f"{tool}: {payload!r}"
+    for payload in await _both_ways(app, who, _window(_LIMITED)):
+        assert bool(payload.get("isError")) is not reads, f"got {payload!r}"
+    assert await _latched(sessionmaker, who) is reads
+    closed = await _call(app, who, "read_channel", {"channel_id": _LIMITED_TOO})
+    assert closed.get("isError"), "a room its owner cannot open stays shut"
 
 
 @pytest.mark.asyncio

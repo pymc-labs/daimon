@@ -1,0 +1,156 @@
+"""A private job's list and its proof: what it may use, and when it reads as its owner."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from daimon.core.config import McpIdentitySettings, Settings
+from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+from daimon.core.mcp_identity import routine_revision
+from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools, tools_digest
+from daimon.core.routine_approval import private_run, revision_now
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.lead_intake import record_tools_digest
+from daimon.core.stores.routines import get_routine, update_routine
+from daimon.core.tool_safety import CARDED_TOOLS, ToolCall
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn.unattended_capabilities import capability_posture
+from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
+from daimon.testing.factories import make_tenant
+from daimon.testing.shared_helpers import door_settings
+from sqlalchemy.ext.asyncio import AsyncSession
+
+OWNER = "42"
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _settings(name: str = "records") -> Settings:
+    """One attached server that declares a read, a write and a person's own Google read."""
+    own_google = min(PERSONAL_GOOGLE_TOOLS)
+    found = door_settings(name)
+    [door] = found.mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["summary", "read"], ["revise", "write"], [own_google, "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    return found.model_copy(update={"mcp_identity": identity})
+
+
+def _row(**fields: Any) -> RoutineRow:
+    known: dict[str, Any] = {
+        "id": uuid.UUID(int=1), "tenant_id": uuid.UUID(int=2), "created_by_user_id": OWNER,
+        "agent_id": "agent_a", "agent_name": "daimon", "cron_expr": "0 9 * * *",
+        "timezone": "UTC", "trigger_message": "Sum up my day", "enabled": True,
+        "next_fire_at": None, "last_fired_at": None, "last_error": None,
+        "last_result_tail": None, "destination_kind": "dm", "destination_id": OWNER,
+        "created_at": _NOW, "updated_at": _NOW,
+    }  # fmt: skip
+    return RoutineRow(**(known | fields))
+
+
+def test_a_shared_jobs_revision_is_what_it_was_before_private_jobs() -> None:
+    """Stored approvals are bound to it. The value was computed before the column existed."""
+    shared = routine_revision(_row(), workspace="discord:111")
+    assert shared == "895511759bb065044f13497ace9a97a153d3297112dc504cbf0107388c10cbf3"
+    assert routine_revision(_row(private=True), workspace="discord:111") != shared
+
+
+@pytest.mark.parametrize(
+    ("server", "tool"),
+    [
+        ("daimon-mcp", "send_message"),
+        ("daimon-mcp", "create_routine"),
+        ("daimon-mcp", "report_routine_problem"),
+        ("daimon-mcp", "call_tool"),
+        ("daimon-mcp", "make_change"),
+        ("slack", "search"),
+        (None, "bash"),
+        (None, "write"),
+        (None, "web_fetch"),
+        (None, "web_search"),
+    ],
+)
+async def test_a_call_off_the_list_is_refused_whatever_the_rules_allow(
+    server: str | None, tool: str
+) -> None:
+    async def yes(_call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True)
+
+    decide = capability_posture(
+        PolicyApproval(decide=yes), allow_builtins=True, step_tools=private_tools(builtins=True)
+    ).decide
+
+    def call(server: str | None, tool: str) -> ToolCall:
+        return ToolCall(tool_use_id="tu", server_name=server, tool_name=tool, input={})
+
+    said = await decide(call(server, tool))
+    assert (said.allow, said.deny_message) == (False, ONLY_TO_OWNER)
+    assert (await decide(call("daimon-mcp", "read_channel"))).allow
+    assert (await decide(call(None, "grep"))).allow
+
+
+def test_the_attached_reads_are_the_declared_ones() -> None:
+    """Whatever server is attached: its declaration names them, this code never does."""
+    settings = _settings()
+    assert attached_reads(settings) == {"records": {"summary"}}
+    assert attached_reads(_settings("library")) == {"library": {"summary"}}
+    assert attached_reads(None) == {}
+    assert tools_digest(settings) != tools_digest(None)
+    allowed = private_tools(builtins=True).tool_allowlist
+    assert allowed is not None and not {t.tool for t in allowed} & set(CARDED_TOOLS)
+
+
+@pytest.mark.parametrize(
+    ("case", "proven"),
+    [
+        ("contained", True),
+        ("shared job", False),
+        ("no digest", False),
+        ("another version's list", False),
+        ("edited during the run", False),
+        ("made shared during the run", False),
+        ("made private during the run", False),
+        ("ended", False),
+        ("another run", False),
+        ("reports to a channel", False),
+    ],
+)
+async def test_only_a_contained_run_of_the_job_as_it_started_reads_as_its_owner(
+    db_session: AsyncSession, case: str, proven: bool
+) -> None:
+    db, settings = db_session, _settings()
+    tenant = await make_tenant(db, platform="discord", workspace_id="111")
+    where = {"destination_kind": "channel", "destination_id": "5"}
+    row = await new_routine(
+        db, tenant, created_by_user_id=OWNER,
+        **(where if case == "reports to a channel" else {"destination_kind": "dm"}),
+    )  # fmt: skip
+
+    async def now() -> RoutineRow:
+        found = await get_routine(db, row.id, tenant_id=tenant.id)
+        assert found is not None
+        return found
+
+    later = case == "made private during the run"
+    if case != "shared job" and not later:
+        await set_routine_private(db, row.id)
+    execution = await new_routine_execution(
+        db, tenant_id=tenant.id, routine_id=row.id, revision=await revision_now(db, await now()),
+        expires_at=datetime.now(UTC) + timedelta(minutes=0 if case == "ended" else 5),
+    )  # fmt: skip
+    if case != "no digest":
+        digest = tools_digest(None if case == "another version's list" else settings)
+        assert await record_tools_digest(db, tenant.id, row.id, execution, digest)
+    if later:
+        await set_routine_private(db, row.id)
+    if case == "made shared during the run":
+        await set_routine_private(db, row.id, private=False)
+    if case == "edited during the run":
+        await update_routine(
+            db, row.id, tenant_id=tenant.id, trigger_message="Other", edited_by=OWNER
+        )
+    asked = uuid.uuid4() if case == "another run" else execution
+    assert await private_run(db, settings, await now(), asked) is proven

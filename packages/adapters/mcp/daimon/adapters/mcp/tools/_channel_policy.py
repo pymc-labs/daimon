@@ -65,9 +65,11 @@ from daimon.core.permissions import (
     needs_executing_agent,
 )
 from daimon.core.platform_words import inside_meaning
+from daimon.core.routine_approval import private_run
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_live_origin,
@@ -668,6 +670,8 @@ class ChannelReadPolicy:
     hold: TurnHold | None = None
     #: The caller's chat platform, for the words of a refusal; empty when unknown.
     platform: str = ""
+    #: Whether the turn is a private job's run with its proof (`routine_approval.private_run`).
+    private_run: bool = False
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -714,9 +718,8 @@ class ChannelReadPolicy:
             or not self.origin.own_dm_reach
         ):
             return decision
-        reached = decide(
-            OwnDmRead(self.origin.platform, frozenset({channel_id}), self.origin.attended)
-        )
+        whole = self.origin.attended or self.private_run
+        reached = decide(OwnDmRead(self.origin.platform, frozenset({channel_id}), whole))
         if reached:
             self.reached.add(channel_id)
         return reached
@@ -899,7 +902,19 @@ async def load_read_policy(
         origin_place=turn_origin_place(origin),
         subject=mcp_subject(auth),
         platform=auth.platform or "",
+        private_run=await _in_private_run(runtime, auth),
     )
+
+
+async def _in_private_run(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the credential is a private job's run with its proof."""
+    if auth.routine_id is None or auth.execution_id is None:
+        return False
+    async with runtime.session_factory() as session:
+        routine = await get_routine(session, auth.routine_id, tenant_id=auth.tenant_id)
+        return routine is not None and await private_run(
+            session, runtime.settings, routine, auth.execution_id
+        )
 
 
 async def require_within_hold(

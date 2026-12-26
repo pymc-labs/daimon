@@ -88,8 +88,9 @@ Look = Callable[[Context], Awaitable[Found]]
 
 @dataclass(frozen=True, slots=True)
 class Connection:
-    """One connection `caller` reaches. `only` is all a workflow step's tool list leaves of it: no
-    other tool, and no skill or knowledge."""
+    """One connection `caller` reaches. `only` is all a workflow step's tool list, or a
+    private job's, leaves of it: no other tool, and no skill or knowledge. `refusal` is what a
+    call to any other is told."""
 
     deps: CallDeps
     caller: Caller
@@ -97,6 +98,7 @@ class Connection:
     handle: str
     workspace: str = ""
     only: frozenset[str] | None = None
+    refusal: str = f"Refused: {LISTED_ONLY}"
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -115,7 +117,7 @@ class Connection:
 
     def _require(self, tool: str | None) -> None:
         if self.only is not None and tool not in self.only:
-            raise ToolError(f"Refused: {LISTED_ONLY}")
+            raise ToolError(self.refusal)
 
     async def tools(self) -> list[Offered]:
         listed = await self._listed()

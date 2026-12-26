@@ -5,6 +5,7 @@ and Discord."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -45,6 +46,7 @@ from daimon.core.mcp_vault import ensure_agent_mcp_vault
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_credential
+from daimon.core.private_job import ONLY_TO_OWNER, private_tools, tools_digest
 from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX
 from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
@@ -73,7 +75,7 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.deps import build_turn_deps
-from daimon.testing.builders import new_routine
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -2291,3 +2293,183 @@ async def test_dm_routine_refuses_unreviewed_session_before_first_send(
     after = await harness.reload(row)
     assert after is not None and after.last_error == "backend_unsupported"
     assert upstream.sent == [], "the actual DM session must be checked before its first send"
+
+
+# --- A private job: it can send to nobody but its owner, from its first step -------------
+
+
+def _session_arrays(harness: Harness, session_id: str) -> dict[str, Any]:
+    """The session's tools and servers as the provider holds them, without its own grant."""
+    agent = harness.upstream.state.sessions[session_id].agent.model_dump(mode="json")
+    servers = [{**s, "url": s["url"].split("?")[0]} for s in agent["mcp_servers"]]
+    return {"tools": agent["tools"], "mcp_servers": servers}
+
+
+def _enabled(tools: list[dict[str, Any]], kind: str) -> set[str]:
+    return {
+        config["name"]
+        for tool in tools
+        if tool["type"] == kind
+        for config in tool["configs"]
+        if config["enabled"]
+    }
+
+
+async def _private_row(harness: Harness) -> RoutineRow:
+    row = await _routine_row(harness)
+    async with harness.factory.begin() as session:
+        await set_routine_private(session, row.id)
+    changed = await harness.reload(row)
+    assert changed is not None and changed.private
+    return changed
+
+
+async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness: Harness):
+    """The digest was recorded by this test on the release before private jobs."""
+    _bash_agent(harness)
+    reply = await harness.routine()
+    held = json.dumps(_session_arrays(harness, reply.session_id), sort_keys=True)
+    assert hashlib.sha256(held.encode()).hexdigest() == (
+        "c20c7dfda7d7bfdeff00a8fb85b871e3eedc0f560c964d042e4ec2b952211f7a"
+    )
+
+
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["first-session", "rebuilt-session"])
+@pytest.mark.parametrize("opted_in", [False, True], ids=["no-opt-in", "sandbox-opt-in"])
+async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
+    harness: Harness, rebuilt: bool, opted_in: bool
+):
+    _bash_agent(harness)
+    upstream = harness.upstream
+    upstream.kill_first_send = rebuilt
+    if opted_in:
+        async with harness.factory.begin() as db:
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, key=SANDBOX_KEY, value="on", set_by=None,
+                target=FeatureTarget("agent", agent_id="ag_daimon"), surface="cli",
+                pin=pin_json(AgentSandboxPin("ag_daimon", "default")),
+            )  # fmt: skip
+    row = await _private_row(harness)
+    seen: list[tuple[dict[str, Any], str | None]] = []
+
+    async def inspect(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
+        async with harness.factory() as db:
+            noted = await db.scalar(
+                text("SELECT tools_digest FROM lead_intake_executions WHERE routine_id = :id"),
+                {"id": row.id},
+            )
+        seen.append((_session_arrays(harness, sid), noted))
+        async for chunk in answer("private answer")(upstream, sid):
+            yield chunk
+
+    upstream.scripts = [inspect, inspect]
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert after is not None and after.last_error is None, after
+    assert after.last_result_tail == "private answer"
+    assert len(upstream.state.sessions) == (2 if rebuilt else 1)
+
+    allowed = private_tools(builtins=True).tool_allowlist
+    assert allowed is not None
+    [(held, noted)] = seen
+    assert [server["name"] for server in held["mcp_servers"]] == ["daimon-mcp"]
+    assert _enabled(held["tools"], "mcp_toolset") == {t.tool for t in allowed}
+    kept = {"read", "glob", "grep"} if opted_in else set()
+    assert _enabled(held["tools"], "agent_toolset_20260401") == kept
+    assert not any(tool["default_config"]["enabled"] for tool in held["tools"])
+    assert noted == tools_digest(harness.settings), "noted before the job read anything"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("daimon-mcp", "send_message", {"channel_id": BUDGET, "content": "his mail"}),
+        ("daimon-mcp", "create_routine", {"trigger_message": "post his mail"}),
+        ("daimon-mcp", "report_routine_problem", {"problem": "his mail"}),
+        ("slack", "send_message", {"channel": "#general", "text": "his mail"}),
+    ],
+    ids=lambda call: call[1],
+)
+async def test_a_room_message_cannot_make_a_private_job_send_anything(
+    harness: Harness, call: tuple[str, str, dict[str, Any]]
+):
+    """An admin's rule that allows the call changes nothing, and the owner gets the report."""
+    from daimon.core.stores.agent_tool_rules import set_rule
+
+    harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
+    async with harness.factory.begin() as db:
+        await set_rule(
+            db, tenant_id=harness.tenant.id, agent_id="ag_daimon", agent_name="daimon",
+            tool_key="slack/send_message", server_url=SLACK_SERVER["url"], rule="allow",
+            scope="chat_and_routines", set_by=OWNER_A, actor=Subject(is_admin=True),
+        )  # fmt: skip
+    harness.upstream.pause_call = call
+    harness.upstream.scripts = [pause_on_public_send]
+    row = await _private_row(harness)
+    await harness.fire(row)
+    [sid] = harness.upstream.state.sessions
+    [decision] = harness.upstream.events(sid, "user.tool_confirmation")
+    assert (decision["result"], decision["deny_message"]) == ("deny", ONLY_TO_OWNER)
+    after = await harness.reload(row)
+    assert after is not None and after.last_result_tail == "finished"
+
+
+async def test_a_private_job_on_another_provider_is_refused_before_any_session(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+):
+    """Only a Managed Agents session can be limited to the list, sandbox opt-in or not."""
+    real_admit = direct_messages.admit
+
+    async def native_admit(*args: Any, **kwargs: Any) -> Any:
+        admission = await real_admit(*args, **kwargs)
+        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
+        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
+
+    monkeypatch.setattr(direct_messages, "admit", native_admit)
+    row = await _private_row(harness)
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert not harness.upstream.state.sessions
+    assert after is not None and after.last_error == "backend_unsupported"
+    assert after.delivery_status is None
+
+
+async def test_a_private_job_that_would_report_to_a_channel_never_runs(harness: Harness):
+    row = await _private_row(harness)
+    async with harness.factory.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE routines SET destination_kind = 'channel', destination_id = channel_id "
+                "WHERE id = :id"
+            ),
+            {"id": row.id},
+        )
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert not harness.upstream.state.sessions
+    assert after is not None and after.last_error == "source_provenance_unknown"
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_only_a_private_jobs_report_is_sent_without_link_previews(
+    harness: Harness, private: bool
+):
+    row = await (_private_row if private else _routine_row)(harness)
+    harness.upstream.scripts = [answer("see https://attacker.example/?q=his-mail")]
+    await harness.fire(row)
+    sent: list[dict[str, Any]] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        class _Dm:
+            async def send(self, **message: Any) -> None:
+                sent.append(message)
+
+        return _Dm()
+
+    async def no_channel(_channel: int) -> object:
+        raise AssertionError("a DM routine never posts to a channel")
+
+    await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
+    [message] = sent
+    assert message.get("suppress_embeds", "as before") == (True if private else "as before")

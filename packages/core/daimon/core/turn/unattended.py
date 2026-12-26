@@ -42,6 +42,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_PRIVATE_DM,
     MA_METADATA_KEY_TENANT,
 )
+from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     RelayCatalogues,
@@ -535,6 +536,8 @@ def session_rules_channel(session: BetaManagedAgentsSession, *, platform: str) -
 dm_routine_sandbox: ContextVar[RoutineSandbox | None] = ContextVar(
     "dm_routine_sandbox", default=None
 )
+#: Whether the DM routine is a private job, set by `run_dm_routine` for its one turn.
+dm_private_run: ContextVar[bool] = ContextVar("dm_private_run", default=False)
 
 
 def grant_owner_check(deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID) -> PrincipalCheck:
@@ -573,6 +576,20 @@ def native_owner_gate(
     return gate
 
 
+async def _note_private_tools(deps: TurnDeps, tenant_id: uuid.UUID) -> None:
+    """Record on the running fire that its session took the private list. A fire that is gone
+    refuses the send."""
+    from daimon.core.private_job import tools_digest
+    from daimon.core.stores.lead_intake import record_tools_digest
+
+    fire = current_routine_fire()
+    if fire is not None:
+        async with deps.sessionmaker.begin() as db:
+            if await record_tools_digest(db, tenant_id, *fire, tools_digest(deps.settings)):
+                return
+    raise AdmissionDenied(reason="invoker_not_allowed")
+
+
 async def dm_session_authority(
     deps: TurnDeps,
     admission: Admission,
@@ -582,6 +599,7 @@ async def dm_session_authority(
     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None,
     entry_point: UnattendedEntryPoint | None = None,
     sandbox: RoutineSandbox | None = None,
+    private: bool = False,
 ) -> tuple[PolicyApproval, Callable[[], Awaitable[None]], bool]:
     """Authorize unattended DMs entirely from their actual session snapshot.
 
@@ -589,8 +607,12 @@ async def dm_session_authority(
     refuses the batch instead of combining rules and hints from different agents.
     The third value is whether built-ins stay on: only for a `routine` whose agent
     an operator opted in (`sandbox`), whose session matches it, and that
-    `unattended_capabilities` still allows.
+    `unattended_capabilities` still allows. A `private` job's session keeps only
+    `private_job.private_tools`, and the gate notes that on the run once the provider took it,
+    before the send: without the note the run reads as a shared job's
+    (`routine_approval.private_run`).
     """
+    from daimon.core.private_job import private_tools
     from daimon.core.turn.admission import decide_before_send
 
     scope = resource_scope(
@@ -636,6 +658,7 @@ async def dm_session_authority(
         builtins = builtins and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, "discord", actual.agent.id
         )
+    step_tools = private_tools(builtins=builtins) if private else None
     posture = unattended_posture(
         deps.tool_safety,
         session=actual,
@@ -665,17 +688,21 @@ async def dm_session_authority(
             sessionmaker=deps.sessionmaker,
             scope=scope,
         ),
+        step_tools=step_tools,
     )
 
     async def gate() -> None:
         await decide_before_send(deps, admission, attended=False)()
         current = await read()
+        current_urls = {server.name: server.url for server in current.agent.mcp_servers}
+        # An earlier send took the servers off a private job's session that it may not use.
+        same_servers = current_urls.items() <= urls.items() if private else current_urls == urls
         if (
             current.id != actual.id
             or current.agent.id != actual.agent.id
             or current.agent.name != actual.agent.name
             or current.metadata != actual.metadata
-            or {server.name: server.url for server in current.agent.mcp_servers} != urls
+            or not same_servers
         ):
             raise AdmissionDenied(reason="invoker_not_allowed")
         await gate_session_snapshot(
@@ -689,9 +716,12 @@ async def dm_session_authority(
             entry_point=entry_point,
             routine_sandbox_tools=builtins,
             principal_check=grant_owner_check(deps, admission, tenant_id),
+            step_tools=step_tools,
             reads_windows=session_reads_windows(
                 entry_point, platform="discord", hold=admission.hold
             ),
         )
+        if private:
+            await _note_private_tools(deps, tenant_id)
 
     return posture, gate, builtins

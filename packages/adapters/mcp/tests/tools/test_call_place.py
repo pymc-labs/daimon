@@ -172,7 +172,7 @@ async def test_a_routine_s_fire_keeps_the_owner_and_room_it_began_with(
         row = await get_routine(session, routine.id, tenant_id=tenant.id)
         assert row is not None
         began = await revision_now(session, row)
-    runtime = cast(Any, SimpleNamespace(session_factory=db_session_factory))
+    runtime = cast(Any, SimpleNamespace(session_factory=db_session_factory, settings=None))
 
     async with routine_execution(
         db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=began

@@ -40,6 +40,7 @@ from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
+from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, is_private
 from daimon.core.stores import connection_consents
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
@@ -104,6 +105,18 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
     policy, listed = runtime.settings.tool_safety, None
+    # By the job itself, not by its proof: without the proof it reads less, and still sends nothing.
+    private = auth.routine_id is not None and await is_private(
+        runtime.session_factory, auth.tenant_id, auth.routine_id
+    )
+    attached: Mapping[str, frozenset[str]] = {}
+    if private:
+        attached = attached_reads(runtime.settings)
+        usable, lacking = (
+            tuple(r for r in reaches if r.connection.signed_server in attached)
+            for reaches in (use.usable, use.lacking)
+        )
+        use = replace(use, usable=usable, lacking=lacking)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
@@ -112,15 +125,19 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
+        elif private:
+            # By its registered name: a handle can be an older name, or a person's own.
+            only = attached[reach.connection.signed_server or ""]
         if only is None or only:
             using = _Approved(
                 deps, caller, reach, reach.handle,
                 only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
+                **({"refusal": ONLY_TO_OWNER} if private else {}),
             )  # fmt: skip
             sources.append(using)
     return Found(
         sources,
-        missing=use.missing,
+        missing=ONLY_TO_OWNER if private and not use.lacking else use.missing,
         empty="",  # the closing line says it
         notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
         unmet=partial(calls.note_run, deps.upstream.sessions, asking.turn, use.lacking),

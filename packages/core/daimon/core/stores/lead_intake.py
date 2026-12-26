@@ -1236,15 +1236,20 @@ async def workflow_execution(
 class RoutineExecutionRead(NamedTuple):
     expires_at: datetime
     revision: str | None
+    tools_digest: str | None = None
 
 
 async def read_routine_execution(
     session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
 ) -> RoutineExecutionRead | None:
-    """Read the exact fire's expiry and revision in one statement."""
+    """Read the exact fire's expiry, revision and tool list in one statement."""
     row = (
         await session.execute(
-            select(LeadIntakeExecution.expires_at, LeadIntakeExecution.routine_revision).where(
+            select(
+                LeadIntakeExecution.expires_at,
+                LeadIntakeExecution.routine_revision,
+                LeadIntakeExecution.tools_digest,
+            ).where(
                 LeadIntakeExecution.tenant_id == tenant_id,
                 LeadIntakeExecution.routine_id == routine_id,
                 LeadIntakeExecution.id == execution_id,
@@ -1252,6 +1257,23 @@ async def read_routine_execution(
         )
     ).one_or_none()
     return RoutineExecutionRead(*row) if row is not None else None
+
+
+async def record_tools_digest(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID, digest: str
+) -> bool:
+    """Note the tool list this fire's session took; False when the fire's grant is gone."""
+    noted = await session.execute(
+        update(LeadIntakeExecution)
+        .where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.routine_id == routine_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+        .values(tools_digest=digest)
+        .returning(LeadIntakeExecution.id)
+    )
+    return noted.scalar_one_or_none() is not None
 
 
 async def execution_is_active(

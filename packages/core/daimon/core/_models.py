@@ -648,6 +648,8 @@ class Routine(Base):
     # Optional place the result goes, and the outbox that posts it.
     destination_kind: Mapped[str | None]
     destination_id: Mapped[str | None]
+    #: Reads as its owner and can send to nobody else (`daimon.core.private_job`).
+    private: Mapped[FalseFlag]
     delivery_status: Mapped[str | None]
     delivery_lease_owner: Mapped[str | None]
     delivery_lease_expires_at: Mapped[datetime | None]
@@ -6048,6 +6050,8 @@ class LeadIntakeExecution(Base):
     )
     #: `mcp_identity.routine_revision` of the routine as its fire claimed it; a routine's only.
     routine_revision: Mapped[str | None]
+    #: The tool list a private run's session took (`private_job.tools_digest`); None otherwise.
+    tools_digest: Mapped[str | None]
 
 
 class LeadOpportunityRecord(Base):

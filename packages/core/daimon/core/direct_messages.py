@@ -104,7 +104,7 @@ from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
-from daimon.core.turn.unattended import dm_routine_sandbox, is_provider_turn
+from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import render_turn_origin, turn_origin
 from mux.profiles import MANAGED_AGENTS
@@ -1262,6 +1262,7 @@ async def run_dm_routine(
     budget_channel_id: str | None,
     requester_org: RequesterOrg,
     sandbox: RoutineSandbox | None = None,
+    private: bool = False,
     relay: DmRoutineRelay | None = None,
     open_dm: Callable[[], Awaitable[str]] | None = None,
 ) -> DmRoutineReply:
@@ -1274,11 +1275,13 @@ async def run_dm_routine(
     bills. `requester_org` is the owner's standing at this fire, so an owner who lost the
     internal role starts no private turn. Nothing is posted here: the caller queues the
     final output. Built-ins stay off unless `sandbox` is an operator's agent-level opt-in
-    the session matches. With `relay` and `open_dm` (a deployment with a signed server), the
-    owner's DM is opened, sending nothing, and bound into the turn's relay credential
-    (`_with_owner_dm`).
+    the session matches. A `private` job runs only on Managed Agents, and its session keeps
+    only `private_job.private_tools`. With `relay` and `open_dm` (a deployment with a signed
+    server), the owner's DM is opened, sending nothing, and bound into the turn's relay
+    credential (`_with_owner_dm`).
     """
     token = dm_routine_sandbox.set(sandbox)
+    private_token = dm_private_run.set(private)
     try:
         return await _run_dm_fire(
             deps,
@@ -1294,6 +1297,7 @@ async def run_dm_routine(
             open_dm=open_dm,
         )
     finally:
+        dm_private_run.reset(private_token)
         dm_routine_sandbox.reset(token)
 
 
@@ -1527,6 +1531,8 @@ async def _run_dm_fire(
             # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
             # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
+            if provider and dm_private_run.get():
+                raise AdmissionDenied(reason="backend_unsupported")
             revision = admission.backend_revision
             hosted = provider or (
                 watch_row is not None

@@ -15,7 +15,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine, of_turn
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.routine_approval import revision_now
+from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.lead_intake import fire_revision
@@ -105,9 +105,11 @@ async def _routine_place(
             if row.created_by_user_id
             else None
         )
+        proven = await private_run(db, runtime.settings, row, auth.execution_id)
     return of_routine(
-        row, platform=platform, owner=owner.account_id if owner else None, held=unknown.held
-    )
+        row, platform=platform, owner=owner.account_id if owner else None, held=unknown.held,
+        private_run=proven,
+    )  # fmt: skip
 
 
 async def web_origin(
