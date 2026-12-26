@@ -37,6 +37,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.credential_requests import (
+    RETIRED_KINDS,
     CredentialRequestKind,
     build_custom_id,
 )
@@ -947,7 +948,9 @@ async def test_post_credential_button_sends_a_components_v2_card_with_no_content
     assert posted["json"]["components"][0]["type"] == 17, "the card is one container"
 
 
-@pytest.mark.parametrize("kind", list(get_args(CredentialRequestKind)), ids=str)
+@pytest.mark.parametrize(
+    "kind", [k for k in get_args(CredentialRequestKind) if k not in RETIRED_KINDS], ids=str
+)
 async def test_post_credential_button_renders_the_core_built_requested_card(
     monkeypatch: pytest.MonkeyPatch,
     kind: CredentialRequestKind,
@@ -957,12 +960,6 @@ async def test_post_credential_button_renders_the_core_built_requested_card(
     the MCP process never spells a card's words out for itself."""
     posted: dict[str, Any] = {}
     extra: dict[str, Any] = {
-        "mcp": {"target": "linear", "mcp_server_url": "https://mcp.linear.app/sse"},
-        "mcp_oauth": {"target": "notion", "mcp_server_url": "https://mcp.notion.com/mcp"},
-        "watch_credential": {
-            "target": "tools.example.com",
-            "mcp_server_url": "https://tools.example.com/mcp",
-        },
         "repo": {"target": "https://github.com/acme/pipeline", "branch": "main"},
         "skill_repo": {"target": "https://github.com/acme/skills@release", "branch": "release"},
     }.get(kind, {})
@@ -998,7 +995,6 @@ async def test_post_credential_button_renders_the_core_built_requested_card(
         requester_platform_user_id="42",
         expires_at=_EXPIRES_AT,
         token="tok-abc123",
-        mcp_server_url=extra.get("mcp_server_url"),
         repo={"repo": "acme/pipeline", "skill_repo": "acme/skills"}.get(kind),
         branch=extra.get("branch"),
     )
@@ -1040,9 +1036,6 @@ async def test_post_credential_button_pings_only_through_the_footer_mention(
         _runtime_with_discord_token(session_factory=db_session_factory),
         _auth(platform_user_id="42"),
         **_post_kwargs(
-            kind="mcp",
-            target="linear",
-            mcp_server_url="https://mcp.linear.app/sse",
             purpose="syncing Linear issues; @everyone should never be pinged",
         ),
     )

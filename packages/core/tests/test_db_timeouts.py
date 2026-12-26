@@ -233,7 +233,7 @@ async def test_defaults_apply_holds_lock_past_app_idle_limit(
                 dry_run=False,
                 run_preflight=False,
                 public_url=None,
-                door_names=frozenset(),
+                settings=None,
             )
         assert checked_lock
         assert not report.is_failure()

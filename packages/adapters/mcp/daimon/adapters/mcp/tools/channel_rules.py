@@ -144,7 +144,6 @@ async def _set_channel_rule_impl(
     if readers is None and writers is None and not release_agents:
         raise ToolError("Pass readers, writers or release_agents. Nothing was changed.")
     label = await _channel_label(runtime, auth, channel) if copy_from is not None else None
-    public_url = runtime.settings.mcp.public_url
 
     async def start_copy(
         source_name: str, source_ma_agent_id: str, copy_name: str, copy_ma_agent_id: str
@@ -185,7 +184,7 @@ async def _set_channel_rule_impl(
             copy=copy_from is not None,
             copy_from=copy_from,
             channel_label=label,
-            public_url=str(public_url) if public_url is not None else None,
+            settings=runtime.settings,
             release_agents=release_agents,
             start_copy=start_copy,
         )

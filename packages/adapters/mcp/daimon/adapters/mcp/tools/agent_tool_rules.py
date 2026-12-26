@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -12,12 +14,15 @@ from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools._words import admin_noun
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.agent_servers import server_url
 from daimon.core.authz import Action, Place, authorize
+from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
 from daimon.core.stores import agent_tool_rules as store
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _PERSON_ONLY = (
     "Tool rules can only be changed by a person, from the CLI or the hub, "
@@ -67,18 +72,25 @@ async def _agent(runtime: McpRuntime, auth: AuthIdentity, name: str) -> BetaMana
     return agent
 
 
-def _server_url(agent: BetaManagedAgentsAgent, tool_key: str) -> str:
+async def _server_url(
+    session: AsyncSession, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, tool_key: str
+) -> str:
     server, sep, tool = tool_key.partition("/")
     if not sep or not server or not tool or "/" in tool:
         raise ToolError("tool_key must be exactly server/tool")
-    for entry in agent.mcp_servers:
-        if entry.name == server:
-            return entry.url
-    raise ToolError(f"Agent has no connection named {server!r}.")
+    url = await server_url(session, tenant_id=tenant_id, agent=agent, name=server)
+    if url is None:
+        raise ToolError(f"No connection here is named {server!r}.")
+    return url
 
 
-def _active(runtime: McpRuntime) -> bool:
+def _switched_on(runtime: McpRuntime) -> bool:
     return runtime.settings.tool_safety.enabled and runtime.settings.tool_safety.agent_rules
+
+
+def _counts(runtime: McpRuntime, urls: frozenset[str], rule: store.AgentToolRule) -> bool:
+    """Whether the rule counts: the two switches are on, or it is for a connection's tool."""
+    return rule_counts(urls, rule.server_url, tool_safety=_switched_on(runtime))
 
 
 async def _list(
@@ -95,7 +107,9 @@ async def _list(
         rows = await store.list_rules(
             session, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
         )
-    return {"rules": rows, "active": _active(runtime)}
+        urls = await connection_urls(session, tenant_id=auth.tenant_id)
+        counting = [row.tool_key for row in rows if _counts(runtime, urls, row)]
+    return {"rules": rows, "active": _switched_on(runtime), "counting": counting}
 
 
 async def _set(
@@ -112,9 +126,9 @@ async def _set(
     channel = await _channel(runtime, auth, channel_id)
     _require_rule_access(auth, channel)
     agent = await _agent(runtime, auth, agent_name)
-    url = _server_url(agent, tool_key)
     try:
         async with runtime.session_factory.begin() as session:
+            url = await _server_url(session, auth.tenant_id, agent, tool_key)
             row = await store.set_rule(
                 session,
                 tenant_id=auth.tenant_id,
@@ -128,9 +142,11 @@ async def _set(
                 set_by=str(auth.account_id),
                 actor=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.TOOL_RULES)),
             )
+            urls = await connection_urls(session, tenant_id=auth.tenant_id)
+            active = _counts(runtime, urls, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": active}
 
 
 async def _clear(
@@ -154,7 +170,11 @@ async def _clear(
                 tool_key=tool_key,
                 channel_id=channel,
             )
-            url = existing.server_url if existing is not None else _server_url(agent, tool_key)
+            url = (
+                existing.server_url
+                if existing is not None
+                else await _server_url(session, auth.tenant_id, agent, tool_key)
+            )
             row = await store.clear_rule(
                 session,
                 tenant_id=auth.tenant_id,
@@ -166,9 +186,11 @@ async def _clear(
                 set_by=str(auth.account_id),
                 actor=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.TOOL_RULES)),
             )
+            urls = await connection_urls(session, tenant_id=auth.tenant_id)
+            active = _counts(runtime, urls, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": active}
 
 
 def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:

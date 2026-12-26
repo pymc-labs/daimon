@@ -23,7 +23,6 @@ import pytest
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
-    McpCredentialModal,
     RepoBindModal,
     SkillRepoModal,
 )
@@ -45,7 +44,6 @@ def _row(
     kind: str,
     target: str,
     target_name: str | None = "research-bot",
-    mcp_server_url: str | None = None,
 ) -> CredentialRequestRow:
     now = datetime.now(UTC)
     return CredentialRequestRow(
@@ -56,7 +54,7 @@ def _row(
         agent_id=uuid.uuid4(),
         account_id=uuid.uuid4(),
         target=target,
-        mcp_server_url=mcp_server_url,
+        mcp_server_url=None,
         requester_platform_user_id="100000000000000001",
         channel_id="chan-1",
         target_name=target_name,
@@ -80,16 +78,6 @@ def _build(kind: str, *, target_name: str | None = "research-bot") -> discord.ui
             runtime=runtime,
             request_row=_row(kind="env_file", target=ENV_FILE_TARGET, target_name=target_name),
         )
-    if kind == "mcp":
-        return McpCredentialModal(
-            runtime=runtime,
-            request_row=_row(
-                kind="mcp",
-                target="linear",
-                target_name=target_name,
-                mcp_server_url="https://mcp.linear.app/sse",
-            ),
-        )
     if kind == "skill_repo":
         return SkillRepoModal(
             runtime=runtime,
@@ -101,7 +89,7 @@ def _build(kind: str, *, target_name: str | None = "research-bot") -> discord.ui
     )
 
 
-_KINDS = ["env", "env_file", "mcp", "skill_repo", "repo"]
+_KINDS = ["env", "env_file", "skill_repo", "repo"]
 
 
 @pytest.mark.parametrize("kind", _KINDS)
@@ -208,7 +196,7 @@ def test_env_file_form_takes_exactly_one_file() -> None:
     assert upload.required is True, "the file is the whole point of this form"
 
 
-@pytest.mark.parametrize("kind", ["env", "mcp", "skill_repo", "repo"])
+@pytest.mark.parametrize("kind", ["env", "skill_repo", "repo"])
 def test_typed_forms_wrap_a_text_input(kind: str) -> None:
     label = _build(kind).children[1]
     assert isinstance(label, discord.ui.Label), f"{kind}'s input must be Label-wrapped"

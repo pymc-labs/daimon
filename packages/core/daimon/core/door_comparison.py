@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import TypeGuard, cast
 
 import structlog
@@ -36,7 +36,7 @@ from daimon.core.door_execution import (
     ExecutionFacts,
     PrivateReadPin,
 )
-from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import (
     DoorChoice,
     DoorConnections,
@@ -44,7 +44,6 @@ from daimon.core.door_selection import (
     checked_door_arrays,
     door_conflicts,
     door_declaration,
-    door_pair,
     door_pair_present,
     installed_door_choice,
     relays_allow_receivers,
@@ -55,16 +54,13 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_auth import DoorAuthority, SessionCredential
 from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
-    DeclaredReceiver,
     MaTool,
     SessionSnapshot,
-    hash_mcp_servers,
-    hash_tools,
 )
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
@@ -99,11 +95,12 @@ def _known_seals(value: object) -> TypeGuard[tuple[str, ...]]:
     return all(_seal_id(item) for item in items) and len(set(items)) == len(items)
 
 
-def _installed_door_binding(
+def installed_door_registration(
     settings: Settings,
     snapshot: SessionSnapshot,
     registration: DoorRegistration,
-) -> tuple[DoorRegistration, DeclaredReceiver] | None:
+) -> DoorRegistration | None:
+    """Resolve the live declaration at the receiver address installed in this session."""
     root = settings.mcp.public_url
     if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
         return None
@@ -111,37 +108,27 @@ def _installed_door_binding(
     declaration = door_declaration(settings, registration)
     if declaration is None or declaration.channel_scoped is not False:
         return None
-    for slot in snapshot.receiver_bindings:
-        if (
-            slot.name == registration.name
-            and slot.local_url == registration.local_url
-            and slot.channel_scoped is False
-        ):
-            return registration, slot
-    return None
+    installed = any(
+        slot.name == registration.name
+        and slot.local_url == registration.local_url
+        and slot.channel_scoped is False
+        for slot in snapshot.receiver_bindings
+    )
+    return registration if installed else None
 
 
-def installed_door_registration(
+def called_door_registration(
     settings: Settings,
     snapshot: SessionSnapshot,
     registration: DoorRegistration,
+    credential: SessionCredential,
 ) -> DoorRegistration | None:
-    """Resolve the live declaration at the receiver address installed in this session."""
-    binding = _installed_door_binding(settings, snapshot, registration)
-    return binding[0] if binding is not None else None
-
-
-def recorded_door_registration(
-    settings: Settings,
-    snapshot: SessionSnapshot,
-    registration: DoorRegistration,
-) -> DoorRegistration | None:
-    """Match the recorded offer when deciding whether to keep or replace an installation."""
-    binding = _installed_door_binding(settings, snapshot, registration)
-    if binding is None:
-        return None
-    installed, slot = binding
-    return installed if slot.digest == installed.digest else None
+    """The registration at the address a session's call has: through the server's connection,
+    nothing needs to be installed for it."""
+    root = settings.mcp.public_url
+    if credential.connection and root is not None:
+        return registration.for_session(str(root))
+    return installed_door_registration(settings, snapshot, registration)
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:
@@ -412,38 +399,6 @@ def installed_session_door_choice(
     )
 
 
-def session_tools_match_snapshot(
-    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
-) -> bool:
-    """Check that the provider shows the tool arrays last sent to it."""
-    try:
-        servers, tools = _effective_arrays(session)
-    except ValueError:
-        return False
-    names = {slot.name for slot in snapshot.receiver_bindings}
-    if snapshot.receiver_tools_after_refresh:
-        receiver_tools = {
-            tool.mcp_server_name: tuple(sorted(config.name for config in tool.configs))
-            for tool in tools
-            if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name in names
-        }
-        if receiver_tools != snapshot.receiver_tools_after_refresh:
-            return False
-    return (
-        hash_mcp_servers([server for server in servers if server.name not in names])
-        == snapshot.mcp_servers_sha256
-        and hash_tools(
-            [
-                tool
-                for tool in tools
-                if not isinstance(tool, BetaManagedAgentsMCPToolset)
-                or tool.mcp_server_name not in names
-            ]
-        )
-        == snapshot.tools_sha256
-    )
-
-
 def installed_read_present(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
@@ -470,13 +425,17 @@ def ordinary_connections_clear(
     choice: DoorChoice,
     tool_name: str,
     connections: DoorConnections,
+    *,
+    installed: bool = True,
 ) -> bool:
     try:
         agent_arrays(saved)
         servers, tools = _effective_arrays(session)
     except ValueError:
         return False
-    if not door_pair_present(choice, servers=servers, tools=tools, tool_name=tool_name):
+    if installed and not door_pair_present(
+        choice, servers=servers, tools=tools, tool_name=tool_name
+    ):
         return False
     name = choice.registration.name
     return not door_conflicts(
@@ -580,69 +539,6 @@ def relay_scope_clear(
         )
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False
-
-
-def installed_door_pairs(
-    settings: Settings,
-    snapshot: SessionSnapshot,
-    saved: BetaManagedAgentsAgent,
-    session: BetaManagedAgentsSession,
-    *,
-    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
-    tools: Sequence[MaTool],
-    on_name_conflict: Callable[[str], None] | None = None,
-) -> tuple[
-    tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...],
-    set[str],
-]:
-    """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
-
-    Keep the installed tools still permitted by the live declaration and report
-    which kept receivers lost tools. An ordinary server with the same name or
-    address takes the receiver's place.
-    """
-    if snapshot.door_mount is not None or not snapshot.receiver_bindings:
-        return (), set()
-    try:
-        live_servers, live_tools = _effective_arrays(session)
-    except ValueError:
-        return (), set()
-    kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
-    trimmed: set[str] = set()
-    installed_counts = {
-        tool.mcp_server_name: len(tool.configs)
-        for tool in live_tools
-        if isinstance(tool, BetaManagedAgentsMCPToolset)
-    }
-    for candidate in eligible_door_registrations(settings):
-        registration = installed_door_registration(settings, snapshot, candidate)
-        if registration is None:
-            continue
-        declaration = door_declaration(settings, registration)
-        if declaration is None or snapshot.agent_name not in declaration.agents:
-            continue
-        choice = installed_door_choice(
-            registration,
-            declaration,
-            servers=live_servers,
-            tools=live_tools,
-            private=_private_session(session),
-        )
-        if choice is not None and not door_conflicts(
-            registration,
-            saved=saved,
-            servers=servers,
-            tools=tools,
-            connections=DoorConnections(frozenset(), frozenset()),
-            on_name_conflict=on_name_conflict,
-        ):
-            kept.append(door_pair(choice))
-            if len(choice.names) < installed_counts[registration.name]:
-                trimmed.add(registration.name)
-    recorded_names = {slot.name for slot in snapshot.receiver_bindings}
-    if dropped := sorted(recorded_names - {server.name for server, _ in kept}):
-        log.info("session.door_dropped", receivers=dropped)
-    return tuple(kept), trimmed
 
 
 def seals_match(

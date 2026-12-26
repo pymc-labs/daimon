@@ -299,24 +299,32 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "add_skill",
                 "approve_reach",
                 "approve_server_skill_update",
+                "change_connection",
                 "change_setting",
                 "change_workspace_settings",
                 "compute_extend_session",
                 "compute_launch_session",
                 "create_watch",
+                "decide_connection_request",
                 "delete_allowance",
                 "delete_post",
+                "make_change",
+                "remove_connection",
                 "remove_my_data",
                 "restore_library_skill_version",
                 "resume_watch",
                 "revert_agent",
+                "review_connection",
                 "revoke_web_link",
                 "rotate_watch_key",
                 "set_agent_owners",
                 "set_agent_web_access",
+                "share_agent",
+                "share_connection",
                 "start_long_job",
                 "update_watch",
                 "update_web_person",
+                "use_my_connections",
             )
         ],
     }, "Daimon confirms skill installation and standing watch authority"
@@ -1298,6 +1306,9 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         # The switch-day swap reports each operator entry against the new server names;
         # it never decides a call.
         "packages/adapters/cli/daimon/adapters/cli/commands/cutover/swap.py",
+        # Moving servers to connections asks whether any entry names one of two servers;
+        # it never decides a call.
+        "packages/core/daimon/core/connections/moved.py",
     }
     found: set[str] = set()
     for path in sorted(root.glob("packages/**/daimon/**/*.py")):

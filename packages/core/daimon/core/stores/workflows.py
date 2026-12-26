@@ -27,7 +27,7 @@ from daimon.core._models import (
     WorkflowWait,
     WorkflowWaitAnswer,
 )
-from daimon.core.stores import workflow_triggers
+from daimon.core.stores import connection_consents, workflow_triggers
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.state import merged, oversized
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -310,6 +310,8 @@ async def delete_workflow(
     )
     gone = result.scalars().all()
     await _unbind_intake(session, gone)
+    for gone_id in gone:
+        await connection_consents.end_for_place(session, kind="workflow", place_id=str(gone_id))
     return bool(gone)
 
 

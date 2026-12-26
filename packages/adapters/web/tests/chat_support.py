@@ -125,13 +125,17 @@ async def visitor_of(
 
 
 def build_turns(
-    factory: async_sessionmaker[AsyncSession], router: MARouter, defaults_root: Path
+    factory: async_sessionmaker[AsyncSession],
+    router: MARouter,
+    defaults_root: Path,
+    handler: Any = None,
 ) -> WebTurns:
+    """`handler` answers in the router's place, to look at a request or hold it."""
     settings = test_settings()
     settings.defaults_root = defaults_root
     deps = build_turn_deps(
         settings,
-        build_fake_anthropic(router.dispatch),
+        build_fake_anthropic(handler or router.dispatch),
         factory,
         deployment_default=TURN_DEFAULT,
         resolver_cache=new_resolver_cache(),

@@ -60,9 +60,12 @@ from daimon.core.config import (
     Settings,
     SlackSettings,
 )
+from daimon.core.connections.calls import refusal
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import DeploymentDefault
 from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools.tool import Tool
@@ -127,6 +130,13 @@ HUB_NOTE = (
     "`daimon_id` from `list_daimons` to choose a workspace. The change tools are "
     "available on the Discord mount and use `request` to identify a prepared change."
 )
+CONNECTIONS_NOTE = (
+    "The person's connections, on the Discord mount only and only for someone with a "
+    "workspace that turned connections on. They take no `daimon_id`: they cover every "
+    "connection the person reaches. Each connection's own tools are listed beside these at run "
+    "time and are not part of this page."
+)
+CONNECTIONS_MODULE = "daimon.adapters.mcp.connection_tools"
 
 # Sentence-final periods that are not sentence ends.
 ABBREVIATIONS = ("e.g.", "i.e.", "etc.", "vs.", "cf.")
@@ -221,7 +231,19 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         client=client,
         deployment=deployment,
     )
-    desk = ChangeDesk(sessionmaker, settings=settings, signer=signer, decide=decide)
+    connections = build_connection_deps(
+        sessions=sessionmaker,
+        client=client,
+        fernet=build_multifernet(tuple(k.get_secret_value() for k in settings.crypto.keys)),
+        settings=settings,
+    )
+    desk = ChangeDesk(
+        sessionmaker,
+        settings=settings,
+        signer=signer,
+        decide=decide,
+        allowed=partial(refusal, connections),
+    )
     files = FileDesk(sessionmaker, settings=settings, signer=signer, decide=decide, changes=desk)
     hub = build_hub_app(
         platform="discord",
@@ -233,6 +255,7 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        connections=connections,
         desk=desk,
         files=files,
     )
@@ -413,11 +436,13 @@ def render_catalogue() -> str:
         lines.extend(web_only(section) if name.startswith("web_") else section)
 
     for group in _group_tools(hub_tools):
+        own = group.module_name == CONNECTIONS_MODULE
+        name = "connections" if own else group.module_name.removeprefix(TOOLS_PACKAGE)
         lines.extend(
             _render_group(
                 group,
-                heading=f"Hub login mounts: `{group.module_name.removeprefix(TOOLS_PACKAGE)}`",
-                note=HUB_NOTE,
+                heading=f"Hub login mounts: `{name}`",
+                note=CONNECTIONS_NOTE if own else HUB_NOTE,
             )
         )
     return "\n".join(lines).rstrip("\n") + "\n"

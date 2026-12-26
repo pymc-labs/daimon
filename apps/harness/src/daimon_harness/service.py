@@ -1966,6 +1966,8 @@ def create_app(
         )
         return content(output_id, await output_operation(home, uid, "read", path, version))
 
+    sent_outputs = asyncio.Lock()  # each delete rewrites its session's record of sent files
+
     async def delete_output(
         session_id: str,
         output_id: str,
@@ -1975,10 +1977,11 @@ def create_app(
         home, uid, path, version = await output_target(
             session_id, output_id, context_session_id, after_seq
         )
-        await output_operation(home, uid, "delete", path, version)
-        # Checkpoint before answering, so a restart cannot restore a delivered file and
+        async with sent_outputs:
+            await output_operation(home, uid, "delete", path, version)
+        # Checkpoint before answering, so a restart cannot forget a file was delivered and
         # post it twice. A failed upload is retried and announced as for any turn, but
-        # this delete is not answered as done: the driver must not treat the file as gone.
+        # this delete is not answered as done: the driver must not treat the file as sent.
         await supervisor.checkpoint(session_id)
         if supervisor.checkpoint_pending == session_id:
             raise HTTPException(status_code=503, detail="Checkpoint unavailable")

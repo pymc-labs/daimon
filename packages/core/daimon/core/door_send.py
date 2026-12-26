@@ -36,6 +36,7 @@ from daimon.core.door_issue import (
     WriteDocument,
     WriteIdentity,
     identify_write,
+    team_unsettled,
     write_comparison,
 )
 from daimon.core.door_registration import DoorRegistration
@@ -47,7 +48,7 @@ from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import CardWrite, Document
+from daimon_door import CardWrite, Document, GateOff
 from sqlalchemy.exc import MultipleResultsFound
 
 log = structlog.get_logger(__name__)
@@ -188,6 +189,12 @@ async def claim_write(
                     tool=tool,
                     arguments=arguments,
                 )
+                if (
+                    credential.by_rule
+                    and (unsettled := await team_unsettled(db, target, arguments)) is not None
+                ):
+                    # With no card, nothing asked before this which team the change is for.
+                    return refuse_write("team", unsettled)
             observe, confirm = await write_comparison(
                 target,
                 settings=settings,
@@ -203,7 +210,9 @@ async def claim_write(
         subject = target.subject
 
         def build(compare: write_proofs.CompareAuthority) -> write_proofs.Claim:
-            return write_proofs.Claim(subject, arguments.ordered.encode(), compare=compare)
+            return write_proofs.Claim(
+                subject, arguments.ordered.encode(), by_rule=credential.by_rule, compare=compare
+            )
 
         result = await run_proof_transaction(
             sessions,
@@ -235,7 +244,11 @@ async def claim_write(
         stored = prepare_arguments(row.server, row.tool, row.arguments.encode())
         if stored.ordered != row.arguments:
             raise ValueError("stored write arguments changed during encoding")
-        document = document_for(CardWrite(str(row.id), stored.op))
+        document = document_for(
+            GateOff(row.allowed_by, stored.op)
+            if row.allowed_by is not None
+            else CardWrite(str(row.id), stored.op)
+        )
         authority_expiry = min(row.expires_at, current.lease.expires_at - LEASE_MARGIN)
         dispatch_deadline = min(
             cutoff,

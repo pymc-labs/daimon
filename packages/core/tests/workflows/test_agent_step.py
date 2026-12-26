@@ -929,29 +929,6 @@ async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: 
     assert read.allow, "a read the agent's rule allows still runs"
 
 
-async def test_a_lane_mates_scope_never_lets_another_step_change_company_data() -> None:
-    node = AgentNode.model_validate({"kind": "agent", "instructions": "x"})
-    # `move_item` is listed to the session they share for its lane-mate.
-    policy = ToolSafetyPolicy(enabled=True, effects={"records/get": "read"})
-    decide = step_decider(
-        node,
-        attempt_id=uuid.uuid4(),
-        policy=policy,
-        writes="refuse",
-        propose=None,
-        doors=("records",),
-        titles={"records": {"move_item": "Move an item"}},
-    )(PolicyApproval(decide=_allow)).decide
-    got = {
-        tool: await decide(ToolCall(tool_use_id="t", server_name="records", tool_name=tool))
-        for tool in ("get", "move_item")
-    }
-    allowed = {tool: result.allow for tool, result in got.items()}
-    assert allowed == {"get": True, "move_item": False}, "only a declared read passes its own rules"
-    told = got["move_item"].deny_message or ""
-    assert told.startswith('Refused "Move an item": '), "a refusal names the tool by its title"
-
-
 def _crm(tool: str) -> ToolCall:
     return ToolCall(tool_use_id="t", server_name="crm", tool_name=tool)
 

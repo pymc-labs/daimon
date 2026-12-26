@@ -241,7 +241,6 @@ class PermissionsView(PanelViewBase):
             await audit(outcome="denied", reason="needs_admin")
             return
         await interaction.response.defer()
-        public_url = self.runtime.settings.mcp.public_url
         try:
             change = await set_channel_rule(
                 self.runtime.anthropic,
@@ -262,7 +261,7 @@ class PermissionsView(PanelViewBase):
                 actor_account_id=state.account_id,
                 copy=copy,
                 channel_label=state.channel_name,
-                public_url=str(public_url) if public_url is not None else None,
+                settings=self.runtime.settings,
                 release_agents=release,
             )
         except ChannelRuleRefused as exc:

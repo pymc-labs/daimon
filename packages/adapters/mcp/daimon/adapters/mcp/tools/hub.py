@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
@@ -49,6 +49,7 @@ from daimon.adapters.mcp.tools import _provider_chat
 from daimon.adapters.mcp.tools._ctx import (
     _admission_recheck,  # pyright: ignore[reportPrivateUsage]
     _admit,  # pyright: ignore[reportPrivateUsage]
+    _shared_with,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._hub_budget import in_time, keep, request_budget, uncut
 from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
@@ -84,8 +85,11 @@ from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
+from daimon.core.connections.access import agents_shared, shareable_agent
+from daimon.core.connections.model import Person
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership_subject import resolve_subject
@@ -209,6 +213,12 @@ async def _agents_by_tenant(
                     context=ScopeContext(tenant_id=tenant.tenant_id),
                     default=runtime.deployment_default,
                 )
+                shares_on = await feature_in(
+                    session,
+                    runtime.settings,
+                    FeaturePlace(tenant_id=tenant.tenant_id, platform=hub.platform),
+                    "connections",
+                )
         except AccessPolicyUnreadable:
             log.warning("hub.tenant_skipped.policy_unreadable", tenant_id=str(tenant.tenant_id))
             continue
@@ -223,18 +233,26 @@ async def _agents_by_tenant(
             if hub.platform == "discord"
             else stored.subject()
         )
-        agents = by_id[tenant.tenant_id]
+        shared = frozenset[uuid.UUID]()
+        if shares_on.on:
+            person = Person(tenant.tenant_id, tenant.account_id, hub.platform, hub.platform_user_id)
+            shared = await agents_shared(runtime.session_factory, person, now=datetime.now(UTC))
         out.append(
             (
                 tenant,
                 [
                     a
-                    for a in agents
+                    for a in by_id[tenant.tenant_id]
                     if hub_sees(
                         policy,
                         is_admin=subject.is_admin,
                         names=agent_pin_names(a),
                         responder=config.agent_name,
+                    )
+                    or (
+                        derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(a.id))
+                        in shared
+                        and shareable_agent(policy, a) is None
                     )
                 ],
             )
@@ -353,6 +371,11 @@ async def _list_my_sessions_impl(
     ] + await _provider_chat.listed(runtime, auth, agent_id=str(agent.id), agent_name=agent.name)
 
 
+def wait_left() -> float:
+    """How long this request may still wait for something that goes on without it."""
+    return request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left()
+
+
 def register_hub_tools(
     mcp: FastMCP,
     runtime: McpRuntime,
@@ -366,7 +389,7 @@ def register_hub_tools(
             mcp,
             desk,
             files,
-            wait_left=lambda: request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left(),
+            wait_left=wait_left,
         )
 
     async def _with_changes(
@@ -413,7 +436,8 @@ def register_hub_tools(
         async def names() -> tuple[str | None, ...]:
             return agent_pin_names(agent)
 
-        hub_exempt = subject.is_admin
+        # The pin gives way only to an admin, or to a person this agent is shared with.
+        hub_exempt = subject.is_admin or await _shared_with(runtime.session_factory, auth)
 
         admitted = await _admit(
             auth,

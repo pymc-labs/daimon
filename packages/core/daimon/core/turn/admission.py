@@ -541,8 +541,6 @@ class Admission:
     recorded_identity: SessionIdentity | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
-    # An unattended run that works in a Discord channel or thread (`RoutineOrigin.reads_inside`).
-    unattended_room: bool = field(default=False, compare=False, repr=False)
     # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
     # and its usage is not charged (`daimon.core.turn.run.prepared_billing`).
     billing_exempt: ExemptReason | None = None
@@ -1676,7 +1674,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
             try:
                 agent, environment = await resolve()
@@ -1709,7 +1707,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
 
         # A Managed Agents agent lives on Anthropic: its record is read there even when
@@ -1765,7 +1763,11 @@ async def _admit_gates(
             else:
                 try:
                     agent = await retrieve_agent_cached(
-                        deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                        deps.anthropic,
+                        deps.resolver_cache,
+                        tenant_id,
+                        agent_id,
+                        records=deps.sessionmaker,
                     )
                 except APIStatusError as err:
                     if err.status_code not in (400, 404):
@@ -1818,6 +1820,17 @@ async def _admit_gates(
         raise MAResolverMissError(
             kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
         )
+    from daimon.core.connections.move import before_turn
+
+    agent = await before_turn(
+        agent,
+        tenant_id=tenant_id,
+        settings=deps.settings,
+        sessions=deps.sessionmaker,
+        client=deps.anthropic,
+        fernet=deps.fernet,
+        cache=deps.resolver_cache,
+    )
 
     # --- Agent pin: an operator can tie an agent to named channels because of
     # what its credentials reach. It runs after the cascade because it depends

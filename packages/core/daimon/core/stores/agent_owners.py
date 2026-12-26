@@ -25,7 +25,8 @@ class InactiveOwnerError(ValueError):
 async def owner_of(
     session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID, *, lock: bool = False
 ) -> uuid.UUID | None:
-    """The agent's owner account, if it has one in this tenant.
+    """The agent's owner account, if it has one in this tenant. An owner whose account is
+    gone leaves the row with no account (`ownerless`): None, as for no owner.
 
     `lock` holds the row (and the owner's account) until the transaction ends,
     so a write authorized by ownership cannot interleave with an owner change.
@@ -42,6 +43,21 @@ async def owner_of(
     if lock:
         query = query.with_for_update(of=AgentOwner, read=True)
     return await session.scalar(query)
+
+
+async def ownerless(session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> bool:
+    """Whether the agent had an owner whose account is gone, and has none yet. No row at all
+    is not this: that agent is the admins' own. Every other reader sees `owner_of` as None."""
+    return (
+        await session.scalar(
+            select(AgentOwner.agent_id).where(
+                AgentOwner.tenant_id == tenant_id,
+                AgentOwner.agent_id == agent_id,
+                AgentOwner.owner_account_id.is_(None),
+            )
+        )
+        is not None
+    )
 
 
 async def set_owner(
@@ -189,7 +205,7 @@ async def owners_of_many(
             Account.tenant_id == tenant_id,
         )
     )
-    return {agent_id: owner for agent_id, owner in rows}
+    return {agent_id: owner for agent_id, owner in rows if owner is not None}
 
 
 async def co_owners_of_many(
@@ -307,7 +323,11 @@ async def owner_identities(
             Account.tenant_id == tenant_id,
         )
     )
-    return {agent_id: (account_id, external_id) for agent_id, account_id, external_id in rows.all()}
+    return {
+        agent_id: (account_id, external_id)
+        for agent_id, account_id, external_id in rows.all()
+        if account_id is not None
+    }
 
 
 async def has_inactive_web_person(

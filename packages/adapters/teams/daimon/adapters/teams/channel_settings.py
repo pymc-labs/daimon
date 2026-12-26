@@ -390,7 +390,6 @@ class ChannelSettingsDialog:
             policy = await load_access_policy(session, tenant_id=actor.tenant_id)
         # A side left as it was follows the other to and from own (`resolve_rule`).
         current = channel_rule(policy, channel_id)
-        public_url = self._runtime.settings.mcp.public_url
         label = (await self._listed(actor.tenant_id)).get(channel_id) if copy else None
         try:
             change = await set_channel_rule(
@@ -412,7 +411,7 @@ class ChannelSettingsDialog:
                 actor_account_id=await get_or_create_account(self._runtime, actor),
                 copy=copy,
                 channel_label=label,
-                public_url=str(public_url) if public_url is not None else None,
+                settings=self._runtime.settings,
                 release_agents=extra == "release",
             )
         except ChannelRuleRefused as exc:

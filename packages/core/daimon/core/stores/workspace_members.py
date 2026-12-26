@@ -46,6 +46,7 @@ async def replace_members(
             "platform_user_id": user_id,
             "is_admin": state.is_admin,
             "role_ids": None if state.role_ids is None else list(state.role_ids),
+            "is_guest": state.is_guest,
             "updated_at": now,
         }
         for user_id, state in ((user_id, _state(v)) for user_id, v in members.items())
@@ -71,19 +72,24 @@ async def upsert_member(
     is_admin: bool,
     now: datetime,
     role_ids: Sequence[str] | None = None,
+    is_guest: bool | None = None,
 ) -> None:
-    """Add a member who joined, or record their admin flag and, when given, their role ids."""
+    """Add a member who joined, or record their admin flag and, when given, their role ids
+    and guest flag."""
     role_list = None if role_ids is None else list(role_ids)
     new = insert(WorkspaceMember).values(
         tenant_id=tenant_id,
         platform_user_id=platform_user_id,
         is_admin=is_admin,
         role_ids=role_list,
+        is_guest=is_guest,
         updated_at=now,
     )
     changed: dict[str, object] = {"is_admin": is_admin, "updated_at": now}
     if role_list is not None:
         changed["role_ids"] = role_list
+    if is_guest is not None:
+        changed["is_guest"] = is_guest
     await session.execute(
         new.on_conflict_do_update(
             index_elements=[WorkspaceMember.tenant_id, WorkspaceMember.platform_user_id],
@@ -99,6 +105,13 @@ async def delete_member(
     await revoke_member_turn_tokens(
         session, tenant_id=tenant_id, user_ids=[platform_user_id], now=now
     )
+    await unlist_member(session, tenant_id=tenant_id, platform_user_id=platform_user_id)
+
+
+async def unlist_member(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform_user_id: str
+) -> None:
+    """Take a person off the list who has not left: what runs for them goes on."""
     await session.execute(
         delete(WorkspaceMember).where(
             WorkspaceMember.tenant_id == tenant_id,
@@ -116,7 +129,7 @@ async def apply_changes(
 ) -> None:
     """Write member changes again: a flag or state lists the user with it, None removes them.
 
-    A change with no role ids leaves a stored list alone."""
+    A change with no role ids, or no guest flag, leaves the stored one alone."""
     gone = [user_id for user_id, change in changes.items() if change is None]
     for start in range(0, len(gone), _BATCH):
         await revoke_member_turn_tokens(
@@ -134,6 +147,7 @@ async def apply_changes(
             "platform_user_id": user_id,
             "is_admin": state.is_admin,
             "role_ids": None if state.role_ids is None else list(state.role_ids),
+            "is_guest": state.is_guest,
             "updated_at": now,
         }
         for user_id, state in ((u, _state(c)) for u, c in changes.items() if c is not None)
@@ -146,6 +160,7 @@ async def apply_changes(
                 set_={
                     "is_admin": new.excluded.is_admin,
                     "role_ids": func.coalesce(new.excluded.role_ids, WorkspaceMember.role_ids),
+                    "is_guest": func.coalesce(new.excluded.is_guest, WorkspaceMember.is_guest),
                     "updated_at": now,
                 },
             )
@@ -213,6 +228,42 @@ async def member_role_ids(
         )
     ).one_or_none()
     return None if row is None or row[0] is None else tuple(row[0])
+
+
+async def list_member_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> frozenset[str]:
+    """Everyone the mirror lists in the workspace."""
+    rows = await session.scalars(
+        select(WorkspaceMember.platform_user_id).where(WorkspaceMember.tenant_id == tenant_id)
+    )
+    return frozenset(rows)
+
+
+async def member_is_guest(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_id: str
+) -> bool | None:
+    """Whether the mirror says `user_id` is a guest; None when it cannot say: the person is
+    not listed, or their row does not record it."""
+    return (
+        await session.execute(
+            select(WorkspaceMember.is_guest).where(
+                WorkspaceMember.tenant_id == tenant_id,
+                WorkspaceMember.platform_user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def list_states(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, MemberState]:
+    """Every listed member, by platform user id."""
+    rows = await session.scalars(
+        select(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id)
+    )
+    return {
+        row.platform_user_id: MemberState(
+            row.is_admin, None if row.role_ids is None else tuple(row.role_ids), row.is_guest
+        )
+        for row in rows
+    }
 
 
 async def member_is_internal(

@@ -119,7 +119,13 @@ class _Rows:
         self.crash, self.calls = crash, 0
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        **who: object,
     ) -> polls.Polled:
         self.calls += 1
         if self.crash:

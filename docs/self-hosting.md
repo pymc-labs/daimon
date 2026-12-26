@@ -16,7 +16,7 @@ without them.
 Then check these:
 
 - **Encryption keys.** [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys)
-  encrypts agent keys, workspace tokens and MCP tokens. During rotation, list
+  encrypts agent keys, workspace tokens and connections' keys and sign-ins. During rotation, list
   keys newest first, comma-separated (`NEWKEY,OLDKEY`) or as a JSON list.
   Confirm the setup with `docker compose run --rm init "daimon crypto verify"`.
 - **Database connections.** Each process opens up to
@@ -194,6 +194,71 @@ logs a failure every pass. If it holds a lock when `init` migrates, the migratio
 after 5 seconds and changes nothing. Run that `up` command: it removes the worker and
 migrates again. No data is lost beyond the copied chat. Downgrading builds an empty store;
 copied rows do not come back.
+
+### Move agents' servers to connections
+
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days, and before the next release. Until then nobody can replace such a server's key, or sign in to it again or disconnect it on the agent. Whoever has to can add the server as a connection of their own.
+
+The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url).
+
+1. Upgrade as usual.
+2. Read what would move and who has to do something. This changes nothing. A server marked `waits` stays with its agent until Daimon can tell who could ask it, at most 7 days:
+
+    ```bash
+    docker compose run --rm init "daimon connections move --dry-run"
+    ```
+
+3. Start the move, for one workspace with the `--tenant` the last step printed, or for all:
+
+    ```bash
+    docker compose run --rm init "daimon connections move"
+    ```
+
+The scheduler goes on each hour until nothing is left. An agent's next turn moves its servers too.
+
+To go back to an older version:
+
+1. If the move started, put the servers back. They stay until you start the move again. A sign-in or key changed after the move may have to be entered again.
+
+    ```bash
+    docker compose run --rm init "daimon connections move --undo"
+    ```
+
+2. Stop the services. The older version cannot start on a newer database, so take it back with this version, to the migration named in the older version's `packages/core/alembic/head.txt`. Connections added since the upgrade are lost:
+
+    ```bash
+    docker compose run --rm init "alembic downgrade <migration>"
+    ```
+
+3. Start the older version.
+
+Who may use the connection follows from who could ask the agent on that day:
+
+| Who could ask the agent | Who may use the connection |
+| --- | --- |
+| Everyone here | Everyone here |
+| Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
+| Nobody can tell after 7 days, as where a list of people cannot be read to its end | Nobody until an admin picks |
+
+Admins get a message that lists what went where and what is left to do, and a card for each connection where they pick. Where agents wait, a second message can follow. People can use a connection from any agent and, except on Teams, from their coding tools.
+
+<!-- knowledge: web -->
+In the web app, admins also decide on the Connections tab.
+<!-- /knowledge -->
+
+Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
+
+Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to, or in a private chat with someone named or signed in. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
+
+Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
+
+A [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry moves too, from each agent its `agents` list names. Keep that list until the move is done: it has no other effect on a connection.
+
+These need a person:
+
+- **A server on plain `http` that does not answer on `https`:** an admin adds it again once it has an `https` address.
+- **A key Daimon holds no copy of:** an admin enters it again.
+- **A sign-in Daimon holds no copy of:** the person signs in when the agent next needs it. The owner of a routine hears before its next run.
 
 ## Store charts and artifacts
 

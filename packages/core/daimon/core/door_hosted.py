@@ -87,6 +87,8 @@ class HostedCredential:
     expires_at: datetime
     asker_user_id: str
     hold: ClassVar[None] = None
+    connection: bool = False
+    """As `SessionCredential.connection`."""
 
 
 async def _classify(

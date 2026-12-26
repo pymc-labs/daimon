@@ -25,7 +25,7 @@ import aiohttp
 import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
-from daimon.adapters.slack import workflow_asks, workflow_cards
+from daimon.adapters.slack import connection_cards, workflow_asks, workflow_cards
 from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
 from daimon.adapters.slack.agent_setup.actions import (
     handle_agent_setup_action,
@@ -92,14 +92,16 @@ from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continu
 from daimon.adapters.slack.credential_requests import (
     evaluate_credential_submission,
     handle_credential_request_click,
+    refuse_retired_submission,
+    run_connect_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
     run_repo_bind_credential_submission,
     run_skill_repo_credential_submission,
 )
 from daimon.adapters.slack.direct_messages import (
     DM_PICK_ACTION_ID,
+    go_on_in_private,
     handle_direct_message,
     handle_dm_agent_pick,
     handle_dm_command,
@@ -241,7 +243,6 @@ from daimon.adapters.slack.thread_model import (
 )
 from daimon.adapters.slack.tool_confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
-    SlackConfirmationCards,
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
@@ -271,6 +272,7 @@ from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
     check_wake_responder,
@@ -572,8 +574,8 @@ class SlackApp:
         self._host_members: dict[tuple[str, str], float] = {}
         self._host_member_clock: Callable[[], float] = time.monotonic
         # Tool-write confirmation cards awaiting a click (in-process, like the
-        # cancel registry above).
-        self._confirmations = SlackConfirmationCards()
+        # cancel registry above); a private chat's are here too.
+        self._confirmations = runtime.confirmations
         self._provider_actions = SlackProviderActions()
         # Chains output sweeps per MA session so two never overlap.
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
@@ -752,8 +754,16 @@ class SlackApp:
                 await run_env_file_credential_submission(
                     self.runtime, file_id=decision.file_id or "", **common
                 )
-            elif decision.kind == "mcp":
-                await run_mcp_credential_submission(self.runtime, value=decision.value, **common)
+            elif decision.kind == "connect":
+                await run_connect_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    message_ts=decision.message_ts,
+                    token=decision.token,
+                    value=decision.value,
+                )
             elif decision.kind == "skill_repo":
                 await run_skill_repo_credential_submission(
                     self.runtime, value=decision.value, **common
@@ -763,7 +773,14 @@ class SlackApp:
                     self.runtime, value=decision.value, **common
                 )
             else:
-                log.info("slack.on_request.unknown_credential_kind", kind=decision.kind)
+                await refuse_retired_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    token=decision.token,
+                    kind=decision.kind,
+                )
 
         return decision.response_payload, job
 
@@ -1013,13 +1030,20 @@ class SlackApp:
                 platform="slack",
                 post=routine_poster(sm, results, platform="slack", settings=settings),
                 workflow=make_slack_workflow_poster(self.runtime),
-                run_cards=chat_cards.follower(
-                    sm,
+                run_cards=connection_chat_cards.follower(
+                    lambda: self.runtime.connections,
                     settings,
                     platform="slack",
-                    links=web_at(self.runtime),
                     send=card_sender(self.runtime),
-                    edit=card_editor(self.runtime),
+                    links=web_at(self.runtime),
+                    workflow_round=chat_cards.follower(
+                        sm,
+                        settings,
+                        platform="slack",
+                        links=web_at(self.runtime),
+                        send=card_sender(self.runtime),
+                        edit=card_editor(self.runtime),
+                    ),
                 ),
                 should_stop=lambda: self.draining,
                 owner_dm=make_slack_owner_dm(self.runtime),
@@ -1612,7 +1636,7 @@ class SlackApp:
             from daimon.adapters.slack.agent_setup.github_requests import handle_action
 
             self._spawn(handle_action(self.runtime, payload))
-        elif action_id == SLACK_CREDENTIAL_ACTION_ID:
+        elif action_id.partition(":")[0] == SLACK_CREDENTIAL_ACTION_ID:
             self._spawn(handle_credential_request_click(self.runtime, payload))
         elif action_id == ACTION_UPDATE:
             self._spawn(handle_github_update_click(self.runtime, payload))
@@ -1634,6 +1658,8 @@ class SlackApp:
             self._spawn(self._confirmations.handle_click(payload))
         elif is_workflow_action(action_id):
             self._spawn(handle_workflow_click(self.runtime, payload))
+        elif connection_cards.is_request_card_action(action_id):
+            self._spawn(connection_cards.press_request_card(self.runtime, payload))
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:
@@ -4006,6 +4032,10 @@ class SlackApp:
         that landed on a mapping row the caller never tracked, both leave the
         marker standing).
         """
+        if thread_id.startswith(DM_SCOPE_PREFIX):
+            await go_on_in_private(
+                self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
+            )
         async with self.runtime.sessionmaker() as _live_session:
             live_row = await get_live_thread_session(
                 _live_session,

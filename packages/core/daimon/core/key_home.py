@@ -1,7 +1,6 @@
 """Where a workspace's saved keys are: the key home's port.
 
-Core asks the key home two things: which of an agent's tool servers have a saved key, and
-which tool rules an agent's page shows.
+Core asks the key home which tool rules an agent's page shows.
 
 While the workspace's `spaces` switch is not On, or the Spaces build has not answered yet
 (`daimon.core.space_access.KEY_HOME`), the answer is today's (`AGENT_KEY_HOME`): servers
@@ -11,11 +10,11 @@ and rules by agent. At On it is the Spaces one.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Protocol
 
 from daimon.core.features.staged import switch_on
-from daimon.core.stores import agent_mcp_credentials, agent_tool_rules
+from daimon.core.stores import agent_tool_rules
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -65,15 +64,6 @@ class KeyAsk(Protocol):
 class KeyHome(Protocol):
     """What core asks the key home."""
 
-    async def credential_urls(
-        self,
-        session: AsyncSession,
-        tenant_id: uuid.UUID,
-        agents: Mapping[uuid.UUID, Iterable[str]],
-    ) -> dict[uuid.UUID, frozenset[str]]:
-        """Per agent (its uuid to its servers' URLs), which servers have a saved key."""
-        ...
-
     async def tool_rules(
         self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[str, str]
     ) -> list[AgentToolRule]:
@@ -83,17 +73,6 @@ class KeyHome(Protocol):
 
 class _AgentKeyHome:
     """Today's key home: servers' keys and rules belong to an agent."""
-
-    async def credential_urls(
-        self,
-        session: AsyncSession,
-        tenant_id: uuid.UUID,
-        agents: Mapping[uuid.UUID, Iterable[str]],
-    ) -> dict[uuid.UUID, frozenset[str]]:
-        rows = await agent_mcp_credentials.list_credentials_many(
-            session, tenant_id=tenant_id, agent_ids=list(agents)
-        )
-        return {agent: frozenset(r.mcp_server_url for r in rows.get(agent, ())) for agent in agents}
 
     async def tool_rules(
         self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[str, str]

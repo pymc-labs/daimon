@@ -7,12 +7,22 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from types import CodeType
-from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    cast,
+    get_type_hints,
+)
 from uuid import UUID
 
 import structlog
@@ -22,7 +32,7 @@ from daimon.core.caller_resources import (
     CALLER_RESOURCES_ID,
     CALLER_VAULT_PREFIX,
 )
-from daimon.core.config import get_repo_memory_settings
+from daimon.core.config import DoorServer, get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
@@ -520,14 +530,9 @@ def relayed_connectors(
     provider: str,
     relay_on: bool,
     public_url: str,
-    receivers: tuple[str, ...] = (),
-    on_name_conflict: Callable[[str], None] | None = None,
     on_over_limit: Callable[[Sequence[str]], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
-    """The target's declared receivers and source connectors, in mount order.
-
-    The caller selects eligible receivers. They use the budget before the source's
-    connectors and yield their name to any connector the agent already has.
+    """The target's source connectors, in mount order.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
@@ -542,23 +547,6 @@ def relayed_connectors(
         return ()
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
-    if receivers:
-        receivers = tuple(dict.fromkeys(receivers))
-        # A server the agent declares keeps its name even while no toolset lists it.
-        declared = (server.name for server in source.mcp_servers or ())
-        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
-        if gemini:
-            natives = [native_server_name(name) for name in receivers]
-            taken = {native_server_name(name) for name in taken}
-            taken |= {native for native in natives if natives.count(native) > 1}
-        receiver_names: list[str] = []
-        for name in receivers:
-            if (native_server_name(name) if gemini else name) in taken:
-                if on_name_conflict is not None:
-                    on_name_conflict(name)
-            else:
-                receiver_names.append(name)
-        names = receiver_names + names
     if gemini:
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
@@ -587,102 +575,31 @@ def _hosted_receiver_place(request: ProviderPreparationRequest) -> bool:
         and admission.shared_owner is None
         and not admission.shared_channel
         and not admission.source_shared
+        and not admission.source_sealed
+        and not admission.origin_seal_ids
         and not admission.relay_scoped
-        # A run in a room uses company data there as on Claude, in a narrow room too.
-        and (
-            admission.unattended_room
-            or (
-                not admission.source_sealed
-                and not admission.origin_seal_ids
-                and routine_of_scope(request.thread_id) is None
-            )
-        )
+        and routine_of_scope(request.thread_id) is None
     )
 
 
-async def _hosted_receiver_names(
-    request: ProviderPreparationRequest,
-    source: BackendAgent,
-    *,
-    provider: str,
-    on_name_conflict: Callable[[str], None] | None,
-) -> tuple[str, ...]:
-    from daimon.core.door_selection import (
-        door_conflicts,
-        door_connections,
-        eligible_agent_doors,
-        saved_agent_matches,
-    )
+def _serves_tenant(door: DoorServer, tenant_id: UUID) -> bool:
     from daimon.core.ma_identity import derive_tenant_uuid
-    from mux.drivers.gemini import native_server_name
 
-    settings, saved = request.deps.settings, request.admission.agent
-    if (
-        settings is None
-        or settings.mcp.public_url is None
-        or not settings.mcp_identity.doors
-        or not _hosted_receiver_place(request)
-        or source.source is None
-        or not saved_agent_matches(
-            saved,
-            tenant_id=request.tenant_id,
-            ma_agent_id=source.source.ref.id,
-            agent_name=source.source.spec.name,
-            provider=provider,
-        )
-    ):
-        return ()
-
-    def serves_workspace(workspaces: Collection[str] | None) -> bool:
-        if not workspaces or len(workspaces) != 1:
-            return False
-        platform, _, external_id = next(iter(workspaces)).partition(":")
-        return (
-            platform == "discord"
-            and derive_tenant_uuid(platform=platform, workspace_id=external_id) == request.tenant_id
-        )
-
-    candidates = [
-        pair
-        for pair in eligible_agent_doors(settings, saved, provider=provider)
-        if serves_workspace(pair[1].workspaces)
-    ]
-    if not candidates:
-        return ()
-    async with request.deps.sessionmaker() as db:
-        connections = await door_connections(
-            db,
-            tenant_id=request.tenant_id,
-            agent_id=source.agent_id,
-            account_id=request.admission.account_id,
-        )
-    return tuple(
-        sorted(
-            door.name
-            for registration, door in candidates
-            if not door_conflicts(
-                registration,
-                saved=saved,
-                servers=(),
-                tools=(),
-                connections=connections,
-                normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
-                other_receiver_urls=(
-                    registration.for_session(str(settings.mcp.public_url)).local_url,
-                ),
-                on_name_conflict=on_name_conflict,
-            )
-        )
+    if not door.workspaces or len(door.workspaces) != 1:
+        return False
+    platform, _, external_id = next(iter(door.workspaces)).partition(":")
+    return (
+        platform == "discord"
+        and derive_tenant_uuid(platform=platform, workspace_id=external_id) == tenant_id
     )
 
 
 def hosted_receiver_names(
     settings: Settings | None, request: ProviderPreparationRequest
 ) -> tuple[str, ...]:
-    """The receiver names on the verified target after collisions and provider limits."""
-    from daimon.core.connector_relay import relay_url
+    """The company servers a turn on another provider may read by connection, which needs a
+    record of who asks."""
     from daimon.core.door_selection import eligible_agent_doors
-    from mux.drivers.gemini import native_server_name
 
     target = (
         request.verified_counterpart.agent.spec
@@ -695,19 +612,11 @@ def hosted_receiver_names(
         or not settings.mcp_identity.doors
         or target is None
         or target.model.provider not in DAIMON_RECORD_PROVIDERS
+        or not _hosted_receiver_place(request)
     ):
         return ()
-    saved = request.admission.agent
-    normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
-    own = {normalize(server.name) for server in saved.mcp_servers}
-    declared = {
-        (door.name, relay_url(str(settings.mcp.public_url), door.name))
-        for _, door in eligible_agent_doors(settings, saved, provider=target.model.provider)
-        if normalize(door.name) not in own
-    }
-    return tuple(
-        server.name for server in target.mcp_servers or () if (server.name, server.url) in declared
-    )
+    doors = eligible_agent_doors(settings, request.admission.agent, provider=target.model.provider)
+    return tuple(sorted(door.name for _, door in doors if _serves_tenant(door, request.tenant_id)))
 
 
 def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
@@ -733,6 +642,41 @@ async def _selfhosted_template_models(
             session, request.tenant_id, settings=request.deps.settings, now=request.now()
         )
     return pickable_models(offer, LOOP.provider)
+
+
+def _with_isolated_toolset(spec: AgentSpec) -> AgentSpec:
+    """`spec` with Daimon's server as an isolated agent has it: a fixed few of its tools
+    (`SessionToolset.isolated_tools`), whatever the agent's own setup says of that server,
+    but for a tool it turned off by name."""
+    from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
+
+    allowed = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+
+    def isolated(extension: ExtensionConfig) -> ExtensionConfig:
+        if extension.namespace != AGENT_TOOLS_NAMESPACE:
+            return extension
+        tools = cast(list[dict[str, Any]], extension.value["tools"])
+        own = [tool for tool in tools if tool.get("mcp_server_name") == DAIMON_SERVER_NAME]
+        off = [c for tool in own for c in tool.get("configs") or () if c.get("enabled") is False]
+        toolset = {
+            "type": "mcp_toolset",
+            "mcp_server_name": DAIMON_SERVER_NAME,
+            "configs": off,
+            "default_config": allowed,
+        }
+        kept = [tool for tool in tools if tool not in own]
+        value = {**extension.value, "tools": cast(JsonValue, [*kept, toolset])}
+        return extension.model_copy(update={"value": value})
+
+    daimon = ToolSpec(name=DAIMON_SERVER_NAME, kind="mcp_toolset")
+    tools = [t for t in spec.tools or () if (t.kind, t.name) != (daimon.kind, daimon.name)]
+    return spec.model_copy(
+        update={
+            "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME),
+            "tools": (*tools, daimon),
+            "extensions": tuple(isolated(extension) for extension in spec.extensions or ()),
+        }
+    )
 
 
 async def _capture_source_capabilities(
@@ -878,6 +822,9 @@ async def _capture_source_capabilities(
                 asks_before_publishing=bool(source.asks_before_publishing),
                 daimon_mounted=loop_record,
             )
+        isolated = not request.admission.toolset.daimon_tools
+        if isolated:
+            spec = _with_isolated_toolset(spec)
         pin = source_preservation_pin(source)
         represented: list[SourceRepresentation] = []
         candidates: list[tuple[dict[str, JsonValue], SourceCapabilities | _TemplateInputs]] = []
@@ -965,6 +912,7 @@ async def _capture_source_capabilities(
                         ttl_days=PINNED_CHAT_TOKEN_MAX_TTL_S / 86400,  # pyright: ignore[reportArgumentType]
                         chat_execution=True,
                         surface="provider_turn",
+                        isolated=isolated,
                     )
                 try:
                     await validate_agent_mcp_token(
@@ -1012,7 +960,9 @@ async def _capture_source_capabilities(
                     model=inputs.model,
                     mcp_tools=tuple(sorted(catalogue)),
                 )
-            if frozenset(inputs.mcp_tools) != catalogue:
+            pinned = frozenset(inputs.mcp_tools)
+            # An operator pins the whole catalogue; an isolated agent's credential lists less.
+            if (pinned & catalogue if isolated else pinned) != catalogue:
                 raise ValueError("MCP representation must preserve the exact source catalogue")
             # A user's own connectors can't come along: each is a named loss, and
             # the Daimon MCP server is represented without them.
@@ -1101,12 +1051,8 @@ async def _capture_source_capabilities(
                 if template
                 else frozenset[str]()
             )
-            if not toolset.daimon_tools:
-                from daimon.core.host_memory import HOST_MEMORY_TOOLS
-
-                # An agent marked isolated has no Daimon tools, as Claude hides its server;
-                # its own memory stays, as Claude mounts the store (`SessionToolset`).
-                hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
+            if isolated:
+                hidden = hidden | (catalogue - toolset.isolated_tools)
             if asks_before_gated_calls(profile.provider, settings, request):
                 carded |= gated
             permissions = {
@@ -1125,7 +1071,7 @@ async def _capture_source_capabilities(
             }
             # With nothing left to run, an isolated agent's reply mounts no Daimon server.
             serves = any(permission == "auto" for permission in permissions.values())
-            if not serves and toolset.daimon_tools:
+            if not serves and not isolated:
                 raise ValueError("source has no automatically executable MCP tools")
             # URL fetching has no native hosted-Agents tool. Keep the exact
             # source capability visible as a declared loss instead of silently
@@ -1255,7 +1201,7 @@ async def _capture_source_capabilities(
             # them or the step cannot finish.
             step_tools = (
                 step_tools_for(request.admission.hold) - hidden
-                if isinstance(current_intake_execution.get(), WorkflowExecution)
+                if isinstance(current_intake_execution.get(), WorkflowExecution) and not isolated
                 else frozenset[str]()
             )
             # A routine's run is listed the window tools too, as its Claude session is.
@@ -1268,30 +1214,17 @@ async def _capture_source_capabilities(
                     "credential_ref": reference,
                     "tool_policy": {
                         "allowed_tools": [
-                            *(name for name in inputs.mcp_tools if permissions[name] == "auto"),
+                            *(name for name in inputs.mcp_tools if permissions.get(name) == "auto"),
                             *sorted(step_tools - set(inputs.mcp_tools)),
                         ]
                     },
                 }
             )
-            from daimon.core.door_selection import report_receiver_name_conflict
-
             relay_on = (
                 serves
                 and settings is not None
                 and deployment_on_everywhere(
                     settings, "mcp_connector_relay", request.answers_on or (request.platform,)
-                )
-            )
-            # A preview reads only: it must not record anything.
-            name_conflict = (
-                None
-                if capability_preview
-                else partial(
-                    report_receiver_name_conflict,
-                    request.deps.sessionmaker,
-                    source.tenant_id,
-                    request.admission.agent.id,
                 )
             )
             over_limit: list[str] = []
@@ -1301,17 +1234,6 @@ async def _capture_source_capabilities(
                 provider=profile.provider,
                 relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
-                receivers=await _hosted_receiver_names(
-                    request, source, provider=profile.provider, on_name_conflict=name_conflict
-                )
-                if relay_on
-                and (
-                    profile.provider == INLINE_REUSE.provider
-                    or profile.provider == PERSISTENT_WORKSPACE.provider
-                    and template
-                )
-                else (),
-                on_name_conflict=name_conflict,
                 on_over_limit=over_limit.extend,
             )
             if over_limit and not capability_preview:

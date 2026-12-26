@@ -25,7 +25,7 @@ from daimon.core.continuity.watch_projection import (
     project,
     value_digest,
 )
-from daimon.core.stores import workflow_runs
+from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores import workflow_triggers as store
 from daimon.core.stores.workflow_triggers import TriggerRow
 from daimon.core.workflows import gate, runs, waits
@@ -69,9 +69,18 @@ class Polled:
 
 class PollClient(Protocol):
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        workflow_id: uuid.UUID,
+        person: uuid.UUID | None,
     ) -> Polled:
-        """Call the read tool `server/tool` as `agent`. Raises `PollPaused` or `PollFailed`."""
+        """Call the read tool `server/tool` as `agent`, for the account the workflow runs as.
+        Raises `PollPaused` or `PollFailed`."""
         ...
 
 
@@ -81,10 +90,13 @@ async def _read(
     agent: str,
     tool: str,
     args: dict[str, JsonValue],
+    *,
+    workflow_id: uuid.UUID,
+    person: uuid.UUID | None,
 ) -> Polled:
     """The one place a poll reaches a tool. The client decides the call (reads only, through
     `decide_unattended_call`) against the tool's live listing before it sends anything."""
-    polled = await client.read(tenant_id, agent, tool, args)
+    polled = await client.read(tenant_id, agent, tool, args, workflow_id=workflow_id, person=person)
     project(polled.result, ".", limits=SOURCE)  # refuses a result past the bounds
     return polled
 
@@ -165,7 +177,21 @@ async def _poll_trigger(
     except ExpressionError as err:
         raise PollFailed(f"The arguments failed: {err}") from err
     assert isinstance(args, dict)
-    polled = await _read(client, trigger.tenant_id, config.agent, config.tool, args)
+    async with sm() as session:
+        flow = await workflows.get_workflow(
+            session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
+        )
+    if flow is None:
+        return 0
+    polled = await _read(
+        client,
+        trigger.tenant_id,
+        config.agent,
+        config.tool,
+        args,
+        workflow_id=flow.id,
+        person=flow.owner_account_id,  # as whom the run it starts would run
+    )
     rows = _rows(polled.result, config)
     async with sm.begin() as session:
         current = await store.get_trigger(session, trigger.id, lock=True)
@@ -316,7 +342,15 @@ async def _check_wait(
     except ExpressionError as err:
         return int(await waits.settle_poll(sm, settings, wait, failure=str(err), now=now))
     assert isinstance(args, dict)
-    polled = await _read(client, run.tenant_id, poll.agent, poll.tool, args)
+    polled = await _read(
+        client,
+        run.tenant_id,
+        poll.agent,
+        poll.tool,
+        args,
+        workflow_id=run.workflow_id,
+        person=run.run_as_account_id,
+    )
     try:
         done = passes(poll.until, {**context, "result": polled.result}, now=now)
     except MappingError as err:

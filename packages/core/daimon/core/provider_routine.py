@@ -233,8 +233,7 @@ def at_fire_place(
             origin_thread_id=origin_place.thread_id,
             origin_seal_ids=admission.origin_seal_ids | origin_place.seal_ids,
         )
-    in_room = origin_place is not None and origin_place.reads_inside
-    return replace(admission, memory_read_only=True, unattended_room=in_room)
+    return replace(admission, memory_read_only=True)
 
 
 async def with_routine_sandbox(
@@ -281,7 +280,6 @@ async def run_provider_routine(
     on_session: Callable[[str], Awaitable[None]] | None = None,
     on_render: Callable[[TurnState], Awaitable[None]] | None = None,
     on_outputs: Callable[[OutputRuntime | None], Awaitable[None]] | None = None,
-    needs_data: bool = False,
 ) -> ProviderRoutineRun:
     """Run the admitted fire once, unattended, in the routine's own scope.
 
@@ -289,8 +287,7 @@ async def run_provider_routine(
     Agents fire does, and a routine keeps one binding. A failed turn raises its error.
     A workflow step runs in its lane's scope (`scope_id`), continued with
     `reuse_existing`; `on_session` gets the provider session before the turn sends, then
-    `on_outputs` its outputs as they stand. A step that `needs_data` sends nothing in a
-    session without a data server.
+    `on_outputs` its outputs as they stand.
     """
     scope_id = scope_id or routine_scope_thread(routine_id)
     # A lost worker's turn may still run here. Once this run starts, it must not pass for it.
@@ -308,10 +305,6 @@ async def run_provider_routine(
         reuse_existing=reuse_existing,
         deadline=deadline,
     )
-    if needs_data and not prepared.hosted_receiver_mounted:
-        from daimon.core.workflows.step_errors import NO_DATA_SERVER, Restart
-
-        raise Restart(NO_DATA_SERVER)
     # The snapshot first: a successor that finds the session id resumes with it saved.
     if on_outputs is not None:
         sid = prepared.ma_session_id

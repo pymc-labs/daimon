@@ -35,7 +35,7 @@ async def test_new_agent_metadata_roundtrips_to_ma(anthropic_client: AsyncAnthro
         dry_run=False,
         account_id=ACCOUNT_ID,
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
     agents = [agent async for agent in anthropic_client.beta.agents.list()]
     match = next((a for a in agents if a.name == name), None)
@@ -69,7 +69,7 @@ async def test_fork_agent_creates_distinct_ma_agents_with_same_system_prompt(
         dry_run=False,
         account_id=ACCOUNT_ID,
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
     await reconcile_agent(
         anthropic_client,
@@ -78,7 +78,7 @@ async def test_fork_agent_creates_distinct_ma_agents_with_same_system_prompt(
         dry_run=False,
         account_id=ACCOUNT_ID,
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
     agents = [agent async for agent in anthropic_client.beta.agents.list()]
     names = {a.name for a in agents}
@@ -124,7 +124,7 @@ async def test_mcp_modal_path_roundtrips_after_bug_25_03_fix(
         dry_run=False,
         account_id=ACCOUNT_ID,
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
     agents = [agent async for agent in anthropic_client.beta.agents.list()]
     match = next((a for a in agents if a.name == name), None)

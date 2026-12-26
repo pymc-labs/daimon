@@ -477,7 +477,7 @@ def test_same_installation_keeps_the_first_security_facts(
 )
 async def test_effective_session_requires_the_frozen_provider_identity(execution, choices, change):
     from daimon.core.door_comparison import effective_session_matches
-    from daimon.core.door_selection import _saved_agent_matches, saved_agent_matches
+    from daimon.core.door_selection import saved_agent_matches
 
     pin = execution.pin
     saved_template = ma_agent(id=_AGENT_ID, name="reader", tenant_id=TENANT, version=4)
@@ -557,9 +557,6 @@ async def test_effective_session_requires_the_frozen_provider_identity(execution
     assert saved.version == 4
     assert saved_agent_matches(
         saved, tenant_id=pin.tenant_id, ma_agent_id=pin.ma_agent_id, agent_name=pin.agent_name
-    )
-    assert not _saved_agent_matches(
-        saved, agent=saved.model_copy(update={"version": 3}), tenant_id=TENANT
     )
     if change == "boolean-version":
         assert type(returned.agent.version) is int and returned.agent.version == 1
@@ -689,34 +686,6 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
     assert door_comparison.installed_read_present(stale, declaration, registration, "summary")
     assert not door_comparison.installed_write_present(stale, declaration, registration, "revise")
     assert not door_comparison.installed_read_present(stale, declaration, registration, "other")
-
-
-def test_updating_a_routine_session_trims_only_the_private_card_write(snapshot):
-    settings = _settings(
-        reports={
-            "door": {
-                "tools": [["summary", "read"], ["revise", "write"], ["submit", "write"]],
-                "cards": {"revise": REVISE, "submit": REVISE | {"private": True}},
-            }
-        }
-    )
-    (registration,) = eligible_door_registrations(settings)
-    registration = registration.for_session(str(settings.mcp.public_url))
-    recorded = snapshot.model_copy(update={"declared_receivers": (_slot(registration),)})
-    session = _with_pairs(
-        DoorChoice(registration, ("summary",), ("revise", "submit")),
-        metadata={MA_METADATA_KEY_PRIVATE_DM: f"routine:{UUID(int=1)}"},
-    )
-    saved = ma_agent(name="reader", tenant_id=TENANT)
-
-    kept, trimmed = door_comparison.installed_door_pairs(
-        settings, recorded, saved, session, servers=(), tools=()
-    )
-
-    ((server, toolset),) = kept
-    assert server.name == registration.name
-    assert [config.name for config in toolset.configs] == ["summary", "revise"]
-    assert trimmed == {registration.name}
 
 
 def test_ordinary_connections_leave_every_competing_entry_visible(choices):

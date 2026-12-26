@@ -17,10 +17,10 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
+from daimon.core.connections.declared import declared_policy
 from daimon.core.cursor import Cursor, Page
-from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import declared_policy
 from daimon.core.routine_files import RoutineFile
 from daimon.core.stores import accounts, identity, security_audit, web_people, workflow_waits
 from daimon.core.stores import workflow_publish_requests as publish_requests
@@ -35,7 +35,16 @@ from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ResolvedAgentToolRule, ToolCall
 from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
-from daimon.core.workflows import board, exchange, gate, people, run_views, runs, views
+from daimon.core.workflows import (
+    board,
+    connection_yes,
+    exchange,
+    gate,
+    people,
+    run_views,
+    runs,
+    views,
+)
 from daimon.core.workflows import catalog as tool_catalogs
 from daimon.core.workflows import context as turn_context
 from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_of, who_of
@@ -217,7 +226,7 @@ async def _view(
         env.who,
         now=env.now,
         default_budget_usd=budget,
-        policy=declared_policy(env.settings),
+        policy=await declared_policy(session, env.settings, env.who.tenant_id),
         dm_policies=env.settings.direct_message_policies,
         access=access,
     )
@@ -240,15 +249,44 @@ def _rule_channels(spec: object) -> list[str | None]:
     return list(dict.fromkeys(found))
 
 
+async def _servers(
+    env: Env, agents: Sequence[BetaManagedAgentsAgent]
+) -> dict[str, list[AgentServer]]:
+    """What each agent has for the person who checks, by agent id."""
+    if not agents:
+        return {}
+    reached = await reached_by(env.sm, tenant_id=env.who.tenant_id, account_id=env.who.account_id)
+    return {agent.id: usable_by(agent, reached) for agent in agents}
+
+
+async def _named_connections(
+    env: Env, spec: object, account_id: uuid.UUID
+) -> list[connection_yes.Named]:
+    """The connections `account_id` reaches that the spec names, for the yes it gives them."""
+    try:
+        parsed = parse_spec(cast("JsonValue", spec))
+    except ValidationError:
+        return []
+    return await connection_yes.named(
+        env.sm,
+        env.agents,
+        parsed,
+        tenant_id=env.who.tenant_id,
+        account_id=account_id,
+        default_agent=slug(default_agent_name(env.settings)),
+    )
+
+
 async def _catalog(env: Env, spec: object) -> Catalog:
     channels = _rule_channels(spec)
-    async with env.sm() as session:
-        tenant = await get_tenant(session, env.who.tenant_id)
-    workspace = f"{tenant.platform}:{tenant.external_id}" if tenant is not None else ""
-    data_servers = {d.name: d.local_url for d in eligible_door_registrations(env.settings)}
+    listed = await env.agents() if env.agents is not None else ()
+    held = await _servers(env, listed)
+
+    async def again() -> Sequence[BetaManagedAgentsAgent]:
+        return listed
 
     def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
-        servers = {**data_servers, **{s.name: s.url for s in agent.mcp_servers}}
+        servers = {s.name: s.address for s in held.get(agent.id, ())}
         lookups = [
             agent_rule_lookup(
                 env.sm,
@@ -266,14 +304,16 @@ async def _catalog(env: Env, spec: object) -> Catalog:
 
         return strictest
 
+    async with env.sm() as session:
+        policy = await declared_policy(session, env.settings, env.who.tenant_id)
     return await tool_catalogs.tool_catalog(
-        declared_policy(env.settings),
-        env.agents,
+        policy,
+        None if env.agents is None else again,
         env.skills,
         spec=spec,
         rules_of=rules_of,
-        data_tools_of=lambda agent: tool_catalogs.data_tool_ids(env.settings, agent, workspace),
         default_agent=slug(default_agent_name(env.settings)),
+        servers=held,
     )
 
 
@@ -388,7 +428,13 @@ async def publish_checks(
     if probe and spec is not None:
         default = slug(default_agent_name(env.settings))
         live, inputs, sign_in = await tool_catalogs.live_listing(
-            env.sm, env.settings, env.who.tenant_id, listed, spec, default
+            env.sm,
+            env.settings,
+            env.who.tenant_id,
+            listed,
+            spec,
+            default,
+            await _servers(env, listed),
         )
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}
@@ -858,7 +904,7 @@ async def list_workflows(env: Env) -> list[views.WorkflowSummary]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=declared_policy(env.settings),
+            policy=await declared_policy(session, env.settings, env.who.tenant_id),
         )
 
 
@@ -1215,6 +1261,7 @@ async def publish(
     if env.who.external:
         raise Forbidden("Publishing needs a person. Ask the workflow's owner to publish.")
     probed, catalog, validation = await _probed(env, workflow_id, "before publishing")
+    yeses = await _named_connections(env, probed.draft_spec, env.who.account_id)
     async with env.sm.begin() as session:
         workflow, access, rights = await _load(session, env, workflow_id, lock=True)
         await _need(session, workflow, rights.edit, "the owner or an editor")
@@ -1253,6 +1300,13 @@ async def publish(
             now=env.now,
             agent_tools=tools,
             skills=skills,
+        )
+        await connection_yes.replace(
+            session,
+            tenant_id=workflow.tenant_id,
+            workflow_id=workflow.id,
+            account_id=env.who.account_id,
+            yeses=yeses,
         )
         for approver, grants in [
             *((g.approved_by_account_id, [_carried(g)]) for g in carried),
@@ -1417,6 +1471,7 @@ async def decide_publish_request(
         raise Forbidden(ADMINS_DECIDE)
     note = (comment or "").strip()[:500] or None
     catalog = None
+    yeses: list[connection_yes.Named] = []
     env = listed_once(env)
     if approve:
         async with env.sm() as session:
@@ -1438,6 +1493,7 @@ async def decide_publish_request(
                 env, target, asked.spec, probe=True, publisher=requester, catalog=catalog
             )
             _check_requested(probed, asked.grants)
+            yeses = await _named_connections(env, asked.spec, requester)
     async with env.sm.begin() as session:
         request = await publish_requests.get_request(
             session, tenant_id=env.who.tenant_id, request_id=request_id, lock=True
@@ -1474,6 +1530,13 @@ async def decide_publish_request(
                 skills=tool_catalogs.spec_skills(parsed, catalog),
             )
             version = row.number
+            await connection_yes.replace(
+                session,
+                tenant_id=workflow.tenant_id,
+                workflow_id=workflow.id,
+                account_id=requester,
+                yeses=yeses,
+            )
             grants = grant_rows(parsed, request.grants, requester)
             await publish_requests.add_grants(
                 session,
@@ -1988,7 +2051,7 @@ async def attention(env: Env) -> list[Attention]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=declared_policy(env.settings),
+            policy=await declared_policy(session, env.settings, env.who.tenant_id),
         ):
             ref = {"id": summary.id, "name": summary.name}
             workflow_id = uuid.UUID(summary.id)

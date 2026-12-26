@@ -230,7 +230,7 @@ def _mcp_results(w: World) -> list[str]:
     ]
 
 
-def _hosted_read_receiver() -> McpIdentitySettings:
+def _data_server() -> McpIdentitySettings:
     return McpIdentitySettings.model_validate(
         {
             "servers": [
@@ -249,9 +249,6 @@ def _hosted_read_receiver() -> McpIdentitySettings:
     )
 
 
-HOSTED_RECEIVER_URL = f"{MCP.public_url}/connectors/records"
-
-
 async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
@@ -261,7 +258,7 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     async with _gemini_install(
         db_nullpool_engine,
         tool_safety=safety,
-        mcp_identity=_hosted_read_receiver(),
+        mcp_identity=_data_server(),
     ) as (w, discord):
         async with w.sessions.begin() as db:
             await set_dm_enabled(db, tenant_id=discord.tenant_id, enabled=True)
@@ -289,11 +286,11 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
         "and nobody is here to approve. Do not retry it."
     ], "the agent's ask is decided unattended, as on Claude"
 
-    # Keep the receiver in the private chat's provider configuration. The
-    # routine only called Daimon's own MCP tools and sent no receiver request.
+    # The data server is a connection: the provider is told of Daimon's own server alone.
     (turn,) = w.gemini.interactions.values()
-    (receiver,) = [tool for tool in turn.raw["tools"] if tool.get("name") == "records"]
-    assert receiver["url"] == HOSTED_RECEIVER_URL
+    servers = [tool for tool in turn.raw["tools"] if tool["type"] == "mcp_server"]
+    assert [server["url"] for server in servers] == [str(MCP.public_url)]
+    assert not w.api.seen, "the agent is Daimon's own record: nothing asks Anthropic for it"
     w.network.assert_clean()
 
 
@@ -355,7 +352,7 @@ async def test_a_channel_timer_runs_on_gemini_unattended_and_metered(
         assert not w.api.seen, f"no Anthropic request on a keyless install: {w.api.seen}"
 
 
-async def test_an_openai_owner_dm_routine_keeps_its_provider_and_receiver_configuration(
+async def test_an_openai_owner_dm_routine_keeps_its_provider_and_mounts_no_data_server(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
     from daimon.core.features.service import FeatureActor
@@ -365,7 +362,7 @@ async def test_an_openai_owner_dm_routine_keeps_its_provider_and_receiver_config
     async with _gemini_install(
         db_nullpool_engine,
         keyed=("openai",),
-        mcp_identity=_hosted_read_receiver(),
+        mcp_identity=_data_server(),
     ) as (w, discord):
         await switch_to(w, discord.tenant_id, "openai", platform="discord", user_id=str(PERSON))
         async with w.sessions.begin() as db:
@@ -396,8 +393,6 @@ async def test_an_openai_owner_dm_routine_keeps_its_provider_and_receiver_config
         assert fired.last_error is None and fired.last_result_tail == "Here is the update."
         assert len(w.openai.reported) == 1
         (session,) = [session for session in w.openai.sessions.values() if session.turns]
-        (receiver,) = [
-            tool for tool in session.raw["agent"]["tools"] if tool.get("server_label") == "records"
-        ]
-        assert receiver["transport"]["server_url"] == HOSTED_RECEIVER_URL
+        servers = [tool for tool in session.raw["agent"]["tools"] if tool["type"] == "mcp"]
+        assert [s["transport"]["server_url"] for s in servers] == [str(MCP.public_url)]
         w.network.assert_clean()

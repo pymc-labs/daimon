@@ -39,7 +39,7 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
 from daimon.core.door_comparison import (
-    installed_door_registration,
+    called_door_registration,
     installed_read_present,
     installed_write_present,
     ordinary_connections_clear,
@@ -83,8 +83,8 @@ from daimon.core.door_selection import (
     operator_permits_door_read,
     private_write_permitted,
     relays_allow_receivers,
-    run_writes,
     saved_agent_matches,
+    tool_fit,
 )
 from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.door_teams import CONNECTED_TEAMS
@@ -123,6 +123,7 @@ from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.workflows.connected import data_server_name
 from daimon.core.workflows.runs import StepChange
 from daimon.core.workflows.step_data import (
     RunningStep,
@@ -326,7 +327,9 @@ async def decide_private_read(
     )
     if credential.unattended and personal_google:
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
-    if credential.unattended and credential.session_kind == "room":
+    if credential.workflow_execution is not None or (
+        credential.unattended and credential.session_kind == "room"
+    ):
         return await _decide_unattended_room(
             sessions,
             settings=settings,
@@ -340,9 +343,6 @@ async def decide_private_read(
             ready_by=ready_by,
             saved=saved,
         )
-    if credential.workflow_execution is not None:
-        # A private step works in no room.
-        raise ReadRefused("access", REFUSE_UNVERIFIED_STEP_PLACE)
     if kind is None or declaration.door.from_apps.get(tool_name) == "facts":
         raise ReadRefused("access")
     if (draft and kind != "write") or (not draft and not edits and kind != "read"):
@@ -408,9 +408,10 @@ async def decide_private_read(
             or agent_id != origin.responder_ma_agent_id
             or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
             or mapping.seal_ids is None
-            or not snapshot.uses_receiver_session_credentials
+            or not (credential.connection or snapshot.uses_receiver_session_credentials)
             or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
-            or (installed := installed_door_registration(settings, snapshot, registration)) is None
+            or (installed := called_door_registration(settings, snapshot, registration, credential))
+            is None
         ):
             raise ReadRefused("access")
         facts = await session_door_facts(
@@ -461,18 +462,23 @@ async def decide_private_read(
     if not private_session_matches(provider_session, pin, mapping):
         raise ReadRefused("access")
     installed_tool_present = installed_write_present if draft or edits else installed_read_present
-    if not installed_tool_present(
-        provider_session,
-        declaration,
-        installed,
-        tool_name,
+    if not (
+        credential.connection
+        or installed_tool_present(provider_session, declaration, installed, tool_name)
     ):
         raise ReadRefused("access")
     choice = replace(
         declared_door_choice(registration, declaration, private=claim is None),
         registration=installed,
     )
-    if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
+    if not ordinary_connections_clear(
+        provider_session,
+        saved,
+        choice,
+        tool_name,
+        connections,
+        installed=not credential.connection,
+    ):
         raise ReadRefused("access")
 
     if not relay_scope_clear(settings, snapshot, saved, provider_session):
@@ -743,13 +749,15 @@ async def _decide_unattended_room(
     saved: BetaManagedAgentsAgent | None,
 ) -> PrivateReadDecision:
     """A routine's read in the room it reports to, or a workflow step's read or granted write
-    in the room it works in: one set of checks for both, and only a step may write. Off
-    Claude the relay read their agent's record, `saved`."""
+    in the room it works in: one set of checks for both, and only a step may write. A step's call
+    comes only through the server's connection, as does a routine's off Claude, where the relay
+    read their agent's record, `saved`."""
     claim = credential.routine_execution
     unverified = (
         REFUSE_UNVERIFIED_STEP_PLACE if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     )
-    if credential.hold is not None:
+    hosted = credential.provider != MANAGED_AGENTS.provider
+    if credential.hold is not None or ((claim is None or hosted) and not credential.connection):
         raise ReadRefused("access", unverified)
     tenant_id = credential.tenant_id
     routine: RoutineRow | None = None
@@ -767,13 +775,10 @@ async def _decide_unattended_room(
         or len(declaration.workspaces) != 1
     ):
         raise ReadRefused("access")
-    write = step is not None and tool_name in run_writes(declaration)
-    read = tool_name in declared_door_choice(registration, declaration).reads
-    if step is None and not read:
-        raise ReadRefused("access")
-    # One answer for a tool that isn't there and one the step doesn't have.
-    if step is not None and not ((read or write) and step.lists(registration.name, tool_name)):
-        raise ReadRefused("access", REFUSE_STEP_TOOL)
+    # A test run's change is refused below, in its own words.
+    if tool_fit(declaration.door, tool_name, "run" if step is None else "step") != "runs":
+        raise ReadRefused("access", None if step is None else REFUSE_STEP_TOOL)
+    write = dict(declaration.door.tools).get(tool_name) != "read"
     (workspace,) = declaration.workspaces
     platform, _, guild_id = workspace.partition(":")
     if platform != "discord" or not guild_id:
@@ -787,7 +792,6 @@ async def _decide_unattended_room(
         account_id=str(credential.account_id),
         authorization_id="unattended-room",
     )
-    hosted = credential.provider != MANAGED_AGENTS.provider
     if hosted and (saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS):
         raise ReadRefused("access", unverified)
     try:
@@ -814,20 +818,25 @@ async def _decide_unattended_room(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if (
-        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
-        or agent.name not in declaration.agents
-        or not saved_agent_matches(
-            agent,
-            tenant_id=tenant_id,
-            ma_agent_id=agent_id,
-            agent_name=agent.name,
-            provider=credential.provider,
-        )
+    if derive_agent_uuid(
+        tenant_id=tenant_id, ma_agent_id=agent_id
+    ) != credential.agent_id or not saved_agent_matches(
+        agent,
+        tenant_id=tenant_id,
+        ma_agent_id=agent_id,
+        agent_name=agent.name,
+        provider=credential.provider,
     ):
         raise ReadRefused("access")
     if not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers)):
         raise ReadRefused("access")
+    # The step names the server as its agent does.
+    server = registration.name
+    if step is not None:
+        named = await data_server_name(sessions, step.work.run, agent_id, server)
+        if named is None or not step.lists(named, tool_name):
+            raise ReadRefused("access", REFUSE_STEP_TOOL)
+        server = named
 
     async def observe(facts: RoutineFacts) -> tuple[LiveGuild, str, str | None]:
         room_id = routine_destination_channel(facts)
@@ -971,7 +980,7 @@ async def _decide_unattended_room(
             sessions,
             settings,
             step,
-            server=registration.name,
+            server=server,
             tool=tool_name,
             arguments=exact.ordered,
             now=now,

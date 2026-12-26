@@ -141,8 +141,14 @@ async def _retrieve_shared[Resource: (BetaManagedAgentsAgent, BetaEnvironment)](
 
 
 async def retrieve_agent_cached(
-    client: AsyncAnthropic, cache: ResolverCache, tenant_id: uuid.UUID, agent_id: str
+    client: AsyncAnthropic,
+    cache: ResolverCache,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    *,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> BetaManagedAgentsAgent:
+    """`records` reads an agent Daimon keeps itself, on OpenAI, Gemini or its own computer."""
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     key = (tenant_id, agent_id)
     try:
@@ -150,7 +156,7 @@ async def retrieve_agent_cached(
             cache.agents,
             cache.agent_retrieves,
             key,
-            lambda: retrieve_agent(client, agent_id, scope=backend_scope),
+            lambda: retrieve_agent(client, agent_id, scope=backend_scope, records=records),
         )
     except ScopeViolation:
         cache.agents.pop(key, None)

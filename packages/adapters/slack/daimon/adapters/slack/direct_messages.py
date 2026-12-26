@@ -38,6 +38,7 @@ from daimon.core.agent_identity import (
 from daimon.core.authz import Subject, build_subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
+from daimon.core.continuity.private_chats import dispatch_private_continuations
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
@@ -70,7 +71,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
@@ -563,8 +564,11 @@ def _answerer(
     *,
     groups: frozenset[str] | None,
     thread: dict[str, Any],
+    continues: TaskContinuationRow | None = None,
 ) -> Callable[[list[dict[str, Any]]], Awaitable[None]]:
-    """One turn per group of messages in `conversation`; its failure is told, not raised."""
+    """One turn per group of messages in `conversation`; its failure is told, not raised.
+
+    `continues` is the queued work the turn carries on, its key and text as the group."""
     team_id, channel_id, user_id = key
     identity: AgentIdentity | None = None
 
@@ -640,6 +644,18 @@ def _answerer(
                 video_attachments=media.videos,
                 workspace_files=media.files,
                 history_notes=[f"[attachment: {f['name']}]" for f in files],
+                confirmation_for=lambda admission: runtime.confirmations.hook(
+                    client,
+                    channel=channel_id,
+                    thread_ts=thread.get("thread_ts"),
+                    team_id=team_id,
+                    identity=identity,
+                    runtime=runtime,
+                    admission=admission,
+                    tenant_id=conversation.tenant_id,
+                    account_id=admission.account_id,
+                ),
+                continues=continues,
             )
             if reply is not None:
                 await _post_answer(
@@ -654,6 +670,54 @@ def _answerer(
             )
 
     return answer
+
+
+def _sent_at(message_id: str) -> datetime | None:
+    """When a message was sent, from its `ts`; None for an id that is no message."""
+    try:
+        return datetime.fromtimestamp(float(message_id), tz=UTC)
+    except ValueError:
+        return None
+
+
+async def go_on_in_private(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    *,
+    tenant_id: uuid.UUID,
+    team_id: str,
+    scope_id: str,
+) -> None:
+    """Run what an answered request card lets go on in the private chat `scope_id`."""
+
+    async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+        user_id = chat.external_user_id
+        groups = await lookup_dm_groups(
+            runtime.sessionmaker,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            groups=user_group_lookup(runtime, client, team_id=team_id),
+        )
+        key = (team_id, chat.channel_id, user_id)
+        answer = _answerer(runtime, client, chat, key, groups=groups, thread={}, continues=row)
+        await answer([{"ts": str(row.idempotency_key), "text": seed}])
+
+    async def tell(row: TaskContinuationRow, text: str) -> None:
+        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+            channel=row.parent_channel_id, **notice_fields(text)
+        )
+
+    await dispatch_private_continuations(
+        runtime.sessionmaker,
+        runtime.anthropic,
+        tenant_id=tenant_id,
+        platform="slack",
+        scope_id=scope_id,
+        run_turn=run_turn,
+        sent_at=_sent_at,
+        tell=tell,
+        dispatch_errors=(SlackApiError,),
+    )
 
 
 async def _post_answer(

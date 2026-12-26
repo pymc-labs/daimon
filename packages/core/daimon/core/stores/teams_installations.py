@@ -62,16 +62,30 @@ async def list_teams_installations(
     return [TeamsInstallationRow.model_validate(row) for row in rows]
 
 
+async def list_teams_chats(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[str]:
+    """The ids of the 1:1 and group chats the bot is in."""
+    rows = await session.scalars(
+        select(TeamsInstallation.team_id)
+        .where(
+            TeamsInstallation.tenant_id == tenant_id,
+            TeamsInstallation.team_id.startswith(CHAT_PREFIX),
+        )
+        .order_by(TeamsInstallation.team_id)
+    )
+    return [row.removeprefix(CHAT_PREFIX) for row in rows]
+
+
 async def record_teams_chat(
     session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: str
-) -> None:
-    """Note a 1:1 or group chat the bot is in, so the organisation counts as installed.
+) -> bool:
+    """Note a 1:1 or group chat the bot is in, so the organisation counts as installed. True if
+    it was new.
 
     Takes the tenant row lock, as removal does, so a removal that archived first is seen
     by the caller, which clears the archive after recording.
     """
     await session.execute(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
-    await record_teams_installation(
+    return await record_teams_installation(
         session,
         tenant_id=tenant_id,
         team_id=CHAT_PREFIX + conversation_id,

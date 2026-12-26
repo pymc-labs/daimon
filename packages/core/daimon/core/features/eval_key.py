@@ -24,7 +24,7 @@ def _sha256(text: str) -> str:
 
 def sample_controls() -> list[str]:
     """The turn controls of one fixed sample turn, with every optional part present (the
-    Knows Daimon hint too), with and without the web links."""
+    Knows Daimon and connections hints too), with and without the web links."""
     from daimon.core.features.resolver import ResolvedFeature
     from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import Role, TurnOriginRow
@@ -57,10 +57,13 @@ def sample_controls() -> list[str]:
         found = {
             "web_awareness": ResolvedFeature("web_awareness", awareness, "default"),
             "self_knowledge": ResolvedFeature("self_knowledge", "on", "default"),
+            "connections": ResolvedFeature("connections", "on", "workspace"),
+            "agent_connections": ResolvedFeature("agent_connections", "ask", "default"),
         }
         rendered.append(
             render_turn_origin(
-                origin,
+                # One turn a person asks in and one nobody does: each has its own line.
+                origin.model_copy(update={"attended": awareness == "on"}),
                 effective_is_admin=True,
                 responder_handle="@agent",
                 responder_account=ResponderAccount(user_id="U0", mention="<@U0>"),

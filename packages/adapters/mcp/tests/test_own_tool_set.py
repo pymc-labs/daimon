@@ -35,6 +35,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -319,7 +320,7 @@ async def test_the_identity_middleware_refuses_the_other_set(
     proxied: bool,
 ) -> None:
     token = await _chat_token(sessionmaker, enabled)
-    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker)
+    app = create_mcp_app(settings=_SETTINGS, sessionmaker=sessionmaker, anthropic=no_agents())
     params = (
         {"name": "call_tool", "arguments": {"name": name, "arguments": {}}}
         if proxied

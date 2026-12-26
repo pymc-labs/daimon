@@ -21,7 +21,8 @@ from daimon.core.credential_requests import (
     CredentialRequestOutcome,
 )
 from daimon.core.stores.domain import CredentialRequestRow
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, DateTime, delete, func, select, update
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -49,6 +50,9 @@ async def create_credential_request(
     parent_channel_id: str | None = None,
     origin_thread_id: str | None = None,
     posted_message_id: str | None = None,
+    connection_id: uuid.UUID | None = None,
+    shown: dict[str, Any] | None = None,
+    own_turn: bool = False,
 ) -> CredentialRequestRow:
     """Insert a fresh, unused credential-request row and return it.
 
@@ -81,6 +85,9 @@ async def create_credential_request(
         parent_channel_id=parent_channel_id,
         origin_thread_id=origin_thread_id,
         posted_message_id=posted_message_id,
+        connection_id=connection_id,
+        shown=shown,
+        own_turn=own_turn,
     )
     session.add(orm)
     await session.flush()
@@ -277,6 +284,93 @@ async def set_credential_request_outcome(
     await session.execute(
         update(CredentialRequest).where(CredentialRequest.token == token).values(outcome=outcome)
     )
+
+
+def _pressed_at() -> ColumnElement[datetime]:
+    return sql_cast(CredentialRequest.shown["pressed_at"].astext, DateTime(timezone=True))
+
+
+async def hold_press(
+    session: AsyncSession, *, token: str, choice: str, now: datetime, stale: datetime
+) -> bool:
+    """Save on an open card what was pressed and when, before it is acted on. False where a
+    press since `stale` is still being answered, or the card is over."""
+    held = await session.scalar(
+        update(CredentialRequest)
+        .where(
+            CredentialRequest.token == token,
+            CredentialRequest.used_at.is_(None),
+            CredentialRequest.expires_at > now,
+            _pressed_at().is_(None) | (_pressed_at() <= stale),
+        )
+        .values(
+            shown=CredentialRequest.shown.concat({"pressed": choice, "pressed_at": now.isoformat()})
+        )
+        .returning(CredentialRequest.token)
+    )
+    return held is not None
+
+
+async def drop_press(session: AsyncSession, *, token: str) -> None:
+    """The held press failed and changed nothing: the card can be pressed again."""
+    await session.execute(
+        update(CredentialRequest)
+        .where(CredentialRequest.token == token)
+        .values(shown=CredentialRequest.shown.concat({"pressed": None, "pressed_at": None}))
+    )
+
+
+async def claim_held_presses(
+    session: AsyncSession, *, platform: str, now: datetime, stale: datetime, limit: int = 20
+) -> list[CredentialRequestRow]:
+    """The open cards whose press was held at `stale` or before and never answered, each given to
+    one caller, who holds it anew."""
+    due = (
+        select(CredentialRequest.token)
+        .where(
+            CredentialRequest.platform == platform,
+            CredentialRequest.used_at.is_(None),
+            CredentialRequest.expires_at > now,
+            _pressed_at() <= stale,
+        )
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    rows = await session.scalars(
+        update(CredentialRequest)
+        .where(CredentialRequest.token.in_(due.scalar_subquery()))
+        .values(shown=CredentialRequest.shown.concat({"pressed_at": now.isoformat()}))
+        .returning(CredentialRequest)
+        .execution_options(populate_existing=True)
+    )
+    return [CredentialRequestRow.model_validate(orm) for orm in rows]
+
+
+async def record_press(
+    session: AsyncSession,
+    *,
+    token: str,
+    connection_id: uuid.UUID,
+    shown: dict[str, Any],
+    mcp_server_url: str | None = None,
+    outcome: CredentialRequestOutcome | None = None,
+) -> CredentialRequestRow:
+    """What the press on a connection's card did: the connection it saved, what the card shows
+    from now on, and the address its person signs in at."""
+    orm = await session.scalar(
+        update(CredentialRequest)
+        .where(CredentialRequest.token == token)
+        .values(
+            connection_id=connection_id,
+            shown=shown,
+            mcp_server_url=mcp_server_url,
+            outcome=outcome,
+        )
+        .returning(CredentialRequest)
+        .execution_options(populate_existing=True)
+    )
+    assert orm is not None, "the caller spent this row in this transaction"
+    return CredentialRequestRow.model_validate(orm)
 
 
 async def delete_credential_requests_for_platform_user(

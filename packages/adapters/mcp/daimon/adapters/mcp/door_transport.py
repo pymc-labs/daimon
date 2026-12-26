@@ -15,7 +15,7 @@ import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
-from daimon.core.door_selection import PRIVATE_DRAFT, run_writes
+from daimon.core.door_selection import PRIVATE_DRAFT
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit, SignedRunWrite
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
@@ -816,12 +816,11 @@ async def buffer_door_reply(
                     for name, kind in server.door.tools
                     if kind != "read"
                     and name in listed_names
-                    # `listed_session_tools` already chose the writes this place may show.
+                    # `listed_session_tools` already chose the cards this place may show.
                     and (
                         name == PRIVATE_DRAFT
                         or may_run_under_sitting(kind)
                         or name in server.door.cards
-                        or name in run_writes(server)
                     )
                 )
             _catalogue(result, names.union(app_changes))

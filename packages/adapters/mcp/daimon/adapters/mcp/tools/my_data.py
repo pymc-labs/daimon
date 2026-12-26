@@ -17,6 +17,8 @@ from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.agent_coding_keys import revoke_coding_key
 from daimon.core import profile
+from daimon.core.connections import sign_in
+from daimon.core.connections.model import Person
 from daimon.core.errors import DaimonError
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -29,7 +31,6 @@ class MyConnection:
     kind: str
     label: str
     key: str
-    agent_id: str | None
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,10 @@ def _own(auth: AuthIdentity) -> None:
         raise ToolError("This tool acts only on a person's own data.")
 
 
+def _person(auth: AuthIdentity) -> Person:
+    return Person(auth.tenant_id, auth.account_id, auth.platform or "", auth.platform_user_id or "")
+
+
 def _uuid(raw: str) -> uuid.UUID:
     try:
         return uuid.UUID(raw)
@@ -70,6 +75,7 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
             connections = await profile.list_connections(
                 session, subject=subject, tenant_id=auth.tenant_id, account_id=auth.account_id
             )
+            signed_in = await sign_in.held(session, _person(auth))
             memory = await profile.list_personal_memory(
                 session,
                 runtime.client,
@@ -81,8 +87,8 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
         raise ToolError(str(err)) from err
     return MyData(
         connections=[
-            MyConnection(c.kind, c.label, c.key, None if c.agent_id is None else str(c.agent_id))
-            for c in connections
+            *(MyConnection(c.kind, c.label, "") for c in connections),
+            *(MyConnection("connection", c.name, str(c.id)) for c in signed_in),
         ],
         memory=[MyMemory(str(m.agent_id), list(m.paths)) for m in memory],
     )
@@ -114,9 +120,8 @@ async def _disconnect_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
     *,
-    kind: Literal["microsoft", "slack", "mcp"],
-    agent_id: str | None,
-    key: str | None,
+    kind: Literal["microsoft", "slack", "connection"],
+    key: str = "",
     origin_context_id: str | None = None,
 ) -> MyDataChange:
     _own(auth)
@@ -125,21 +130,12 @@ async def _disconnect_impl(
     )
     subject = mcp_subject(auth)
     try:
-        if kind == "mcp":
-            if agent_id is None or not key:
-                raise ToolError("A sign-in needs its agent_id and key, as listed.")
-            gone = await profile.disconnect_mcp_sign_in(
-                runtime.client,
-                sessionmaker=runtime.session_factory,
-                subject=subject,
-                tenant_id=auth.tenant_id,
-                account_id=auth.account_id,
-                agent_id=_uuid(agent_id),
-                server_url=key,
-            )
-            count = int(gone)
-        else:
-            async with runtime.session_factory.begin() as session:
+        async with runtime.session_factory.begin() as session:
+            if kind == "connection":
+                person, wanted = _person(auth), _uuid(key)
+                mine = [c for c in await sign_in.held(session, person) if c.id == wanted]
+                count = sum([await sign_in.end(session, person, conn) for conn in mine])
+            else:
                 count = await profile.disconnect_token(
                     session,
                     subject=subject,
@@ -164,13 +160,13 @@ def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def remove_my_data(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
-        kind: Literal["memory", "microsoft", "slack", "mcp", "coding_key"],
+        kind: Literal["memory", "microsoft", "slack", "connection", "coding_key"],
         origin_context_id: str,
         agent_id: str = "",
         key: str = "",
     ) -> MyDataChange:
         """Remove your own, by ids from list_my_data or list_coding_keys: memory (agent_id), a
-        connected account (its kind, as listed), an mcp sign-in (agent_id, key) or a
+        connected account (its kind, as listed), a sign-in to a connection (key) or a
         coding_key (key; an admin adds agent_id for another person's)."""
         auth = await _auth(ctx)
         if kind == "memory":
@@ -186,8 +182,7 @@ def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             runtime,
             auth,
             kind=kind,
-            agent_id=agent_id or None,
-            key=key or None,
+            key=key,
             origin_context_id=origin_context_id,
         )
 

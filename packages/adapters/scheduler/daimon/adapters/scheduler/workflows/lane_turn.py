@@ -19,7 +19,6 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import build_agent_ref
-from daimon.core.call_place import of_routine
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
@@ -87,7 +86,6 @@ from daimon.core.workflows.spec import (
     parse_spec,
     slug,
 )
-from daimon.core.workflows.step_data import uses_data_servers
 from daimon.core.workflows.step_errors import Restart, classify_step_error
 from daimon.core.workflows.waits import step_title
 from mux.contracts.config import DEFAULT_BACKEND
@@ -183,7 +181,6 @@ class ProviderLaneTurn:
                 on_session=step.on_session,
                 on_render=step.on_render,
                 on_outputs=step.before.snapshot if step.before.take is not None else None,
-                needs_data=step.needs_data,
             )
         files, notices = await stage_files(
             sm,
@@ -474,15 +471,6 @@ class HeadlessLaneTurn:
                 session_id=session_id,
                 step=step,
                 step_dm_channel=place.dm_channel,
-                unattended_room=(
-                    of_routine(subject, platform="discord", owner=None, run_id=run.id)
-                    if subject is not None
-                    and admitted is not None
-                    and admitted.platform == "discord"
-                    and subject.destination_kind in ("channel", "thread")
-                    and uses_data_servers(settings, work)
-                    else None
-                ),
                 mcp_vault_ids=self.resolver_cache.mcp_vault_ids,
             )
         posted = (
@@ -517,7 +505,7 @@ class HeadlessLaneTurn:
                     self.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
-                    door_names=self.settings.mcp_identity.door_names,
+                    settings=self.settings,
                 )
 
         return await resolve_agent(
@@ -543,7 +531,7 @@ class HeadlessLaneTurn:
                 settings.defaults_root,
                 tenant_id=run.tenant_id,
                 public_url=public_url,
-                door_names=settings.mcp_identity.door_names,
+                settings=settings,
             )
 
         agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None

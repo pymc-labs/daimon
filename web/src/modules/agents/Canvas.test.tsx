@@ -10,7 +10,7 @@ import { Canvas } from "./Canvas"
 import type { AgentGithub } from "./setup/github"
 import type { Agent, Catalog } from "./types"
 
-vi.mock("@/lib/api", () => ({ api: { get: vi.fn() } }))
+vi.mock("@/lib/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/api")>()), api: { get: vi.fn() } }))
 
 const AT = "2026-11-01T00:00:00Z"
 const github: AgentGithub = {
@@ -21,6 +21,7 @@ const github: AgentGithub = {
 const config = {
   name: "Analyst", purpose: "", avatar: "", model: { id: "claude-sonnet-5-5", effort: null }, system: "", skills: [], tools: [], mcp_servers: [], places: [],
 }
+let setting = "ask"
 const show = (details: boolean, extra: object = {}, select = () => {}, selected = "", catalog?: Catalog) => {
   const agent = { ...config, ...extra, id: "ag_w", can_view_details: details, nodes: [], owner: { id: "p_ada", name: "Ada" }, co_owners: [] } as unknown as Agent
   render(
@@ -35,7 +36,8 @@ const show = (details: boolean, extra: object = {}, select = () => {}, selected 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-  vi.mocked(api.get).mockImplementation(async (path: string) => (path.endsWith("/github") ? github : path === "/api/agents" ? [] : path.includes("/knowledge") ? { shared: false, channels: [] } : []) as never)
+  vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [{ key: "agent_connections", values: [{ value: "on", label: "On" }, { value: "ask", label: "Ask first" }, { value: "off", label: "Blocked" }] }]
+    : path.startsWith("/api/features") ? { platform: "discord", features: [{ key: "agent_connections", value: setting, unavailable: null }] } : path.endsWith("/github") ? github : path === "/api/agents" ? [] : path.includes("/knowledge") ? { shared: false, channels: [] } : []) as never)
 })
 
 describe("Canvas model card", () => {
@@ -71,9 +73,32 @@ describe("Canvas Access via MCP card", () => {
   })
 })
 
+describe("Canvas Connections card", () => {
+  it.each([["on", "On"], ["ask", "Ask first"], ["off", "Blocked"]])("says %s as %s, to someone who sees setup or not", async (value, label) => {
+    setting = value
+    show(false)
+    await screen.findByText(label)
+    expect(screen.getByLabelText("Connections")).toHaveTextContent(label)
+    expect(screen.getAllByLabelText("Connections")).toHaveLength(1)
+  })
+
+  it("opens its panel when pressed", async () => {
+    const select = vi.fn()
+    show(true, {}, select)
+    fireEvent.click(await screen.findByLabelText("Connections"))
+    expect(select).toHaveBeenCalledWith("connections")
+  })
+
+  it("keeps a server still in the definition as a card with no editing in it", async () => {
+    show(true, { mcp_servers: [{ key: "notes", name: "Notes", url: "https://notes.example.com/mcp", tools: [{ name: "search", description: "", effect: "read", rule: "allow" }] }] })
+    expect(await screen.findByLabelText("Notes")).toHaveTextContent("search")
+    expect(screen.queryByText("Add server")).toBeNull()
+  })
+})
+
 describe("Canvas card fold", () => {
   const tools = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, description: "", effect: "read", rule: "allow" }))
-  const big = { mcp_servers: [{ key: "big", name: "Big", url: "https://mcp.example.com", auth: "token", credential: "connected", tools }] }
+  const big = { mcp_servers: [{ key: "big", name: "Big", url: "https://mcp.example.com", tools }] }
 
   beforeEach(() => {
     // jsdom has no layout: rows are 32px and stack, a card body is as tall as its rows, and card bodies

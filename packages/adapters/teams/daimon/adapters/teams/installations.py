@@ -30,6 +30,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_installation,
 )
 from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.workspace_members import clear_members, unlist_member
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
 from microsoft_teams.api import (
     ActivityBase,
@@ -97,6 +98,7 @@ class TeamInstalls:
         entra_tenant_id: str,
         alert_url: SecretStr | None = None,
         reprovision: Callable[[], None] | None = None,
+        teams_changed: Callable[[], None] | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._groups = groups
@@ -104,6 +106,7 @@ class TeamInstalls:
         self._entra_tenant_id = canonical_uuid(entra_tenant_id)
         self._alert_url = alert_url
         self._reprovision = reprovision
+        self._teams_changed = teams_changed or (lambda: None)
         # Team id -> the name last recorded (None when the activity named none).
         self._recorded: dict[str, str | None] = {}
         self._chats: set[str] = set()
@@ -152,6 +155,7 @@ class TeamInstalls:
         if new:
             log.info("teams.installation.recorded", team_id=team.id)
             await self.restore()
+            self._teams_changed()
         return new
 
     async def _record_chat(self, activity: ActivityBase) -> None:
@@ -160,7 +164,7 @@ class TeamInstalls:
             return
         try:
             async with self._sessionmaker.begin() as session:
-                await record_teams_chat(
+                new = await record_teams_chat(
                     session, tenant_id=self._tenant_id, conversation_id=conversation.id
                 )
         except SQLAlchemyError as err:
@@ -168,6 +172,8 @@ class TeamInstalls:
             return
         self._chats.add(conversation.id)
         await self.restore()  # a removal of the last installation may have archived first
+        if new and conversation.conversation_type == "personal":
+            self._teams_changed()
 
     async def on_install(self, ctx: ActivityContext[InstalledActivity]) -> None:
         """Record a team install and welcome whoever installed the bot."""
@@ -219,17 +225,25 @@ class TeamInstalls:
         team = activity.channel_data.team if activity.channel_data else None
         if not self.is_ours(activity):
             return
+        is_team = team is not None and bool(team.id)
         if team is not None and team.id:
             key = team.id
         elif activity.conversation.conversation_type in _CHAT_KINDS:
             key = CHAT_PREFIX + activity.conversation.id
         else:
             return
+        alone = activity.conversation.conversation_type == "personal"
+        person = canonical_uuid(activity.from_.aad_object_id) if alone else None
         try:
             async with self._sessionmaker.begin() as session:
                 archived = await delete_teams_installation(
                     session, tenant_id=self._tenant_id, team_id=key
                 )
+                if is_team:
+                    # Whoever was only in this team has not left: the list starts over.
+                    await clear_members(session, tenant_id=self._tenant_id)
+                elif person is not None:  # nor has who ends their own chat with the bot
+                    await unlist_member(session, tenant_id=self._tenant_id, platform_user_id=person)
         except SQLAlchemyError as err:
             log.warning("teams.installation.forget_failed", error=type(err).__name__)
             return
@@ -237,5 +251,7 @@ class TeamInstalls:
         self._chats.discard(activity.conversation.id)
         self._live_until = 0.0
         log.info("teams.installation.removed", team_id=key)
+        if is_team or alone:
+            self._teams_changed()
         if archived:
             log.warning("teams.tenant.archived", tenant_id=str(self._tenant_id))

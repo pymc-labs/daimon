@@ -30,9 +30,9 @@ from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
+from daimon.core.connections.turn_line import connections_line
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
-from daimon.core.door_selection import declared_policy
 from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.lead_intake_execution import (
@@ -69,11 +69,12 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     PROXY_TOOL_NAME,
     SEARCH_TOOL_NAME,
+    ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
     unwrap_daimon_call,
 )
-from daimon.core.tool_titles import refusal_tool_name
+from daimon.core.turn.approvals import refusal_message
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, daimon_tool_arguments
@@ -103,6 +104,15 @@ from daimon.core.workflows.brief import (
     render_brief,
     step_inputs,
 )
+from daimon.core.workflows.connected import (
+    CONNECTION_CALLS,
+    CONNECTION_READS,
+    LISTED_STEP_TOOLS,
+    BehindOf,
+    behind_of,
+    connection_address,
+    turn_of_run,
+)
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_nodes, lane_skills
 from daimon.core.workflows.place import StepPlace
@@ -112,6 +122,7 @@ from daimon.core.workflows.runs import (
     Park,
     Sessions,
     StepWork,
+    Targets,
     key_of,
     lane_of,
     over_step_budget,
@@ -120,7 +131,7 @@ from daimon.core.workflows.runs import (
 )
 from daimon.core.workflows.spec import AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
-from daimon.core.workflows.taint import SkillPin, named_tools
+from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -152,6 +163,8 @@ OWN_TOOLS: Final = frozenset(
     {PROXY_TOOL_NAME, SEARCH_TOOL_NAME, "update_plan", *step_tools.STEP_TOOLS}
 )
 _DAIMON: Final = frozenset({DAIMON_SERVER_NAME})
+#: Why a step's call to a tool that its list leaves out is refused.
+LISTED_ONLY: Final = "this step may only use its listed tools."
 TIMED_OUT: Final = "This step ran past its timeout ({}). Give it a longer timeout, or less work."
 #: Built-ins that open a file. A step with none gets its skills in its brief (`brief_skills`).
 FILE_TOOLS: Final = frozenset({"read", "bash"})
@@ -330,24 +343,6 @@ def step_policy(
     return policy.model_copy(update={"unattended_writes": allowed})
 
 
-def lane_writes(work: StepWork) -> frozenset[str]:
-    """The writes a lane's steps name in `writes_to`, for its one session to offer: each step
-    is still held to its own. None in a test run."""
-    if work.run.mode != "live" or not isinstance(work.node, AgentNode):
-        return frozenset()
-    mates = lane_nodes(work.spec, work.step.node_id, work.node)
-    return frozenset(scope.tool for mate in mates for scope in mate.writes_to or ())
-
-
-def lane_needs_data(settings: Settings, work: StepWork) -> bool:
-    """Whether a step of the lane names a company data server's tool, so that its one session
-    is no use without that server."""
-    assert isinstance(work.node, AgentNode)
-    doors = settings.mcp_identity.door_names
-    mates = lane_nodes(work.spec, work.step.node_id, work.node)
-    return any(tool.partition("/")[0] in doors for mate in mates for tool in named_tools(mate))
-
-
 def tools_of(node: AgentNode) -> StepTools:
     if is_decide_step(node):
         # Its mail and its decision, nothing more: no web, which a mail's text could leave
@@ -366,7 +361,11 @@ def tools_of(node: AgentNode) -> StepTools:
         listed = frozenset(ServerTool(*key.split("/", 1)) for key in node.tools if "/" in key)
     if node.memory == "personal":
         builtins |= MEMORY_BUILTINS
-    return StepTools(builtins, listed, OWN_TOOLS)
+    # A listed server may be a connection, whose tools are reached only through these.
+    elsewhere = any(t.server != DAIMON_SERVER_NAME for t in listed or ())
+    return StepTools(
+        builtins, listed, OWN_TOOLS | (LISTED_STEP_TOOLS if elsewhere else frozenset[str]())
+    )
 
 
 def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
@@ -447,12 +446,14 @@ def made_in(
     state: TurnState, paths: Mapping[str, Collection[str]]
 ) -> list[tuple[str, str, list[str]]]:
     """(call id, `server/tool`, ids) for each finished call whose result a `created_by` rule
-    reads, from the result's JSON text."""
+    reads, from the result's JSON text. A connection's call counts as the tool it ran."""
     made: list[tuple[str, str, list[str]]] = []
     for block in state.content:
         if isinstance(block, TextBlock) or block.status != "complete" or block.is_error:
             continue
         tool = f"{block.mcp_server_name}/{_tool_name(block)}"
+        if (used := daimon_tool_arguments(block, "use_tool")) is not None:
+            tool = f"{used.get('connection')}/{used.get('tool')}"
         if block.mcp_server_name is None or tool not in paths:
             continue
         ids: list[str] = []
@@ -472,7 +473,7 @@ def made_in(
 #: Why a proposal waits, in the words its reviewers read.
 _WHY: Final = {
     "untrusted": "Outside data can steer this step.",
-    "agent_rule": "The agent's tool rules ask a person before this tool runs.",
+    "agent_rule": "This tool asks a person before it runs.",
 }
 
 
@@ -499,8 +500,7 @@ def step_decider(
     paths: Mapping[str, Collection[str]] | None = None,
     created: Mapping[str, Collection[str]] | None = None,
     waived: Callable[[str], Awaitable[None]] | None = None,
-    doors: Collection[str] = (),
-    titles: Mapping[str, Mapping[str, str]] | None = None,
+    behind: BehindOf | None = None,
     keep_made: Callable[[TurnState], Awaitable[None]] | None = None,
 ) -> Callable[[PolicyApproval], PolicyApproval]:
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
@@ -511,10 +511,9 @@ def step_decider(
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
     steps) plus what this turn's calls returned at `paths`. `waived` records each write an
     untrusted-input waiver lets through unreviewed; set only when one applies in this run.
-    A write to one of `doors` (the company data servers) goes out only under a scope, whatever
-    a lane-mate's scope lets their session offer; `titles` holds their tools' reviewed titles.
-    `keep_made` first saves the ids this turn's calls returned, which the server's own check
-    of the call reads."""
+    `behind` finds the tool a connection call runs: every rule here is then about that tool. A
+    change to company data goes out only under a scope, whatever `writes` says, and `keep_made`
+    first saves the ids this turn's calls returned, which the server's own check of it reads."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
     research_only = is_research_step(node)
@@ -558,6 +557,12 @@ def step_decider(
         async def decide(call: ToolCall) -> ToolConfirmationResult:
             inner = unwrap_daimon_call(call, _DAIMON)
             own = inner.server_name == DAIMON_SERVER_NAME
+            annotations: ToolAnnotations | None = None
+            company_data = False
+
+            async def check() -> ToolConfirmationResult:
+                return await base.decide(call)
+
             if decide_only:
                 # Its two tools are its step tools: each serves only the step it names, and
                 # the server checks the mail is this item's. Nothing else is open to it.
@@ -575,6 +580,23 @@ def step_decider(
                 if inner.input.get("step") != str(attempt_id):
                     return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                 return ToolConfirmationResult(allow=True)
+            if own and inner.tool_name in CONNECTION_CALLS and behind is not None:
+                if not (outer := await base.decide(call)).allow:
+                    return outer
+                found = await behind(inner)
+                if isinstance(found, str):
+                    return _deny(found)
+                inner, own, verdict = found.call, False, found.verdict
+                company_data = found.company_data
+                annotations = ToolAnnotations(read_only_hint=found.reads)
+                if listed is not None and inner.key not in listed:
+                    return _deny(f"Refused {inner.key}: {LISTED_ONLY}")
+
+                async def check() -> ToolConfirmationResult:
+                    allow = verdict.outcome == "allow"
+                    message = None if allow else found.asks or refusal_message(inner, verdict)
+                    return ToolConfirmationResult(allow, message, verdict=verdict)
+
             if own:
                 if inner.tool_name in step_tools.STEP_TOOLS:
                     if inner.input.get("step") != str(attempt_id):
@@ -584,21 +606,24 @@ def step_decider(
                     return _deny(f"Refused {inner.tool_name}: {AUTOMATION_REFUSAL}")
                 if (
                     listed is not None
-                    and inner.tool_name not in OWN_TOOLS
+                    and inner.tool_name not in tools_of(node).own_tools
                     and inner.key not in listed
                     and not (memory and inner.tool_name in HOST_MEMORY_TOOLS)
                 ):
-                    return _deny(f"Refused {inner.key}: this step may only use its listed tools.")
-            if inner.server_name is not None and not (own and inner.tool_name in OWN_TOOLS):
+                    return _deny(f"Refused {inner.key}: {LISTED_ONLY}")
+            if inner.server_name is not None and not (
+                own and inner.tool_name in OWN_TOOLS | CONNECTION_READS
+            ):
                 decision = decide_unattended_call(
                     policy,
                     Call(
                         inner.server_name,
                         inner.tool_name,
-                        "refuse" if inner.server_name in doors else write_rule(writes, inner.key),
+                        "refuse" if company_data else write_rule(writes, inner.key),
                         test=test,
                         exposed=exposed,
                         waived=waived is not None,
+                        annotations=annotations,
                         args=cast("dict[str, JsonValue]", dict(inner.input)),
                         scopes=scopes,
                         created=made,
@@ -610,17 +635,10 @@ def step_decider(
                 # It runs only as a read: an agent rule's allow never sends a write refused here.
                 named = isinstance(writes, Mapping) and inner.key in writes
                 if decision.verdict == "refuse":
-                    door = inner.server_name in doors
-                    if (
-                        own
-                        or named
-                        or door
-                        or inner.key in scoped
-                        or decision.reason != "writes_refused"
-                    ):
-                        name = refusal_tool_name(inner.key, reviewed_titles=titles)
-                        return _deny(f"Refused {name}: {decision.message.replace(inner.key, name)}")
-                    checked = await base.decide(call)
+                    hard = own or named or company_data or inner.key in scoped
+                    if hard or decision.reason != "writes_refused":
+                        return _deny(f"Refused {inner.key}: {decision.message}")
+                    checked = await check()
                     if checked.verdict is not None and checked.verdict.effect == "write":
                         refused = _deny(f"Refused {inner.key}: {decision.message}")
                         return refused if checked.allow else checked
@@ -632,13 +650,13 @@ def step_decider(
                         )
                     if propose is None:
                         return _deny(f"Refused {inner.key}: proposed writes are not available.")
-                    checked = await base.decide(call)
+                    checked = await check()
                     if checked.allow or rule_asks(checked, own):
                         return await propose(inner, _WHY.get(decision.reason or ""))
                     return checked
-                if inner.server_name in doors and keep_made is not None and seen:
+                if company_data and keep_made is not None and seen:
                     await keep_made(seen[0])
-                result = await or_ask(await base.decide(call), inner, own)
+                result = await or_ask(await check(), inner, own)
                 if waived is not None and decision.reason == "waived" and result.allow:
                     await waived(inner.key)
                 return result
@@ -650,6 +668,8 @@ def step_decider(
 
 
 Decider = Callable[[PolicyApproval], PolicyApproval]
+AgentIdOf = Callable[[], Awaitable[str]]
+"""The Managed Agents id of a step's agent, read only when a call needs it."""
 
 
 def proposer(
@@ -700,16 +720,18 @@ async def work_decider(
     work: StepWork,
     attempt_id: uuid.UUID,
     propose: Propose | None,
+    agent_id: AgentIdOf | None = None,
     keep_made: Callable[[TurnState], Awaitable[None]] | None = None,
 ) -> tuple[ToolSafetyPolicy, Decider]:
     """The tool policy and decider one step attempt runs under, on every provider: Managed
     Agents decides its calls in the session, another provider's at the server
-    (`running_step_decider`)."""
+    (`running_step_decider`). `agent_id` is the step's agent, which may use its person's
+    connections; None where a call cannot be one's."""
     node = work.node
     assert isinstance(node, AgentNode)
     test = work.run.mode == "test"
     scopes = await step_scopes(sm, settings, work, node)
-    policy = step_policy(declared_policy(settings), node.writes, scopes, test=test)
+    policy = step_policy(settings.tool_safety, node.writes, scopes, test=test)
     waiver = waived(work)
 
     async def record(tool: str) -> None:
@@ -728,8 +750,7 @@ async def work_decider(
         paths=created_paths(work.spec) if work.run.mode == "live" else {},
         created=await created_so_far(sm, work.run.id) if scopes else None,
         waived=record if waiver is not None else None,
-        doors=settings.mcp_identity.door_names,
-        titles=settings.mcp_identity.tool_titles,
+        behind=None if agent_id is None else behind_of(sm, settings, policy, work, agent_id),
         keep_made=keep_made,
     )
     return policy, decide
@@ -743,9 +764,11 @@ async def running_step_decider(
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
     url: str | None,
+    agent_id: AgentIdOf | None = None,
 ) -> tuple[ToolSafetyPolicy, Decider] | None:
     """`work_decider` of the agent step running in the lane of `execution_id`, for a provider
-    turn's call that reaches the server; a proposal records `url`. None when none runs."""
+    turn's call that reaches the server; a proposal records `url`, or the address of the
+    connection behind a call of `agent_id`. None when none runs."""
     async with sm() as s:
         found = await running_agent_work(
             s, settings, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
@@ -754,10 +777,47 @@ async def running_step_decider(
         return None
     work, attempt_id = found
 
-    async def url_of(_: ToolCall) -> str | None:
-        return url
+    async def url_of(call: ToolCall) -> str | None:
+        if url is not None or agent_id is None:
+            return url
+        return await connection_address(sm, work.run, await agent_id(), call.server_name or "")
 
-    return await work_decider(sm, settings, work, attempt_id, proposer(sm, work, url_of))
+    propose = proposer(sm, work, url_of)
+    return await work_decider(sm, settings, work, attempt_id, propose, agent_id)
+
+
+@dataclass(frozen=True)
+class StepLimits:
+    """A running agent step, with the tool policy and the tools it has."""
+
+    work: StepWork
+    policy: ToolSafetyPolicy
+    tools: StepTools
+
+
+async def running_step_limits(
+    sm: Sessions,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    execution_id: uuid.UUID | None,
+) -> StepLimits | None:
+    """The agent step running in the lane of `execution_id`, for a call that its decider has let
+    through already. None when none runs."""
+    async with sm() as s:
+        found = await running_agent_work(
+            s, settings, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
+        )
+    if found is None:
+        return None
+    work = found[0]
+    node = work.node
+    assert isinstance(node, AgentNode)
+    scopes = await step_scopes(sm, settings, work, node)
+    test = work.run.mode == "test"
+    policy = step_policy(settings.tool_safety, node.writes, scopes, test=test)
+    return StepLimits(work, policy, tools_of(node))
 
 
 async def running_step_tools(
@@ -854,7 +914,20 @@ class AgentStepExecutor:
     collect_files: CollectFiles | None = None
     #: Reads the skills a step that can't open files gets in its brief; None writes none out.
     skill_text: SkillText | None = None
+    #: The step's agent and environment (`HeadlessLaneTurn.targets`), for its connections.
+    targets: Targets | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+
+    async def _connected(self, work: StepWork, node: AgentNode) -> str:
+        """The line naming the connections the step can use that its tools reach."""
+        if self.targets is None:
+            return ""
+        agent_id = (await self.targets(work))[0]
+        async with self.sm() as s:
+            turn = await turn_of_run(s, work, agent_id)
+        listed = tools_of(node).tool_allowlist
+        only = None if listed is None else {tool.server for tool in listed}
+        return await connections_line(self.sm, self.settings, turn, only=only)
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
         node = work.node
@@ -899,6 +972,7 @@ class AgentStepExecutor:
             place=place,
             skills=skills,
         )
+        brief = await self._connected(work, node) + brief
         resume = attempt.session_id is not None
         asked = await self._asked(work, attempt.id) if resume else None
         if asked is not None and asked.status == "waiting":
@@ -926,10 +1000,22 @@ class AgentStepExecutor:
                     }
                     await self._event(s, work, key, step_tools.BRIEF_SENT, data)
 
+        targets = self.targets
+
+        async def agent_id() -> str:
+            assert targets is not None, "passed only with targets"
+            return (await targets(work))[0]
+
         paths = created_paths(work.spec) if work.run.mode == "live" else {}
         activity = _Activity(self.sm, work, self.clock, set(), paths)
         policy, decide = await work_decider(
-            self.sm, self.settings, work, attempt.id, self._proposer(work), activity
+            self.sm,
+            self.settings,
+            work,
+            attempt.id,
+            self._proposer(work),
+            None if targets is None else agent_id,
+            activity,
         )
         step = StepTurn(
             tools=tools_of(node),
@@ -941,8 +1027,6 @@ class AgentStepExecutor:
             on_render=activity,
             skills=pinned_skills(work, node),
             before=before,
-            granted=lane_writes(work),
-            needs_data=lane_needs_data(self.settings, work),
         )
         result: step_tools.Recorded | None = None
         posted: set[str] = set()

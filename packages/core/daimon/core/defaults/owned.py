@@ -14,6 +14,7 @@ from typing import cast
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
+from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import builtin_lookup_names, resolve_builtin_agent_name
 from daimon.core.defaults.metadata import (
     BUILTIN_AGENT_NAME,
@@ -24,7 +25,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DaimonError, SpecError
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import agent_spec, create_owned_agent, create_owned_environment
@@ -207,7 +208,7 @@ async def reconcile_owned_agent(
     account_id: uuid.UUID | None,
     managed: bool,
     create_only: bool,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> ResourceOutcome:
     """Create the agent as a Daimon record unless one of that name is live.
 
@@ -249,12 +250,8 @@ async def reconcile_owned_agent(
             action=Action.UPDATED if gets_skills else Action.SKIPPED,
             anthropic_id=existing.ref.id,
         )
-    if adds_or_repoints_door(
-        (),
-        ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-        door_names,
-    ):
-        raise SpecError(DOOR_CONNECTION_REFUSAL)
+    if (refusal := definition_refusal((), server_pairs(spec.mcp_servers), settings)) is not None:
+        raise SpecError(refusal)
     if dry_run:
         return ResourceOutcome(kind="agent", name=spec.name, action=Action.CREATED)
     default = await keyless_model(sessions, tenant_id)

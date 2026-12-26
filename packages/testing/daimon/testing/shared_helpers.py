@@ -25,7 +25,13 @@ from anthropic.types.beta.sessions import (
 )
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    DiscordSettings,
+    McpIdentitySettings,
+    Settings,
+)
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.turn.io import TurnEvent, TurnStream
@@ -37,7 +43,7 @@ from mux.contracts.receipts import StopObservation
 from mux.testing.drivers.anthropic.ma import json_body, make_fake_memory_store_handler
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from mux.testing.isolated_sdk import build_async_anthropic
-from pydantic import PostgresDsn, SecretStr
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 from slack_sdk.socket_mode.response import SocketModeResponse
 from sqlalchemy import text
@@ -235,6 +241,23 @@ def settings() -> Settings:
             "discord": DiscordSettings(bot_token=SecretStr("test")),
         }
     )
+
+
+def door_settings(name: str) -> Settings:
+    """A deployment whose operator signed in one people's server, `name`."""
+    server = {
+        "name": name,
+        "audience": name,
+        "issuer": "example",
+        "url": "https://receiver.example/mcp",
+        "agents": ["example-agent"],
+        "workspaces": ["discord:example"],
+        "door": {"tools": [["summary", "read"]]},
+    }
+    found = settings()
+    found.mcp.public_url = HttpUrl("https://daimon.example.com/mcp")
+    identity = McpIdentitySettings.model_validate({"servers": [server]})
+    return found.model_copy(update={"mcp_identity": identity})
 
 
 def vault_obj(vault_id: str, display_name: str, created_at: str) -> dict[str, Any]:

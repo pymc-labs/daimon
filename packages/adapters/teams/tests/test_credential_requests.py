@@ -24,17 +24,17 @@ from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core import credential_submit
 from daimon.core._models import PlatformPrincipal
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.agent_mcp_credentials import OWN_SIGN_IN_REFUSAL
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
-from daimon.core.config import DoorServer, McpIdentitySettings
-from daimon.core.credential_requests import ENV_FILE_TARGET, build_skill_repo_target
+from daimon.core.credential_requests import (
+    ENV_FILE_TARGET,
+    RETIRED_KINDS,
+    build_skill_repo_target,
+)
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_oauth.discovery import McpProbe
 from daimon.core.posted_controls import (
     EXPIRED_HEADLINE,
     NO_LONGER_VALID_MESSAGE,
@@ -55,8 +55,6 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from pydantic import HttpUrl, SecretStr
-from sqlalchemy import text
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -97,26 +95,10 @@ async def account_id(
         return (await make_account(session, tenant=tenant)).id
 
 
-def _door_identity() -> McpIdentitySettings:
-    return McpIdentitySettings(
-        servers=[
-            DoorServer(
-                name="orchard-ledger",
-                url="https://orchard.example/mcp",
-                issuer="daimon",
-                audience="orchard-ledger",
-                workspaces=["discord:1"],
-                door={"tools": []},
-            )
-        ]
-    )
-
-
 def _runtime(
     db: async_sessionmaker[AsyncSession],
     *,
     managed: bool = False,
-    mcp: bool = False,
     updates: list[dict[str, Any]] | None = None,
     admins: tuple[str, ...] = (),
 ) -> TeamsRuntime:
@@ -136,10 +118,6 @@ def _runtime(
     runtime = build_teams_runtime(
         db, anthropic=build_fake_anthropic(router.dispatch), admins=admins
     )
-    if mcp:
-        runtime.settings.mcp.public_url = "https://daimon.example.com/mcp"
-        runtime.settings.mcp.jwt_secret = SecretStr("j" * 32)
-        runtime.settings.mcp.app_root_url = "https://daimon.example.com"
     fernet = build_multifernet((Fernet.generate_key().decode(),))
     return dataclasses.replace(
         runtime, turn_deps=dataclasses.replace(runtime.turn_deps, fernet=fernet)
@@ -165,7 +143,7 @@ async def _request(
             agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=MA_ID),
             account_id=account_id,
             target=target or _TARGETS.get(kind, "linear"),
-            mcp_server_url=MCP_URL if kind in ("mcp", "mcp_oauth") else None,
+            mcp_server_url=MCP_URL if kind in RETIRED_KINDS else None,
             requester_platform_user_id=AAD_OBJECT_ID,
             channel_id=CONVERSATION_ID,
             expires_at=datetime.now(UTC) + expires_in,
@@ -251,6 +229,26 @@ async def test_a_late_click_marks_the_card_expired_only_for_the_requester(
     assert EXPIRED_HEADLINE in _edits(fake)[0]
 
 
+@pytest.mark.parametrize("kind", sorted(RETIRED_KINDS))
+async def test_a_card_or_form_of_a_kind_that_is_gone_answers_plainly(
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID, kind: str
+) -> None:
+    row = await _request(db_session_factory, account_id, kind=kind)
+    fake = TeamsApiFake()
+    async with _running(fake, _runtime(db_session_factory)) as (service, dispatch):
+        sent = await post_activity(service, _submit(row.token))
+        pressed = await post_activity(service, _open(row.token))
+        await service.turns.drain(5)
+
+    assert sent["task"]["value"] == NO_LONGER_VALID_MESSAGE
+    assert notice_text(pressed).startswith(EXPIRED_HEADLINE)
+    assert EXPIRED_HEADLINE in _edits(fake)[-1], "the card stops offering the form"
+    async with db_session_factory() as session:
+        kept = await peek_credential_request(session, token=row.token)
+    assert kept is not None and kept.used_at is None and kept.outcome is None
+    dispatch.assert_not_awaited()
+
+
 async def test_an_env_value_is_saved_once_and_resumes_the_work(
     db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
 ) -> None:
@@ -330,6 +328,26 @@ async def test_an_env_value_is_refused_without_encryption_keys(
     assert live is not None and live.used_at is None, "the request stays live for a retry"
 
 
+async def test_a_repo_token_is_refused_until_setup_is_finished(
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
+) -> None:
+    row = await _request(db_session_factory, account_id, kind="repo")
+    runtime = _runtime(db_session_factory)
+    keyless = dataclasses.replace(
+        runtime, turn_deps=dataclasses.replace(runtime.turn_deps, fernet=None)
+    )
+    async with _running(TeamsApiFake(), keyless) as (service, _):
+        refused = await post_activity(service, _submit(row.token))
+        await service.turns.drain(5)
+    assert refused["task"]["value"] == (
+        "Daimon isn't fully set up yet. Ask the operator to finish setup, "
+        "then try again. Nothing was saved."
+    )
+    async with db_session_factory() as session:
+        live = await peek_credential_request(session, token=row.token)
+    assert live is not None and live.used_at is None, "the request stays live for a retry"
+
+
 async def test_a_failed_open_answers_as_a_one_line_dialog(
     db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
 ) -> None:
@@ -401,174 +419,6 @@ async def test_a_member_cannot_replace_a_key_on_a_managed_agent(
     assert decision == AuditDecision(
         operation="key_replace", denied=True, reason="managed_agent"
     ), "the audit records the replacement gate refusing a member on a shared agent"
-
-
-@pytest.mark.parametrize("supports_sign_in", [False, True])
-async def test_an_mcp_token_needs_setup_and_a_token_the_server_accepts(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    account_id: uuid.UUID,
-    supports_sign_in: bool,
-) -> None:
-    row = await _request(db_session_factory, account_id, kind="mcp")
-    async with _running(TeamsApiFake(), _runtime(db_session_factory)) as (service, _):
-        unconfigured = await post_activity(service, _submit(row.token))
-    assert "isn't fully set up" in unconfigured["task"]["value"]
-
-    accepted = False
-    metadata = "https://mcp.example/.well-known/oauth-protected-resource"
-
-    async def probe_impl(url: str, token: str) -> McpProbe:
-        return McpProbe(
-            status_code=200 if accepted else 401,
-            resource_metadata_url=metadata if supports_sign_in else None,
-        )
-
-    probe = AsyncMock(side_effect=probe_impl)
-    runtime = dataclasses.replace(
-        _admin_runtime(db_session_factory, mcp=True), mcp_token_probe=probe
-    )
-    fake, store = TeamsApiFake(), AsyncMock()
-    with patch.object(module, "connect_mcp_server_with_token", store):
-        async with _running(fake, runtime) as (service, dispatch):
-            refused = await post_activity(service, _submit(row.token))
-            await service.turns.drain(5)
-            store.assert_not_awaited()
-            dispatch.assert_not_awaited()
-            body = refused["task"]["value"]["card"]["content"]["body"]
-            shown = [b for b in body if b.get("color") == "Attention"]
-            expected = [
-                "That token didn't work. Nothing was saved.",
-                "Check the token and try the form again.",
-            ]
-            if supports_sign_in:
-                expected.append(
-                    "This connection also lets you sign in. Ask the agent to connect your account."
-                )
-            assert [b["text"] for b in shown] == expected, (
-                "the dialog stays open with Discord's and Slack's words; sign-in only if offered"
-            )
-            assert [b.get("spacing") for b in shown[1:]] == ["Medium"] * (len(expected) - 1), (
-                "a blank line's gap between the lines"
-            )
-            assert "That token was rejected" in _edits(fake)[-1], "the card offers the form again"
-            async with db_session_factory() as session:
-                retry = await peek_credential_request(session, token=row.token)
-            assert retry is not None and retry.used_at is None and retry.outcome == "token_rejected"
-            accepted = True
-            await post_activity(service, _submit(row.token))
-            await service.turns.drain(5)
-
-    store.assert_awaited_once()
-    dispatch.assert_awaited_once()
-    assert "✅" in _edits(fake)[-1]
-
-
-@pytest.mark.parametrize("reserved", [True, False])
-async def test_mcp_form_for_a_server_that_takes_no_token_saves_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID, reserved: bool
-) -> None:
-    """A form can be older than the rule, so the rule is asked again when it is sent."""
-    target = "orchard-ledger" if reserved else "ledger"
-    row = await _request(db_session_factory, account_id, kind="mcp", target=target)
-    runtime = _admin_runtime(db_session_factory, mcp=True)
-    runtime.settings.mcp_identity = _door_identity()
-    if not reserved:
-        runtime.settings.mcp.public_url = HttpUrl(MCP_URL)
-    probe, store = AsyncMock(), AsyncMock()
-    runtime = dataclasses.replace(runtime, mcp_token_probe=probe)
-    with patch.object(module, "connect_mcp_server_with_token", store):
-        async with _running(TeamsApiFake(), runtime) as (service, dispatch):
-            answer = await post_activity(service, _submit(row.token))
-            await service.turns.drain(5)
-    assert answer["task"]["value"] == (DOOR_CONNECTION_REFUSAL if reserved else OWN_SIGN_IN_REFUSAL)
-    probe.assert_not_awaited()
-    store.assert_not_awaited()
-    dispatch.assert_not_awaited()
-    async with db_session_factory() as session:
-        saved = await peek_credential_request(session, token=row.token)
-    assert saved is not None and saved.used_at is None
-
-
-async def test_an_mcp_token_is_stored_attached_and_resumes_the_work(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
-) -> None:
-    row = await _request(db_session_factory, account_id, kind="mcp")
-    fake, connect = TeamsApiFake(), AsyncMock()
-    with patch.object(module, "connect_mcp_server_with_token", connect):
-        async with _running(fake, _admin_runtime(db_session_factory, mcp=True)) as (
-            service,
-            dispatch,
-        ):
-            await post_activity(service, _submit(row.token))
-            await service.turns.drain(5)
-
-    assert connect.await_args is not None
-    assert connect.await_args.kwargs["token"] == SECRET
-    assert connect.await_args.kwargs["mcp_server_url"] == MCP_URL
-    assert "✅" in _edits(fake)[-1]
-    dispatch.assert_awaited_once_with(TENANT, CONVERSATION_ID, SERVICE_URL)
-
-
-@pytest.mark.parametrize("reserved", [False, True])
-async def test_an_oauth_click_hands_the_requester_a_private_sign_in_link(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID, reserved: bool
-) -> None:
-    row = await _request(
-        db_session_factory,
-        account_id,
-        kind="mcp_oauth",
-        target="orchard-ledger" if reserved else None,
-    )
-    fake = TeamsApiFake()
-    runtime = _runtime(db_session_factory, mcp=True)
-    if reserved:
-        runtime.settings.mcp_identity = _door_identity()
-    async with _running(fake, runtime) as (service, _):
-        link = await post_activity(service, _open(row.token))
-        again = await post_activity(service, _open(row.token)) if not reserved else None
-        await service.turns.drain(5)
-
-    if reserved:
-        assert notice_text(link) == "This connection isn’t ready yet. Nothing was changed."
-        async with db_session_factory() as session:
-            spent = await peek_credential_request(session, token=row.token)
-            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
-        assert spent is not None and spent.used_at is None
-        assert flows == 0
-        assert not _edits(fake)
-        return
-
-    (button,) = link["task"]["value"]["card"]["content"]["actions"]
-    assert button["type"] == "Action.OpenUrl"
-    assert button["url"].startswith("https://daimon.example.com/")
-    assert again is not None and notice_text(again) == module.ALREADY_USED_MESSAGE, (
-        "the link is handed out once"
-    )
-    assert _edits(fake), "the card stops offering the button"
-
-
-async def test_a_member_cannot_replace_an_mcp_server_on_a_shared_agent(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
-) -> None:
-    """H2 on Teams: an `mcp_replace` refusal spends the request and publishes nothing."""
-    from daimon.core.mcp_attach import McpConnectDecision
-
-    row = await _request(db_session_factory, account_id, kind="mcp")
-    fake, connect = TeamsApiFake(), AsyncMock()
-    refused = AsyncMock(return_value=McpConnectDecision(replaces=True, replace_allowed=False))
-    with (
-        patch.object(module, "decide_mcp_connect", refused),
-        patch.object(module, "connect_mcp_server_with_token", connect),
-    ):
-        async with _running(fake, _runtime(db_session_factory, mcp=True)) as (service, dispatch):
-            await post_activity(service, _submit(row.token))
-            await service.turns.drain(5)
-
-    connect.assert_not_awaited()
-    dispatch.assert_not_awaited()
-    assert refused.await_args is not None, "the submit decided the replacement"
-    assert refused.await_args.kwargs["caller"].is_server_admin is False, "as a member"
-    assert "was not replaced" in _edits(fake)[-1]
 
 
 async def _hold(db: async_sessionmaker[AsyncSession], key: str, account_id: uuid.UUID) -> None:
@@ -723,7 +573,7 @@ async def _early_check_passes(*_args: object, **_kwargs: object) -> None:
     return None
 
 
-@pytest.mark.parametrize("kind", ["env", "env_file", "mcp_oauth"])
+@pytest.mark.parametrize("kind", ["env", "env_file"])
 async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
     db_session_factory: async_sessionmaker[AsyncSession],
     account_id: uuid.UUID,
@@ -740,17 +590,10 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
     monkeypatch.setattr(
         "daimon.adapters.teams.credential_requests.request_pin_refusal", _early_check_passes
     )
-    runtime = _runtime(db_session_factory, mcp=kind == "mcp_oauth")
-    async with _running(TeamsApiFake(), runtime) as (service, dispatch):
-        answer = await post_activity(
-            service,
-            _open(row.token)
-            if kind == "mcp_oauth"
-            else _submit(row.token, secret="API_KEY=submitted\n" if kind == "env_file" else SECRET),
-        )
+    body = "API_KEY=submitted\n" if kind == "env_file" else SECRET
+    async with _running(TeamsApiFake(), _runtime(db_session_factory)) as (service, dispatch):
+        await post_activity(service, _submit(row.token, secret=body))
         await service.turns.drain(5)
-    if kind == "mcp_oauth":
-        assert notice_text(answer) == PIN_WRITE_REFUSAL
     async with db_session_factory() as session:
         live = await peek_credential_request(session, token=row.token)
         file = await get_agent_file(session, tenant_id=TENANT, agent_id=row.agent_id, key="API_KEY")
@@ -761,7 +604,7 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
 
 @pytest.mark.parametrize(
     ("kind", "multiline"),
-    [("env", True), ("env_file", True), ("mcp", False), ("repo", False), ("skill_repo", False)],
+    [("env", True), ("env_file", True), ("repo", False), ("skill_repo", False)],
 )
 async def test_each_kind_opens_one_input_sized_for_what_it_takes(
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1059,7 +902,7 @@ async def test_someone_from_another_organisation_opens_a_request_like_anyone(
     db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
 ) -> None:
     env = await _request(db_session_factory, account_id)
-    async with _running(TeamsApiFake(), _runtime(db_session_factory, mcp=True)) as (service, _):
+    async with _running(TeamsApiFake(), _runtime(db_session_factory)) as (service, _):
         theirs = await post_activity(service, _from_another_organisation(_open(env.token)))
         await service.turns.drain(5)
 

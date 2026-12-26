@@ -25,7 +25,7 @@ from daimon.core.config import McpIdentitySettings, Settings, load_settings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.retention import sweep
-from daimon.core.stores import agent_chat_conversations, erasure_work, security_audit
+from daimon.core.stores import agent_chat_conversations, connections, erasure_work, security_audit
 from daimon.core.stores import retention as retention_store
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
@@ -217,6 +217,35 @@ async def test_a_token_with_no_finished_sign_in_goes_after_a_day(
     await sweep(db_session_factory, settings, now=NOW)
 
     assert set(await db_session.scalars(select(ConnectorToken.id))) == kept
+
+
+async def test_a_sign_in_to_a_connection_survives_the_sweep(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    """Nothing marks it finished: it is stored finished or not at all."""
+    account = await make_account(db_session)
+    conn = await connections.create_connection(
+        db_session,
+        tenant_id=account.tenant_id,
+        key="docs",
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="person",
+        signed_server=None,
+        added_by=None,
+    )
+    old = NOW - timedelta(days=400)
+    owner = {"tenant_id": account.tenant_id, "account_id": account.id, "agent_id": conn.id}
+    row = await store_token(db_session, make_fernet(), url=conn.url, now=old, **owner)
+
+    other = {**owner, "agent_id": uuid.uuid4()}
+    await store_token(db_session, make_fernet(), url=conn.url, now=old, **other)
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    assert list(await db_session.scalars(select(ConnectorToken.id))) == [row]
 
 
 async def test_a_signed_in_persons_token_survives_the_request_sweep(

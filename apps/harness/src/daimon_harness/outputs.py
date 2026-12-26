@@ -1,4 +1,4 @@
-"""Session output files: the agent saves them, Daimon lists, reads and deletes them."""
+"""Session output files: the agent saves them, Daimon lists, reads and marks them sent."""
 
 from __future__ import annotations
 
@@ -42,6 +42,8 @@ def outputs_note(work: Path) -> str:
     outputs = work / OUTPUT_DIRECTORY
     return (
         f"Files you save in {outputs} are attached to your reply; keep working files in {work}. "
+        "A file already sent stays there and is attached again only once you save it again; to "
+        "resend it unchanged, `touch` it. "
         f"File tools take paths relative to {work}, such as {OUTPUT_DIRECTORY}/report.pdf. "
         "A skill that names /mnt/session/outputs or /root/work means these two folders."
     )

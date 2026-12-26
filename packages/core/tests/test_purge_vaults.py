@@ -438,7 +438,10 @@ async def test_work_an_older_version_queued_waits_until_its_vaults_are_checked(
         await sweep_privacy_session_deletes(broken.client(), world.sessions)
     unexpected = "purge.vault_sweep_failed" in [entry["event"] for entry in logs]
     assert unexpected == (fault == "unreadable")
-    assert await world.pending() == ({} if unexpected else {"vaults": ["owed"]})
+    # The sweep's conversations step ran, whatever happened to the vaults.
+    assert await world.pending() == (
+        {"conversations": []} if unexpected else {"vaults": ["owed"], "conversations": []}
+    )
     await sweep_privacy_session_deletes(vaults.client(), world.sessions)
     assert not vaults.vaults and not await world.queued()
 
@@ -454,7 +457,7 @@ async def test_an_account_whose_sign_ins_are_all_gone_still_loses_its_vaults(
     keyless = client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
 
     await world.delete(keyless)
-    await sweep_privacy_session_deletes(keyless, async_sessionmaker())  # no database to ask
+    await sweep_privacy_session_deletes(keyless, world.sessions)
     assert await world.queued(), "without a key the work waits for one"
     assert vaults.calls == 0
 

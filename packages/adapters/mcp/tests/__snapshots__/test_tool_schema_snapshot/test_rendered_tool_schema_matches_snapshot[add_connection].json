@@ -1,0 +1,59 @@
+{
+  "description": [
+    "Connect or add an MCP server for the person who asks, such as \"connect Linear and file",
+    "this bug\" or \"add the Linear MCP server with a token\". Daimon asks the MCP server which",
+    "sign-in it wants, so never ask the person: call this at once with the address. In chat it",
+    "posts one card that only the asker can press. There they choose who it is for, which also",
+    "lets you use it here, and enter a key or sign in where the server wants it, never in chat.",
+    "Pass what they want done as requested_work: you go on with it by yourself afterwards. Where",
+    "a chat shows no card, you get a link for the person."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only a name the person chose. Omit it otherwise."
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "requested_work": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The work that waits for this, in the person's own words. It runs by itself once they are done. Omit it when they asked for nothing else; the request itself is never a task."
+      },
+      "url": {
+        "description": "The server's public https address.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  }
+}

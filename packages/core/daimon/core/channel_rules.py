@@ -40,6 +40,7 @@ from daimon.core.channel_environments import (
     LIMITED_OPEN_NETWORK_WARNING,
     limited_readers_network_warning,
 )
+from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL_COPY,
@@ -720,7 +721,7 @@ async def set_channel_rule(
     copy: bool = False,
     copy_from: str | None = None,
     channel_label: str | None = None,
-    public_url: str | None = None,
+    settings: Settings | None = None,
     release_agents: bool = False,
     resource_host: NeutralResourceHost | None = None,
     start_copy: Callable[[str, str, str, str], Awaitable[None]] | None = None,
@@ -903,7 +904,7 @@ async def set_channel_rule(
                 tenant_id=tenant_id,
                 source_name=source,
                 new_name=new_name,
-                public_url=public_url,
+                settings=settings,
                 subject=subject,
                 default_agent_name=default.agent_name,
                 extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
@@ -917,7 +918,7 @@ async def set_channel_rule(
                 records,
                 source_name=source,
                 new_name=new_name,
-                public_url=public_url,
+                settings=settings,
                 subject=subject,
                 default_agent_name=default.agent_name,
                 extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},

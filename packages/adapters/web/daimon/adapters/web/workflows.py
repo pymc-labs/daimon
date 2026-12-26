@@ -26,11 +26,13 @@ from daimon.adapters.web.chat_json import agent_json
 from daimon.adapters.web.directory import chattable
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.paging import PageRequest, page_of, send
-from daimon.adapters.web.routines import reachable_channels_of
+from daimon.adapters.web.routines import Use, reachable_channels_of
 from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
+from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.channel_audience import channels_with_outsiders
-from daimon.core.door_selection import declared_policy
+from daimon.core.connections import standing
+from daimon.core.connections.declared import declared_policy
 from daimon.core.routine_files import FileGone, read_file
 from daimon.core.stores import tenants
 from daimon.core.stores import web_chat as chat_store
@@ -161,6 +163,17 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
             raise _http(error) from error
         return env
 
+    async def uses_of(caller: WebCaller, workflow_id: uuid.UUID) -> list[Use]:
+        async with runtime.sessionmaker() as db:
+            found = await standing.uses(
+                db,
+                tenant_id=caller.person.tenant_id,
+                kind="workflow",
+                place_id=str(workflow_id),
+                account_id=caller.person.account_id,
+            )
+        return [Use(id=str(u.connection_id), name=u.name, state=u.state) for u in found]
+
     def client() -> AsyncAnthropic | None:
         return runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
 
@@ -185,18 +198,21 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         async with runtime.sessionmaker() as db:
             tenant = await tenants.get_tenant(db, tenant_id)
             platform = tenant.platform if tenant is not None else ""
-            workspace = f"{platform}:{tenant.external_id}" if tenant is not None else ""
             people = await catalog.people(db, tenant_id)
             shared = await channels_with_outsiders(db, tenant_id=tenant_id, platform=platform)
             reachable = await reachable_channels_of(runtime, db, caller, platform)
-        policy = declared_policy(runtime.settings)
+            policy = await declared_policy(db, runtime.settings, tenant_id)
         agents: list[catalog.AgentOption] = []
         tools: dict[str, catalog.ToolOption] = {}
-        for agent in sorted(await usable_agents(caller), key=lambda a: a.name.lower()):
+        usable = sorted(await usable_agents(caller), key=lambda a: a.name.lower())
+        reached = await reached_by(
+            runtime.sessionmaker, tenant_id=tenant_id, account_id=caller.person.account_id
+        )
+        for agent in usable:
             # `server/*` names no tool to pick; a spec may still name one under it.
-            ids = [t for t in catalog.agent_tool_ids(agent) if not t.endswith("/*")]
-            data = catalog.data_tool_ids(runtime.settings, agent, workspace)
-            ids += [t for t in data if policy.data_tools[t] != "unusable"]
+            own = catalog.agent_tool_ids(agent, usable_by(agent, reached))
+            data = policy.data_tools
+            ids = [t for t in own if not t.endswith("/*") and data.get(t) != "unusable"]
             for tool_id in ids:
                 tools.setdefault(
                     tool_id,
@@ -425,6 +441,33 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
     @speaks
     async def get(workflow_id: uuid.UUID, caller: Viewer) -> views.Workflow:  # pyright: ignore[reportUnusedFunction]
         return await service.get(await env_of(caller), workflow_id)
+
+    @router.get("/{workflow_id}/uses")
+    @speaks
+    async def uses(workflow_id: uuid.UUID, caller: Viewer) -> list[Use]:  # pyright: ignore[reportUnusedFunction]
+        """The connections this workflow uses with the viewer's own yes."""
+        await service.get(await env_of(caller), workflow_id)
+        return await uses_of(caller, workflow_id)
+
+    @router.post("/{workflow_id}/uses/{connection_id}/stop")
+    @speaks
+    async def stop_use(  # pyright: ignore[reportUnusedFunction]
+        workflow_id: uuid.UUID, connection_id: uuid.UUID, caller: Member
+    ) -> list[Use]:
+        """The viewer takes back their own yes for one connection."""
+        await service.get(await env_of(caller), workflow_id)
+        async with runtime.sessionmaker.begin() as db:
+            stopped = await standing.stop_own(
+                db,
+                tenant_id=caller.person.tenant_id,
+                account_id=caller.person.account_id,
+                kind="workflow",
+                place_id=str(workflow_id),
+                connection_id=connection_id,
+            )
+        if not stopped:
+            raise HTTPException(status_code=404, detail="This is gone.")
+        return await uses_of(caller, workflow_id)
 
     @router.patch("/{workflow_id}")
     @speaks

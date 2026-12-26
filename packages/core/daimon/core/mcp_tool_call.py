@@ -46,6 +46,7 @@ __all__ = [
     "PinnedTransport",
     "mcp_tool_session",
     "pinned_http_client",
+    "check_public_target",
     "resolve_public_address",
 ]
 
@@ -269,6 +270,8 @@ class McpToolSession:
         if token is not None:
             self._headers["Authorization"] = f"Bearer {token}"
         self._next_id = 1
+        self.instructions: str | None = None
+        """What the server's initialize answer says about using it, unread and unchecked."""
 
     async def _post(self, body: Mapping[str, object]) -> tuple[int, str, bytes]:
         request = self._http.build_request(
@@ -340,7 +343,7 @@ class McpToolSession:
         return result
 
     async def initialize(self) -> None:
-        await self._rpc(
+        result = await self._rpc(
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -348,6 +351,8 @@ class McpToolSession:
                 "clientInfo": {"name": "daimon-watch", "version": "0"},
             },
         )
+        instructions = result.get("instructions")
+        self.instructions = instructions if isinstance(instructions, str) else None
         status, _, _ = await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         if status not in (200, 202, 204):
             raise McpCallError("refused", status=status)
@@ -385,32 +390,46 @@ class McpToolSession:
         return await self._rpc("tools/call", {"name": name, "arguments": dict(arguments)})
 
     async def call_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> JsonValue:
-        """The tool's result: `structuredContent`, else its one text item (JSON when it parses).
+        """The tool's result as `result_value` reads it."""
+        return result_value(await self.call_tool_result(name, arguments))
 
-        `isError` raises `McpCallError("tool_error")` with its first 500 characters of text.
-        """
-        result = await self.call_tool_result(name, arguments)
-        if result.get("isError") is True:
-            content = result.get("content")
-            item = content[0] if isinstance(content, list) and content else None
-            text = item.get("text") if isinstance(item, dict) else None
-            raise McpCallError("tool_error", text=text[:500] if isinstance(text, str) else None)
-        structured = result.get("structuredContent")
-        if structured is not None:
-            return structured
-        content = result.get("content")
-        if not isinstance(content, list) or len(content) != 1:
-            raise McpCallError("protocol")
-        item = content[0]
-        if not isinstance(item, dict) or item.get("type") != "text":
-            raise McpCallError("protocol")
-        text = item.get("text")
-        if not isinstance(text, str):
-            raise McpCallError("protocol")
-        try:
-            return strict_json(text)
-        except McpCallError:
-            return text
+
+def result_value(result: Mapping[str, JsonValue]) -> JsonValue:
+    """What a `tools/call` result says: `structuredContent`, else its one text item (JSON when
+    it parses). `isError` raises `McpCallError("tool_error")` with its first 500 characters."""
+    content = result.get("content")
+    if result.get("isError") is True:
+        item = content[0] if isinstance(content, list) and content else None
+        text = item.get("text") if isinstance(item, dict) else None
+        raise McpCallError("tool_error", text=text[:500] if isinstance(text, str) else None)
+    structured = result.get("structuredContent")
+    if structured is not None:
+        return structured
+    if not isinstance(content, list) or len(content) != 1:
+        raise McpCallError("protocol")
+    item = content[0]
+    if not isinstance(item, dict) or item.get("type") != "text":
+        raise McpCallError("protocol")
+    text = item.get("text")
+    if not isinstance(text, str):
+        raise McpCallError("protocol")
+    try:
+        return strict_json(text)
+    except McpCallError:
+        return text
+
+
+def check_public_target(url: str) -> None:
+    """Raise `McpCallError("address")` unless `url` is canonical, public https and plain."""
+    try:
+        assert_public_https_url(url, what="watch source")
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # A malformed port raises ValueError here, not mid-request.
+    except (McpUrlError, ValueError):
+        raise McpCallError("address") from None
+    if not host or not host.isascii() or parts.username or parts.password:
+        raise McpCallError("address")
 
 
 @asynccontextmanager
@@ -427,15 +446,7 @@ async def mcp_tool_session(
     `url` must already be the canonical ASCII form the registry stores
     (`ascii_mcp_url`). `transport` and `resolve` exist for tests.
     """
-    try:
-        assert_public_https_url(url, what="watch source")
-        parts = urlsplit(url)
-        host = parts.hostname
-        _ = parts.port  # A malformed port raises ValueError here, not mid-request.
-    except (McpUrlError, ValueError):
-        raise McpCallError("address") from None
-    if not host or not host.isascii() or parts.username or parts.password:
-        raise McpCallError("address")
+    check_public_target(url)
     async with pinned_http_client(
         resolve=resolve, transport=transport, timeout=limits.timeout_s
     ) as http:

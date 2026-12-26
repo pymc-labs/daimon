@@ -58,7 +58,6 @@ def test_a_fire_takes_the_schedulers_hold_and_its_threads_own_seal() -> None:
         thread_id="thread",
         seal_ids=frozenset({"thread"}),
         private_dm_id="routine:x",
-        reads_inside=True,
     )
     placed = at_fire_place(_admitted(), hold=hold, origin_place=origin)
     assert placed.hold == hold and placed.grant is not None and placed.grant.hold == hold, placed
@@ -66,7 +65,6 @@ def test_a_fire_takes_the_schedulers_hold_and_its_threads_own_seal() -> None:
     assert placed.origin_thread_id == "thread", "stamped in the thread it posts to"
     assert placed.origin_seal_ids == {"channel", "thread"}, "the thread's own seal joins"
     assert placed.memory_read_only, "a routine's memory is read-only, as on Claude"
-    assert placed.unattended_room, "it works inside the room it posts to"
 
 
 def test_an_unplaced_fire_keeps_its_admission_but_reads_memory_only() -> None:
@@ -75,7 +73,6 @@ def test_an_unplaced_fire_keeps_its_admission_but_reads_memory_only() -> None:
     placed = at_fire_place(admitted, hold=None, origin_place=None)
     assert placed.hold is None and placed.origin_thread_id is None, placed
     assert placed.origin_seal_ids == admitted.origin_seal_ids and placed.memory_read_only
-    assert not placed.unattended_room, "it works in no room"
 
 
 def test_a_refused_routine_shows_only_a_person_facing_detail() -> None:

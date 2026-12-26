@@ -22,7 +22,7 @@ const daimon = { id: "ag_daimon", name: "Daimon" }
 const data: Profile = {
   name: "user-1",
   memory: [{ agent: daimon, files: ["/style.md"] }],
-  connections: [{ kind: "mcp", label: "Linear", agent: daimon, key: "https://mcp.linear.app/sse" }],
+  connections: [{ kind: "connection", label: "Ticket tracker", key: "cn_tickets" }],
   sign_ins: [{ id: "i1", provider: "microsoft", label: "maya@fernhill.example" }],
   chat_accounts: [],
   keys: [{ id: "k1", agent: daimon, client: "codex", created_at: "2026-11-01T00:00:00Z", expires_at: null, bound: false }],
@@ -149,6 +149,13 @@ describe("Profile", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Disconnect Slack maya@northwind" }))
     await userEvent.click(await screen.findByRole("button", { name: "Disconnect" }))
     expect(api.del).toHaveBeenCalledWith("/api/me/accounts/a2")
+  })
+
+  it("lists a sign-in to a connection by its name and ends it from the Connections page's route", async () => {
+    view()
+    await userEvent.click(await screen.findByRole("button", { name: "Disconnect Ticket tracker" }))
+    await userEvent.click(await screen.findByRole("button", { name: "Disconnect" }))
+    expect(api.del).toHaveBeenCalledWith("/api/integrations/connections/cn_tickets/sign-in")
   })
 
   it("keeps the only sign-in", async () => {

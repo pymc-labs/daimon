@@ -1,4 +1,5 @@
-"""Presses on the cards Daimon answers itself: a host call's Approve/Deny, a switch's Confirm.
+"""Presses on the cards Daimon answers itself: a host call's Approve/Deny, a switch's Confirm,
+a connection's choices and its requests.
 
 Posted from the MCP process (`tools._own_card`); the press re-verifies the clicker, the
 message and the tenant in core, the same guards as on Discord and Slack.
@@ -13,6 +14,8 @@ import structlog
 from daimon.adapters.teams import workflow_cards
 from daimon.adapters.teams.card_actions import card_actor, replace_card, submitted_fields, toast
 from daimon.core import host_calls, switch_cards
+from daimon.core.connections.run_cards import CARD_PREFIX
+from daimon.core.credential_requests import CUSTOM_ID_PREFIX
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.posted_controls import PostedCard
 from daimon.core.posted_controls.teams_card import CONTROL_VERB, build_adaptive_card
@@ -20,6 +23,7 @@ from microsoft_teams.cards import AdaptiveCard
 
 if TYPE_CHECKING:
     from daimon.adapters.teams.card_actions import Actor
+    from daimon.adapters.teams.credential_requests import TeamsCredentialRequests
     from daimon.adapters.teams.lifecycle import TeamsSender
     from daimon.adapters.teams.output_delivery import Spawn
     from daimon.adapters.teams.runtime import TeamsRuntime
@@ -34,12 +38,20 @@ UNAVAILABLE = "This card is unavailable. Ask again to redo it."
 
 
 class TeamsOwnCards:
-    """Answers presses on call, switch and workflow cards."""
+    """Answers presses on call, switch, workflow and connection cards."""
 
-    def __init__(self, runtime: TeamsRuntime, *, sender: TeamsSender, spawn: Spawn) -> None:
+    def __init__(
+        self,
+        runtime: TeamsRuntime,
+        *,
+        sender: TeamsSender,
+        spawn: Spawn,
+        credentials: TeamsCredentialRequests,
+    ) -> None:
         self._runtime = runtime
         self._sender = sender
         self._spawn = spawn
+        self._credentials = credentials
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -50,10 +62,16 @@ class TeamsOwnCards:
             return await workflow_cards.answer(
                 self._runtime, activity, sender=self._sender, spawn=self._spawn
             )
+        if custom_id.startswith(CUSTOM_ID_PREFIX):
+            return await self._credentials.on_press(activity, custom_id)
         actor = await card_actor(self._runtime, activity)
         message_id = activity.reply_to_id
         if actor is None or not message_id:
             return toast(UNAVAILABLE)
+        if custom_id.startswith(CARD_PREFIX):
+            return await self._credentials.connections.press_request_card(
+                activity, actor, custom_id
+            )
         try:
             answered = await self._press(custom_id, actor, message_id)
         except Exception:

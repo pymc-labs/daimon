@@ -97,6 +97,29 @@ def daimon_tool_input(block: ToolUseBlock, tool: str) -> Mapping[str, object] | 
     return cast("dict[str, object]", arguments) if isinstance(arguments, dict) else None
 
 
+_CONNECTION_TOOLS: Final = frozenset({"use_tool", "make_change"})
+
+
+def called_tool(block: ToolUseBlock) -> tuple[str, str | None]:
+    """The tool a call runs and the server it is on, for a person to read. A call through
+    Daimon to a connection is that connection's tool, by the names the agent gave."""
+    arguments = block.input
+    name: object = block.name
+    if block.mcp_server_name == DAIMON_SERVER_NAME:
+        if name == _CALL_TOOL and isinstance(inner := arguments.get("arguments"), dict):
+            name, arguments = arguments.get("name"), cast("dict[str, object]", inner)
+        connection, tool = arguments.get("connection"), arguments.get("tool")
+        if (
+            name in _CONNECTION_TOOLS
+            and isinstance(connection, str)
+            and isinstance(tool, str)
+            and connection.strip()
+            and tool.strip()
+        ):
+            return tool, connection
+    return block.name, block.mcp_server_name
+
+
 def tool_errors_by_server(content: list[ContentBlock]) -> dict[str, int]:
     """Failed results per MCP server name, daimon's own excluded: its refusals are answers."""
     counts: dict[str, int] = {}
