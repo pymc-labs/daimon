@@ -28,6 +28,7 @@ from daimon.core.features.surface import (
     tier_options,
     view_json,
 )
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT = uuid.UUID(int=1)
 
@@ -191,3 +192,34 @@ def test_only_the_one_helper_words_who_to_ask_for_a_turned_off_feature() -> None
         if "to turn it on." in path.read_text() and path.name != "surface.py"
     ]
     assert copies == []
+
+
+async def test_a_path_with_no_admission_reads_the_places_off_tools_and_a_held_caller_none(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The unattended paths read the place themselves: what the workspace turned off is said
+    to be off; a held or foreign caller is told nothing of the workspace's settings."""
+    from daimon.core.features.snapshot import CACHE
+    from daimon.core.features.surface import place_off_tool_refusals
+    from daimon.core.stores.feature_values import FeatureTarget, set_feature_value
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="report_publish",
+        value="off",
+        locked=False,
+        set_by=None,
+        surface="web",
+    )
+    await db_session.commit()
+    CACHE.clear()
+    place = FeaturePlace(tenant.id, "slack")
+
+    words = await place_off_tool_refusals(db_session_factory, None, place)
+
+    assert "is turned off here" in words["publish_report"]
+    assert await place_off_tool_refusals(db_session_factory, None, place, held=True) == {}

@@ -9,6 +9,7 @@ confirmation card, sending `allow` only after the answer.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,8 @@ from anthropic import AsyncAnthropic
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import DoorChoice, door_pair, door_pair_present
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.mcp_tool_annotations import RelayCatalogues, mcp_annotation_lookup, no_mcp_token
 from daimon.core.place_decision import Restriction
 from daimon.core.tool_safety import (
@@ -1708,16 +1711,55 @@ async def test_an_approval_tool_sent_through_call_tool_is_refused_without_a_card
     assert prompts == []
 
 
-async def test_an_approval_tool_whose_feature_is_off_is_said_to_be_off_not_listed() -> None:
-    """The tool is not listed when its feature is Off here, so "call it directly" misleads."""
-    from daimon.core.features.registry import FEATURES
+def _off_features() -> FeatureSnapshot:
+    """Report publishing turned Off by the workspace; Artifacts absent from the workspace."""
+    place = FeaturePlace(uuid.uuid4(), "slack")
+    return FeatureSnapshot(
+        place,
+        0,
+        {
+            "report_publish": ResolvedFeature("report_publish", "off", "workspace"),
+            "artifacts": ResolvedFeature("artifacts", "off", "default", unavailable="workspace"),
+        },
+    )
+
+
+def _off_words() -> dict[str, str]:
+    from daimon.core.features.surface import off_tool_refusals
     from daimon.core.features.tool_gate import gated_tools
 
+    return off_tool_refusals(gated_tools(["report_publish", "artifacts"]), _off_features())
+
+
+def test_the_words_for_a_tool_that_is_off_follow_why_it_is_hidden() -> None:
+    from daimon.core.features.registry import FEATURES
+
+    words = _off_words()
+    assert words["publish_report"].startswith(
+        f"{FEATURES['report_publish'].name} is turned off here"
+    )
+    assert "Ask an admin or an owner to turn it on" in words["publish_report"]
+    assert words["artifact_publish"] == "artifact_publish isn't available here. Nothing was done."
+
+
+@pytest.mark.parametrize(
+    ("tool", "off", "expected"),
+    [
+        ("publish_report", True, "is turned off here"),
+        ("artifact_publish", True, "isn't available here"),
+        ("publish_report", False, "Call publish_report directly"),
+    ],
+)
+async def test_a_chat_turn_tells_the_model_why_an_approval_tool_is_not_listed(
+    tool: str, off: bool, expected: str
+) -> None:
+    """Off here: say so, as the server's gate does. Held or foreign callers get no words
+    (`off_tools` empty): they learn nothing of the workspace's settings."""
     fa = FakeAnthropic()
     _script(
         fa,
         ("tu_pub", DAIMON_SERVER_NAME, "call_tool"),
-        inputs={"tu_pub": _proxied("publish_report", title="Q3")},
+        inputs={"tu_pub": _proxied(tool, title="Q3")},
     )
 
     async def _no_card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
@@ -1732,15 +1774,28 @@ async def test_an_approval_tool_whose_feature_is_off_is_said_to_be_off_not_liste
             confirm=_no_card,
             trusted_servers=frozenset({DAIMON_SERVER_NAME}),
             daimon_rules=True,
-            hidden_tools=gated_tools(["report_publish"]),
+            off_tools=_off_words() if off else {},
         ),
     )
 
     [sent] = _confirmations(fa)
-    message = str(sent["deny_message"])
-    assert sent["result"] == "deny"
-    assert f"{FEATURES['report_publish'].name} is turned off here" in message
-    assert "directly" not in message and "Nothing was done" in message
+    assert sent["result"] == "deny" and expected in str(sent["deny_message"])
+
+
+async def test_an_unattended_posture_gives_the_same_words_as_a_chat_turn() -> None:
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    for tool in ("publish_report", "artifact_publish"):
+        call = ToolCall(
+            tool_use_id="t1",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="call_tool",
+            input={"name": tool, "arguments": {}},
+        )
+        decide = unattended_decider(
+            policy, trusted_servers=frozenset({DAIMON_SERVER_NAME}), off_tools=_off_words()
+        )
+        refused = await decide(call)
+        assert not refused.allow and refused.deny_message == _off_words()[tool]
 
 
 async def test_an_unattended_turn_gates_before_its_message_and_each_confirmation() -> None:

@@ -32,7 +32,12 @@ from daimon.core.features.service import (
     TierSetting,
     where,
 )
-from daimon.core.features.snapshot import FeaturePlace, lacks_only_server_setup
+from daimon.core.features.snapshot import (
+    FeaturePlace,
+    FeatureSnapshot,
+    Sessions,
+    lacks_only_server_setup,
+)
 
 CATEGORIES: Final[Mapping[Category, str]] = {
     "model_input": "What the agent sees",
@@ -112,6 +117,60 @@ def turned_off_text(tool: str, spec: FeatureSpec) -> str:
         f"{spec.name} is turned off here, so {tool} can't run. Nothing was done. "
         f"{ask_to_turn_on(spec)}"
     )
+
+
+def not_set_up_text(tool: str, spec: FeatureSpec) -> str:
+    """The refusal for `tool` when this deployment lacks its feature's setup."""
+    return (
+        f"{spec.name} isn't set up here yet, so {tool} can't run. Nothing was done. "
+        "Ask whoever runs Daimon to set it up."
+    )
+
+
+def absent_text(tool: str) -> str:
+    """The refusal for `tool` whose feature does not exist in the caller's workspace."""
+    return f"{tool} isn't available here. Nothing was done."
+
+
+def off_tool_refusals(hidden: Iterable[str], features: FeatureSnapshot) -> dict[str, str]:
+    """What to tell a model that asks `call_tool` for each approval tool in `hidden`: the
+    words the server's gate gives a direct call (`capability_gate`), by why it is hidden.
+    Each tool is judged by its own feature, as read in `features`; a tool no feature gates
+    alone is just not available."""
+    from daimon.core.features.tool_gate import server_gate_key
+    from daimon.core.tool_safety import APPROVAL_TOOLS
+
+    found: dict[str, str] = {}
+    for tool in sorted(set(hidden) & APPROVAL_TOOLS):
+        key = server_gate_key(tool)
+        resolved = features.features.get(key) if key is not None else None
+        if key is None or resolved is None or resolved.unavailable == "workspace":
+            found[tool] = absent_text(tool)
+        elif resolved.unavailable == "requires":
+            found[tool] = not_set_up_text(tool, FEATURES[key])
+        else:
+            found[tool] = turned_off_text(tool, FEATURES[key])
+    return found
+
+
+async def place_off_tool_refusals(
+    sessions: Sessions, settings: Settings | None, place: FeaturePlace, *, held: bool = False
+) -> dict[str, str]:
+    """`off_tool_refusals` for the tools `place` turns off, for a path with no admission.
+
+    A held or foreign caller learns nothing of the workspace's settings, so gets none (the
+    gate gives it the proxy's own words); a read that fails gives none too."""
+    from daimon.core.features.snapshot import resolve_features
+    from daimon.core.features.tool_gate import GATED_KEYS, gated_tools, hides_tools
+
+    if held:
+        return {}
+    try:
+        found = await resolve_features(sessions, settings, place, keys=GATED_KEYS)
+    except Exception:  # named boundary: the old words are true enough, never a failed turn
+        return {}
+    off = [key for key in GATED_KEYS if hides_tools(found.get(key))]
+    return off_tool_refusals(gated_tools(off), found)
 
 
 def unavailable_text(spec: FeatureSpec, reason: str) -> str:

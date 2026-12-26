@@ -52,7 +52,7 @@ import asyncio
 import functools
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -80,6 +80,7 @@ from daimon.core.door_creation import DoorFallback, SessionMount
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.features.surface import place_off_tool_refusals
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
@@ -96,7 +97,7 @@ from daimon.core.session_snapshot import DeclaredReceiver, MaSkill
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
-from daimon.core.turn.approvals import daimon_rule_tools_for, door_posture
+from daimon.core.turn.approvals import NO_OFF_TOOLS, daimon_rule_tools_for, door_posture
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
     ceiling_error,
@@ -1016,6 +1017,22 @@ async def run_turn_impl(
         )
         from daimon.core.routine_approval import approval_for
 
+        off_tools: Mapping[str, str] = NO_OFF_TOOLS
+        if session_factory is not None:
+            # As the session's toolset was placed (`_assemble_session`), also for a resumed one.
+            off_tools = await place_off_tool_refusals(
+                session_factory,
+                feature_settings,
+                FeaturePlace.of(
+                    tenant_id,
+                    platform or "routine",
+                    origin_place.channel_id if origin_place is not None else budget_channel_id,
+                    origin_place.thread_id if origin_place is not None else None,
+                    agent_id=session.agent.id,
+                    backend=MANAGED_AGENTS.provider,
+                ),
+                held=hold is not None,
+            )
         posture = unattended_posture(
             tool_safety,
             session=session,
@@ -1028,6 +1045,7 @@ async def run_turn_impl(
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
             step_tools=step_tools,
+            off_tools=off_tools,
             # A routine's approved writes run, for the revision this fire started under;
             # any other refuses as before.
             routine_approval=approval_for(

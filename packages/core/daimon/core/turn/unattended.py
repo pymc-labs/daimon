@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -62,6 +62,7 @@ from daimon.core.tool_safety import (
     trusted_servers_for,
 )
 from daimon.core.turn.approvals import (
+    NO_OFF_TOOLS,
     AnnotationLookup,
     agent_rule_lookup,
     channel_for_tool_rules,
@@ -409,6 +410,7 @@ def unattended_posture(
     step_tools: StepTools | None = None,
     owner_tools: frozenset[str] = frozenset(),
     routine_approval: ApprovalCheck | None = None,
+    off_tools: Mapping[str, str] = NO_OFF_TOOLS,
 ) -> PolicyApproval:
     """How an unattended turn on `session` answers its pauses.
 
@@ -424,6 +426,8 @@ def unattended_posture(
     as present (`compute_sessions.agent_chat_owner`); every deny and ask still decides
     them, and the session keeps asking on each, so this posture sees every call.
     `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
+    `off_tools` are the words for each approval tool a feature turned off here
+    (`features.surface.place_off_tool_refusals`), as a chat turn's are.
     """
     posture = PolicyApproval(
         decide=unattended_decider(
@@ -445,6 +449,7 @@ def unattended_posture(
             daimon_rules=True,
             owner_tools=owner_tools,
             routine_approval=routine_approval,
+            off_tools=off_tools,
             annotations_for=annotations_for
             or session_annotations(
                 policy,
