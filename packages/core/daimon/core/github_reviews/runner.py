@@ -380,10 +380,10 @@ class ReviewRunner:
         # Asked of GitHub each time: the right to push may be gone since the comment.
         if not await client.can_push(user_id=ask.asker_id, login=ask.asker_login):
             return await self._finish(ask, "ignored", note="cannot push to the repository")
+        await self._quietly(ask, client.react(ask.comment_path))
         if ask.kind == "stop":
             async with self.sm.begin() as db:
                 await store.request_stop(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
-            await self._quietly(ask, client.react(ask.comment_path))
             return await self._finish(ask, "done")
         if self.closing:
             return
@@ -476,7 +476,6 @@ class ReviewRunner:
             await self._working(ask, sha)
 
     async def _work(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
-        await self._quietly(ask, client.react(ask.comment_path))
         pr = await client.pull_request(ask.pr_number)
         what = "review" if ask.kind == "review" else "answer"
         if ask.status_comment_id is None:
@@ -494,7 +493,10 @@ class ReviewRunner:
             await self._say(ask, f"No {what}: this repository or change is too large for me.")
             return await self._finish(ask, "failed", note="too large")
         except _MovingHead:
-            await self._say(ask, f"No {what}: the pull request changed while I read it. Ask again when it settles.")
+            await self._say(
+                ask,
+                f"No {what}: the pull request changed while I read it. Ask again when it settles.",
+            )
             return await self._finish(ask, "failed", note="head kept moving")
         async with self.sm.begin() as db:
             await store.note(db, ask.id, head_sha=material.pr.head_sha, ran_code=material.trusted)

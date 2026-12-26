@@ -140,6 +140,14 @@ def test_model_text_starts_no_other_bot(command: str) -> None:
     assert "`" in line, f"{command!r} should be shown as code, got {line!r}"
 
 
+def test_link_break_does_not_change_code_spans_or_fences() -> None:
+    raw = "`handlers[name](x)`\n```python\nhandlers[name](x)\n```\nhandlers[name](x)"
+    safe = clean(raw)
+    assert "`handlers[name](x)`" in safe
+    assert "```python\nhandlers[name](x)\n```" in safe
+    assert "handlers[name]\u2060(x)" in safe
+
+
 def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
     review = Review(
         summary="Mostly right.",
@@ -198,22 +206,30 @@ def test_only_the_last_json_block_counts_and_odd_values_are_survived() -> None:
 
 
 def test_bad_earlier_items_do_not_discard_a_review() -> None:
-    review = read_review(json.dumps({
-        "summary": "Read the change",
-        "findings": [{"title": "Keep this finding"}],
-        "earlier": None,
-    }))
+    review = read_review(
+        json.dumps(
+            {
+                "summary": "Read the change",
+                "findings": [{"title": "Keep this finding"}],
+                "earlier": None,
+            }
+        )
+    )
     assert review is not None and review.earlier == []
-    review = read_review(json.dumps({
-        "summary": "Read the change",
-        "findings": [{"title": "Keep this finding"}],
-        "earlier": [
-            {"index": 0, "status": "fixed"},
-            {"index": 1, "status": "unknown"},
-            {"index": "bad", "status": "open"},
-            None,
-        ],
-    }))
+    review = read_review(
+        json.dumps(
+            {
+                "summary": "Read the change",
+                "findings": [{"title": "Keep this finding"}],
+                "earlier": [
+                    {"index": 0, "status": "fixed"},
+                    {"index": 1, "status": "unknown"},
+                    {"index": "bad", "status": "open"},
+                    None,
+                ],
+            }
+        )
+    )
     assert review is not None and review.findings[0].title == "Keep this finding"
     assert review.earlier == [Earlier(index=0, status="fixed")]
 

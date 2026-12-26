@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.core._models import (
     AccountGitHubLink,
+    GithubAsk,
     GithubAskRun,
     GitHubUserLink,
     TenantLedger,
@@ -33,14 +34,16 @@ from daimon.core.github_reviews.client import RepoFile
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
+from daimon.core.retention import rules
 from daimon.core.stores import github_asks as store
 from daimon.core.stores import github_links
+from daimon.core.stores import retention as retention_store
 from daimon.core.stores import tenant_retirement as retirement_store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -794,6 +797,7 @@ async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -
     await world.drain(runner)
     assert (await world.row(first)).state == "done", "5 of 8 dollars fits"
     assert (await world.row(refused)).state == "refused", "4 spent and 5 more could pass 8"
+    assert len(world.github.reactions) >= 2, "the refused ask was acknowledged before claim"
     assert "this month's limit of $8" in world.github.comments[101], "the person is told why"
     world.now = datetime(2027, 1, 1, tzinfo=UTC)
     later = await world.ask()
@@ -975,6 +979,33 @@ async def test_a_stale_commit_refusal_posts_the_body_without_a_commit(world: Wor
     posted = world.github.reviews[0]
     assert "commit_id" not in posted and posted["comments"] == []
     assert SHA[:8] in posted["body"]
+
+
+async def test_old_finished_asks_without_an_account_are_retained_only_for_a_year(
+    world: World,
+) -> None:
+    assert ("github_asks", 365) in [
+        (name, days) for name, days, _run, _interval in rules(world.runner(Model([])).settings)
+    ]
+    old = await world.ask()
+    recent = await world.ask()
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GithubAsk)
+            .where(GithubAsk.id == old)
+            .values(state="done", finished_at=world.now - timedelta(days=366))
+        )
+        await db.execute(
+            update(GithubAsk)
+            .where(GithubAsk.id == recent)
+            .values(state="done", finished_at=world.now - timedelta(days=2))
+        )
+        removed = await retention_store.delete_github_asks(
+            db, before=world.now - timedelta(days=365), limit=50
+        )
+    async with world.sm() as db:
+        assert removed == 1 and await store.get(db, old) is None
+    assert await world.row(recent) is not None
 
 
 async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:

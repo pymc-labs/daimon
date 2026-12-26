@@ -84,7 +84,34 @@ def clean(text: str, limit: int = 6000) -> str:
     text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
     text = re.sub(r"\bGH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
     text = _BOT_COMMAND.sub(lambda m: f"{m[1]}`{m[2].strip()}`", text)
+    text = _unbreak_code(text)
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
+
+
+def _unbreak_code(text: str) -> str:
+    """Code is already inert Markdown; keep its characters intact."""
+    lines: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines(keepends=True):
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker is not None:
+            found = marker[1]
+            if fence is None:
+                fence = found
+            elif found[0] == fence[0] and len(found) >= len(fence):
+                fence = None
+            lines.append(line.replace(_BREAK, ""))
+        elif fence is not None:
+            lines.append(line.replace(_BREAK, ""))
+        else:
+            lines.append(
+                re.sub(
+                    r"(`+)([^`\n]*?)\1",
+                    lambda match: match[0].replace(_BREAK, ""),
+                    line,
+                )
+            )
+    return "".join(lines)
 
 
 def mark(ask_id: UUID) -> str:
