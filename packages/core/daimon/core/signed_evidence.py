@@ -606,7 +606,7 @@ async def _room_evidence_in(
             caller.path not in UNATTENDED_ROOMS
             or caller.person is not None
             or caller.attended
-            or not isinstance(caller.run_id if caller.entry == "run" else caller.routine_id, UUID)
+            or (caller.entry == "routine" and not isinstance(caller.routine_id, UUID))
             or caller.reach
             or caller.held is not None
         ):

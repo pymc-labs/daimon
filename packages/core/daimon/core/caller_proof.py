@@ -298,7 +298,7 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         platform=evidence.platform,
         owner=evidence.owner if private else None,
         held=evidence.held,
-        run_id=evidence.run_id,
+        step=step,
     )
     if kind == "thread":
         place = replace(place, public_thread=True)

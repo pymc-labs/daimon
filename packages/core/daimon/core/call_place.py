@@ -68,8 +68,6 @@ class CallPlace:
     attended: bool = False
     """A person started the turn and can answer a card."""
     routine_id: uuid.UUID | None = None
-    run_id: uuid.UUID | None = None
-    """The workflow run whose agent step works here."""
 
     @property
     def known(self) -> bool:
@@ -147,17 +145,17 @@ def of_routine(
     platform: str,
     owner: uuid.UUID | None,
     held: str | None = None,
-    run_id: uuid.UUID | None = None,
+    step: bool = False,
 ) -> CallPlace:
     """The place of a routine's run: where it posts, for its owner. With no destination
-    recorded it is a routine in no known place (`spaces.PATHS`). With `run_id`, `row` is a
+    recorded it is a routine in no known place (`spaces.PATHS`). With `step`, `row` is a
     workflow step's facts (`workflows.place.workflow_subject`), at the room it works in."""
     kind = row.destination_kind
     room = routine_destination_channel(row)
     thread = row.destination_id if kind == "thread" and row.destination_id != room else None
     return CallPlace(
         row.tenant_id,
-        "routine" if run_id is None else "run",
+        "run" if step else "routine",
         platform,
         kind,
         owner,
@@ -165,8 +163,7 @@ def of_routine(
         room,
         thread,
         held=held,
-        routine_id=row.id if run_id is None else None,
-        run_id=run_id,
+        routine_id=None if step else row.id,
     )
 
 
