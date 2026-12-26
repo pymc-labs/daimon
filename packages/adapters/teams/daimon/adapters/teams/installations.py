@@ -144,7 +144,12 @@ class TeamInstalls:
 
     async def gate(self, ctx: ActivityContext[ActivityBase]) -> None:
         """Middleware for every activity: stop one from a refused organisation, silently."""
-        if self.is_ours(ctx.activity) and await self.refused_now():
+        # A removal always goes through: it cleans up, and archives only a live tenant.
+        if (
+            not isinstance(ctx.activity, UninstalledActivity)
+            and self.is_ours(ctx.activity)
+            and await self.refused_now()
+        ):
             return
         await ctx.next()
 

@@ -503,6 +503,12 @@ def _mentions_app(payload: dict[str, Any], event: dict[str, Any]) -> bool:
     return any(f"<@{a.get('user_id')}>" in text for a in found)
 
 
+def _is_removal(event: dict[str, Any]) -> bool:
+    """An uninstall, or a revoked bot token: the events that tear an install down."""
+    etype = event.get("type")
+    return etype == "app_uninstalled" or (etype == "tokens_revoked" and _revokes_bot_token(event))
+
+
 def _revokes_bot_token(event: dict[str, Any]) -> bool:
     """Return True if a ``tokens_revoked`` event revoked the workspace bot token.
 
@@ -1223,15 +1229,16 @@ class SlackApp:
             return False
         event: dict[str, Any] = payload.get("event") or {}
         team: object = payload.get("team")
-        sender: dict[str, Any] = payload.get("user") or {}
+        user: object = payload.get("user")
+        sender_team = (
+            str(cast("dict[str, Any]", user).get("team_id") or "") if isinstance(user, dict) else ""
+        )
         in_team: str = (
             str(cast("dict[str, Any]", team).get("id") or "")
             if isinstance(team, dict)
             else str(team or "")
         )
-        team_id = str(
-            payload.get("team_id") or event.get("team") or in_team or sender.get("team_id") or ""
-        )
+        team_id = str(payload.get("team_id") or event.get("team") or in_team or sender_team or "")
         if allowed.allows("slack", team_id):
             return False
         try:
@@ -1359,7 +1366,17 @@ class SlackApp:
             # No await occurs before the handler task is registered below.
             self._mention_acks_pending -= 1
         if await self._workspace_refused(payload):
-            return  # acked, and nothing more: no reply, no row, no name, no run
+            # Acked, and nothing more: no reply, no row, no name, no run. A removal is the
+            # one exception: it must always reach the teardown, which for a workspace that
+            # is already archived or retired cleans up and changes neither state nor clock.
+            if req.type == "events_api" and _is_removal(event_for_ack):
+                raw_team = payload.get("team_id") or event_for_ack.get("team")
+                self._spawn(
+                    self._handle_teardown(
+                        team_id=str(raw_team or ""), event_time=_envelope_event_time(payload)
+                    )
+                )
+            return
         # For /billing's top spenders; in the background, never failing the event.
         remember_payload_names(self.runtime.sessionmaker, req.type, payload)
         if req.type == "events_api" and all(event_channel(payload)):
@@ -1554,6 +1571,7 @@ class SlackApp:
             team_id=team_id,
             now=datetime.now(UTC),
             event_time=event_time,
+            allowed=AllowedWorkspaces.of(self.runtime.settings),
         )
         if self.member_sync is not None:
             self.member_sync.forget(team_id)

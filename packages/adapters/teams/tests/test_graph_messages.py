@@ -160,31 +160,70 @@ async def _switch_on(factory: async_sessionmaker[AsyncSession]) -> None:
         )
 
 
-async def test_graph_messages_of_an_archived_organisation_that_is_not_listed_are_dropped(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
+async def _refused_app(
+    factory: async_sessionmaker[AsyncSession], sender: FakeSender | None = None
+) -> TeamsApp:
     from daimon.adapters.teams.installations import TeamInstalls
     from daimon.core.config import AllowedWorkspacesSettings
     from daimon.core.stores.tenants import set_provision_status
     from daimon.core.workspace_admission import AllowedWorkspaces
 
-    await _switch_on(db_session_factory)
-    await set_provision_status(db_session_factory, tenant_id=TENANT, archive=True)
+    await _switch_on(factory)
+    await set_provision_status(factory, tenant_id=TENANT, archive=True)
     other = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
-    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=other)
+    runtime = build_teams_runtime(factory, allowed_workspaces=other)
     installs = TeamInstalls(
-        db_session_factory,
+        factory,
         SimpleNamespace(),  # type: ignore[arg-type]
         tenant_id=TENANT,
         entra_tenant_id=ENTRA_TENANT_ID,
         allowed=AllowedWorkspaces.of(runtime.settings),
     )
-    teams = TeamsApp(
-        runtime=runtime, sender=FakeSender(), commands={}, bot_token=bot_token, installs=installs
+    return TeamsApp(
+        runtime=runtime,
+        sender=sender or FakeSender(),
+        commands={},
+        bot_token=bot_token,
+        installs=installs,
     )
-    routed = Routed(teams)
+
+
+async def test_graph_messages_of_an_archived_organisation_that_is_not_listed_are_dropped(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    routed = Routed(await _refused_app(db_session_factory))
     await routed.graph(_graph(ROOT, "<p>@Daimon summarise the week</p>", reply_to=None))
     assert routed.paths == []
+
+
+async def test_a_boot_catch_up_of_a_refused_organisation_handles_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.teams.identity import GraphSource
+
+    sender = FakeSender()
+    teams = await _refused_app(db_session_factory, sender)
+    routed = Routed(teams)
+    source = GraphSource.of_subscription(CHANNEL)
+    await routed._run(  # pyright: ignore[reportPrivateUsage]
+        teams.catch_up_graph_messages(
+            source, [_graph(ROOT, "<p>@Daimon summarise the week</p>", reply_to=None)]
+        )
+    )
+    assert routed.paths == []
+    assert sender.sent == []
+
+
+async def test_a_reclaim_of_a_refused_organisation_reads_no_admissions_but_a_live_one_does(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    refused = await _refused_app(db_session_factory)
+    live = _app(db_session_factory)
+    with patch.object(type(refused._admissions), "reclaim", new=AsyncMock()) as reclaim:  # pyright: ignore[reportPrivateUsage]
+        await refused._reclaim()  # pyright: ignore[reportPrivateUsage]
+        reclaim.assert_not_awaited()
+        await live._reclaim()  # pyright: ignore[reportPrivateUsage]
+        reclaim.assert_awaited_once()
 
 
 async def test_a_typed_bot_name_on_a_root_post_starts_a_thread_turn(

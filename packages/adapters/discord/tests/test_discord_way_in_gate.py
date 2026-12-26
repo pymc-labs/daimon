@@ -276,3 +276,132 @@ async def test_privacy_is_still_answered_in_a_refused_server(
     await _settle(bot)
     ran.assert_called_once()
     sent.assert_not_called()
+
+
+def _count_reads(bot: DaimonBot, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    from daimon.adapters.discord import bot as bot_module
+
+    reads: list[float] = []
+    real = bot_module.get_tenant_liveness
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        reads.append(0.0)
+        return await real(*args, **kwargs)
+
+    # patch-ok: the real read still runs; the wrapper only counts it.
+    monkeypatch.setattr(bot_module, "get_tenant_liveness", counted)
+    return reads
+
+
+async def test_an_event_nobody_listens_to_costs_no_read_and_no_queue_entry(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    await _load_cogs(bot)
+    reads = _count_reads(bot, monkeypatch)
+    for guild_id in (_REFUSED, _LIVE, _NEVER_SEEN):
+        for event in ("typing", "raw_typing", "message_delete", "voice_state_update"):
+            bot.dispatch(event, *_subject(event, guild_id))
+    assert not bot._gate_tasks  # pyright: ignore[reportPrivateUsage]
+    await _settle(bot)
+    assert reads == []
+
+
+async def test_a_slow_read_for_a_message_does_not_delay_an_interaction(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    await _load_cogs(bot)
+    from daimon.adapters.discord import bot as bot_module
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+    real = bot_module.get_tenant_liveness
+    first = True
+
+    async def slow_once(*args: Any, **kwargs: Any) -> Any:
+        nonlocal first
+        if first:
+            first = False
+            started.set()
+            await release.wait()
+        return await real(*args, **kwargs)
+
+    # patch-ok: the real read still runs; only the first one is held back.
+    monkeypatch.setattr(bot_module, "get_tenant_liveness", slow_once)
+    heard = _spy_on_every_listener(bot, monkeypatch)
+    ran = AsyncMock()
+    monkeypatch.setattr(bot.tree, "_from_interaction", ran)
+    bot.dispatch("message", *_subject("message", _LIVE))
+    await asyncio.wait_for(started.wait(), 5)
+    bot._connection.parsers["INTERACTION_CREATE"](  # pyright: ignore[reportPrivateUsage]
+        _interaction_payload(_LIVE, 2, id="1", name="help", type=1)
+    )
+    for _ in range(200):
+        if ran.await_count or ran.call_count:
+            break
+        await asyncio.sleep(0.01)
+    assert ran.call_count == 1, "the command ran while the message's read was still held"
+    assert not [h for h in heard if h.endswith("on_message")], "the message still waits"
+    release.set()
+    await _settle(bot)
+    assert [h for h in heard if h.endswith("on_message")], "then it is delivered"
+
+
+async def test_startup_replay_skips_a_refused_server_and_still_reads_a_live_one(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.core.config import DiscordSettings
+    from pydantic import SecretStr
+
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    bot.runtime.settings.discord = DiscordSettings(
+        bot_token=SecretStr("t"), startup_replay_minutes=5
+    )
+    for guild_id in (_REFUSED, _NEVER_SEEN, _LIVE):
+        bot._connection._guilds[guild_id] = SimpleNamespace(id=guild_id)  # pyright: ignore[reportPrivateUsage]
+    scanned: list[str] = []
+
+    async def channels(_session: Any, *, tenant_id: Any, **_k: Any) -> list[Any]:
+        scanned.append(str(tenant_id))
+        return []
+
+    # patch-ok: records which servers the replay looks at; it returns no history.
+    monkeypatch.setattr(bot_module, "replay_channels", channels)
+    await bot._replay_missed_messages()  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.ma_identity import derive_tenant_uuid
+
+    assert scanned == [str(derive_tenant_uuid(platform="discord", workspace_id=str(_LIVE)))]
+
+
+async def test_on_ready_saves_channel_names_only_for_served_servers(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.adapters.discord import bot as bot_module
+
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    saved: list[int] = []
+    # patch-ok: records which servers get their channel names saved.
+    monkeypatch.setattr(
+        bot_module,
+        "remember_guild_channels",
+        lambda _sm, *, guild_id, channels: saved.append(guild_id),
+    )
+    for guild_id in (_REFUSED, _NEVER_SEEN, _LIVE):
+        bot._connection._guilds[guild_id] = SimpleNamespace(id=guild_id, channels=[])  # pyright: ignore[reportPrivateUsage]
+    await bot._remember_served_channels()  # pyright: ignore[reportPrivateUsage]
+    assert saved == [_LIVE]
+
+
+async def test_with_no_list_the_helper_reads_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = _bot(db_session_factory, None)
+    reads = _count_reads(bot, monkeypatch)
+    assert await bot.serves_now(_NEVER_SEEN)
+    assert reads == []

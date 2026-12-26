@@ -495,6 +495,40 @@ async def test_a_retire_reaches_the_next_message_without_waiting_for_the_minute(
     assert await _archived(factory), "and the archive stays"
 
 
+@pytest.mark.parametrize("read_fails", [False, True], ids=["archived", "read-fails"])
+async def test_a_removal_from_a_refused_organisation_cleans_up_and_changes_no_clock(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+    read_fails: bool,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add", team="19:second@thread.tacv2"))
+        await set_provision_status(factory, tenant_id=TENANT, archive=True)
+        async with factory.begin() as session:
+            await session.execute(
+                text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": TENANT}
+            )
+            before = await get_tenant(session, TENANT)
+        if read_fails:
+
+            async def unreadable(*_a: object, **_k: object) -> None:
+                raise OperationalError("select", {}, ConnectionError("pool gone"))
+
+            # patch-ok: a database that cannot be read is a failure only a stand-in can cause.
+            monkeypatch.setattr(adapter_installations, "get_tenant_liveness", unreadable)
+        await post_activity(service, _installation("remove"))
+        await post_activity(service, _installation("remove", team="19:second@thread.tacv2"))
+    async with factory() as session:
+        assert await list_teams_installations(session, tenant_id=TENANT) == []
+        after = await get_tenant(session, TENANT)
+    assert before is not None and after is not None
+    assert (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
+
+
 async def test_a_live_organisation_that_is_not_listed_is_welcomed_and_recorded_as_before(
     db_committing_engine: AsyncEngine,
     teams_api_fake: TeamsApiFake,

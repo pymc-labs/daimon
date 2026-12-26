@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -135,3 +136,97 @@ async def test_an_unreadable_row_refuses_an_unlisted_workspace_and_never_a_liste
     with patch("daimon.adapters.slack.app.get_tenant_liveness", new=broken):
         assert await app._workspace_refused(_mention(_LIVE)[1])  # pyright: ignore[reportPrivateUsage]
         assert not await app._workspace_refused(_mention(_LISTED)[1])  # pyright: ignore[reportPrivateUsage]
+
+
+def _removal(kind: str, team: str) -> tuple[str, dict[str, Any]]:
+    event: dict[str, Any] = {"type": kind}
+    if kind == "tokens_revoked":
+        event["tokens"] = {"bot": ["U1"]}
+    return "events_api", {"team_id": team, "event": event, "event_time": int(time.time()) + 60}
+
+
+async def _store_token(sm: async_sessionmaker[AsyncSession], team: str) -> None:
+    from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+
+    async with sm.begin() as session:
+        await upsert_slack_bot_token(
+            session, team_id=team, encrypted_token=b"x", expires_at=None, refresh_token=None
+        )
+
+
+async def _tokens(sm: async_sessionmaker[AsyncSession]) -> int:
+    from daimon.core.stores.slack_bot_tokens import count_slack_bot_tokens
+
+    async with sm() as session:
+        return await count_slack_bot_tokens(session)
+
+
+@pytest.mark.parametrize("kind", ["app_uninstalled", "tokens_revoked"])
+async def test_a_removal_cleans_up_a_retired_workspace_without_restarting_its_clock(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    from daimon.core._models import Tenant
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.stores.tenants import get_tenant
+    from sqlalchemy import func, update
+
+    await _world(db_session_factory)
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_RETIRED)
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            update(Tenant).where(Tenant.id == tenant_id).values(retired_at=func.now())
+        )
+    await _store_token(db_session_factory, _RETIRED)
+    async with db_session_factory() as session:
+        before = await get_tenant(session, tenant_id)
+    app, socket = _app(db_session_factory, (_LISTED,)), _Socket()
+    req_type, payload = _removal(kind, _RETIRED)
+    await app.on_request(socket, SocketModeRequest(req_type, "env", payload))  # type: ignore[arg-type]
+    await _drain(app)
+    assert await _tokens(db_session_factory) == 0, "the token is cleaned up"
+    async with db_session_factory() as session:
+        after = await get_tenant(session, tenant_id)
+    assert before is not None and after is not None
+    assert (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
+
+
+async def test_a_removal_works_for_a_live_unlisted_workspace_when_the_read_fails(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.stores.tenants import get_tenant
+
+    await _world(db_session_factory)
+    await _store_token(db_session_factory, _LIVE)
+    app, socket = _app(db_session_factory, (_LISTED,)), _Socket()
+    req_type, payload = _removal("app_uninstalled", _LIVE)
+    broken = AsyncMock(side_effect=ConnectionError("pool gone"))
+    with patch("daimon.adapters.slack.app.get_tenant_liveness", new=broken):
+        await app.on_request(socket, SocketModeRequest(req_type, "env", payload))  # type: ignore[arg-type]
+        await _drain(app)
+    assert await _tokens(db_session_factory) == 0
+    async with db_session_factory() as session:
+        row = await get_tenant(session, derive_tenant_uuid(platform="slack", workspace_id=_LIVE))
+    assert row is not None and row.archived_at is not None
+
+
+async def test_a_member_revoking_their_own_token_is_still_dropped_for_a_refused_workspace(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _world(db_session_factory)
+    await _store_token(db_session_factory, _RETIRED)
+    app, socket = _app(db_session_factory, (_LISTED,)), _Socket()
+    payload = {
+        "team_id": _RETIRED,
+        "event": {"type": "tokens_revoked", "tokens": {"oauth": ["U1"]}},
+    }
+    await app.on_request(socket, SocketModeRequest("events_api", "env", payload))  # type: ignore[arg-type]
+    await _drain(app)
+    assert await _tokens(db_session_factory) == 1
+
+
+async def test_a_string_user_does_not_break_the_gate(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    app = _app(db_session_factory, (_LISTED,))
+    assert await app._workspace_refused({"user": "U1"}) in {True, False}  # pyright: ignore[reportPrivateUsage]

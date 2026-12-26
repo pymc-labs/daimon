@@ -312,6 +312,7 @@ async def teardown_slack_install(
     team_id: str,
     now: datetime,
     event_time: datetime | None = None,
+    allowed: AllowedWorkspaces | None = None,
 ) -> None:
     """Soft-archive the Slack tenant and delete its workspace-scoped Slack rows.
 
@@ -320,6 +321,10 @@ async def teardown_slack_install(
     rowcount when absent, never raises). Token-existence is the liveness
     signal: after teardown, any event handler that reads the token row will
     see None and drop the event. The workspace's member list goes too.
+
+    `allowed`: for a workspace the list does not name, one that is already archived or
+    retired is cleaned up (token, prompts, members) but its archive and retirement are left
+    exactly as they were: a removal event must not restart the 30-day clock.
 
     `event_time` is when Slack says the uninstall (or bot-token revocation)
     happened. A bot token stored after that moment belongs to a reinstall, so
@@ -337,10 +342,11 @@ async def teardown_slack_install(
             if stored is not None and stored.updated_at > event_time:
                 _log.info("slack.teardown_skipped_stale_event", team_id=team_id)
                 return
+        archive = update(Tenant).where(Tenant.id == tenant_id)
+        if allowed is not None and not allowed.allows("slack", team_id):
+            archive = archive.where(Tenant.archived_at.is_(None))
         await s.execute(
-            update(Tenant)
-            .where(Tenant.id == tenant_id)
-            .values(
+            archive.values(
                 archived_at=func.greatest(
                     now, Tenant.archived_at + text("interval '1 microsecond'")
                 ),

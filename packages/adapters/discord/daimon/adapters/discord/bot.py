@@ -943,6 +943,7 @@ class DaimonBot(commands.Bot):
                 guild_id,
                 lambda: parse_interaction(data),
                 refused=lambda: self._tell_not_registered(data),
+                ordered=False,
             )
 
         self._connection.parsers["INTERACTION_CREATE"] = parse_allowed_interaction
@@ -1493,11 +1494,7 @@ class DaimonBot(commands.Bot):
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
-                    lambda: list_guilds_once(
-                        self.runtime.sessionmaker,
-                        [g for g in self.guilds if self._allows_guild(g.id)],
-                        lookup=bot_channel_lookup(self),
-                    ),
+                    self._list_served_guilds,
                     platform="discord",
                     should_stop=lambda: self.draining or self.is_closed(),
                 )
@@ -2642,6 +2639,32 @@ class DaimonBot(commands.Bot):
         allowed = AllowedWorkspaces.of(self.runtime.settings)
         return allowed.restricts("discord") and not allowed.allows("discord", str(guild_id))
 
+    async def serves_now(self, guild_id: int) -> bool:
+        """The one check for anything the bot is about to handle for a server without an
+        inbound event (a start-up replay, a sweep, a timer): False when the allowed list
+        refuses it. No list, or a listed server: True with no read."""
+        return not self._needs_gate(guild_id) or await self._guild_is_served(guild_id)
+
+    def _has_listener(self, event: str) -> bool:
+        name = f"on_{event}"
+        waiting = cast("dict[str, list[object]]", self._listeners)  # pyright: ignore[reportUnknownMemberType]
+        return hasattr(self, name) or name in self.extra_events or bool(waiting.get(event))
+
+    async def _list_served_guilds(self) -> int:
+        served = [
+            g for g in self.guilds if self._allows_guild(g.id) and await self.serves_now(g.id)
+        ]
+        return await list_guilds_once(
+            self.runtime.sessionmaker, served, lookup=bot_channel_lookup(self)
+        )
+
+    async def _remember_served_channels(self) -> None:
+        for guild in self.guilds:
+            if self._allows_guild(guild.id) and await self.serves_now(guild.id):
+                remember_guild_channels(
+                    self.runtime.sessionmaker, guild_id=guild.id, channels=guild.channels
+                )
+
     async def _guild_is_served(self, guild_id: int) -> bool:
         """Read this server's row now (never kept between events, so a retire takes effect).
 
@@ -2664,9 +2687,15 @@ class DaimonBot(commands.Bot):
         proceed: Callable[[], None],
         *,
         refused: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        ordered: bool = True,
     ) -> None:
-        """Run `proceed` once this server is read as served; otherwise `refused`, if given."""
-        previous = self._gate_tail.get(guild_id)
+        """Run `proceed` once this server is read as served; otherwise `refused`, if given.
+
+        Events of one server keep their order (`ordered`). An interaction is not one of
+        them: it does its own read and never waits behind a message, because Discord
+        wants its answer within seconds.
+        """
+        previous = self._gate_tail.get(guild_id) if ordered else None
 
         async def gate() -> None:
             if previous is not None:
@@ -2685,11 +2714,12 @@ class DaimonBot(commands.Bot):
 
         task = asyncio.create_task(gate())
         self._gate_tasks.add(task)
-        self._gate_tail[guild_id] = task
+        if ordered:
+            self._gate_tail[guild_id] = task
 
         def done(finished: asyncio.Task[None]) -> None:
             self._gate_tasks.discard(finished)
-            if self._gate_tail.get(guild_id) is finished:
+            if ordered and self._gate_tail.get(guild_id) is finished:
                 del self._gate_tail[guild_id]
             log_bg_task_exception(finished)
 
@@ -2754,6 +2784,7 @@ class DaimonBot(commands.Bot):
                 and event not in _SETTING_UP_EVENTS
                 and guild_id is not None
                 and not self._gate_passed.get()
+                and self._has_listener(event)
                 and self._needs_gate(guild_id)
             ):
                 self._after_gate(guild_id, lambda: self._dispatch_served(event, *args, **kwargs))
@@ -2802,11 +2833,7 @@ class DaimonBot(commands.Bot):
         )
         if non_production and not command_guild_ids:
             log.warning("discord_command_allowlist_empty", environment=environment_name)
-        for guild in self.guilds:
-            if self._allows_guild(guild.id):
-                remember_guild_channels(
-                    self.runtime.sessionmaker, guild_id=guild.id, channels=guild.channels
-                )
+        await self._remember_served_channels()
         # First, so no slower step of the ready holds up the room facts.
         self._audience_sync.connected()
         self._start_audience_renewal()
@@ -3082,7 +3109,7 @@ class DaimonBot(commands.Bot):
             return
         cutoff = datetime.now(UTC) - timedelta(minutes=settings.startup_replay_minutes)
         for guild in self.guilds:
-            if not self._allows_guild(guild.id):
+            if not self._allows_guild(guild.id) or not await self.serves_now(guild.id):
                 continue
             tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
             async with self.runtime.sessionmaker() as session:
