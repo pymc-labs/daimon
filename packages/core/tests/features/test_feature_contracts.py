@@ -427,9 +427,13 @@ def test_every_guidance_writer_asks_the_one_predicate() -> None:
     assert writers, "the guidance writers moved; point this test at them"
     for path, calls in writers.items():
         assert "guidance_applies" in _calls(path), f"{path.name} must use guidance_applies"
+        assert "memory_applies" in _calls(path), f"{path.name} must use memory_applies"
         for call in calls:
             assert any(k.arg == "guidance" for k in call.keywords), (
                 f"{path.name}:{call.lineno} must pass guidance="
+            )
+            assert any(k.arg == "memory" for k in call.keywords), (
+                f"{path.name}:{call.lineno} must pass memory= (the agent's memory features)"
             )
 
 
