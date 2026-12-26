@@ -46,6 +46,7 @@ class ReviewRequest:
         if len(text) > budget:
             cut = "\n\n(cut here: too long)"
             text = text[: budget - len(cut)] + cut
+        text = _close_open_fence(text)
         if self.unread:
             prefix = "\n\nChanged files I did not read: "
             names = ""
@@ -62,20 +63,23 @@ class ReviewRequest:
             if left:
                 names += f" ({left} changed files left out)"
             text += prefix + names
+        comments = []
+        for comment in self.comments:
+            body = comment["body"]
+            if not isinstance(body, str):
+                raise ValueError("a line comment needs text")
+            comments.append({**comment, "body": finish_text(body)})
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
-            "body": f"{text}\n\n{self.mark}",
-            "comments": [dict(comment) for comment in self.comments],
+            "body": finish_text(text, "\n\n" + self.mark),
+            "comments": comments,
         }
 
 
 def clean(text: str, limit: int = 6000) -> str:
-    """Break live GitHub syntax; restore block code with parsed ranges only.
-
-    Inline code may contain an invisible break. Full repository commit hashes stay
-    linkable because they notify nobody.
-    """
+    """Break live GitHub syntax in one piece, then cut it. Full repository commit
+    hashes stay linkable because they notify nobody."""
     text = _HIDDEN.sub("", text)
     text = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
     # Broken, not cut out: `handlers[name](x)` in code reads as a link too.
@@ -96,8 +100,32 @@ def clean(text: str, limit: int = 6000) -> str:
     text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
     text = re.sub(r"(?<![a-zA-Z0-9])GH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
     text = _BOT_COMMAND.sub(lambda m: f"{m[1]}`{m[2].strip()}`", text)
-    text = _unbreak_code(text)
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
+
+
+def finish_text(text: str, trailer: str = "") -> str:
+    """Finish one posted text after all joins and cuts. Inline code keeps its breaks."""
+    return _unbreak_code(_close_open_fence(text) + trailer)
+
+
+def _close_open_fence(text: str) -> str:
+    """Close a parser-confirmed unfinished fence before a mark or other trailer."""
+    try:
+        lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
+        for token in reversed(_BLOCK_PARSER.parse(text)):
+            if token.type != "fence" or token.map is None or token.map[1] != len(lines):
+                continue
+            marker = token.markup
+            closer = rf"[ \t]*(?:>[ \t]*)*{re.escape(marker[0])}{{{len(marker)},}}[ \t]*"
+            if re.fullmatch(closer, lines[-1].rstrip("\r\n")):
+                return text
+            opening = lines[token.map[0]].partition(marker)[0]
+            prefix = re.sub(r"(?:[-+*]|\d+[.)])(?=[ \t]+$)", lambda m: " " * len(m[0]), opening)
+            newline = "" if text.endswith(("\r", "\n")) else "\n"
+            return text + newline + prefix + marker
+    except Exception:
+        return text
+    return text
 
 
 def _unbreak_code(text: str) -> str:
@@ -220,4 +248,4 @@ def without_lines(request: ReviewRequest, review: Review) -> ReviewRequest:
 
 
 def build_answer(text: str, ask_id: UUID) -> str:
-    return f"{clean(text, 20_000)}\n\n{mark(ask_id)}"
+    return finish_text(clean(text, 20_000), "\n\n" + mark(ask_id))

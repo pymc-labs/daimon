@@ -307,8 +307,12 @@ class ReviewRunner:
             if not isinstance(body, str):
                 raise ValueError("bad saved notice")
             if saved.status_comment_id is not None:
-                return await client.edit_comment(saved.status_comment_id, body, retry=False)
-            return await client.answer(saved.pr_number, body + "\n\n" + mark, mark=mark)
+                return await client.edit_comment(
+                    saved.status_comment_id, publish.finish_text(body), retry=False
+                )
+            return await client.answer(
+                saved.pr_number, publish.finish_text(body, "\n\n" + mark), mark=mark
+            )
         raise ValueError("bad saved delivery kind")
 
     async def _finish(
@@ -512,6 +516,7 @@ class ReviewRunner:
 
     async def _say(self, ask: GithubAskRow, text: str) -> None:
         """Write the ask's one status comment, or edit it once it is there."""
+        text = publish.finish_text(text)
         client = self._client(ask)
         async with self.sm.begin() as db:
             current = await store.get(db, ask.id)

@@ -17,7 +17,16 @@ from daimon.core.github_reviews.findings import (
     read_review,
     unread,
 )
-from daimon.core.github_reviews.publish import BODY_MAX, build_review, clean, mark, without_lines
+from daimon.core.github_reviews.publish import (
+    BODY_MAX,
+    ReviewRequest,
+    build_answer,
+    build_review,
+    clean,
+    finish_text,
+    mark,
+    without_lines,
+)
 from daimon.testing.github_reviews import comment_event
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -144,7 +153,7 @@ def test_model_text_starts_no_other_bot(command: str) -> None:
 
 def test_link_break_does_not_change_code_spans_or_fences() -> None:
     raw = "`handlers[name](x)`\n```python\nhandlers[name](x)\n```\nhandlers[name](x)"
-    safe = clean(raw)
+    safe = finish_text(clean(raw))
     assert "`handlers[name]\u2060(x)`" in safe
     assert "```python\nhandlers[name](x)\n```" in safe
     assert "handlers[name]\u2060(x)" in safe
@@ -160,7 +169,7 @@ def test_link_break_does_not_change_code_spans_or_fences() -> None:
     ],
 )
 def test_only_commonmark_fences_unbreak_code(raw: str) -> None:
-    safe = clean(raw)
+    safe = finish_text(clean(raw))
     if raw.startswith("```foo") or raw.startswith("    "):
         assert "@\u2060maintainer" in safe or "@\u2060outside" in safe
         if raw.startswith("```foo"):
@@ -232,27 +241,114 @@ _MARKDOWN_CASES = [
 ]
 
 
-def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
-
-    def check(tokens: list[Token], case: str) -> None:
+def assert_no_live_actions(text: str, case: str) -> None:
+    def check(tokens: list[Token]) -> None:
         for token in tokens:
             if token.type in {"fence", "code_block", "code_inline"}:
                 continue
             if token.type in {"html_block", "html_inline"}:
-                assert not re.search(r"<[a-zA-Z/!?]", token.content), case
+                assert token.content.strip() == mark(ASK_ID) or not re.search(
+                    r"<[a-zA-Z/!?]", token.content
+                ), case
             if token.type == "link_open":
                 raise AssertionError(f"{case}: a live link remained")
             if token.type == "text":
                 assert not re.search(r"@\w|#\d|GH-\d|www\.|https?://", token.content), case
             if token.children:
-                check(token.children, case)
+                check(token.children)
 
     for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
-        for case, raw in _MARKDOWN_CASES:
-            safe = clean(raw)
-            rendered = parser.render(safe)
-            assert "<img " not in rendered and 'href="rel"' not in rendered, case
-            check(parser.parse(safe), case)
+        rendered = parser.render(text)
+        assert "<img " not in rendered and 'href="rel"' not in rendered, case
+        check(parser.parse(text))
+
+
+def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
+    for case, raw in _MARKDOWN_CASES:
+        assert_no_live_actions(finish_text(clean(raw)), case)
+
+
+def test_joined_findings_cannot_flip_fences_into_live_prose() -> None:
+    hostile = "@victim #123 [a](rel) <img src=x>"
+    review = Review(
+        summary="ok",
+        findings=[
+            Finding(path="", title="one", body="see\n\n```\nx = 1"),
+            Finding(path="", title="two", body="```\n" + hostile + "\n```\nend"),
+        ],
+    )
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert_no_live_actions(body, "joined findings")
+
+
+def test_cut_piece_cannot_flip_the_next_fence() -> None:
+    review = Review(
+        findings=[
+            Finding(path="", title="one", body="```py\n" + "x" * 3100),
+            Finding(path="", title="two", body="```\n@victim #123 [a](rel) <img src=x>\n```"),
+        ]
+    )
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert "(cut here: too long)" in body
+    assert_no_live_actions(body, "cut finding")
+
+
+def test_body_cut_closes_fence_before_unread_names_and_mark() -> None:
+    request = ReviewRequest("a" * 40, "```py\n" + "x" * BODY_MAX, mark(ASK_ID), (), ("unread.py",))
+    body = str(request.payload()["body"])
+    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
+        tokens = parser.parse(body)
+        assert any(
+            t.type == "inline" and "Changed files I did not read" in t.content for t in tokens
+        )
+        assert any(t.type == "html_block" and t.content.strip() == mark(ASK_ID) for t in tokens)
+
+
+def test_line_comment_and_answer_close_unfinished_fences() -> None:
+    review = Review(findings=[Finding(path="a.py", line=1, title="one", body="```py\n@victim")])
+    request = build_review(
+        review, anchors={"a.py": {1}}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+    )
+    comment = str(request.payload()["comments"][0]["body"])
+    answer = build_answer("```py\n@victim", ASK_ID)
+    for posted in (comment, answer):
+        assert "@victim" in posted and "@\u2060victim" not in posted
+        assert "@victim\n```" in posted
+        for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
+            tokens = parser.parse(posted)
+            if posted is answer:
+                assert any(
+                    t.type == "html_block" and t.content.strip() == mark(ASK_ID) for t in tokens
+                )
+
+
+@pytest.mark.parametrize("raw", ["- item\n  ```py\n  @victim", "> ```py\n> @victim"])
+def test_nested_unfinished_fence_closes_before_mark(raw: str) -> None:
+    posted = finish_text(clean(raw), "\n\n" + mark(ASK_ID))
+    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
+        assert any(
+            t.type == "html_block" and t.content.strip() == mark(ASK_ID)
+            for t in parser.parse(posted)
+        )
+
+
+def test_second_finding_keeps_properly_closed_code_byte_equal() -> None:
+    code = "```py\n@victim #123 [a](rel) <img src=x>\n```"
+    review = Review(findings=[Finding(title="one", body="plain"), Finding(title="two", body=code)])
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert code in body
 
 
 def test_fenced_code_is_byte_equal_to_input_even_in_a_list() -> None:
@@ -260,11 +356,12 @@ def test_fenced_code_is_byte_equal_to_input_even_in_a_list() -> None:
         "```py\n@victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n```",
         "- item\n  ```py\n  @victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n  ```",
     ):
-        assert clean(raw) == raw
+        assert finish_text(clean(raw)) == raw
     for case, raw in _MARKDOWN_CASES:
         if case in {"three deep closed list", "quote with code"}:
-            assert "@in" in clean(raw) and "@\u2060in" not in clean(raw)
-            assert "@\u2060victim" in clean(raw)
+            posted = finish_text(clean(raw))
+            assert "@in" in posted and "@\u2060in" not in posted
+            assert "@\u2060victim" in posted
 
 
 def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:

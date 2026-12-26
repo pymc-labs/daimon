@@ -544,7 +544,7 @@ async def test_a_restart_between_github_post_and_finish_does_not_post_twice(worl
 
 
 async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
-    model = Model(["Because of `a.py`, says @bo.", "In the thread."])
+    model = Model(["Because of `a.py`, says @bo.", "In the thread.\n\n```py\n@victim"])
     runner = world.runner(model)
     first = await world.ask("question")
     await world.drain(runner)
@@ -555,6 +555,9 @@ async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World)
     await world.drain(runner)
     await world.delivered(runner, done)
     assert world.github.replies[0][0] == "70", "a line question is answered in its thread"
+    assert world.github.replies[0][1].endswith("```\n\n<!-- daimon-ask:" + str(done) + " -->"), (
+        "the reply closes its code before the hidden mark"
+    )
     assert list(world.github.comments) == [100], "its status comment is gone"
     assert (await world.row(done)).result_url == "https://r/reply", "the record links to it"
 
