@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 
 import structlog
@@ -48,6 +48,7 @@ from daimon.core.agent_ownership import (
     lock_agent_names,
     own_agent_names,
 )
+from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults._reconcile import reconcile_lock_key
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
@@ -59,8 +60,10 @@ from daimon.core.defaults.rename_agents import (
     source_readers,
 )
 from daimon.core.errors import AgentNameReserved, DaimonError
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name
+from daimon.core.signed_server_access import rename_refusal
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_rename import (
     agent_name_collisions,
@@ -69,6 +72,7 @@ from daimon.core.stores.agent_rename import (
     rename_agent_references,
     rename_policy_keys,
 )
+from daimon.core.stores.tenants import get_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -192,6 +196,28 @@ async def _refuse_collisions(session: AsyncSession, plan: AgentRenamePlan) -> No
         )
 
 
+async def _refuse_relay_lists(
+    session: AsyncSession, servers: Sequence[SignedIdentityServer], plan: AgentRenamePlan
+) -> None:
+    """Refuse a rename that would change who a relay server's `agents` list lets in.
+
+    The lists are deployment settings, so the rename cannot move them
+    (`daimon.core.signed_server_access.rename_refusal` says what it refuses and why).
+    """
+    tenant = await get_tenant(session, plan.tenant_id)
+    if tenant is None:
+        return
+    message = rename_refusal(
+        servers,
+        workspace=f"{tenant.platform}:{tenant.external_id}",
+        old=plan.old,
+        new=plan.new,
+        agent_id=derive_agent_uuid(tenant_id=plan.tenant_id, ma_agent_id=plan.agent.id),
+    )
+    if message is not None:
+        raise AgentRenameRefused(message)
+
+
 async def _list(
     client: AsyncAnthropic,
     session_factory: async_sessionmaker[AsyncSession],
@@ -209,6 +235,7 @@ async def plan_agent_rename(
     old: str,
     new: str,
     replace_seeded: bool,
+    relay_servers: Sequence[SignedIdentityServer],
     today: dt.date | None = None,
 ) -> AgentRenamePlan:
     """The plan with its database counts; reads only."""
@@ -221,6 +248,7 @@ async def plan_agent_rename(
         today=today or dt.datetime.now(dt.UTC).date(),
     )
     async with session_factory() as session:
+        await _refuse_relay_lists(session, relay_servers, plan)
         await _refuse_collisions(session, plan)
         references = await count_agent_references(session, tenant_id=tenant_id, old=old, new=new)
         keys = await policy_keys_to_move(session, tenant_id=tenant_id, old=old, new=new)
@@ -247,6 +275,7 @@ async def rename_user_agent(
     tenant_id: uuid.UUID,
     old: str,
     new: str,
+    relay_servers: Sequence[SignedIdentityServer],
     replace_seeded: bool = False,
     dry_run: bool = False,
     today: dt.date | None = None,
@@ -263,6 +292,7 @@ async def rename_user_agent(
         old=old,
         new=new,
         replace_seeded=replace_seeded,
+        relay_servers=relay_servers,
         today=day,
     )
     if dry_run:
@@ -295,6 +325,7 @@ async def rename_user_agent(
             )
             if not _rename_lock_names(plan).issubset(locked_names):
                 raise AgentRenameRefused("The agents changed. Review the rename and try again.")
+            await _refuse_relay_lists(session, relay_servers, plan)
             await _refuse_collisions(session, plan)
             await rename_agent_references(session, tenant_id=tenant_id, old=old, new=new)
             if plan.retired_name is not None:

@@ -2521,6 +2521,14 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+def agent_entry_id(entry: str) -> str | None:
+    """The canonical uuid string of an `agents` entry, or None when the entry is a name."""
+    try:
+        return str(uuid.UUID(entry))
+    except ValueError:
+        return None
+
+
 SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
 
@@ -2545,6 +2553,9 @@ class SignedIdentityServer(BaseModel):
     workspaces: frozenset[str] | None = None
     ca_certificate: str | None = None
     requester_meta: bool = False
+    # Agents that may use the server: each entry is an agent name or an agent id (a name does
+    # not follow a rename, an id does). Empty: any agent. The rule is
+    # `daimon.core.signed_server_access`.
     agents: tuple[str, ...] = ()
     # True: the server answers with what the channel's readers can read, so an agent
     # using it stays in its channel (`daimon.core.relay_scope`). False: the server checks
@@ -2582,8 +2593,25 @@ class SignedIdentityServer(BaseModel):
     @classmethod
     def _agent_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if any(not name for name in value):
-            raise ValueError("agents must be non-empty names")
+            raise ValueError("agents must be agent names or agent ids, none empty")
         return value
+
+    def lists_agent(self, *, name: str, agent_id: uuid.UUID | None) -> bool:
+        """Whether an entry of `agents` is this agent's name or this agent's id.
+
+        An entry that parses as a uuid is an id and matches only ids (in canonical form, so case
+        never matters); any other entry is a name and matches only names, so an agent named like
+        a listed id gains nothing. With no `agent_id`, only a name can match.
+        """
+        wanted = None if agent_id is None else str(agent_id)
+        for entry in self.agents:
+            entry_id = agent_entry_id(entry)
+            if entry_id is None:
+                if entry == name:
+                    return True
+            elif entry_id == wanted:
+                return True
+        return False
 
     @field_validator("url")
     @classmethod
@@ -3004,7 +3032,7 @@ class McpIdentitySettings(BaseModel):
             "asker only while that person's turn is live in the calling session's thread. "
             'A server may instead set auth to "bearer": Daimon then sends the key from '
             "DAIMON_MCP_IDENTITY__BEARERS and no issuer or audience, and workspaces and "
-            "agents (agent names that may use it) are required. Set requester_meta to true "
+            "agents (agent names or ids that may use it) are required. Set requester_meta to true "
             "for a server that attributes writes to the requester: Daimon removes any "
             "requester fields the caller supplied and stamps each tool call with who it is "
             "for and where: the asker while their turn is live, or the person an unattended "

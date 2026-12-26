@@ -474,6 +474,7 @@ def _annotations_for(
             public_url=_public_url(runtime),
             workspace=f"{auth.platform}:{auth.external_id}",
             agent_name=session.agent.name,
+            agent_id=auth.agent_id,
         ),
         relay_token=session_relay_token(
             runtime.client,

@@ -143,6 +143,7 @@ async def _closed(
             server,
             workspace=f"{tenant.platform}:{tenant.external_id}",
             agent_name=name,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id),
             is_seeded=is_seeded,
             must_be_named=True,
         )

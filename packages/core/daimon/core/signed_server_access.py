@@ -1,17 +1,23 @@
 """Which agents a signed-identity server's own settings let in.
 
-One rule for both relays (`daimon.adapters.mcp.identity_relay`) and for the operator's list of
-pairs (`daimon mcp signed-pairs`): the server's workspaces, then its agent names. A Claude
-session may use a server that names no agents. A turn on another provider may not: there, a
-pair nobody listed stays closed.
+One rule for both relays (`daimon.adapters.mcp.identity_relay`), for the tool catalogues
+(`daimon.core.mcp_tool_annotations`) and for the operator's list of pairs
+(`daimon mcp signed-pairs`): the server's workspaces, then its agents. An entry in `agents` is an
+agent name or an agent id. An entry that parses as a uuid is an id and matches only ids, so an
+agent named like a listed id gains nothing; any other entry is a name and matches only names. A
+name entry does not follow a rename, an id entry does. A Claude session may use a server that
+names no agents. A turn on another provider may not: there, a pair nobody listed stays closed.
+
+`rename_refusal` keeps `daimon agents rename` from changing who a list lets in.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Final, Literal
 
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import SignedIdentityServer, agent_entry_id
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
 from daimon.core.stores.agent_avatars import normalize_agent_name
 
@@ -19,6 +25,10 @@ ListRefusal = Literal["workspace_not_allowed", "agent_list_missing", "agent_not_
 LIST_REFUSALS: Final[frozenset[str]] = frozenset(
     {"workspace_not_allowed", "agent_list_missing", "agent_not_allowed"}
 )
+
+
+def _names(server: SignedIdentityServer) -> frozenset[str]:
+    return frozenset(entry for entry in server.agents if agent_entry_id(entry) is None)
 
 
 def names_builtin(agent_name: str, server: SignedIdentityServer) -> bool:
@@ -34,12 +44,14 @@ async def list_refusal(
     *,
     workspace: str,
     agent_name: str,
+    agent_id: uuid.UUID | None,
     is_seeded: Callable[[], Awaitable[bool]],
     must_be_named: bool,
 ) -> ListRefusal | None:
     """Why the server's settings keep this agent out, or None when they let it in.
 
-    `workspace` is `platform:id`. `is_seeded` says whether the agent is the one Daimon seeded;
+    `workspace` is `platform:id`; `agent_id` is the agent's id (None when unknown, which no id
+    entry matches). `is_seeded` says whether the agent is the one Daimon seeded;
     it is asked only when a built-in name could stand for another (`names_builtin`).
     `must_be_named` closes a server that names no agents.
     """
@@ -47,9 +59,58 @@ async def list_refusal(
         return "workspace_not_allowed"
     if not server.agents:
         return "agent_list_missing" if must_be_named else None
-    if agent_name in server.agents or (names_builtin(agent_name, server) and await is_seeded()):
+    if server.lists_agent(name=agent_name, agent_id=agent_id) or (
+        names_builtin(agent_name, server) and await is_seeded()
+    ):
         return None
     return "agent_not_allowed"
 
 
-__all__ = ["LIST_REFUSALS", "ListRefusal", "list_refusal", "names_builtin"]
+def rename_refusal(
+    servers: Iterable[SignedIdentityServer],
+    *,
+    workspace: str,
+    old: str,
+    new: str,
+    agent_id: uuid.UUID,
+) -> str | None:
+    """Why renaming the agent `old` to `new` would change who a server's list lets in, or None.
+
+    The lists are deployment settings, so a rename cannot move them. Two changes are refused:
+    - The list names `old`. The agent would be locked out under `new`, and the name would
+      stay open for whichever agent takes it next (the rename frees it; an archived agent's
+      name is free too). The owner lists the id instead, and takes the name out.
+    - The list names `new`, and not this agent's id. The agent would be let in on a name the
+      owner gave to someone else.
+    Only servers that apply to the workspace and carry a list are read.
+    """
+    for server in servers:
+        if not server.agents or (
+            server.workspaces is not None and workspace not in server.workspaces
+        ):
+            continue
+        names = _names(server)
+        if old in names:
+            return (
+                f"The server {server.name!r} lists {old!r} by name. After this rename the agent "
+                f"would be refused there, and the next agent named {old!r} would be let in. "
+                f"In the agents of {server.name!r} in DAIMON_MCP_IDENTITY__SERVERS, replace "
+                f"{old!r} with {str(agent_id)!r}, then rename again."
+            )
+        if new in names and not server.lists_agent(name="", agent_id=agent_id):
+            return (
+                f"The server {server.name!r} lists {new!r} by name, for the agent that holds or "
+                f"held that name. This rename would let this agent in there. If that is meant, "
+                f"add {str(agent_id)!r} to the agents of {server.name!r} in "
+                f"DAIMON_MCP_IDENTITY__SERVERS and take {new!r} out, then rename again."
+            )
+    return None
+
+
+__all__ = [
+    "LIST_REFUSALS",
+    "ListRefusal",
+    "list_refusal",
+    "names_builtin",
+    "rename_refusal",
+]

@@ -103,7 +103,7 @@ async def _runtime(
         )
     agents = [
         _agent(tenant.id, "Researcher", ["records", "ledger", "open", "elsewhere", "gone"]),
-        _agent(tenant.id, "Writer", ["records"]),
+        _agent(tenant.id, "Writer", ["records", "byid"]),
         _agent(tenant.id, "default", ["seeded"], **{MA_METADATA_KEY_MANAGED: "true"}),
         _agent(tenant.id, "Plain", []),
         _agent(tenant.id, "Mixed", ["notes", "scoped"]),
@@ -129,6 +129,12 @@ async def _runtime(
                 _server("seeded", workspaces=here, agents=("daimon",)),
                 _server("notes", workspaces=here, agents=("Mixed",)),
                 _server("scoped", workspaces=here, agents=("Mixed",), scoped=True),
+                # An agent listed by id stays open under whatever name it has.
+                _server(
+                    "byid",
+                    workspaces=here,
+                    agents=(str(derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_Writer")),),
+                ),
             ]
         ),
     )  # fmt: skip
@@ -156,6 +162,7 @@ async def test_every_pair_is_listed_with_why_it_opens_or_not(
         ("Researcher", "elsewhere"): ("signed", "workspace_not_allowed"),
         ("Researcher", "gone"): ("unknown", "unknown_server"),
         ("Writer", "records"): ("signed", "agent_not_allowed"),
+        ("Writer", "byid"): ("signed", None),
         ("default", "seeded"): ("signed", None),
         ("Mixed", "notes"): ("signed", None),
         ("Mixed", "scoped"): ("signed", None),
@@ -193,8 +200,8 @@ async def test_the_list_prints_as_a_table_and_as_json(
     pairs = await signed_pairs(rt)
     out = io.StringIO()
     show_pairs(pairs, console=Console(file=out, width=200, highlight=False), as_json=False)
-    assert "5 of 9 pairs open, 4 of them in private chats only." in out.getvalue()
+    assert "6 of 10 pairs open, 4 of them in private chats only." in out.getvalue()
     assert out.getvalue().count("private chats only") == 5
     assert "closed: the server names no agents" in out.getvalue()
     show_pairs(pairs, console=Console(file=out), as_json=True)
-    assert len(json.loads(capsys.readouterr().out)) == 9
+    assert len(json.loads(capsys.readouterr().out)) == 10
