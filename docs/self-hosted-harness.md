@@ -220,6 +220,9 @@ web_search_price = "0.01"
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which
   keeps up to 20 MiB of working files within one account scope.
+- **Unreadable conversations.** When the harness keeps refusing one
+  conversation while it serves others, the thread's next message goes on in a new
+  session with the thread's messages; working files that can't be read stay behind.
 - **Files.** Files a person attaches, or that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its

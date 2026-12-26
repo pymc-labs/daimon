@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from posixpath import normpath
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -43,7 +44,7 @@ from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
 )
-from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.errors import HARNESS_UNREACHABLE, AdmissionDenied, SessionBusyError
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
@@ -458,6 +459,10 @@ async def _with_checkout(
 
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
+REFUSED_FOR = timedelta(seconds=30)
+FULL_OR_UNREACHABLE = ("rate_limited", "transient_network")
+_refused: dict[str, datetime] = {}
+"""When this process first saw the harness refuse each session it still refuses."""
 # What the harness applies to a live session: every turn carries the agent's pins.
 UPDATABLE_FIELDS: frozenset[BindingField] = frozenset({"config_revision", "model", "plan_digest"})
 
@@ -544,6 +549,44 @@ async def _advance_binding(
             return await store.put_binding(successor, expected_generation=binding.generation)
         except (BindingConflict, StaleFence) as error:
             raise _busy(now, "binding_changed") from error
+
+
+async def _served(
+    backend: SelfHostedDriver,
+    scope: Scope,
+    ref: ResourceRef,
+    *,
+    another: Callable[[], Awaitable[None]],
+    now: datetime,
+) -> Session | None:
+    """The thread's session, or None when the harness refuses it for good: it still does
+    `REFUSED_FOR` after the first refusal, while it serves `another`. A person told to try
+    again then gets an answer, and an outage never costs a conversation its files."""
+    try:
+        native = await backend.sessions.retrieve(scope, ref)
+    except (ProviderError, ContinuityLost) as error:
+        if isinstance(error, ProviderError) and error.category in FULL_OR_UNREACHABLE:
+            raise
+        again = now - _refused.setdefault(ref.id, now) >= REFUSED_FOR
+        if not again and isinstance(error, ProviderError) and error.retryable:
+            raise
+        try:
+            await another()
+        except MuxError:
+            raise error from None
+        log.warning(
+            "selfhosted.session_refused",
+            session_id=ref.id,
+            replaced=again,
+            causes=backend_refusal_causes(error),
+        )
+        if not again:
+            raise ProviderError(
+                "upstream", retryable=True, native_code=HARNESS_UNREACHABLE
+            ) from error
+        native = None
+    _refused.pop(ref.id, None)
+    return native
 
 
 async def prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTurn:
@@ -713,6 +756,12 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             legacy_account_id=None if shared is not None else scope.account_id,
         )
 
+    async def serves_another(era: str) -> None:
+        """Read the session a replacement would get: storage that is down fails it too."""
+        other = driver(runtime, revision, scope, store=store)
+        native = await other.sessions.create(scope, spec, key=create_key + era)
+        await other.sessions.retrieve(scope, native.ref)
+
     async def replaced(old: ProviderBinding, reasons: tuple[ChangeReason, ...]) -> Replacement:
         # A session of another provider or account scope is not read with this one's driver.
         readable = (
@@ -839,10 +888,19 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         binding, continuity = replacement.binding, replacement.continuity
     else:
         backend = driver(runtime, revision, scope, binding, store=store)
-        native = await backend.sessions.retrieve(scope, session_ref(binding))
-        if native.state == "terminated":
+        native = await _served(
+            backend,
+            scope,
+            session_ref(binding),
+            another=partial(serves_another, f":g{binding.generation}"),
+            now=request.now(),
+        )
+        if native is None:
+            replacement = await replaced(binding, ("history_unreadable",))
+            binding, continuity = replacement.binding, replacement.continuity
+        elif native.state == "terminated":
             raise ContinuityLost(binding.id, ("self-hosted session terminated",))
-        if isinstance(decision, UpdateInPlace):
+        elif isinstance(decision, UpdateInPlace):
             advanced = await _advance_binding(
                 request,
                 store,

@@ -15,7 +15,7 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -78,6 +78,8 @@ from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.runner import serve_app
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import Response
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
@@ -109,6 +111,7 @@ price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """
 
 type Step = dict[str, Any]
+type Fault = Callable[[Request], Awaitable[Response | None]]
 # pi's steps (`fake_pi.py`): it reads the prompt, asks the gateway through the relay, streams
 # the answer and writes its session.
 PROMPT: Step = {"expect": "prompt"}
@@ -202,6 +205,8 @@ class E2E:
     harness: AsyncExitStack | None = None
     steering: steering.Reply | None = None
     """The running reply's steering, set when `reply` starts it."""
+    fault: Fault | None = None
+    """Answers a request in the harness's place, as a proxy or a failing harness would."""
 
     async def start_harness(self) -> None:
         """The harness on its home and port; a second start is a restart."""
@@ -211,7 +216,14 @@ class E2E:
         auth = provider_auth(registry, os.environ)
         loop = PiModelAdapter(registry, auth, str(self.pi.binary), self.home.parent / "pi", None, 2)
         app = create_app(home=self.home, token=HARNESS_TOKEN, adapter=loop)
+        app.middleware("http")(self._faulty)
         await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
+
+    async def _faulty(
+        self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        answer = await self.fault(request) if self.fault is not None else None
+        return answer if answer is not None else await call_next(request)
 
     async def stop_harness(self) -> None:
         if self.harness is not None:

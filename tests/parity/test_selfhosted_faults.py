@@ -1,0 +1,95 @@
+"""What a person gets when the harness refuses, fails or goes away."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from daimon.core.turn import selfhosted_host
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from .selfhosted_e2e import E2E, Fault, replying, selfhosted_e2e
+
+
+@pytest.fixture
+async def e2e(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[E2E]:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")  # one home hosts each conversation
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as kit:
+        yield kit
+
+
+def refusing(status: int, detail: Any, *, session: str = "") -> Fault:
+    """The harness's own refusal of every request about `session`, or about any."""
+
+    async def answer(request: Request) -> Response | None:
+        about = request.url.path + str(request.query_params) + (await request.body()).decode()
+        if request.url.path == "/v0/healthz" or session not in about:
+            return None
+        return JSONResponse({"detail": detail}, status, headers={"Retry-After": "0"})
+
+    return answer
+
+
+UNREADABLE = {"kind": "durability_unavailable", "message": "unavailable", "retryable": True}
+
+
+async def refused(e2e: E2E, text: str) -> tuple[str, str]:
+    """What the person reads when `text` is refused before it reaches the agent."""
+    with pytest.raises(AdmissionDenied) as denied:
+        await e2e.reply(text)
+    return admission_refusal_lines(
+        denied.value.reason,
+        RefusalNouns.for_platform("slack"),
+        cause=denied.value.cause,
+        provider=denied.value.provider,
+    )
+
+
+@pytest.mark.parametrize(("status", "detail"), [(503, UNREADABLE), (409, "session_bound")])
+async def test_a_conversation_the_harness_refuses_for_good_goes_on_in_a_new_one(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, status: int, detail: Any
+) -> None:
+    e2e.pi.script(replying("The plan is ready"))
+    first = await e2e.reply("Plan the launch")
+    e2e.fault = refusing(status, detail, session=first.outcome.ma_session_id)
+
+    told = await refused(e2e, "Go on")
+    assert told == ("Daimon's agent server isn't available right now.", "Try again in a minute.")
+    monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
+    e2e.pi.script(replying("Going on"))
+    second = await e2e.reply("Go on")
+    third = await e2e.reply("And then")
+
+    assert "Going on" in second.text and "Going on" in third.text
+    assert second.outcome.ma_session_id == third.outcome.ma_session_id
+    assert second.outcome.continuity.applied == ("history_unreadable",)
+    [_, resumed, _] = [c["message"] for c in e2e.pi.records("command") if c["type"] == "prompt"]
+    assert "Plan the launch" in resumed and "The plan is ready" in resumed
+
+
+async def test_an_outage_never_replaces_a_conversation(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Storage that is down fails a new conversation too, so the thread keeps its own."""
+    monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
+    e2e.pi.script(replying("Done"))
+    first = await e2e.reply("Work")
+    e2e.fault = refusing(503, UNREADABLE)
+    for _ in range(2):
+        await refused(e2e, "Go on")
+    e2e.fault = None
+    second = await e2e.reply("Go on")
+    assert second.outcome.ma_session_id == first.outcome.ma_session_id
