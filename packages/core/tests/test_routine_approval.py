@@ -357,16 +357,22 @@ async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
 async def test_a_fire_waits_for_a_slow_revision_read_and_keeps_the_revision_it_claimed(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """The fire starts only once its revision is read, and the revision is the one of the
-    routine as claimed, though the routine is edited while the read waits."""
+    """The fire starts only once its revision is read, on the one connection that writes its
+    grant, and the revision is the one of the routine as claimed, though the routine is edited
+    while the read waits."""
     tenant = await make_tenant(db_session)
     routine = await make_routine(db_session, tenant=tenant, created_by_user_id="u1")
     await db_session.commit()
     claimed = await revision_now(db_session, routine)
     waiting, answer = asyncio.Event(), asyncio.Event()
+    opened: list[AsyncSession] = []
 
     class Slow(AsyncSession):
         """The first statement of a session waits for `answer`: a busy database."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            opened.append(self)
 
         async def execute(self, *args: Any, **kwargs: Any) -> Any:
             if not waiting.is_set():
@@ -380,6 +386,7 @@ async def test_a_fire_waits_for_a_slow_revision_read_and_keeps_the_revision_it_c
         async with RoutineFireStore(slow, routine).execution(60):
             grant = current_intake_execution.get()
             assert grant is not None
+            assert len(opened) == 1, "a second session could wait for a connection of its own"
             async with db_session_factory() as s:
                 return await s.scalar(
                     text("SELECT routine_revision FROM lead_intake_executions WHERE id = :g"),
