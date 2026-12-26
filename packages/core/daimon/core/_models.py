@@ -1937,6 +1937,7 @@ class GithubAsk(Base):
     # The provider's sandbox and model run, for whoever cleans up after a dead process.
     environment_id: Mapped[str | None]
     run_id: Mapped[str | None]
+    cleanup_pending: Mapped[FalseFlag]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]
     # A finished model result or terminal notice is kept until GitHub accepts it.

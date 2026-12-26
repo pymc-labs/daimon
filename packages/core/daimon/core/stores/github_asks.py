@@ -79,6 +79,7 @@ class GithubAskRow(BaseModel):
     """Part of it is a guess: a run's limit, for a run nobody could ask what it spent."""
     environment_id: str | None
     run_id: str | None
+    cleanup_pending: bool
     status_comment_id: int | None
     result_url: str | None
     delivery_payload: dict[str, Any] | None
@@ -159,6 +160,25 @@ async def deliveries(session: AsyncSession, *, limit: int) -> list[GithubAskRow]
         .limit(limit)
     )
     return [GithubAskRow.model_validate(row) for row in rows]
+
+
+async def pending_cleanup(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
+    """Resources a previous sweep could not confirm deleted."""
+    rows = await session.scalars(
+        select(GithubAsk)
+        .where(GithubAsk.cleanup_pending.is_(True))
+        .order_by(GithubAsk.created_at)
+        .limit(limit)
+    )
+    return [GithubAskRow.model_validate(row) for row in rows]
+
+
+async def cleaned(session: AsyncSession, ask_id: uuid.UUID) -> None:
+    await session.execute(
+        update(GithubAsk)
+        .where(GithubAsk.id == ask_id, GithubAsk.cleanup_pending.is_(True))
+        .values(cleanup_pending=False, environment_id=None, run_id=None)
+    )
 
 
 async def delivery(session: AsyncSession, ask_id: uuid.UUID) -> GithubAskRow | None:
@@ -448,6 +468,7 @@ async def finish(
             reserved_usd=0,
             lease_owner=None,
             lease_expires_at=None,
+            cleanup_pending=GithubAsk.cleanup_pending | GithubAsk.environment_id.is_not(None),
         )
     )
     return bool(cast(CursorResult[Any], done).rowcount)
@@ -473,6 +494,7 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
             ask.lease_expires_at = None
             continue
         ask.state = "failed"
+        ask.cleanup_pending = ask.environment_id is not None
         ask.note = "the process running it went away"
         ask.question = ""
         ask.reserved_usd = Decimal(0)

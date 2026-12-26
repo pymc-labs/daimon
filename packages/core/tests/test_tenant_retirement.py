@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
 from collections import Counter
@@ -82,6 +83,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
 )
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
+from mux.testing.drivers.gemini.fake import FakeTransport
 from pydantic import SecretStr
 from sqlalchemy import Numeric, delete, event, func, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -1150,12 +1152,22 @@ async def test_only_the_tenants_stamped_agents_and_environments_go_and_vaults_ar
         _vault("vlt_other", "daimon-mcp:other:acct"),
     ]
     router.add("GET", r"/v1/vaults", lambda _r, _m: list_response(vaults))
+    review = FakeTransport()
+    review.environments["review-env"] = {}
+    review.environment_files["review-env"] = {}
+    review.saved["review-run"] = {"id": "review-run", "status": "completed"}
     async with ScriptedTransport(router=router).client() as client, httpx.AsyncClient() as http:
-        delete = tenant_retirement.deleters(client, settings, http, tenant_id)
+        delete = tenant_retirement.deleters(
+            client, settings, http, tenant_id, review_transport=review
+        )
         await delete["agents"](store.TAGGED)
         await delete["environments"](store.TAGGED)
         await delete["vaults"]("vlt_a")
         await delete["named_vaults"]("acct")
+        await delete["github_review_resources"](
+            json.dumps({"environment": "review-env", "run": "review-run"})
+        )
+    assert review.deleted_environments == ["review-env"]
     assert calls == [
         ("POST", "/v1/agents/agent_mine/archive"),
         ("DELETE", "/v1/environments/env_mine"),

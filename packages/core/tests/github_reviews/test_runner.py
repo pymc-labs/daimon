@@ -34,6 +34,7 @@ from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcom
 from daimon.core.purge import purge_account
 from daimon.core.stores import github_asks as store
 from daimon.core.stores import github_links
+from daimon.core.stores import tenant_retirement as retirement_store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub
@@ -68,9 +69,11 @@ class Model:
     orders: list[Order] = field(default_factory=list[Order])
     resumed: list[str] = field(default_factory=list[str])
     cleared: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    clear_ok: bool = True
 
-    async def clear(self, environment: str, run_id: str | None) -> None:
+    async def clear(self, environment: str, run_id: str | None) -> bool:
         self.cleared.append((environment, run_id))
+        return self.clear_ok
 
     async def run(self, order: Order) -> Answer:
         self.orders.append(order)
@@ -766,6 +769,44 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
     assert (row.state, row.cost_usd) == ("done", Decimal("1.20"))
     assert model.resumed == ["r"] and not model.orders, "it reattaches instead of starting again"
     assert len(world.github.reviews) == 1
+
+
+async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=uuid.uuid4(),
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        await store.note(db, ask_id, environment_id="e")
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    assert (await world.row(ask_id)).cleanup_pending
+    model = Model([], clear_ok=False)
+    runner = world.runner(model)
+    await world.drain(runner)
+    assert (await world.row(ask_id)).cleanup_pending
+    model.clear_ok = True
+    await world.drain(runner)
+    assert not (await world.row(ask_id)).cleanup_pending
+    assert model.cleared == [("e", None), ("e", None)]
+
+
+async def test_retirement_captures_review_provider_resources(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        await store.note(db, ask_id, environment_id="environment", run_id="run")
+        work = await retirement_store.collect_upstream(db, tenant_id=world.tenant_id)
+    assert [json.loads(item) for item in work["github_review_resources"]] == [
+        {"environment": "environment", "run": "run"}
+    ]
 
 
 async def test_a_crash_before_a_run_starts_is_free_and_said(world: World) -> None:

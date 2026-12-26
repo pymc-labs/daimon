@@ -62,6 +62,7 @@ def upgrade() -> None:
         sa.Column("cost_estimated", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("environment_id", sa.Text(), nullable=True),
         sa.Column("run_id", sa.Text(), nullable=True),
+        sa.Column("cleanup_pending", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("status_comment_id", sa.BigInteger(), nullable=True),
         sa.Column("result_url", sa.Text(), nullable=True),
         sa.Column("delivery_payload", JSONB(), nullable=True),

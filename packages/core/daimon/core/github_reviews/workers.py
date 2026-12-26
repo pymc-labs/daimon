@@ -77,7 +77,7 @@ class Worker(Protocol):
         """Follow an existing provider run after a process restart."""
         ...
 
-    async def clear(self, environment: str, run_id: str | None) -> None:
+    async def clear(self, environment: str, run_id: str | None) -> bool:
         """End what a process that died left: its run, and the sandbox with the code."""
         ...
 
@@ -194,35 +194,14 @@ class NeonWorker:
             if task is None or not task.cancelling():
                 await self._delete(transport, environment)
 
-    async def clear(self, environment: str, run_id: str | None) -> None:
+    async def clear(self, environment: str, run_id: str | None) -> bool:
         transport = self.transport
         if transport is None:
-            return
-        assert isinstance(transport, EnvironmentTransport)
-        if run_id is not None:
-            try:
-                if (await transport.get(run_id)).get("status") in _GOING:
-                    await self._cancel(transport, run_id)
-            except ProviderError as error:
-                log.warning(
-                    "github_reviews.run_left", run_id=run_id, causes=backend_refusal_causes(error)
-                )
-        await self._delete(transport, environment)
+            return False
+        return await clear_provider_resources(transport, environment, run_id, poll_s=self.poll_s)
 
-    async def _delete(self, transport: EnvironmentTransport, environment: str) -> None:
-        for again in (True, True, False):
-            try:
-                return await transport.delete_environment(environment)
-            except ProviderError as error:
-                if error.category == "not_found":
-                    return
-                if not again:
-                    log.warning(
-                        "github_reviews.sandbox_left",
-                        environment=environment,
-                        causes=backend_refusal_causes(error),
-                    )
-            await asyncio.sleep(self.poll_s)
+    async def _delete(self, transport: EnvironmentTransport, environment: str) -> bool:
+        return await _delete_environment(transport, environment, poll_s=self.poll_s)
 
     async def _follow(
         self, transport: Transport, order: Order, environment: str, run_id: str, started: float
@@ -327,20 +306,66 @@ class NeonWorker:
 
     async def _cancel(self, transport: Transport, run_id: str) -> dict[str, JsonValue]:
         """Cancel, and try again while Google still counts the closed stream as attached."""
-        for wait_s in (1, 2, 4, 8, 16):
-            try:
-                await transport.cancel(run_id)
-                break
-            except ProviderError as error:
+        return await _cancel_run(transport, run_id, poll_s=self.poll_s)
+
+
+async def clear_provider_resources(
+    transport: Transport, environment: str, run_id: str | None, *, poll_s: float = 5.0
+) -> bool:
+    """Confirm both resources are gone; callers retry when either cannot be confirmed."""
+    assert isinstance(transport, EnvironmentTransport)
+    if run_id is not None:
+        try:
+            if (await transport.get(run_id)).get("status") in _GOING:
+                ended = await _cancel_run(transport, run_id, poll_s=poll_s)
+                if ended.get("status") in _GOING:
+                    return False
+        except ProviderError as error:
+            if error.category != "not_found":
                 log.warning(
-                    "github_reviews.cancel_refused",
+                    "github_reviews.run_left",
                     run_id=run_id,
                     causes=backend_refusal_causes(error),
                 )
-                await asyncio.sleep(min(wait_s, self.poll_s))
-        else:
+                return False
+    return await _delete_environment(transport, environment, poll_s=poll_s)
+
+
+async def _delete_environment(
+    transport: EnvironmentTransport, environment: str, *, poll_s: float
+) -> bool:
+    for again in (True, True, False):
+        try:
+            await transport.delete_environment(environment)
+            return True
+        except ProviderError as error:
+            if error.category == "not_found":
+                return True
+            if not again:
+                log.warning(
+                    "github_reviews.sandbox_left",
+                    environment=environment,
+                    causes=backend_refusal_causes(error),
+                )
+        await asyncio.sleep(poll_s)
+    return False
+
+
+async def _cancel_run(transport: Transport, run_id: str, *, poll_s: float) -> dict[str, JsonValue]:
+    for wait_s in (1, 2, 4, 8, 16):
+        try:
             await transport.cancel(run_id)
-        return await transport.get(run_id)
+            break
+        except ProviderError as error:
+            log.warning(
+                "github_reviews.cancel_refused",
+                run_id=run_id,
+                causes=backend_refusal_causes(error),
+            )
+            await asyncio.sleep(min(wait_s, poll_s))
+    else:
+        await transport.cancel(run_id)
+    return await transport.get(run_id)
 
 
 def _unpaid(error: ProviderError) -> NotStarted:

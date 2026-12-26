@@ -241,6 +241,12 @@ async def test_what_a_dead_process_left_is_cleared_by_its_ids(
     google.cancelled.clear()
     google.deleted_environments.clear()
     google.environment_files["environment-1"] = {}
-    await worker.clear("environment-1", "run-1")
+    confirmed = await worker.clear("environment-1", "run-1")
     assert google.cancelled == cancelled, "a run that still goes is cancelled"
+    if status == "in_progress":
+        assert not confirmed and not google.deleted_environments, "cleanup waits for a final status"
+        google.saved["run-1"] = run("cancelled", usage=USAGE)
+        assert await worker.clear("environment-1", "run-1")
+    else:
+        assert confirmed
     assert google.deleted_environments == ["environment-1"], "and the code is deleted"

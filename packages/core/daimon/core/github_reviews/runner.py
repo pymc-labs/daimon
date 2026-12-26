@@ -138,6 +138,7 @@ class ReviewRunner:
             lost = await store.take_lost(db, now=self.clock())
             waiting = await store.queued(db, limit=50)
             delivering = await store.deliveries(db, limit=50)
+            cleanup = await store.pending_cleanup(db, limit=50)
         for ask in delivering:
             if ask.id not in self.tasks:
                 self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._deliver(ask)))
@@ -147,10 +148,8 @@ class ReviewRunner:
             self.tasks[uuid.uuid4()] = asyncio.create_task(
                 self._quietly(ask, self._say(ask, _failed(ask)))
             )
-            if ask.environment_id is not None:
-                self.tasks[uuid.uuid4()] = asyncio.create_task(
-                    self._quietly(ask, self.worker.clear(ask.environment_id, ask.run_id))
-                )
+        for ask in cleanup:
+            self.tasks[uuid.uuid4()] = asyncio.create_task(self._quietly(ask, self._cleanup(ask)))
         full = len(self._running) >= self.settings.github_reviews.max_running
         for ask in waiting:
             if ask.id not in self.tasks and (ask.kind == "stop" or not full):
@@ -175,6 +174,13 @@ class ReviewRunner:
             log.warning(
                 "github_reviews.step_failed", ask_id=str(ask.id), error=type(error).__name__
             )
+
+    async def _cleanup(self, ask: GithubAskRow) -> None:
+        if ask.environment_id is None:
+            return
+        if await self.worker.clear(ask.environment_id, ask.run_id):
+            async with self.sm.begin() as db:
+                await store.cleaned(db, ask.id)
 
     async def _save_and_deliver(
         self,

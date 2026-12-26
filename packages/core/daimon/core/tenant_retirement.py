@@ -9,6 +9,8 @@ scheduler retries every queue through `sweep`.
 
 from __future__ import annotations
 
+import json
+import os
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -26,6 +28,7 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure, sqlstate
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_environments_by_tenant
 from daimon.core.errors import SettlePending, StoreError
+from daimon.core.github_reviews.workers import clear_provider_resources
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma import core_admin_port, delete_skill_and_versions
 from daimon.core.mcp_vault import ACCOUNT_VAULT_PREFIX, RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
@@ -39,6 +42,7 @@ from daimon.core.mux_compat import (
     legacy_call,
     list_vaults,
 )
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import erasure_work
 from daimon.core.stores import tenant_retirement as store
 from daimon.core.stores.tenant_erasure import (
@@ -51,6 +55,7 @@ from daimon.core.stores.tenant_erasure import (
 )
 from daimon.core.stores.tenants import delete_retired_tenant
 from mux.contracts.ids import Scope
+from mux.drivers.gemini import Transport, configured_transport
 from mux.errors import ProviderError
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import Table
@@ -374,6 +379,7 @@ def deleters(
     tenant_id: uuid.UUID,
     *,
     legacy_anthropic: AsyncAnthropic | None = None,
+    review_transport: Transport | None = None,
 ) -> dict[str, Deleter]:
     """One delete per queued kind; each treats an already missing resource as done.
 
@@ -423,10 +429,23 @@ def deleters(
             except anthropic_errors.ConflictError:  # still used by a session: archive it
                 await archive_environment(client, environment.id, scope=scope)
 
+    async def github_review_resource(item: str) -> None:
+        resource = json.loads(item)
+        environment, run_id = resource["environment"], resource["run"]
+        transport = review_transport
+        if transport is None:
+            key = os.environ.get(DEFAULT_KEY_ENV["gemini"], "").strip()
+            if not key:
+                raise RuntimeError("the review provider key is unavailable")
+            transport = configured_transport(api_key=key)
+        if not await clear_provider_resources(transport, environment, run_id, poll_s=1):
+            raise RuntimeError("review provider cleanup is unconfirmed")
+
     return {
         "sessions": _session_deleter(client, scope, legacy),
         "agents": agents,
         "environments": environments,
+        "github_review_resources": github_review_resource,
         "memory_stores": memory_store,
         "vaults": vault,
         "named_vaults": named_vaults,
