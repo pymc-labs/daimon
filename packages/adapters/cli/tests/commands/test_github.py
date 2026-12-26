@@ -9,7 +9,11 @@ from unittest.mock import AsyncMock
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.cli.commands import github as github_command
-from daimon.adapters.cli.commands.github import _grant_session_action, github_app
+from daimon.adapters.cli.commands.github import (
+    _grant_session_action,
+    _is_legacy_repo_credential_url,
+    github_app,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -90,3 +94,25 @@ def test_grant_edit_rotates_only_when_app_repo_set_is_unchanged() -> None:
     assert _grant_session_action("add", snapshot, ()) == "close"
     assert _grant_session_action("remove", snapshot, ()) == "close"
     assert _grant_session_action("activate", snapshot, snapshot.repo_urls) == "close"
+
+
+@pytest.mark.parametrize(
+    ("url", "legacy"),
+    [
+        ("https://github.com", True),
+        ("https://github.com/", True),
+        ("https://api.githubcopilot.com/mcp", False),
+        ("https://github.com//", False),
+        ("https://github.com/owner/repo", False),
+        ("https://GitHub.com", False),
+        ("http://github.com", False),
+        ("https://github.com:443", False),
+        ("https://github.com.example", False),
+        (None, False),
+    ],
+)
+def test_cleanup_legacy_vault_accepts_github_with_or_without_a_trailing_slash_and_nothing_else(
+    url: str | None, legacy: bool
+) -> None:
+    """The cleanup deletes what this matches, so only the two recorded forms count."""
+    assert _is_legacy_repo_credential_url(url) is legacy
