@@ -177,6 +177,8 @@ def settle_admin_confirmation(
     return None
 
 
+#: The longest a press waits for its card's post to finish: inside every platform's answer limit.
+POST_WAIT_S: Final[float] = 2.0
 #: A card still open after this long pings its requester once in the thread.
 REMIND_AFTER_S: Final[float] = 600.0
 #: A reminder is worth sending only with at least this much time left to click.
@@ -215,6 +217,8 @@ class PostedConfirmations[Card: PromptCard]:
     def __init__(self) -> None:
         self.pending = PendingConfirmations()
         self.cards: dict[str, Card] = {}
+        #: Tokens whose card is being posted: the platform may show it before `post` returns.
+        self._posting: dict[str, asyncio.Event] = {}
         self.expired_tokens: deque[str] = deque(maxlen=512)
 
     async def confirm(
@@ -223,16 +227,22 @@ class PostedConfirmations[Card: PromptCard]:
         *,
         post: Callable[[str], Awaitable[Card]],
         retire: Callable[[Card, ConfirmationCardState], Awaitable[None]],
-        post_errors: tuple[type[BaseException], ...],
         remind: Callable[[], Awaitable[None]] | None = None,
     ) -> ConfirmationAnswer:
         token, future = self.pending.open()
+        posting = self._posting[token] = asyncio.Event()
         try:
             posted = await post(token)
-        except post_errors:
+        except BaseException:
+            # A post that fails or is cancelled leaves no card; a press that waited on it
+            # then finds none.
             self.pending.discard(token)
             raise
-        self.cards[token] = posted
+        else:
+            self.cards[token] = posted
+        finally:
+            del self._posting[token]
+            posting.set()
         timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
         try:
             await _remind_once(future, prompt.expires_at, remind)
@@ -249,6 +259,17 @@ class PostedConfirmations[Card: PromptCard]:
             self.expired_tokens.append(token)
             await retire(posted, "expired")
         return answer
+
+    async def card(self, token: str) -> Card | None:
+        """The card a press on `token` is for. A press can come the moment the platform
+        shows the card, before `confirm` has the card: it waits for the post (briefly) and
+        goes on as for any other press. An unknown token, or a post that failed, is None."""
+        if (posting := self._posting.get(token)) is not None:
+            try:
+                await asyncio.wait_for(posting.wait(), timeout=POST_WAIT_S)
+            except TimeoutError:
+                return None
+        return self.cards.get(token)
 
     def missing_message(self, token: str) -> str:
         return EXPIRED_MESSAGE if token in self.expired_tokens else NO_LONGER_PENDING_MESSAGE

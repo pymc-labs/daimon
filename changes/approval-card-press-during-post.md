@@ -1,0 +1,1 @@
+- **An approval card can be answered the moment it appears.** In Slack, Teams and the web app a press that came before Daimon had finished posting the card was told the card was no longer waiting, and the request then waited until the card expired. The press now waits for the post and answers the request. A card whose post failed no longer leaves a request waiting.

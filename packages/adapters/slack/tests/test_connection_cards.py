@@ -94,7 +94,7 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .conftest import FakeSlackWebClient, shown_text
+from .conftest import CHAT_OK_PAYLOAD, FakeSlackWebClient, shown_text
 from .credential_helpers import _EPHEMERAL_URL, _VIEWS_OPEN_URL, _chat_updates
 
 _TEAM, _CHANNEL, _CARD_TS, _THREAD = "T_CONN", "C_CONN", "1700000002.000200", "1700000001.000100"
@@ -492,15 +492,26 @@ _WRITE = ToolCall(
 )
 
 
-@pytest.mark.parametrize(
-    ("call", "title"),
-    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
-    ids=["the first yes", "a tool that asks first"],
-)
-@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
-async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
-    scene: Scene, call: ToolCall, title: str, answer: int, result: str
+def _hold_post_answers(mock: Any) -> asyncio.Event:
+    """Slack shows a posted message at once but answers the post call late: the request is
+    seen by `posted()` and the card can be pressed before Daimon has Slack's answer."""
+    for key, found in list(mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if getattr(found, "url_or_pattern", None) == _POST_URL:
+            del mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    release = asyncio.Event()
+
+    async def late(_url: Any, **_: object) -> CallbackResult:
+        await release.wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    mock.post(_POST_URL, callback=late, repeat=True)
+    return release
+
+
+async def _press_the_card_in_a_private_chat(
+    scene: Scene, call: ToolCall, title: str, answer: int, result: str, *, late_post: bool
 ) -> None:
+    release = _hold_post_answers(scene.slack.mock) if late_post else None
     await scene.press(MEMBER, await scene.card(MEMBER))
     chat = await _Private.of(scene)
     chat.rooms.calls.append(call)
@@ -526,12 +537,42 @@ async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
     assert title in shown_text(card), shown_text(card)
     [buttons] = [b for a in card["attachments"] for b in a["blocks"] if b["type"] == "actions"]
     press = {"action_id": buttons["elements"][answer]["action_id"]}
-    click = scene.click(ADMIN, press, channel="D_MEMBER")
-    await scene.runtime.confirmations.handle_click(click)
+    presses = asyncio.create_task(_press_twice(scene, chat, press))
+    if release is not None:
+        await asyncio.sleep(0.05)
+        release.set()
+    await asyncio.wait_for(presses, 30)
+    await asyncio.wait_for(asking, 30)
+    assert chat.rooms.answers() == [result], "the person's press is the answer"
+
+
+async def _press_twice(scene: Scene, chat: _Private, press: dict[str, str]) -> None:
+    await scene.runtime.confirmations.handle_click(scene.click(ADMIN, press, channel="D_MEMBER"))
     assert chat.rooms.answers() == [], "nobody else answers, an admin neither"
     await scene.runtime.confirmations.handle_click(scene.click(MEMBER, press, channel="D_MEMBER"))
-    await asking
-    assert chat.rooms.answers() == [result], "the person's press is the answer"
+
+
+_CARDS = pytest.mark.parametrize(
+    ("call", "title"),
+    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
+    ids=["the first yes", "a tool that asks first"],
+)
+
+
+@_CARDS
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
+    scene: Scene, call: ToolCall, title: str, answer: int, result: str
+) -> None:
+    await _press_the_card_in_a_private_chat(scene, call, title, answer, result, late_post=False)
+
+
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_press_before_slack_has_answered_the_post_is_still_the_answer(
+    scene: Scene, answer: int, result: str
+) -> None:
+    """The card shows, and is pressed, while Slack's answer to the post is still on its way."""
+    await _press_the_card_in_a_private_chat(scene, _WRITE, "issues", answer, result, late_post=True)
 
 
 async def test_the_buttons_of_a_card_route_to_one_handler_by_ids_of_their_own(
