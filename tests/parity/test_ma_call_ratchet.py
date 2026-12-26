@@ -49,6 +49,7 @@ def test_inventory_boundaries(tmp_path: Path) -> None:
         "packages/core/tests/test_turn.py": "client.beta.sessions.create()",
         "packages/testing/daimon/testing/ma.py": "client.beta.agents.create()",
         "scripts/probe.py": "client.beta.environments.create()",
+        "probes/read/agents.py": "client.beta.agents.list()",
         "packages/core/daimon/core/thread_naming.py": "client.messages.create()",
         ".venv/vendor.py": "client.beta.sessions.create()",
         "defaults/plugin-seed/vendor.py": "client.beta.sessions.create()",
@@ -58,8 +59,8 @@ def test_inventory_boundaries(tmp_path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source + "\n")
     result = inventory.scan(tmp_path)
-    assert result["files_scanned"] == 6
-    assert len(result["calls"]) == 5
+    assert result["files_scanned"] == 7
+    assert len(result["calls"]) == 6
     assert [call["file"] for call in inventory.outside_driver_calls(result)] == [
         "packages/core/daimon/core/turn.py"
     ]

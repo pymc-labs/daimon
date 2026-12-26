@@ -68,7 +68,7 @@ def category(path: Path) -> Category:
         return "test"
     if path.is_relative_to("packages/testing"):
         return "test-support"
-    if "scripts" in path.parts or "spikes" in path.parts:
+    if "scripts" in path.parts or "spikes" in path.parts or "probes" in path.parts:
         return "script/spike"
     return "production"
 
