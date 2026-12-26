@@ -127,7 +127,7 @@ async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
     worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01, usage_gap_s=0.01)
     answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
-    assert google.requests[0]["agent_config"]["max_total_tokens"] == 6666
+    assert google.requests[0]["agent_config"]["max_total_tokens"] == 33333
 
 
 async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(

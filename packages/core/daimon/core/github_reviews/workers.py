@@ -99,8 +99,9 @@ class NotStarted(Exception):
 class NeonWorker:
     """Gemini reports no cost to a plain read until a run ends, so its event stream is
     followed for the money stop. A stale stream triggers plain usage reads and then a
-    bounded unknown-cost stop. Google refuses cancellation while a stream is attached,
-    so the stream is closed first."""
+    bounded unknown-cost stop. The provider token ceiling is a backstop sized from the
+    input price; which tokens it counts is unverified. Google refuses cancellation while
+    a stream is attached, so the stream is closed first."""
 
     transport: Transport | None
     """None: the deployment has no Gemini key."""
@@ -138,15 +139,14 @@ class NeonWorker:
                     raise _unpaid(error) from error
             price = provider_price_on(MODEL, datetime.now(UTC).date())
             assert price is not None, "the model has a price"
-            highest_rate = max(price.input, price.output, price.cache_read, price.cache_write or 0)
             request: dict[str, JsonValue] = {
                 "agent": _ANTIGRAVITY,
                 "agent_config": {
                     "type": "antigravity",
                     "model": MODEL,
-                    # The provider's last backstop uses the costliest token stage.
-                    # Cached reads may not count here; the usage checks remain required.
-                    "max_total_tokens": int(order.max_usd * 1_000_000 / highest_rate),
+                    # A backstop for unreadable cost, sized for input-heavy reviews.
+                    # Which token categories the provider counts here is unverified.
+                    "max_total_tokens": int(order.max_usd * 1_000_000 / price.input),
                 },
                 # Live probe boundary: if empty tools are refused, the "never runs it"
                 # sentence in docs/github.md must change with the provider fallback.

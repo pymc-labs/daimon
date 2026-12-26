@@ -162,7 +162,8 @@ and a monthly limit set by
 A request starts only if its whole limit still fits in the month. Otherwise
 Daimon says so on the pull request. A run stops as soon as its measured cost reaches
 the limit, or when its cost cannot be read. The provider's token ceiling is a
-last backstop. Usage can pass the limit between measurements.
+backstop for unreadable cost, sized from the input price. Which tokens count
+toward that ceiling has not been verified. Usage can pass the limit between measurements.
 
 Every request is recorded with its repository, pull request, person, model,
 tokens and cost. Add the costs up with:
