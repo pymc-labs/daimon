@@ -10,15 +10,16 @@ from functools import partial
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import httpx2
 import jwt
 import pytest
-from authlib.integrations.httpx_client import AsyncOAuth2Client
 from daimon.adapters.mcp.hub import app as hub_app
 from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.tools import hub as hub_tools
 from daimon.core.config import DatabaseSettings, HubSettings
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_tenant
+from fastmcp.server.auth.oauth_proxy import upstream as oauth_upstream
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from starlette.applications import Starlette
@@ -45,7 +46,13 @@ class PlatformHTTP:
         self.refresh_lifetime = {"refresh_expires_in": 86400}
 
     async def dispatch(self, request):
-        path = request.url.path
+        return httpx.Response(200, json=self.answer(request.url.path))
+
+    async def dispatch2(self, request):
+        """The same answers for the sign-in's own token client, which speaks httpx2."""
+        return httpx2.Response(200, json=self.answer(request.url.path))
+
+    def answer(self, path):
         if path == "/api/oauth2/token":
             body = {
                 "access_token": "user-one",
@@ -75,19 +82,21 @@ class PlatformHTTP:
             }
         else:
             pytest.fail(f"unexpected upstream endpoint {path}")
-        return httpx.Response(200, json=body)
+        return body
 
 
 @pytest.fixture
 async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeypatch):
     upstream = PlatformHTTP()
     transport = httpx.MockTransport(upstream.dispatch)
-    original = AsyncOAuth2Client.__init__
+    token_transport = httpx2.MockTransport(upstream.dispatch2)
+    original = oauth_upstream.AsyncOAuth2Client.__init__
 
     def inject_transport(self, *args, **kwargs):
-        original(self, *args, **kwargs, transport=transport)
+        original(self, *args, **kwargs)
+        self._client = httpx2.AsyncClient(transport=token_transport, timeout=kwargs.get("timeout"))
 
-    monkeypatch.setattr(AsyncOAuth2Client, "__init__", inject_transport)
+    monkeypatch.setattr(oauth_upstream.AsyncOAuth2Client, "__init__", inject_transport)
     url = db_engine.url.render_as_string(hide_password=False)
     settings = _settings(
         HubSettings(
@@ -129,9 +138,16 @@ async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeyp
             yield client
 
     async with httpx.AsyncClient(transport=transport) as http:
-        monkeypatch.setattr(
-            hub_app, "_platform_provider", partial(hub_app._platform_provider, http_client=http)
-        )
+        build = partial(hub_app._platform_provider, http_client=http)
+
+        def provider(**kwargs):
+            built = build(**kwargs)
+            if kwargs["platform"] == "discord":
+                # FastMCP checks a Discord token on an httpx2 client of its own.
+                built._token_validator._http_client = httpx2.AsyncClient(transport=token_transport)
+            return built
+
+        monkeypatch.setattr(hub_app, "_platform_provider", provider)
         yield serve, upstream
 
 
@@ -472,3 +488,40 @@ async def test_sign_in_returns_to_the_registered_address_when_none_is_sent(hub, 
     serve, _ = hub
     async with serve() as client:
         await sign_in(client, platform, sent=False)
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_the_consent_page_keeps_its_state_per_platform_and_per_page(hub, platform):
+    serve, _ = hub
+    async with serve() as client:
+        registered = await register(client, platform, [REDIRECT])
+        client_id = registered.json()["client_id"]
+        names = []
+        for _ in range(2):
+            start = await authorize(client, platform, client_id, REDIRECT)
+            page = await client.get(start.headers["location"])
+            (cookie,) = page.headers.get_list("set-cookie")
+            names.append(cookie.split("=", 1)[0])
+        other = "slack" if platform == "discord" else "discord"
+    prefix = f"__Host-{platform.upper()}_MCP_CONSENT_STATE_"
+    assert all(name.startswith(prefix) for name in names), "each cookie names its platform"
+    assert not any(other.upper() in name for name in names), "and only its own"
+    assert len(set(names)) == 2, "each page gets its own cookie, so two open pages do not collide"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_approving_without_the_pages_own_cookie_signs_nobody_in(hub, platform):
+    serve, _ = hub
+    async with serve() as client:
+        registered = await register(client, platform, [REDIRECT])
+        start = await authorize(client, platform, registered.json()["client_id"], REDIRECT)
+        page = await client.get(start.headers["location"])
+        csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+        txn = parse_qs(urlsplit(start.headers["location"]).query)["txn_id"][0]
+        client.cookies.clear()
+        approved = await client.post(
+            f"/base/{platform}/consent",
+            data={"txn_id": txn, "csrf_token": csrf[1], "action": "approve"},
+        )
+    assert approved.status_code in (400, 403), "the approval is refused"
+    assert "location" not in approved.headers, "and the browser is sent nowhere"

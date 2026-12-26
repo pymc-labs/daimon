@@ -56,7 +56,6 @@ class DaimonDiscordProvider(DiscordProvider):
             jwt_signing_key=jwt_signing_key,
             allowed_client_redirect_uris=allowed_client_redirect_uris,
             fallback_refresh_token_expiry_seconds=REFRESH_EXPIRY_S,
-            http_client=http_client,
         )
         self._session_factory = session_factory
         self._claims_store = client_storage
@@ -80,4 +79,4 @@ class DaimonDiscordProvider(DiscordProvider):
         return None if claims is None else access.model_copy(update={"claims": claims})
 
     def _cookie_name(self, base_name: str) -> str:
-        return super()._cookie_name(f"{base_name}_DISCORD")
+        return super()._cookie_name(f"DISCORD_{base_name}")
