@@ -49,7 +49,7 @@ from daimon.adapters.mcp.tools._ctx import (
     _policy_gate,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._session_access import hub_access_mode
-from daimon.core.after_company_data import after_company_data_refusal
+from daimon.core.after_company_data import after_company_data_refusal, connection_used
 from daimon.core.agent_chat_requester import UNREAD, EarlierTurn
 from daimon.core.compute_sessions import agent_chat_owner
 from daimon.core.defaults.metadata import (
@@ -817,7 +817,12 @@ async def _answer(
 
     async def decide(call: ToolCall) -> ToolConfirmationResult:
         # Every MCP call of an agent chat pauses for this answer, Daimon's own included.
-        if read and (refusal := after_company_data_refusal(call)) is not None:
+        # A connection's use is judged on arrival, where what its name means here is known.
+        if (
+            read
+            and connection_used(call) is None
+            and (refusal := after_company_data_refusal(call)) is not None
+        ):
             return ToolConfirmationResult(allow=False, deny_message=refusal)
         return await posture.decide(call)
 

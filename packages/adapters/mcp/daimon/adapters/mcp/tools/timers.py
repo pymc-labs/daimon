@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, cast
 
+import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_schedulable
@@ -20,13 +21,16 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.connections.agent_use import turn_on_record
 from daimon.core.continuity import timers
 from daimon.core.continuity.timers import TimerError
-from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
+from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow, TurnOriginRow
 from daimon.core.stores.task_continuations import get_continuation
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
+
+log = structlog.get_logger(__name__)
 
 
 class Timer(BaseModel):
@@ -55,6 +59,26 @@ def _timer(row: TaskContinuationRow) -> Timer:
     )
 
 
+async def _own_turn(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> bool:
+    """Whether the timer is set in its person's own turn. Read from the turn's record alone;
+    where it cannot be told it is not, so the timer keeps no yes of theirs."""
+    try:
+        async with runtime.session_factory() as session:
+            found = await turn_on_record(
+                session,
+                origin_id=origin.id,
+                tenant_id=origin.tenant_id,
+                platform=origin.platform,
+                held=None if auth.hold is None else auth.hold.channel_id,
+                now=datetime.now(UTC),
+                shared=auth.requester_account_id is not None,
+            )
+    except Exception:  # named boundary: a read that fails never stops the timer
+        log.warning("timers.own_turn_read_failed", exc_info=True)
+        return False
+    return found is not None and found[1].own
+
+
 async def _create_timer_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -72,6 +96,7 @@ async def _create_timer_impl(
         )
     # require_turn_origin admits only a chat platform's own turn origin.
     platform = cast(ChatPlatform, origin.platform)
+    own = await _own_turn(runtime, auth, origin)
     try:
         when = timers.parse_fire_at(fire_at, now=datetime.now(UTC))
         timer_id = await timers.schedule_timer(
@@ -86,6 +111,7 @@ async def _create_timer_impl(
             target_name=origin.responder_name,
             note=note,
             fire_at=when,
+            own_turn=own,
         )
     except TimerError as exc:
         raise ToolError(str(exc)) from exc

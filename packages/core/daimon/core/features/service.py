@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
+import structlog
 from daimon.core.access_policy import Approvals, TenantAccessPolicy, tells_people_apart
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.approval_admin import approval_admin
@@ -60,6 +61,7 @@ from daimon.core.platform_words import NEUTRAL_ADMIN, space_for, words_for
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_avatars import avatar_names, normalize_agent_name
 from daimon.core.stores.channel_changes import WORKSPACE_ID, WriteHook, record_change
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     AgentSandboxPin,
@@ -85,6 +87,8 @@ from daimon.core.stores.support_rows import SupportSetup
 from daimon.core.stores.tenants import get_tenant
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 Sessions = async_sessionmaker[AsyncSession]
 _THREAD_SETTING: dict[str, ChannelSetting] = {
@@ -473,6 +477,27 @@ async def may_change(
     return await actor.admin_for(spec.authority.action)
 
 
+async def _check_admin_on(
+    actor: FeatureActor, spec: FeatureSpec, value: str, platform: str
+) -> None:
+    """Refuses On for a `server_admin_on` feature unless a server admin asks; the operator's
+    CLI is one. An admin state that can't be read is no admin."""
+    if not spec.server_admin_on or value != "on":
+        return
+    try:
+        admin = not actor.via_agent_key and await actor.admin_for(None)
+    except Exception:  # named boundary: an unreadable admin state never turns it on
+        log.warning("feature.admin_read_failed", key=spec.key, exc_info=True)
+        admin = False
+    if not admin:
+        who = admin_word(platform)
+        raise _refused(
+            f"Only {who} can set {spec.name} to {spec.label(value)}. Ask {who}.",
+            "admin_required",
+            "forbidden",
+        )
+
+
 async def change_refusal(
     sessions: Sessions,
     settings: Settings,
@@ -492,6 +517,8 @@ async def change_refusal(
             await _native_admin(sessions, settings, actor, spec, place.platform)
         elif not await may_change(actor, spec, tier, locked=locked, agent_id=place.agent_id):
             raise needs_admin(spec, place.platform)
+        if value is not None:
+            await _check_admin_on(actor, spec, value, place.platform)
         async with sessions() as session:
             values = await _values_at(session, settings, spec, place)
         if not spec.authority.native:
@@ -741,6 +768,7 @@ async def change_feature(
             admin = await _native_admin(sessions, settings, actor, spec, place.platform)
         elif not await may_change(actor, spec, tier, locked=locked, agent_id=place.agent_id):
             raise needs_admin(spec, place.platform)
+        await _check_admin_on(actor, spec, value, place.platform)
         if tier == "agent" and key.startswith("tool."):
             before = await _write_builtin(sessions, settings, actor, spec, after, place, expected)
         else:
@@ -898,6 +926,11 @@ async def _write_in(
             set_by=actor.account_id,
             surface=actor.surface,
             pin=pin_after,
+        )
+    if tier == "agent" and before != after and actor.surface not in ("cli", "system"):
+        assert place.agent_id is not None, "an agent's setting names its agent"
+        await end_for_change(
+            session, tenant_id=place.tenant_id, agent_id=place.agent_id, by=actor.account_id
         )
     await record_change(
         session,

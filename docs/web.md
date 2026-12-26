@@ -198,7 +198,8 @@ On an agent's canvas, its owners and admins also see:
   channel's memory.
 - **People**: owners and co-owners. Admins change them.
 - **Tools**: admins set the agent's own tool rules, including for Daimon's own
-  tools and for routines. They need tool safety and `agent_rules` on. A
+  tools and for routines. They need tool safety and `agent_rules` on, except
+  for a connection's tools, whose rules always count. A
   channel's rules are in that channel's settings.
 - **Google Workspace**: the identity an operator bound to the agent, read-only.
 

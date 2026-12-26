@@ -5,7 +5,7 @@ Three small models cover the OAuth boundary listed as unmodelled P1 in the
 
 | Model | What it abstracts | Sources |
 | --- | --- | --- |
-| `McpOAuthFlow.tla` | One `mcp_oauth_flows` row: two opens of the same start link racing discovery, client registration and `save_flow_client`; each browser's callback (approve or decline), possibly delivered twice; `consume_flow`; the code exchange with the row's client; `mark_flow_completed`. | [`mcp_oauth_flows.py`](../../packages/core/daimon/core/stores/mcp_oauth_flows.py), [`handshake.py`](../../packages/core/daimon/core/mcp_oauth/handshake.py), [`complete.py`](../../packages/core/daimon/core/mcp_oauth/complete.py), [`oauth_mcp.py`](../../packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py) |
+| `McpOAuthFlow.tla` | One `mcp_oauth_flows` row: two opens of the same start link racing discovery, client registration and `save_flow_client`; each browser's callback (approve or decline), possibly delivered twice; `consume_flow`; the code exchange with the row's client. | [`mcp_oauth_flows.py`](../../packages/core/daimon/core/stores/mcp_oauth_flows.py), [`handshake.py`](../../packages/core/daimon/core/mcp_oauth/handshake.py), [`sign_in.py`](../../packages/core/daimon/core/connections/sign_in.py), [`oauth_mcp.py`](../../packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py) |
 | `VaultSlot.tla` | One person's per-(account, agent) MA vault and the credential slot for one MCP server URL. MA keeps one credential per URL: a second create is a 409, an update or delete of a vanished id is a 404. Writers: vault get-or-create, the agent-token mirror, the OAuth grant write, and the removal of the agent's stored token. | [`mcp_vault.py`](../../packages/core/daimon/core/mcp_vault.py), [`agent_mcp_credentials.py`](../../packages/core/daimon/core/agent_mcp_credentials.py), [`mcp_oauth/vault.py`](../../packages/core/daimon/core/mcp_oauth/vault.py) |
 | `SlackInstall.tla` | One Slack workspace installed, uninstalled (Slack sends `app_uninstalled` and `tokens_revoked`, each a teardown) and reinstalled through the OAuth callback. A teardown may run after the reinstall began (delayed or retried delivery). | [`oauth_slack.py`](../../packages/adapters/mcp/daimon/adapters/mcp/oauth_slack.py), [`provisioning.py`](../../packages/core/daimon/core/defaults/provisioning.py), [Slack `_handle_teardown`](../../packages/adapters/slack/daimon/adapters/slack/app.py) |
 
@@ -79,7 +79,7 @@ They are not independent history, so they are kept out of the calibration table
 above.
 
 - **Sign-in lost to a concurrent mirror** (`GrantVsMirror`, violates
-  `SignInNeverLost`; fixed on main by #230). Before #230, `put_mcp_oauth_credential` lists the vault, deletes the
+  `SignInNeverLost`; fixed on main by #230). Before #230, the grant write lists the vault, deletes the
   credential at the URL and creates the grant, with no lock. A turn for the same
   person and agent can mirror the agent's shared token for that URL inside that
   window: it sees the slot empty and creates the static credential. The grant's
@@ -130,9 +130,8 @@ above.
 
 | Model step | Code |
 | --- | --- |
-| `RemoveRow` | `remove_agent_mcp_token`: the stored token goes in its own transaction, without the vault lock |
-| `RemoveListVaults` | `forget_mirrored_mcp_token`: list the vaults. If Anthropic refuses, no vault is visited (`unread`) |
-| `RemoveListSlot`, `RemoveDelete` | the same function, for one vault under its lock: list the credentials, then delete a static copy by id |
+| `RemoveRow` | the stored token goes in its own transaction, without the vault lock, as when its server becomes a connection |
+| `RemoveListVaults`, `RemoveListSlot`, `RemoveDelete` | a direct clear of each vault. The code no longer makes one; the model keeps it, since every step of it may be refused |
 | `MirrorStart` | `mirror_stored_credentials`: read the stored tokens under the vault lock, then list the vault |
 | `MirrorUnstored` | `mirror_grants_into_vault`: delete a stamped copy with no stored token. A refused delete fails the turn |
 
@@ -145,13 +144,12 @@ above.
 - **`RemovalPreMirrorDelete`.** The stored token goes. A turn finds none and leaves the
   copy where it is. Anthropic then refuses the removal's delete, so the copy stays and
   nothing deletes it. Replayed on the real code: with the mirror's delete switched off,
-  `test_a_copy_the_removal_could_not_delete_goes_before_the_next_turn` fails.
+  `test_a_copy_of_a_token_that_is_gone_goes_before_the_next_turn` fails.
 - **`RemovalUnstampedCopy`.** The same steps with a copy from before stamps. A mirror
-  cannot tell that copy from a token Daimon did not write, so it stays. The person
-  reads that a copy may remain and to cancel the token.
+  cannot tell that copy from a token Daimon did not write, so it stays.
 - **A refused vault list.** That removal waits for no lock. A turn that had already read
-  the token can write its copy after the removal has ended. The person is told that a
-  copy may remain, and the next turn deletes this one. That is why
+  the token can write its copy after the removal has ended. The next turn deletes it.
+  That is why
   `RemovalOutlastsOldReads` speaks only of a removal that reached the vault.
 
 ## Bounds and assumptions
@@ -164,15 +162,13 @@ above.
 - VaultSlot: one vault slot (one URL), two concurrent mirrors (three in
   `GrantRetryThreeMirrors` and `GrantLocked`), one grant
   write, at most one removal of the stored token, and (for the vault configs) two concurrent session creates. Each MA
-  call is atomic; list results are snapshots. `add_external_mcp_credential`
-  (holds the lock), the Copilot writer and the operator credential sweep write
-  other URLs or run under the lock and are not modelled; a paste racing a grant
-  write on the same URL has the same shape as the mirror race. A paste that stores its
-  token before a removal and writes its vault copy after it is not modelled either; that
-  copy is stamped, so the next mirror deletes it.
+  call is atomic; list results are snapshots. The Copilot writer and the operator credential sweep write
+  other URLs or run under the lock and are not modelled.
 - The removal visits each vault on its own, under that vault's lock, so one vault stands
-  for all. The stored token is not saved again after the removal. The per-turn mirror's
-  handling of sign-ins that Daimon refreshes itself is not modelled.
+  for all. The code only deletes the stored token and leaves every copy to the next mirror
+  (`RemovalPreMirrorDelete` is what happened without that). The stored token is not saved
+  again after the removal. The per-turn mirror's handling of sign-ins that Daimon refreshes
+  itself is not modelled.
 - SlackInstall: one uninstall producing two teardowns, one reinstall; each
   transaction is atomic. The model's guard compares install generations; the
   code compares the stored token's `updated_at` with the event's `event_time`

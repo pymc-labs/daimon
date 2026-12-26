@@ -619,13 +619,13 @@ async def _create_from_a_panel(name: str, _sessions: async_sessionmaker[AsyncSes
         public_url=None,
         creator_account_id=None,
         taken_message="taken",
-        door_names=frozenset(),
+        settings=None,
     )
 
 
 async def _create_from_the_web(name: str, sessions: async_sessionmaker[AsyncSession]) -> None:
     deps = AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=build_fake_anthropic(_listing().dispatch),
         session_factory=sessions,
         public_url=None,
@@ -646,7 +646,7 @@ async def _copy(name: str, sessions: async_sessionmaker[AsyncSession]) -> None:
         tenant_id=TENANT_ID,
         source=ma_agent(id="ag_src", name="alpha", tenant_id=TENANT_ID),
         new_name=name,
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True, operator=True),
         default_agent_name=None,
     )
@@ -805,6 +805,7 @@ _UNCHECKED: dict[str, str] = {
     "daimon.core.defaults.preflight.check_model_accepted": (
         "A probe agent with a random name, archived at once."
     ),
+    "daimon.core.connections.definitions.change": _SAME_NAME,
     "daimon.core.neutral_resources._NeutralSkillAddHost.attach": _SAME_NAME,
     "daimon.core.turn.runtime_manifest.materialize_root_counterpart": _SAME_NAME,
     "daimon.core.turn.gemini_prepare._prepare_gemini_turn": _SAME_NAME,

@@ -16,6 +16,7 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.prepare import bind_session_impl
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
+from daimon.testing.stored_rows import upsert_credential
 from mux.drivers.gemini.transport import SDKTransport as GeminiSDKTransport
 from mux.drivers.openai.transport import SDKTransport
 from mux.testing.isolated_sdk import build_async_openai, build_gemini_client
@@ -322,7 +323,7 @@ async def test_complete_source_obligation_capture_refuses_before_target_io(
     from daimon.core import sessions
     from daimon.core._models import AgentFile
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores import agent_mcp_credentials, agent_memory_stores
+    from daimon.core.stores import agent_memory_stores
     from mux.errors import UnsupportedCapability
 
     request, _, wire, posts = native_request
@@ -367,7 +368,7 @@ async def test_complete_source_obligation_capture_refuses_before_target_io(
     request = replace(request, admission=replace(request.admission, agent=agent))
     async with request.deps.sessionmaker.begin() as db:
         if obligation == "credentials":
-            await agent_mcp_credentials.upsert_credential(
+            await upsert_credential(
                 db,
                 tenant_id=request.tenant_id,
                 agent_id=source_id,

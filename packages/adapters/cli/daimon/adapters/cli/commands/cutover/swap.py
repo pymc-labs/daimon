@@ -618,9 +618,6 @@ def _plan_agent(
     if any(item.agent_id == saved.id for item in report.inventory.attachment_collisions):
         lines.append(f"{who} blocked. {door.name} is at another address")
         review = True
-    if source and saved.name not in door.agents:
-        lines.append(f"{who} blocked. {door.name} does not list this agent")
-        review = True
     if source and record is not None:
         if record.spec.model.provider in DAIMON_RECORD_PROVIDERS:
             lines.append(f"{who} blocked. This command can only move Claude agents")
@@ -842,12 +839,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
         operator_lines, operator_review = _operator(
             settings.tool_safety, operator_sources, door, names
         )
-        counts = Counter(saved.name for saved in inventory.agents)
-        registration_issues = tuple(
-            f"Registered agent {name} has {counts[name]} active matches"
-            for name in sorted(set(door.agents))
-            if counts[name] != 1
-        )
+        registration_issues: tuple[str, ...] = ()
         if door.channel_scoped:
             registration_issues += (
                 f"{door.name} serves no one until its entry sets channel_scoped to false",

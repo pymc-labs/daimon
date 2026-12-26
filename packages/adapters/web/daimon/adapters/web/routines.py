@@ -21,6 +21,7 @@ from daimon.adapters.web.directory import chattable
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import credit_views, routine_service
 from daimon.core.authz import Action, Place, Surface, authorize
+from daimon.core.connections import standing
 from daimon.core.cron_words import schedule_words
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
@@ -80,6 +81,14 @@ class Destination(BaseModel):
     kind: Literal["channel", "thread"] = "channel"
 
 
+class Use(BaseModel):
+    """A connection the routine uses with its owner's yes, and where that stands."""
+
+    id: str
+    name: str
+    state: Literal["allowed", "waiting", "declined", "lost"]
+
+
 class Routine(BaseModel):
     id: str
     #: The name it was given, or null.
@@ -104,6 +113,8 @@ class Routine(BaseModel):
     owner: str | None
     #: The workflow it runs as since an admin moved it; it changes there until moved back.
     workflow: Choice | None = None
+    #: The connections it uses or asked to use, for its owner only.
+    uses: list[Use] = []
 
 
 class Choices(BaseModel):
@@ -290,6 +301,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
             own_agent_ids=frozenset(
                 derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id) for a in agents
             ),
+            on_web=True,
         )
         return env, acting, principal.platform
 
@@ -349,6 +361,13 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                 for rid, by in (await opted_in_by_many(db, rows, platform)).items()
             }
             moved = await routines_store.migrated_workflows(db, [r.id for r in rows])
+            uses = {
+                r.id: await standing.uses(
+                    db, tenant_id=tenant_id, kind="routine", place_id=str(r.id)
+                )
+                for r in rows
+                if r.created_by_user_id is not None and r.created_by_user_id == acting.user_id
+            }
         out: list[Routine] = []
         for row in rows:
             channel = routine_service.destination_channel_of(
@@ -392,6 +411,10 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                     workflow=Choice(id=str(moved[row.id][0]), name=moved[row.id][1])
                     if row.id in moved
                     else None,
+                    uses=[
+                        Use(id=str(u.connection_id), name=u.name, state=u.state)
+                        for u in uses.get(row.id, [])
+                    ],
                 )
             )
         return out
@@ -507,6 +530,30 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
             row = await routine_service.run_now(env, acting, routine_id)
         except RoutineRefused as refused:
             raise _refusal(refused) from refused
+        return (await shown(caller, [row], acting))[0]
+
+    @router.post("/{routine_id}/uses/{connection_id}/stop")
+    async def stop_use(  # pyright: ignore[reportUnusedFunction]
+        routine_id: uuid.UUID, connection_id: uuid.UUID, caller: Manager
+    ) -> Routine:
+        """Their own routine stops using one connection: the yes is taken back."""
+        env, acting, _ = await service(caller)
+        try:
+            row = await routine_service.get_routine(env, acting, routine_id)
+        except RoutineRefused as refused:
+            raise _refusal(refused) from refused
+        if row.created_by_user_id is None or row.created_by_user_id != acting.user_id:
+            raise HTTPException(status_code=404, detail=GONE)
+        async with runtime.sessionmaker.begin() as db:
+            await standing.stop(
+                db,
+                tenant_id=row.tenant_id,
+                account_id=caller.person.account_id,
+                agent_id=row.agent_id,
+                kind="routine",
+                place_id=str(row.id),
+                connection_id=connection_id,
+            )
         return (await shown(caller, [row], acting))[0]
 
     @router.delete("/{routine_id}", status_code=204)

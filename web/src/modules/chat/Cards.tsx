@@ -42,14 +42,16 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
         <Icon icon={ShieldQuestion} />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{card.title}</div>
-          {card.consequence && <p className="mt-0.5 text-sm text-muted-foreground">{card.consequence}</p>}
+          {card.consequence && <p className="mt-0.5 whitespace-pre-line text-sm text-muted-foreground">{card.consequence}</p>}
           <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
             {card.details.map((d) => {
               const i = d.indexOf(": ")
+              // A longer text, such as a call's values, has no label of its own.
+              if (i < 0 || d.includes("\n")) return <div key={d} className="whitespace-pre-wrap break-words leading-5">{d}</div>
               return (
                 <div key={d} className="flex gap-3">
                   <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
-                  <dd className="min-w-0 leading-5">{d.slice(i + 2)}</dd>
+                  <dd className="min-w-0 whitespace-pre-wrap break-words leading-5">{d.slice(i + 2)}</dd>
                 </div>
               )
             })}

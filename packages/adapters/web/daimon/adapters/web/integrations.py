@@ -1,18 +1,15 @@
-"""`/api/integrations/*`: the chat install, GitHub, MCP servers and API tokens, for admins.
+"""`/api/integrations/*`: the chat install, GitHub and API tokens, for admins.
 
 Everything read here comes from `daimon.core.integration_views`; tokens go through
 `daimon.core.panel_operator_tokens`, the same service the chat panels call. No answer holds a
-credential: an MCP server's address is shown without its query or sign-in, and a minted API
-token appears once, in the answer to the request that made it.
+credential: a minted API token appears once, in the answer to the request that made it.
 """
 
 from __future__ import annotations
 
-import hashlib
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.admin_common import (
@@ -26,9 +23,8 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import integration_views as views
 from daimon.core.authz import Subject
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.integration_views import AgentServers, IntegrationsRefused
+from daimon.core.integration_views import IntegrationsRefused
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.operator_tokens import OperatorTokenError
 from daimon.core.panel_audit import PanelOp, PanelOutcome, record_panel_write
 from daimon.core.panel_operator_tokens import (
@@ -134,36 +130,6 @@ class Github(BaseModel):
     trouble: list[GithubTrouble]
 
 
-class McpAgent(BaseModel):
-    id: str
-    name: str
-    shared: bool
-    signed_in: int
-
-
-class McpServer(BaseModel):
-    id: str
-    name: str
-    url: str
-    agents: list[McpAgent]
-    signed_in: int
-
-
-class Mcp(BaseModel):
-    servers: list[McpServer]
-
-
-class ExpiredServer(BaseModel):
-    id: str
-    expired: int
-    people: list[str]
-
-
-class McpExpiry(BaseModel):
-    complete: bool
-    servers: list[ExpiredServer]
-
-
 class Scope(BaseModel):
     id: str
     label: str
@@ -202,18 +168,6 @@ def _iso(moment: datetime | None) -> str | None:
 
 def _agent_name(agent: BetaManagedAgentsAgent) -> str:
     return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
-
-
-def _server_id(url: str) -> str:
-    return hashlib.sha256(canonical_mcp_url(url).encode()).hexdigest()[:12]
-
-
-def _shown_url(url: str) -> str:
-    """The server's address without a sign-in or query, which can carry a key."""
-    parts = urlsplit(url.strip())
-    host = parts.hostname or ""
-    port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{host}{port}{parts.path}".rstrip("/")
 
 
 def _short(error: str) -> str:
@@ -343,83 +297,6 @@ def integrations_router(runtime: WebRuntime) -> APIRouter:
                     at=t.at.isoformat(),
                 )
                 for t in overview.trouble
-            ],
-        )
-
-    def servers_of(agents: list[tuple[uuid.UUID, BetaManagedAgentsAgent]]) -> list[AgentServers]:
-        return [
-            AgentServers(
-                agent_id=agent_uuid,
-                name=_agent_name(a),
-                servers=tuple((s.name, s.url) for s in a.mcp_servers),
-            )
-            for agent_uuid, a in agents
-        ]
-
-    @router.get("/mcp")
-    async def mcp(caller: Viewer) -> Mcp:  # pyright: ignore[reportUnusedFunction]
-        listed = await agents_of(caller)
-        ma_ids = {agent_uuid: a.id for agent_uuid, a in listed}
-        async with runtime.sessionmaker() as db:
-            try:
-                catalogue = await views.load_mcp_catalogue(
-                    db,
-                    tenant_id=caller.person.tenant_id,
-                    subject=await subject_of(db, caller),
-                    agents=servers_of(listed),
-                )
-            except IntegrationsRefused as exc:
-                raise _refused(exc) from exc
-        return Mcp(
-            servers=[
-                McpServer(
-                    id=_server_id(s.url),
-                    name=s.name,
-                    url=_shown_url(s.url),
-                    agents=[
-                        McpAgent(
-                            id=ma_ids[u.agent_id],
-                            name=u.name,
-                            shared=u.shared_token,
-                            signed_in=u.signed_in,
-                        )
-                        for u in s.agents
-                    ],
-                    signed_in=s.signed_in,
-                )
-                for s in catalogue
-            ]
-        )
-
-    @router.get("/mcp/expiry")
-    async def expiry(caller: Viewer) -> McpExpiry:  # pyright: ignore[reportUnusedFunction]
-        """Sign-ins that lapsed with nothing to renew them; asks the provider, so it is separate."""
-        client = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
-        if client is None:
-            raise HTTPException(status_code=503, detail=UNAVAILABLE)
-        tenant_id = caller.person.tenant_id
-        urls = {url for a in servers_of(await agents_of(caller)) for _, url in a.servers}
-        async with runtime.sessionmaker() as db:
-            try:
-                lapsed, complete = await views.check_mcp_expiry(
-                    client,
-                    db,
-                    tenant_id=tenant_id,
-                    subject=await subject_of(db, caller),
-                    server_urls=urls,
-                    now=runtime.now(),
-                )
-            except IntegrationsRefused as exc:
-                raise _refused(exc) from exc
-            people = await names_by_account(db, tenant_id)
-        by_server: dict[str, list[str]] = {}
-        for item in lapsed:
-            by_server.setdefault(item.server_url, []).append(people.get(item.account_id, "Someone"))
-        return McpExpiry(
-            complete=complete,
-            servers=[
-                ExpiredServer(id=_server_id(url), expired=len(names), people=sorted(set(names)))
-                for url, names in by_server.items()
             ],
         )
 

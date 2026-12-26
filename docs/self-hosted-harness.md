@@ -182,8 +182,8 @@ web_search_price = "0.01"
   The setup's default fills in; a channel pin outranks the agent's.
 - **Where it applies.** A shared thread is one session for everyone. Its
   connectors use only the agent's own sign-ins, and Daimon's tools run as each
-  asker. A tool that needs approval, such as an `ask` rule or a publishing
-  confirmation, pauses for Daimon's Approve card. Replies run in the setup's
+  asker. A tool that needs approval, such as an `ask` rule, a connection's change or
+  publishing, pauses for Daimon's Approve card. Replies run in the setup's
   environment, so a channel with limited readers needs open
   internet access.
 - **Spend limit.** Each reply and side call checks the balance and limits

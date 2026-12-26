@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 
 _SETUP = ";setup="
+_CHANNEL = ("@thread.tacv2", "@thread.skype")
 
 
 def new_setup_thread_id(chat: str) -> str:
@@ -25,3 +26,10 @@ def is_group_chat(conversation_id: str) -> bool:
     """A Teams group (or meeting) chat id, `19:...@thread.v2`, with or without a suffix."""
     head = conversation_id.split(";", 1)[0]
     return head.startswith("19:") and head.endswith("@thread.v2")
+
+
+def is_personal_chat(thread_id: str) -> bool:
+    """A 1:1 chat's thread key: a group chat's id ends `@thread.v2`, and a channel's
+    `@thread.tacv2` (or the older `@thread.skype`)."""
+    head = conversation_of(thread_id).split(";", 1)[0]
+    return not is_group_chat(head) and not head.endswith(_CHANNEL)

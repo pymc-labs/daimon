@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -43,12 +43,10 @@ from daimon.core.workflows.code_step import (
     input_name,
     result_name,
 )
-from daimon.core.workflows.runs import Sessions, StepWork, step_budget
+from daimon.core.workflows.runs import Sessions, StepWork, Targets, step_budget
 
 #: The worker's own time around the script: launch, waits and the result copy.
 _SLACK: Final = timedelta(minutes=5)
-#: Agent and environment ids for the step's worker.
-Targets = Callable[[StepWork], Awaitable[tuple[str, str]]]
 
 
 @dataclass(frozen=True)

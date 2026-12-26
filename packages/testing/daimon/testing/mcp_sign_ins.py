@@ -14,6 +14,7 @@ from cryptography.fernet import MultiFernet
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.stores import connector_tokens, credential_requests, mcp_oauth_flows
 from daimon.testing.sim.vaults import Vaults
+from daimon.testing.stored_rows import mark_flow_completed
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -121,7 +122,7 @@ async def record_sign_in(
     )
     await mcp_oauth_flows.consume_flow(session, state=flow.state, now=now)
     if finished:
-        await mcp_oauth_flows.mark_flow_completed(session, state=flow.state, now=now)
+        await mark_flow_completed(session, state=flow.state, now=now)
 
 
 async def store_token(

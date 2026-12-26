@@ -181,12 +181,12 @@ def test_the_privacy_summary_names_no_chat_platform() -> None:
 #: its wording from the caller's platform (so a name appears only on that platform), or
 #: is operator-facing, or is the prompt source the Teams variant is cut from.
 _MAY_NAME: dict[str, frozenset[str]] = {
-    "packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py": frozenset(_APPS),
     "packages/adapters/mcp/daimon/adapters/mcp/oauth_microsoft.py": frozenset({"teams"}),
     "packages/adapters/mcp/daimon/adapters/mcp/oauth_slack.py": frozenset({"slack"}),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_target.py": frozenset({"slack"}),
     # Reached only on a Teams origin, like the other Teams-not-configured refusals.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/_own_card.py": frozenset({"teams"}),
+    # Registered on Discord alone (tests/parity/test_connections_discord_only.py).
     # `teams` is a field of the data server's answer: the company's own teams.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_company_data.py": frozenset({"teams"}),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py": frozenset({"teams"}),
@@ -206,6 +206,7 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
+    "packages/core/daimon/core/connections/people.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),
     "packages/core/daimon/core/chat_history.py": frozenset({"teams"}),
     # The User-Agent that Discord's own API asks a bot to send.

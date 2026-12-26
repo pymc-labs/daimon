@@ -32,8 +32,8 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
+    called_door_registration,
     effective_session_matches,
-    installed_door_registration,
     installed_read_present,
     installed_write_present,
     memory_access_permitted,
@@ -275,6 +275,7 @@ async def fetch_provider_records(
     original: ExecutionFacts,
     *,
     write: bool = False,
+    connection: bool = False,
 ) -> tuple[BetaManagedAgentsAgent, BetaManagedAgentsSession]:
     execution = pin.execution
     if execution.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
@@ -308,7 +309,7 @@ async def fetch_provider_records(
         raise ReadRefused("unavailable") from None
 
     installed = installed_write_present if write else installed_read_present
-    if not installed(session, declaration, registration, tool_name):
+    if not (connection or installed(session, declaration, registration, tool_name)):
         raise ReadRefused("access")
     if not effective_session_matches(session, original):
         raise ReadRefused("changed")
@@ -495,11 +496,7 @@ async def decide_read(
                     tool=tool_name,
                 )
             declaration = door_declaration(settings, registration)
-            if (
-                declaration is None
-                or declaration.channel_scoped is not False
-                or execution.agent_name not in declaration.agents
-            ):
+            if declaration is None or declaration.channel_scoped is not False:
                 raise ReadRefused("access")
             choice = declared_door_choice(registration, declaration)
             if tool_name not in choice.reads:
@@ -510,14 +507,20 @@ async def decide_read(
             # installed server and connector conflicts use the session's live address.
             recorded = original.mapping.effective_config
             assert recorded is not None
-            if not recorded.declared_receivers:
+            if not (token.connection or recorded.declared_receivers):
                 raise ReadRefused("incapable")
-            installed = installed_door_registration(settings, recorded, registration)
+            installed = called_door_registration(settings, recorded, registration, token)
             if installed is None:
                 raise ReadRefused("access")
             choice = replace(choice, registration=installed)
             saved, session = await fetch_provider_records(
-                client, pin, declaration, installed, tool_name, original
+                client,
+                pin,
+                declaration,
+                installed,
+                tool_name,
+                original,
+                connection=token.connection,
             )
 
             workspaces = declaration.workspaces
@@ -579,7 +582,9 @@ async def decide_read(
                 snapshot = current.mapping.effective_config
                 if snapshot is None:
                     raise ReadRefused("invalid")
-                if not ordinary_connections_clear(session, saved, choice, tool_name, connections):
+                if not ordinary_connections_clear(
+                    session, saved, choice, tool_name, connections, installed=not token.connection
+                ):
                     raise ReadRefused("access")
                 if isinstance(evidence, SignedEvidence):
                     require_current_permission(current.origin, evidence, saved)

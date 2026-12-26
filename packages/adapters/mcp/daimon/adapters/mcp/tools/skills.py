@@ -58,6 +58,7 @@ from daimon.core.skills.attachments import delete_skill_unless_attached, still_a
 from daimon.core.skills.fetch import GitHubFetchError
 from daimon.core.skills.pipeline import run_skill_sync
 from daimon.core.skills.selfhosted import catalog_of, stored_versions
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.seeded_skills import list_seeded_skill_names, load_seeded_skill
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -177,6 +178,10 @@ async def _attach_synced_skills(
     new_skills: list[BetaManagedAgentsSkillParams] = [
         {"type": "custom", "skill_id": skill_id} for skill_id in sorted(skill_ids)
     ]
+    async with runtime.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=auth.tenant_id, agent_id=agent.id, by=auth.account_id
+        )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         merged = merge_skills_with_ma(new_skills, fresh)

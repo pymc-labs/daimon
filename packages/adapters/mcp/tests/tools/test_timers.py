@@ -27,6 +27,7 @@ from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import discord_turn_origin
+from .agent_turns import agent_turns
 
 
 def _runtime(sessionmaker: async_sessionmaker[AsyncSession]) -> McpRuntime:
@@ -124,6 +125,26 @@ async def test_create_list_and_cancel_a_timer_from_a_turn(
     ), "a cancelled timer never fires"
     with pytest.raises(ToolError, match="timer not found"):
         await _cancel_timer_impl(runtime, auth, timer_id=timer.timer_id)
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["her_message", "handed_over"])
+async def test_a_timer_keeps_whether_its_person_s_own_turn_set_it(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], own: bool
+) -> None:
+    turns = await agent_turns(committing_sessionmaker)
+    origin = await turns.turn(platform_message_id="m1" if own else None)
+
+    timer = await _create_timer_impl(
+        turns.runtime,
+        turns.auth(),
+        origin_context_id=str(origin.id),
+        fire_at=(datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+        note="look at the inbox",
+    )
+
+    async with committing_sessionmaker() as session:
+        row = await get_continuation(session, idempotency_key=uuid.UUID(timer.timer_id))
+    assert row is not None and row.own_turn is own
 
 
 async def test_create_timer_refuses_a_time_without_an_offset(

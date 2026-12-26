@@ -25,3 +25,12 @@ describe("refusal card", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 })
+
+describe("approval card", () => {
+  it("shows a call's values whole, on lines of their own", () => {
+    const values = '{\n  "title": "Late"\n}'
+    view({ id: "hcc:1", kind: "approval", state: "pending", title: "Create issue on Tracker?", always_allowed: false, details: ["Ana's own access.", values] })
+    expect(screen.getByText("Ana's own access.")).toBeInTheDocument()
+    expect(screen.getByText((_, e) => e?.textContent === values)).toHaveClass("whitespace-pre-wrap")
+  })
+})

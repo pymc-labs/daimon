@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from daimon.core.credential_requests import SLACK_ACTION_ID
+from daimon.core.credential_requests import SLACK_ACTION_ID, build_button_value, read_button_value
 from daimon.core.posted_controls.cards import PostedCard
 
 __all__ = [
@@ -99,9 +99,12 @@ def build_card_blocks(card: PostedCard, *, token: str | None = None) -> list[dic
             else:
                 if token is None:
                     raise ValueError("a card with a private-form button needs its token")
-                element["action_id"] = SLACK_ACTION_ID
-                element["value"] = token
-                element["style"] = "primary"
+                _, choice = read_button_value(button.custom_id or "")
+                # Slack wants its own `action_id` for each button of a row.
+                element["action_id"] = f"{SLACK_ACTION_ID}:{choice}" if choice else SLACK_ACTION_ID
+                element["value"] = build_button_value(token, choice)
+                if button.style == "primary":
+                    element["style"] = "primary"
             elements.append(element)
         blocks.append({"type": "actions", "elements": elements})
     if card.state == "requested":

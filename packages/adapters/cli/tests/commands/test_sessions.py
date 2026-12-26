@@ -25,7 +25,7 @@ from daimon.adapters.cli.commands.sessions import (
     sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY, save_agent_mcp_credential
+from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY
 from daimon.core.config import (
     AnthropicSettings,
     CLISettings,
@@ -51,6 +51,7 @@ from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
 from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE

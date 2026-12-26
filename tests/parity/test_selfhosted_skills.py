@@ -269,7 +269,7 @@ async def test_library_and_github_skills_load_and_are_listed_with_no_anthropic_k
     )
     keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
     deps = AgentEditDeps(
-        door_names=frozenset(), client=keyless, session_factory=db_session_factory, public_url=None
+        settings=None, client=keyless, session_factory=db_session_factory, public_url=None
     )
     actor = AgentActor(
         tenant_id=tenant.id,
@@ -348,7 +348,7 @@ async def test_library_skill_versions_are_saved_restored_and_counted_with_no_ant
         account = await make_account(db, tenant=tenant)
     keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
     deps = AgentEditDeps(
-        door_names=frozenset(), client=keyless, session_factory=db_session_factory, public_url=None
+        settings=None, client=keyless, session_factory=db_session_factory, public_url=None
     )
     actor = AgentActor(
         tenant_id=tenant.id,

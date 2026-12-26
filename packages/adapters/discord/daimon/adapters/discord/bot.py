@@ -20,7 +20,7 @@ import anthropic as _anthropic
 import sentry_sdk
 import structlog
 import structlog.contextvars
-from daimon.adapters.discord import workflow_asks, workflow_cards
+from daimon.adapters.discord import connection_cards, workflow_asks, workflow_cards
 from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import (
@@ -149,6 +149,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import drain_budget_notices, run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.config import Settings, env_dm_policy, serves_discord_guild
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.continuity.continuation import (
     HANDOFF_WORK_LEFT_OUT,
     HANDOFF_WORK_LOSS,
@@ -163,6 +164,7 @@ from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_preparation_failed,
 )
+from daimon.core.continuity.private_chats import dispatch_private_continuations
 from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.continuity.watch_notices import poll_watch_notices
@@ -1537,14 +1539,7 @@ class DaimonBot(commands.Bot):
                         client=self,
                         default_agent_name=self.runtime.deployment_default.agent_name,
                     ),
-                    run_cards=chat_cards.follower(
-                        self.runtime.sessionmaker,
-                        self.runtime.settings,
-                        platform="discord",
-                        links=web_at(self.runtime, self._channel_by_id),
-                        send=card_sender(self.runtime.sessionmaker, self.open_member_dm),
-                        edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
-                    ),
+                    run_cards=self._card_rounds(),
                     should_stop=lambda: self.draining or self.is_closed(),
                 )
             )
@@ -1644,6 +1639,8 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.workflow_cards import WorkflowCardControl
 
         self.add_dynamic_items(WorkflowCardControl)
+        if self.runtime.connections is not None:
+            self.add_dynamic_items(connection_cards.ConnectionCardControl)
 
         # Same rationale as CredentialRequestButton above: the wizard's
         # first screen is posted by the MCP process, and every tap on it
@@ -1836,7 +1833,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
-                    door_names=self.runtime.settings.mcp_identity.door_names,
+                    settings=self.runtime.settings,
                 )
             seed_ok = not report.is_failure()
             roster_failure_reason: str | None = None
@@ -1952,7 +1949,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
-                    door_names=self.runtime.settings.mcp_identity.door_names,
+                    settings=self.runtime.settings,
                 )
             if report.is_failure():
                 log.warning(
@@ -1990,6 +1987,7 @@ class DaimonBot(commands.Bot):
                 platform="discord",
                 workspace_id=guild_id,
                 signup_credit=self.runtime.settings.billing.signup_credit,
+                identity=self.runtime.settings.mcp_identity,
             )
             await set_provision_status(
                 self.runtime.sessionmaker,
@@ -4692,6 +4690,30 @@ class DaimonBot(commands.Bot):
         allowed = channel.permissions_for(member)
         return allowed.view_channel and allowed.read_message_history
 
+    def _card_rounds(self) -> Callable[[], Awaitable[int]]:
+        """One round of the workflow cards and, where connections are set up, of the
+        connection requests."""
+        links = web_at(self.runtime, self._channel_by_id)
+        send = card_sender(self.runtime.sessionmaker, self.open_member_dm)
+        workflows = chat_cards.follower(
+            self.runtime.sessionmaker,
+            self.runtime.settings,
+            platform="discord",
+            links=links,
+            send=send,
+            edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
+        )
+        if self.runtime.connections is None:
+            return workflows
+        return connection_chat_cards.follower(
+            lambda: self.runtime.connections,
+            self.runtime.settings,
+            platform="discord",
+            send=send,
+            links=links,
+            workflow_round=workflows,
+        )
+
     async def _human_member_present(self, guild_id: int, user_id: int) -> bool:
         guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
         member = await guild.fetch_member(user_id)
@@ -4722,6 +4744,7 @@ class DaimonBot(commands.Bot):
         if self.draining:
             return True
         if wake.thread_id.startswith(DM_SCOPE_PREFIX):
+            self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)
         if wake.thread_id.startswith(CHANNEL_SCOPE_PREFIX):
             return await self._open_scope_timers(wake, run_timer=self._run_channel_timer)
@@ -4769,6 +4792,31 @@ class DaimonBot(commands.Bot):
         )
         return True
 
+    async def _go_on_in_private(self, wake: WakeThread) -> None:
+        """Run what an answered request card lets go on in a private chat."""
+        from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+
+        cog = self.get_cog("DirectMessageCog")
+        if not isinstance(cog, DirectMessageCog):
+            return
+
+        async def tell(row: TaskContinuationRow, text: str) -> None:
+            user_id = int(row.requester_external_user_id)
+            user = self.get_user(user_id) or await self.fetch_user(user_id)
+            await user.send(view=notice_card(text), allowed_mentions=discord.AllowedMentions.none())
+
+        await dispatch_private_continuations(
+            self.runtime.sessionmaker,
+            self.runtime.anthropic,
+            tenant_id=wake.tenant_id,
+            platform="discord",
+            scope_id=wake.thread_id,
+            run_turn=cog.go_on,
+            sent_at=lambda i: discord.utils.snowflake_time(int(i)) if i.isdigit() else None,
+            tell=tell,
+            dispatch_errors=(discord.HTTPException,),
+        )
+
     async def _open_scope_timers(
         self, wake: WakeThread, *, run_timer: RunScopeTimer | None = None
     ) -> bool:
@@ -4788,8 +4836,10 @@ class DaimonBot(commands.Bot):
             now=datetime.now(UTC),
         )
         for row in rows:
+            if row.reason == "private_input_applied" and row.thread_id.startswith(DM_SCOPE_PREFIX):
+                continue  # `_go_on_in_private` runs it.
             if row.reason != "timer":
-                # Nothing but timers runs in a private scope; never leave one listed forever.
+                # Nothing else runs in a private scope; never leave one listed forever.
                 claim = await claim_wake(
                     self.runtime.sessionmaker,
                     idempotency_key=row.idempotency_key,
@@ -7275,7 +7325,7 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
-        if prepared.hosted_receiver_mounted and opening_receiver_candidate:
+        if prepared.hosted_reads_company_data and opening_receiver_candidate:
             prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
         elif (
             hosted_receiver_backend
@@ -7291,7 +7341,7 @@ class DaimonBot(commands.Bot):
 
         direct_mention_message_id = (
             str(request.message_id)
-            if (not hosted_receiver_backend or prepared.hosted_receiver_mounted)
+            if (not hosted_receiver_backend or prepared.hosted_reads_company_data)
             and typed_mention(self.user)
             and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
             else None

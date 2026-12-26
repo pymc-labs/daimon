@@ -122,6 +122,9 @@ class PersonalEvidenceRequest:
     tool: str | None
     arguments: dict[str, object] | None
     live: LiveGuild
+    callers: frozenset[str] | None = None
+    """The agent that calls through a connection; none where the person's own app does. None is a
+    call of the old tools, which the declaration's agents limit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +186,7 @@ class PreparedPersonalEvidence:
     tool: str | None
     arguments: dict[str, object] | None
     live: LiveGuild
+    callers: frozenset[str] | None
 
     @property
     def registration(self) -> PersonalRegistration:
@@ -269,8 +273,6 @@ def _settings_inputs(
         if (
             type(declaration) is not DoorServer
             or type(door) is not DoorSettings
-            or type(cast(object, declaration.agents)) is not tuple
-            or not all(_name(name) for name in declaration.agents)
             or type(cast(object, declaration.workspaces)) is not frozenset
             or type(cast(object, declaration.channel_scoped)) is not bool
             or type(cast(object, door.personal_claims)) is not bool
@@ -513,6 +515,7 @@ def prepare_personal_evidence(
         request.tool,
         arguments,
         request.live,
+        request.callers,
     )
 
 
@@ -1218,6 +1221,7 @@ async def calculate_personal_evidence(
             safety=prepared.safety,
             tool=prepared.tool,
             arguments=prepared.arguments,
+            callers=prepared.callers,
         )
         if tools is None:
             return "membership"
@@ -1226,7 +1230,7 @@ async def calculate_personal_evidence(
             known.add(prepared.tool)
         if (
             type(tools) is not PersonalTools
-            or not tools.agents
+            or not (tools.agents or prepared.callers == frozenset())
             or type(cast(object, tools.agents)) is not tuple
             or any(not _name(agent) for agent in tools.agents)
             or tuple(sorted(set(tools.agents))) != tools.agents

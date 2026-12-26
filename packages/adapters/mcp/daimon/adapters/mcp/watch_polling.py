@@ -13,10 +13,11 @@ import secrets
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import cast
 
 import discord
 import structlog
@@ -44,13 +45,20 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.artifact_pages.access import can_edit
 from daimon.core.artifact_pages.documents import build_list_query, check_tool_read
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.artifact_pages.standing import visitor_accounts
 from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
+from daimon.core.call_place import CallPlace
 from daimon.core.config import load_watches_settings
+from daimon.core.connections import calls
+from daimon.core.connections.agent_safety import connection_rule, inner_verdict
+from daimon.core.connections.agent_use import owner_turn
+from daimon.core.connections.calls import ByAgent, CallDeps
+from daimon.core.connections.model import Refused
 from daimon.core.continuity.poll_tools import (
     PAGE_DATA_TOOL,
     SourceChanged,
@@ -84,7 +92,7 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RelayBinding, relay_server_name
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mcp_tool_annotations import annotations_from_mcp
-from daimon.core.mcp_tool_call import McpToolSession, mcp_tool_session
+from daimon.core.mcp_tool_call import McpToolSession, mcp_tool_session, result_value
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -135,6 +143,11 @@ class PollAgentArchived(PollAccessRevoked):
 
 class CredentialMissing(Exception):
     """The owner's own key for this server is gone; pauses as `credential_missing`."""
+
+
+class SourceRefused(Exception):
+    """A connection does not let the agent read now: paused, or waiting for an admin. The text
+    says who can help. The watch tries again, as it does when a server is down."""
 
 
 class SourceBusy(Exception):
@@ -195,25 +208,155 @@ def operator_denied(policy: ToolSafetyPolicy, *, server_name: str, tool: str) ->
     )
 
 
-def attached_server(agent: Any, server_url: str, tool: str) -> str:  # noqa: ANN401 - MA agent
-    """The agent still attaches exactly one server at this canonical URL, whatever its
-    name, with the tool enabled. Returns that server's current name."""
-    servers = [server for server in agent.mcp_servers if same_ascii_mcp_url(server.url, server_url)]
-    if len(servers) != 1 or servers[0].name == DAIMON_SERVER_NAME:
+def attached_server(
+    servers: Sequence[AgentServer], server_url: str, tool: str, *, name: str | None = None
+) -> AgentServer:
+    """The one server the agent still has at this canonical URL, whatever its name, with the
+    tool enabled; `name` picks between connections at one URL. A connection says itself why
+    its tool may not be read, when it is read."""
+    found = [server for server in servers if same_ascii_mcp_url(server.address, server_url)]
+    found = [server for server in found if server.connection is None] or found
+    if len(found) > 1:
+        found = [s for s in found if s.connection is not None and s.name == name]
+    if len(found) != 1 or found[0].name == DAIMON_SERVER_NAME:
         raise PollAccessRevoked("Agent no longer attaches the watched server")
-    name = str(servers[0].name)
-    toolsets = [
-        entry
-        for entry in agent.tools
-        if entry.type == "mcp_toolset" and entry.mcp_server_name == name
-    ]
-    if len(toolsets) != 1:
-        raise PollAccessRevoked("Agent no longer attaches the watched server")
-    configs = [config for config in toolsets[0].configs if config.name == tool]
-    config = configs[0] if len(configs) == 1 else toolsets[0].default_config
-    if len(configs) > 1 or config is None or not config.enabled:
+    if found[0].connection is None and not found[0].allows(tool):
         raise PollAccessRevoked("Agent poll tool is disabled")
-    return name
+    return found[0]
+
+
+@dataclass(frozen=True, slots=True)
+class Watching:
+    """Whose watch reads, for which agent, and where it reports."""
+
+    tenant_id: uuid.UUID
+    agent_id: str
+    owner_account_id: uuid.UUID
+    platform: str
+    parent_channel_id: str
+    thread_id: str
+    delivery: str
+    #: None while it is being set up, so nothing its owner allowed for it counts yet.
+    id: uuid.UUID | None = None
+
+    @classmethod
+    def of(cls, watch: WatchRow) -> Watching:
+        return cls(
+            watch.tenant_id,
+            watch.agent_id,
+            watch.owner_account_id,
+            watch.platform,
+            watch.parent_channel_id,
+            watch.thread_id,
+            watch.delivery,
+            watch.id,
+        )
+
+    @property
+    def private(self) -> bool:
+        """Only the owner reads the report."""
+        return self.delivery == "dm" or is_dm_thread(self.platform, self.thread_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _Connection:
+    """The watched tool of a connection the owner reaches, read as a server of the definition
+    is. `own` is the session a watch opened with its owner's own key."""
+
+    deps: CallDeps
+    caller: ByAgent
+    server: AgentServer
+    tool: str
+    own: McpToolSession | None
+
+    async def list_tools(self) -> tuple[dict[str, JsonValue], ...]:
+        listed = None if self.own is None else await self.own.list_tools()
+        entry = await calls.readable(
+            self.deps, self.caller, self.server.name, self.tool, listed=listed
+        )
+        if isinstance(entry, Refused):
+            raise SourceRefused(entry.text)
+        return (dict(entry),)
+
+    async def call_tool(self, name: str, arguments: dict[str, JsonValue]) -> JsonValue:
+        if self.own is None:
+            done = await calls.call(
+                self.deps, self.caller, self.server.name, name, arguments, via="read"
+            )
+            if isinstance(done, Refused):
+                raise SourceRefused(done.text)
+            return result_value(done)
+        reason: calls.CallReason = "failed"
+        try:
+            value = await self.own.call_tool(name, arguments)
+            reason = "ran"
+            return value
+        finally:
+            assert self.server.connection is not None, "only a connection is read this way"
+            await calls.record(
+                self.deps.upstream.sessions,
+                self.caller,
+                connection_key=self.server.name,
+                tool=name,
+                reason=reason,
+                connection_id=self.server.connection.id,
+            )
+
+
+@asynccontextmanager
+async def open_watched(
+    runtime: McpRuntime,
+    watching: Watching,
+    server: AgentServer,
+    tool: str,
+    *,
+    credential: str,
+    relay: RelayBinding,
+    hold: TurnHold | None = None,
+) -> AsyncIterator[McpToolSession | _Connection]:
+    """The server a watch reads. A connection is used as itself, or as the watch's owner where
+    they sign in to it, for nobody asks: `credential` counts there only as the owner's own key."""
+    url = ascii_mcp_url(server.address)
+    token: str | None = None
+    if server.connection is None or credential == "owner":
+        token = await poll_credential(
+            runtime,
+            tenant_id=watching.tenant_id,
+            agent_id=watching.agent_id,
+            owner_account_id=watching.owner_account_id,
+            server_url=url,
+            credential=credential,
+            relay=relay,
+            hold=hold,
+        )
+    if server.connection is None:
+        async with open_source(url, token) as source:
+            yield source
+        return
+    deps = runtime.connections
+    if deps is None:
+        raise SourceRefused("Connections are not set up on this Daimon yet.")
+    private = watching.private
+    place = CallPlace(
+        watching.tenant_id,
+        "routine",
+        watching.platform,
+        "dm" if private else "thread",
+        watching.owner_account_id,
+        None,
+        None if private else watching.parent_channel_id,
+        None if private else watching.thread_id,
+    )
+    async with runtime.session_factory() as db:
+        task = None if watching.id is None else ("watch", str(watching.id))
+        turn = await owner_turn(db, place, watching.agent_id, task=task)
+    verdict = inner_verdict(runtime.session_factory, runtime.settings.tool_safety, turn)
+    caller = ByAgent(turn, verdict)
+    if credential != "owner":
+        yield _Connection(deps, caller, server, tool, None)
+        return
+    async with open_source(url, token) as own:
+        yield _Connection(deps, caller, server, tool, own)
 
 
 async def poll_credential(
@@ -369,11 +512,11 @@ async def _checked_watch_agent(runtime: McpRuntime, watch: WatchRow) -> BetaMana
 async def authorize_source(
     runtime: McpRuntime,
     watch: WatchRow,
-) -> tuple[AuthIdentity, ChannelReadPolicy, str | None, str]:
-    """Recheck access for every poll, before and after the read. Also returns the name
-    the agent attaches an MCP source under now (None for a native source) and the
-    agent's own name now."""
-    server_name: str | None = None
+) -> tuple[AuthIdentity, ChannelReadPolicy, AgentServer | None, str]:
+    """Recheck access for every poll, before and after the read. Also returns the server
+    there is at an MCP source now (None for a native source) and the agent's own
+    name now."""
+    server: AgentServer | None = None
     if watch.source in ("poll", "mcp_poll"):
         # The operator registry, read fresh each time: before and after every read.
         listed = require_listed(
@@ -426,7 +569,7 @@ async def authorize_source(
         if public_url is None:
             raise PollAccessRevoked("Daimon MCP endpoint unavailable")
         tool = str(watch.source_state.get("tool"))
-        servers = [server for server in agent.mcp_servers if server.name == DAIMON_SERVER_NAME]
+        servers = [s for s in agent.mcp_servers if s.name == DAIMON_SERVER_NAME]
         toolsets = [
             entry
             for entry in agent.tools
@@ -475,29 +618,33 @@ async def authorize_source(
     elif watch.source == "mcp_poll":
         server_url = str(watch.source_state["server_url"])
         tool = str(watch.source_state.get("tool"))
-        server_name = attached_server(agent, server_url, tool)
-        server_urls = {str(server.name): str(server.url) for server in agent.mcp_servers}
-        hidden = await resolve_hidden_mcp_server_names(
-            runtime.session_factory,
-            tenant_id=watch.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=watch.tenant_id, ma_agent_id=watch.agent_id),
-            account_id=watch.owner_account_id,
-            server_urls=server_urls,
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=watch.tenant_id, account_id=watch.owner_account_id
         )
-        if server_name in hidden:
+        held = usable_by(agent, reached)
+        server = attached_server(
+            held, server_url, tool, name=str(watch.source_state.get("server_name_at_enrollment"))
+        )
+        if await needs_own_sign_in(
+            runtime, held, server, watch.tenant_id, watch.agent_id, watch.owner_account_id
+        ):
             raise PollAccessRevoked("Watched server needs the owner's own sign-in")
-        if operator_denied(runtime.settings.tool_safety, server_name=server_name, tool=tool):
+        if operator_denied(runtime.settings.tool_safety, server_name=server.name, tool=tool):
             raise PollAccessRevoked("Poll tool is denied or pinned as a write")
         rules = agent_rule_lookup(
             runtime.session_factory,
             tenant_id=watch.tenant_id,
             agent_id=watch.agent_id,
             channel_id=watch.parent_channel_id,
-            server_urls={server_name: server_urls[server_name]},
+            server_urls={server.name: server.address},
         )
-        current = await rules(
-            ToolCall(tool_use_id="poll", server_name=server_name, tool_name=tool, input={})
-        )
+        call = ToolCall(tool_use_id="poll", server_name=server.name, tool_name=tool, input={})
+        if server.connection is None:
+            current = await rules(call)
+        else:
+            current, unread = await connection_rule(runtime.settings.tool_safety, call, rules)
+            if unread:
+                raise ToolFailedForNow("Daimon couldn't check the agent's tool rules. Try again.")
         if current is not None and current.rule != "allow":
             raise PollAccessRevoked("Poll tool requires approval or is denied")
     # Policy is read after all native/provider lookups, immediately before the
@@ -529,12 +676,34 @@ async def authorize_source(
         origin_channel_ids=frozenset({watch.parent_channel_id, watch.thread_id}),
     ):
         raise PollAccessRevoked("Poll source is sealed")
-    return auth, read, server_name, str(agent.name)
+    return auth, read, server, str(agent.name)
+
+
+async def needs_own_sign_in(
+    runtime: McpRuntime,
+    held: Sequence[AgentServer],
+    server: AgentServer,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    account_id: uuid.UUID,
+) -> bool:
+    """A server of the definition that its credential rule hides from this person. A connection
+    says so itself."""
+    if server.connection is not None:
+        return False
+    hidden = await resolve_hidden_mcp_server_names(
+        runtime.session_factory,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        account_id=account_id,
+        server_urls={s.name: s.address for s in held if s.connection is None},
+    )
+    return server.name in hidden
 
 
 async def _authorize_web_poll(
     runtime: McpRuntime, watch: WatchRow
-) -> tuple[AuthIdentity, ChannelReadPolicy, str | None, str]:
+) -> tuple[AuthIdentity, ChannelReadPolicy, AgentServer | None, str]:
     """A web watch polls only a page's data, as its owner: a member still in the workspace,
     not a visitor or an outsider. The read itself checks they can still use the page
     (`read_page_data`)."""
@@ -644,7 +813,12 @@ async def read_native(
 
 
 async def read_mcp(
-    runtime: McpRuntime, watch: WatchRow, *, server_name: str, credential: str, agent_name: str
+    runtime: McpRuntime,
+    watch: WatchRow,
+    *,
+    server: AgentServer,
+    credential: str,
+    agent_name: str,
 ) -> JsonValue:
     """One `tools/list` and one `tools/call` on the exact registered URL.
 
@@ -652,30 +826,28 @@ async def read_mcp(
     the owner approved and still say the tool only reads; the hint can only
     refuse. The token stays in this frame and is sent only by `open_source`.
     """
-    server_url = str(watch.source_state["server_url"])
     tool = str(watch.source_state["tool"])
+    watching = Watching.of(watch)
     arguments = TypeAdapter(dict[str, JsonValue]).validate_python(watch.source_state["arguments"])
     # A poll reports where the watch does, so a contained room's audience rule binds it
     # as it binds a turn there; a DM has no audience.
     hold = (
         None
-        if watch.delivery == "dm" or is_dm_thread(watch.platform, watch.thread_id)
+        if watching.private
         else TurnHold(watch.platform, watch.parent_channel_id, client=False, relay=True)
     )
-    with SOURCE_BUDGET.take(ascii_mcp_url(server_url)):
-        token = await poll_credential(
+    with SOURCE_BUDGET.take(ascii_mcp_url(server.address)):
+        async with open_watched(
             runtime,
-            tenant_id=watch.tenant_id,
-            agent_id=watch.agent_id,
-            owner_account_id=watch.owner_account_id,
-            server_url=server_url,
+            watching,
+            server,
+            tool,
             credential=credential,
             relay=RelayBinding(agent_name, watch_id=watch.id, owner=watch.owner_external_id),
             hold=hold,
-        )
-        async with open_source(ascii_mcp_url(server_url), token) as source:
+        ) as source:
             entry = await listed_read_tool(
-                runtime, source, server_name=server_name, tool=tool, arguments=arguments
+                runtime, source, server_name=server.name, tool=tool, arguments=arguments
             )
             if catalogue_digest(entry) != watch.source_state.get("catalogue_digest"):
                 raise SourceChanged("The watched tool changed after approval")
@@ -684,7 +856,7 @@ async def read_mcp(
 
 async def listed_read_tool(
     runtime: McpRuntime,
-    source: McpToolSession,
+    source: McpToolSession | _Connection,
     *,
     server_name: str,
     tool: str,
@@ -802,17 +974,17 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                     key=key,
                     evidence=evidence_fields,
                 )
-            auth, read, server_name, agent_name = await authorize_source(runtime, watch)
+            auth, read, server, agent_name = await authorize_source(runtime, watch)
             if not load_watches_settings().enabled:
                 return False
-            if server_name is None:
+            if server is None:
                 document = await read_native(runtime, auth, read, watch)
                 kind = "human_rows_v1"
             else:
                 document = await read_mcp(
                     runtime,
                     watch,
-                    server_name=server_name,
+                    server=server,
                     credential=listed.credential,
                     agent_name=agent_name,
                 )

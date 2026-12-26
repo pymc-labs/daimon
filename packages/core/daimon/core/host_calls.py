@@ -138,13 +138,26 @@ def json_block(text: str) -> str:
     return f"{fence}json\n{text}\n{fence}"
 
 
+def headline_words(text: str) -> str:
+    """`text` for a card's headline, which is printed in bold as it is: its marks show."""
+    return re.sub(r"([\\*_~`|\[\]()])", r"\\\1", text)
+
+
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
+    from daimon.core.confirmation import exact_json
     from daimon.core.posted_controls import CardButton, PostedCard
     from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
 
     page = row.tool_name == "artifact_publish"
-    args = json.dumps(canonical_args(row.reference.get("args", {})), indent=2, ensure_ascii=False)
+    args = canonical_args(row.reference.get("args", {}))
+    title, note = row.reference.get("title"), row.reference.get("note")
+    plain = row.platform == "web"  # its chat shows a card's words as they are
+    if note and not plain:
+        title, note = title and headline_words(title), headline_words(note)
+    # A note that says all the call does stands alone: nothing it leaves out may take effect.
+    shown = args if row.reference.get("values", True) else {}
+    values = exact_json(shown)
     facts = (
         (
             f"Page: {one_line(str(row.reference.get('page_name') or 'page'))}",
@@ -152,7 +165,10 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
             + one_line(str(row.reference.get("page_audience") or "Anyone with the link")),
         )
         if page
-        else (json_block(args),)
+        else (
+            *((note,) if note else ()),
+            *((values if plain else json_block(values),) if shown or not note else ()),
+        )
     )
     return PostedCard(
         kind="call",
@@ -160,7 +176,7 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
         headline=(
             f"{DAIMON_TOOL_TITLES['artifact_publish']}?"
             if page
-            else row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}"
+            else title or f"🔧 {row.agent_name} wants to run {row.tool_name}"
         ),
         facts=facts,
         buttons=(
@@ -226,6 +242,40 @@ class CallPress:
 def wake_key(card_id: uuid.UUID) -> uuid.UUID:
     """One wake per record; a later wake finds its calls already run and stays quiet."""
     return uuid.uuid5(uuid.NAMESPACE_URL, f"confirmed_call:{card_id}")
+
+
+#: On a card: when the agent asked, before anything the card says was read.
+ASKED_AT: Final[str] = "asked_at"
+
+#: On a card: the person's own message began the turn that asked (`agent_use.own_turn`).
+OWN_TURN: Final[str] = "own_turn"
+
+
+async def card_behind(
+    session: AsyncSession, origin: TurnOriginRow, *, now: dt.datetime
+) -> HostCallCardRow | None:
+    """The card whose approval started `origin`'s turn: that turn took its wake's claim as its
+    id. None for every other turn, and for a card of someone else, another place or agent."""
+    from daimon.core.stores import host_call_cards as cards
+    from daimon.core.stores.task_continuations import get_running_wake_row
+
+    wake = await get_running_wake_row(
+        session, tenant_id=origin.tenant_id, platform=origin.platform,
+        thread_id=origin.thread_id, owner=origin.id.hex, now=now,
+    )  # fmt: skip
+    if wake is None or wake.reason != "confirmed_call":
+        return None
+    held = await cards.list_cards(session, tenant_id=origin.tenant_id, thread_ids=(wake.thread_id,))
+    return next(
+        (
+            card
+            for card in held
+            if wake_key(card.id) == wake.idempotency_key
+            and card.requester_account_id == origin.account_id
+            and card.executing_ma_agent_id == origin.responder_ma_agent_id
+        ),
+        None,
+    )
 
 
 async def press_host_call(

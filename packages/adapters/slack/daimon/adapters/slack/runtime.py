@@ -13,9 +13,12 @@ import httpx
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
 from daimon.adapters.slack.output_delivery import NoticeKeys
+from daimon.adapters.slack.tool_confirmation import SlackConfirmationCards
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -23,7 +26,6 @@ from daimon.core.dm_debounce import DmBursts
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
-from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.output_delivery import NoticedFiles
@@ -61,9 +63,6 @@ class SlackRuntime:
     # empty (no deployment fallback) so existing construction sites stay valid;
     # build_runtime always parses the real defaults/config.yaml.
     deployment_default: DeploymentDefault = field(default_factory=DeploymentDefault)
-    # The MCP token form's live check; None (tests) means "do not probe".
-    # Production wires `daimon.core.mcp_oauth.probe_bearer_token`.
-    mcp_token_probe: McpTokenProbe | None = None
     # One connection pool for every workspace's per-event AsyncWebClient; None
     # (tests) lets slack_sdk open a throwaway session per call.
     slack_http: aiohttp.ClientSession | None = None
@@ -71,10 +70,15 @@ class SlackRuntime:
     group_members: GroupMembersCache = field(default_factory=GroupMembersCache)
     # The messages each person sent in each direct message that no turn has answered yet.
     dm_bursts: DmBursts[tuple[str, str, str], dict[str, Any]] = field(default_factory=new_dm_bursts)
+    # Approval cards awaiting a click, in threads and private chats alike.
+    confirmations: SlackConfirmationCards = field(default_factory=SlackConfirmationCards)
     # Output-delivery notice dedup per thread, and each oversize output announced once; both
     # last as long as the process, in a thread and in a private chat alike.
     notice_keys: NoticeKeys = field(default_factory=NoticeKeys)
     noticed_files: NoticedFiles = field(default_factory=NoticedFiles)
+    # Connections, made once so every press and card shares one; None where no encryption
+    # key is set.
+    connections: CallDeps | None = None
 
     @cached_property
     def fernet(self) -> MultiFernet:
@@ -240,8 +244,13 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
                 resolver_cache=resolver_cache,
                 turn_deps=turn_deps,
                 deployment_default=deployment_default,
-                mcp_token_probe=probe_bearer_token,
                 slack_http=slack_http,
+                connections=build_connection_deps(
+                    sessions=sm,
+                    client=anthropic,
+                    fernet=turn_deps.fernet,
+                    settings=settings,
+                ),
             )
         finally:
             await finish_cleanup(

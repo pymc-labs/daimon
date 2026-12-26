@@ -91,6 +91,7 @@ from daimon.core.session_snapshot import (
     private_chat_shared_memory_read_only,
     session_mcp_servers,
 )
+from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -133,16 +134,16 @@ from daimon.core.turn.agent_notices import (
 from daimon.core.turn.approvals import (
     DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
+    OwnCardFor,
     RoomWriteHost,
     admitted_page_publish,
     agent_rule_lookup,
+    attached_pause,
     channel_for_tool_rules,
     chat_tool_confirmation,
-    decide_door_pause,
     decide_room_write,
     declared_write,
     door_posture,
-    installed_read_pause,
     read_pause_stamp,
     refuse_routine_file_edits,
     skill_update_lookup,
@@ -178,7 +179,7 @@ from daimon.core.turn.lifecycle import (
     TurnLifecycle,
     acknowledge,
 )
-from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
+from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
 from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
@@ -769,6 +770,73 @@ def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: b
             return search_off_block("unattended")
         return sources_block()
     return sources_prefix(on=native_searches(native) if native is not None else wanted)
+
+
+async def _connections(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    origin_id: uuid.UUID | None,
+    tenant_id: uuid.UUID,
+    platform: str,
+    attended: bool,
+    recheck: Callable[[], Awaitable[None]],
+) -> tuple[str, AskNamed | None]:
+    """What this message is told of the connections the agent can use (`connections_line`), and
+    how to ask some of them about it. Nothing for a turn whose caller registered no record: a
+    routine, a workflow step and an agent chat say it in the message they send. What cannot be
+    read costs the turn this line, never the turn."""
+    # Deferred: the connection rules import the turn's own machinery.
+    from daimon.core.connections.agent_use import turn_on_record
+    from daimon.core.connections.turn_line import connections_line
+
+    settings, ask = deps.settings, deps.named_context
+    if origin_id is None or settings is None:
+        return "", None
+    human = admission.grant is not None and admission.grant.human_invocation
+    try:
+        async with deps.sessionmaker() as session:
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=admission.hold and admission.hold.channel_id,
+                now=datetime.now(UTC),
+                shared=admission.shared_owner is not None,
+                starts=(human, attended),
+            )
+    except Exception:  # named boundary: the message goes out without the line
+        log.warning("connection.line_read_failed", exc_info=True)
+        return "", None
+    if found is None:
+        return "", None
+    turn = found[1]
+
+    async def asked(*, thread_scope: str, prompt: str) -> str:
+        assert ask is not None, "passed only with it"
+        try:
+            await recheck()
+            # Only what was a server of this agent, which was asked before each message then.
+            async with deps.sessionmaker() as session:
+                moved = await connection_moves.list_moves(
+                    session, tenant_id=tenant_id, agent_id=turn.agent_id
+                )
+            had = {row.connection_id for row in moved if row.entry and not row.undone_at}
+            return await ask(
+                turn,
+                deps.tool_safety,
+                connections=had - {None},
+                thread_scope=thread_scope,
+                prompt=prompt,
+            )
+        # Boundary, as in `mcp_context`: a read that fails costs the turn its context only.
+        except Exception as err:
+            log.warning("mcp_context.failed", server=None, error=type(err).__name__)
+            return ""
+
+    line = await connections_line(deps.sessionmaker, settings, turn)
+    return line, None if ask is None else asked
 
 
 def _install_audience_gate(
@@ -2270,6 +2338,13 @@ async def run_prepared_turn_impl(
     # The mux persistence of the attempt now running; while it waits for a
     # thread lease held by another turn, this turn runs nothing on its mapping.
     active_persistence_cell: list[TurnPersistence | None] = [None]
+    # The running attempt's own-card decider: each attempt makes one for its session.
+    own_card_cell: list[OwnCardFor | None] = [None]
+    has_doors = deps.settings is not None and bool(deps.settings.mcp_identity.doors)
+
+    async def own_card(call: ToolCall) -> ToolConfirmationResult:
+        decide = own_card_cell[0]
+        return DOOR_WRITE_DENIED if decide is None else await decide(call)
 
     # A replacement session's first user message opens with daimon's framing
     # for the work it inherited (`daimon.core.handoff_context`). Empty for
@@ -2287,7 +2362,10 @@ async def run_prepared_turn_impl(
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
         if deps.settings is not None:
-            observation.tool_titles = deps.settings.mcp_identity.tool_titles
+            observation.tool_titles = {
+                **observation.tool_titles,
+                **deps.settings.mcp_identity.tool_titles,
+            }
     entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
     entry_policy = capability_policy(
         entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
@@ -2408,12 +2486,23 @@ async def run_prepared_turn_impl(
         else None
     )
     briefing_cell: list[tuple[Admission, str]] = []
+    # Read before a provider turn with no record is given one (`provider_origin`).
+    callers_origin = current_origin_id.get()
 
     async def briefing(admission: Admission, attempt_cancel: asyncio.Event) -> str:
         # Asked just before a send, past its lease wait and under the ceiling; a
         # recovery on the same admission re-sends the same answer.
         if briefing_cell and briefing_cell[0][0] is admission:
             return briefing_cell[0][1]
+        line, named = await _connections(
+            deps,
+            admission,
+            origin_id=callers_origin,
+            tenant_id=tenant_id,
+            platform=platform,
+            attended=not unattended,
+            recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
+        )
         text = await mcp_context_prefix(
             deps.turn_context,
             admission,
@@ -2431,7 +2520,11 @@ async def run_prepared_turn_impl(
             ),
             cancel=attempt_cancel,
             mounted=_mounted_connectors(prepared),
+            named=named,
         )
+        # A watch's report and a finished job's turn may call no tool of a connection.
+        if watch_row is None and job_row is None:
+            text = line + text
         briefing_cell[:] = [(admission, text)]
         return text
 
@@ -2532,11 +2625,16 @@ async def run_prepared_turn_impl(
             )
 
         async def decide_generated(
-            call: ToolCall, slot: DeclaredReceiver
+            call: ToolCall, slot: DeclaredReceiver | None = None
         ) -> ToolConfirmationResult:
-            from daimon.core.door_selection import PRIVATE_DRAFT
+            """Decide a declared server's own tool, which came through the server's connection.
+            `slot` is the server a session from before connections still has attached. Both show
+            the same cards."""
+            from daimon.core.door_selection import PRIVATE_DRAFT, private_write_permitted
 
-            assert snapshot is not None
+            server = call.server_name
+            if snapshot is None or server is None or (slot is not None and slot.name != server):
+                return DOOR_WRITE_DENIED
             denied = ToolConfirmationResult(
                 allow=False, deny_message="You can't use this tool here."
             )
@@ -2547,7 +2645,7 @@ async def run_prepared_turn_impl(
             if (
                 settings is not None
                 and (call.tool_name != PRIVATE_DRAFT or not private)
-                and (declared := declared_write(settings, slot.name, call.tool_name)) is not None
+                and (declared := declared_write(settings, server, call.tool_name)) is not None
             ):
                 if (
                     room_write is None
@@ -2578,6 +2676,7 @@ async def run_prepared_turn_impl(
                     stopped=write_stopped,
                     turn_ends_at=turn_ends_at,
                     clock=now,
+                    connection=effective_session if slot is None else None,
                 )
                 if result.retire_unsent is not None:
                     pending_writes[call.tool_use_id] = result.retire_unsent
@@ -2598,7 +2697,7 @@ async def run_prepared_turn_impl(
                     attempt_cancel.is_set()
                     or cancel.is_set()
                     or not private_receiver_listing(admission, thread_id)
-                    or slot not in snapshot.receiver_bindings
+                    or not (slot is None or slot in snapshot.receiver_bindings)
                     or settings is None
                 ):
                     return denied
@@ -2606,17 +2705,22 @@ async def run_prepared_turn_impl(
                     (
                         entry
                         for entry in eligible_door_registrations(settings)
-                        if entry.name == slot.name
+                        if entry.name == server
                     ),
                     None,
                 )
                 if registration is None:
                     return denied
-                write_caller = None
                 declaration = door_declaration(settings, registration)
                 asks_first = declaration is not None and may_run_under_sitting(
                     dict(declaration.door.tools).get(call.tool_name)
                 )
+                if not asks_first and (slot is None or call.tool_name != PRIVATE_DRAFT):
+                    return (
+                        denied
+                        if slot is None
+                        else attached_pause(call, settings=settings, policy=deps.tool_safety)
+                    )
                 cards = room_write.file_edits if room_write is not None else None
                 if asks_first and (
                     cards is None
@@ -2626,40 +2730,37 @@ async def run_prepared_turn_impl(
                     or snapshot.memory_scope is not None
                 ):
                     return DOOR_WRITE_DENIED
-                if call.tool_name == PRIVATE_DRAFT or asks_first:
-                    owner = READ_BINDING_OWNER.get()
-                    if (
-                        not private_pause_stamped
-                        or owner is None
-                        or owner is not current_execution_flags.get()
-                        or current_execution_origin_id.get() != origin_id
-                    ):
-                        return denied
-                    write_caller = CallPlace(
-                        tenant_id,
-                        "turn",
-                        "discord",
-                        "dm",
-                        admission.account_id,
-                        external_user_id,
-                        None,
-                        thread_id,
-                        attended=True,
-                    )
-                permitted = False
+                owner = READ_BINDING_OWNER.get()
+                if (
+                    not private_pause_stamped
+                    or owner is None
+                    or owner is not current_execution_flags.get()
+                    or current_execution_origin_id.get() != origin_id
+                ):
+                    return denied
+                write_caller = CallPlace(
+                    tenant_id,
+                    "turn",
+                    "discord",
+                    "dm",
+                    admission.account_id,
+                    external_user_id,
+                    None,
+                    thread_id,
+                    attended=True,
+                )
                 try:
-                    if write_caller is not None:
-                        placed = await private_write_place_permits(
-                            deps.sessionmaker,
-                            write_caller,
-                            registration,
-                            agent_id=admission.agent.id,
-                            tool=call.tool_name,
-                            clock=now,
-                        )
-                        if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
-                            return DOOR_CHECK_UNAVAILABLE
-                        permitted = placed is True
+                    placed = await private_write_place_permits(
+                        deps.sessionmaker,
+                        write_caller,
+                        registration,
+                        agent_id=admission.agent.id,
+                        tool=call.tool_name,
+                        clock=now,
+                    )
+                    if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
+                        return DOOR_CHECK_UNAVAILABLE
+                    permitted = placed is True
                     live = await effective_session()
                 except (ScopeViolation, UnsupportedCapability):
                     return denied
@@ -2668,23 +2769,17 @@ async def run_prepared_turn_impl(
                     return DOOR_CHECK_UNAVAILABLE
                 if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
                     return denied
-                if snapshot.declared_receivers and settings.mcp.public_url is not None:
-                    registration = registration.for_session(str(settings.mcp.public_url))
-                result = installed_read_pause(
-                    call,
-                    slot,
-                    registration,
-                    declaration,
-                    agent_name=snapshot.agent_name,
-                    servers=live.agent.mcp_servers,
-                    tools=live.agent.tools,
-                    policy=deps.tool_safety,
-                    private_draft=permitted and not asks_first,
-                    private=not unattended,
-                    file_edit=permitted and asks_first,
-                )
-                if not asks_first or not result.allow:
-                    return result
+                if not asks_first:
+                    return attached_pause(
+                        call,
+                        settings=settings,
+                        policy=deps.tool_safety,
+                        private_draft=permitted,
+                    )
+                if not permitted or not private_write_permitted(
+                    deps.tool_safety, server=server, tool=call.tool_name
+                ):
+                    return denied
                 if cards is None or pause_pin is None or declaration is None:
                     return denied
                 pin, stamp = pause_pin
@@ -2699,7 +2794,7 @@ async def run_prepared_turn_impl(
                         stamp.author_id,
                         pin.thread_id,
                         pin.agent_id,
-                        slot.name,
+                        server,
                         "chat",
                     ),
                     workspace_id=workspace.partition(":")[2],
@@ -2708,32 +2803,9 @@ async def run_prepared_turn_impl(
                     stopped=write_stopped,
                     wait_s=min(deps.tool_safety.confirmation_timeout_s, turn_ends_at - loop_time),
                 )
-            owner = READ_BINDING_OWNER.get()
-            active = (
-                pause_pin
-                if owner is not None
-                and owner is current_execution_flags.get()
-                and current_execution_origin_id.get() == origin_id
-                and not attempt_cancel.is_set()
-                and not cancel.is_set()
-                else None
-            )
-            result = await decide_door_pause(
-                call,
-                slot,
-                sessions=deps.sessionmaker,
-                settings=deps.settings,
-                policy=deps.tool_safety,
-                snapshot=snapshot,
-                pin=active,
-                read_session=effective_session,
-                clock=now,
-            )
-            if result.allow and (
-                attempt_cancel.is_set() or cancel.is_set() or pause_pin is not active
-            ):
-                return denied
-            return result
+            if slot is None or slot not in snapshot.receiver_bindings:
+                return DOOR_WRITE_DENIED
+            return attached_pause(call, settings=settings, policy=deps.tool_safety)
 
         # Host built-ins follow `ENTRY_POINT_POLICY` when nobody attends; set below.
         host_builtins = [not unattended]
@@ -2841,7 +2913,7 @@ async def run_prepared_turn_impl(
                         revision = admission.backend_revision
                         hosted_stamp = (
                             grant is None
-                            and prepared.hosted_receiver_mounted
+                            and prepared.hosted_reads_company_data
                             and mapping_id is None
                             and session_id == prepared.ma_session_id
                             and not unattended
@@ -2931,7 +3003,6 @@ async def run_prepared_turn_impl(
                                 and mapping.platform == "discord"
                                 and mapping.thread_id == thread_id
                                 and mapping.effective_config is not None
-                                and mapping.effective_config.declared_receivers
                                 and lease is not None
                                 and lease.slot.thread.channel.channel_id
                                 == (mapping.channel_id or "")
@@ -2974,7 +3045,7 @@ async def run_prepared_turn_impl(
                             and lease is not None
                             and mapping_id is not None
                             and snapshot is not None
-                            and snapshot.receiver_bindings
+                            and (snapshot.receiver_bindings or has_doors)
                             and snapshot.chat_session_id == stamped_binding[0]
                             and admission.grant is not None
                             and admission.hold is None
@@ -3279,10 +3350,11 @@ async def run_prepared_turn_impl(
                         posture = door_posture(
                             posture, receivers=receivers, decide=decide_generated
                         )
-                        if room_write is not None:
-                            posture = replace(posture, on_render=finish_writes)
+                    if room_write is not None and (receivers or has_doors):
+                        posture = replace(posture, on_render=finish_writes)
                     if unattended_file_edits:
                         posture = refuse_routine_file_edits(posture, unattended_file_edits)
+                own_card_cell[0] = decide_generated
                 with persistence.activate():
                     yield posture
 
@@ -3310,6 +3382,7 @@ async def run_prepared_turn_impl(
                 tool_safety=deps.tool_safety,
                 public_url=deps.public_url,
                 confirmed_tools=confirmed_tools,
+                toolset=prepared.admission.toolset,
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)
@@ -3408,6 +3481,9 @@ async def run_prepared_turn_impl(
                 tool_confirmation, tool_allowlist=_JOB_ALLOWLIST if job_row is not None else None
             )
         else:
+            # Deferred: the connection rules import the turn's own machinery.
+            from daimon.core.connections.agent_safety import connection_card_lookup
+
             tool_confirmation = chat_tool_confirmation(
                 deps.tool_safety,
                 provider_permissions=(
@@ -3424,6 +3500,17 @@ async def run_prepared_turn_impl(
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
+                connection_card_for=connection_card_lookup(
+                    deps.sessionmaker,
+                    deps.settings,
+                    origin_id=current_origin_id.get(),
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    held=prepared.admission.hold and prepared.admission.hold.channel_id,
+                    client=deps.anthropic,
+                    admin=prepared.admission.is_admin,
+                ),
+                own_card_for=own_card,
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),
                 rules_for=(
@@ -3662,6 +3749,7 @@ async def run_prepared_turn_impl(
             active_session_id_cell[0] = new_session_id
             active_mapping_id_cell[0] = new_mapping_id
             active_persistence_cell[0] = None
+            own_card_cell[0] = None
             recovered_cell[0] = True
             if recovery.crossed_space and crossings is not None:
                 crossings.append(len(SEND_SUCCEEDED.get() or ()))

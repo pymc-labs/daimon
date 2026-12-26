@@ -216,10 +216,11 @@ def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
 
 
 def test_one_tick_runs_every_pass_of_the_loop() -> None:
-    """`--once` runs the passes the loop runs, each loop's by its one-pass form."""
+    """`--once` runs the passes the loop runs, each loop's by its one-pass form. It moves no
+    servers, as each run would look at every agent again: a turn moves its own agent's."""
     one_pass = {"_workflow_loops": "_workflows_once"}
     loop = {one_pass.get(step, step) for step in tick_step_names(_main_source())}
-    assert loop - once_step_names(_main_source()) == set()
+    assert loop - once_step_names(_main_source()) == {"server_move.move_servers"}
 
 
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:

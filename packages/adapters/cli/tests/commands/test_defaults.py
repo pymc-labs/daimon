@@ -534,9 +534,9 @@ def _install_verify_tenant_defaults(
         *,
         tenant_id: uuid.UUID,
         public_url: str | None = None,
-        door_names: frozenset[str],
+        settings: object,
     ) -> ApplyReport:
-        assert door_names == frozenset()
+        assert settings is not None
         calls.append(tenant_id)
         outcome = reports[tenant_id]
         if isinstance(outcome, Exception):

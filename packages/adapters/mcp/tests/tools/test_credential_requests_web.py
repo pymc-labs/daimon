@@ -194,4 +194,3 @@ async def test_only_the_key_request_is_offered_in_web_turns() -> None:
     credential_requests.register_credential_request_tools(mcp, MagicMock())
     tags = {tool.name: tool.tags for tool in await mcp.list_tools()}
     assert "web" in tags["request_agent_key"], "web turns can ask for a key"
-    assert "web" not in tags["request_mcp_token"], "connections stay on chat apps"

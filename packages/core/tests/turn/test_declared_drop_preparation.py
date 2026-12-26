@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     AgentBackendService,
@@ -16,6 +17,7 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.config import McpSettings
 from daimon.core.errors import TurnError
+from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.scope import ResolvedConfig
@@ -83,6 +85,41 @@ async def _as_record(native, sessions, tenant_id, provider="gemini"):
     )
 
 
+#: What Daimon's server lists for an isolated agent where Daimon runs its tools.
+ISOLATED_TOOLS = (*sorted(ISOLATED_AGENT_TOOLS), *HOST_MEMORY_TOOLS)
+
+
+#: An isolated agent where neither connections nor a memory of its own is set up.
+NOTHING_SERVED = {"isolated": True, "connections": "off", "memory": False}
+
+
+def isolated_tools_of(request) -> tuple[str, ...]:
+    """What the test's Daimon server adds for the isolated agent of `isolated_params`."""
+    callspec = getattr(request.node, "callspec", None)
+    params = callspec.params.get("switched_request", {}) if callspec is not None else {}
+    if not params.get("isolated"):
+        return ()
+    return ISOLATED_TOOLS if params.get("memory", True) else tuple(ISOLATED_AGENT_TOOLS)
+
+
+def isolated_params(params):
+    """`params` for an isolated agent: one marked after it had Daimon's server, where the
+    workspace has connections on and where it has not, and one made without that server."""
+    own = [tool for tool in params["tools"] if tool["type"] != "mcp_toolset"]
+    daimon = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "configs": [],
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    }
+    marked = {**params, "isolated": True, "tools": [*own, daimon]}
+    return [
+        pytest.param({**marked, "connections": "off"}, id="connections off"),
+        pytest.param({**marked, "connections": "on"}, id="connections on"),
+        pytest.param({**marked, "connections": "on", "tools": own}, id="made isolated"),
+    ]
+
+
 @pytest.fixture
 async def switched_request(owned, request):
     params = getattr(request, "param", {})
@@ -118,6 +155,10 @@ async def switched_request(owned, request):
         native = await _as_record(
             native, sessions, identity.tenant_id, provider=params.get("record_provider", "gemini")
         )
+    if params.get("isolated"):
+        from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+
+        native.metadata[MA_METADATA_KEY_ISOLATED] = "true"
     environment = ma_environment(tenant_id=identity.tenant_id)
     if "execution_identity" in params:
         from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -210,6 +251,24 @@ async def switched_request(owned, request):
                     content="s3cret",
                     set_by_account_id=None,
                 )
+        if "connections" in params:  # the workspace's setting, read as a turn reads it
+            from daimon.core.features.snapshot import FeaturePlace
+            from daimon.core.stores.feature_values import FeatureTarget, set_feature_value
+            from daimon.core.turn.admission import place_features
+
+            async with sessions.begin() as db:
+                await set_feature_value(
+                    db,
+                    tenant_id=identity.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="connections",
+                    value=params["connections"],
+                    set_by=None,
+                    surface="cli",
+                )
+            place = FeaturePlace(identity.tenant_id, platform, channel_id, None)
+            features = await place_features(request.deps, place, native)
+            request = replace(request, admission=replace(admitted, features=features))
         source = await capture_preparation_source(request, fresh=True)
         assert source.agent_id == derive_agent_uuid(
             tenant_id=identity.tenant_id, ma_agent_id=native.id

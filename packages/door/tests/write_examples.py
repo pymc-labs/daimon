@@ -621,7 +621,7 @@ EXAMPLES = [
     example(84, "invalid-github-id", "a GitHub account number written as a JSON number",
         refused("document", "document_unreadable"), signed=document({**NO_EMAIL,
         "github_id": 456})),
-    example(85, "personal-write-allowed", "a change a person approved in their own client, on a "
+    example(85, "personal-write-allowed", "a change a person's own client sent, on a "
         "server that lets them make this one", ran("records_add", json.loads(APPROVED)),
         signed=document(caller=PERSONAL, place=PRIVATE, operation=card()), tool="records_add",
         approved=APPROVED, personal_writes=["records_add"]),

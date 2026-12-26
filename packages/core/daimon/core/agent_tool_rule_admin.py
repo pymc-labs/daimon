@@ -1,7 +1,9 @@
 """An agent's own tool rules, the ones that apply in every channel and, by scope, in routines.
 
 Admin only. A channel's rules are set in its settings (`channel_settings`), not here.
-A tool is `connection/tool` on a connection the agent has, Daimon's own included.
+A tool is `connection/tool` on a connection the agent has, Daimon's own included. While tool
+safety or agent rules are off, only the rules for a connection's tools can be set, listed
+or cleared; they count either way.
 """
 
 from __future__ import annotations
@@ -10,8 +12,10 @@ from daimon.core.agent_admin import require_admin
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
-from daimon.core.channel_settings import tool_server_url
+from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import connections as connection_store
 from pydantic import BaseModel, ConfigDict
 
 _OFF = "Tool rules are off on this install."
@@ -24,23 +28,58 @@ class AgentRule(BaseModel):
     rule: store.Rule | None
     scope: store.Scope
     revision: int
+    active: bool
 
 
-def _doc(row: store.AgentToolRule) -> AgentRule:
-    return AgentRule(tool=row.tool_key, rule=row.rule, scope=row.scope, revision=row.revision)
+class RuleChoice(BaseModel):
+    """A tool a rule can name, `connection/tool`, with the words a person picks it by."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tool: str
+    label: str
+
+
+def _doc(row: store.AgentToolRule, *, active: bool) -> AgentRule:
+    return AgentRule(
+        tool=row.tool_key, rule=row.rule, scope=row.scope, revision=row.revision, active=active
+    )
 
 
 async def list_agent_rules(
-    deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: str
+    deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: str, enabled: bool
 ) -> list[AgentRule]:
-    """The agent's rules that hold in every channel."""
+    """The agent's rules that hold in every channel; `active` is whether each one counts."""
     require_admin(actor, "Tool rules")
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     async with deps.session_factory() as session:
         rows = await store.list_rules(
             session, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
         )
-    return [_doc(r) for r in rows if r.channel_id is None]
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
+        return [
+            _doc(r, active=rule_counts(urls, r.server_url, tool_safety=enabled))
+            for r in rows
+            if r.channel_id is None
+        ]
+
+
+async def connection_choices(deps: AgentEditDeps, *, actor: AgentActor) -> list[RuleChoice]:
+    """The tools of the workspace's connections a rule can name: those an admin let run."""
+    require_admin(actor, "Tool rules")
+    async with deps.session_factory() as session:
+        found: list[RuleChoice] = []
+        for conn in await connection_store.list_connections(session, tenant_id=actor.tenant_id):
+            if conn.withdrawn:
+                continue
+            tools = await connection_store.list_tools(
+                session, tenant_id=actor.tenant_id, connection_id=conn.id
+            )
+            names = sorted(
+                {t.name for t in tools if t.level in ("ask", "full") and t.name != INSTRUCTIONS}
+            )
+            found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
+        return found
 
 
 async def set_agent_rule(
@@ -57,8 +96,6 @@ async def set_agent_rule(
 ) -> AgentRule:
     """Set (None: clear) the agent's rule on `tool`; `expected_revision` 0 means no rule yet."""
     require_admin(actor, "Tool rules")
-    if not enabled:
-        raise AgentEditError(_OFF, kind="invalid")
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Tool rules")
     async with deps.session_factory.begin() as session:
@@ -69,14 +106,22 @@ async def set_agent_rule(
             tool_key=tool,
             channel_id=None,
         )
+        url: str | None
         try:
             url = (
                 existing.server_url
                 if existing is not None and rule is None
-                else tool_server_url(target.agent, tool)
+                else await tool_server_url(
+                    session, tenant_id=actor.tenant_id, agent=target.agent, tool_key=tool
+                )
             )
         except ChannelChangeRefused as exc:
-            raise AgentEditError(str(exc), kind="invalid") from exc
+            if enabled:
+                raise AgentEditError(str(exc), kind="invalid") from exc
+            url = None
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
+        if url is None or not rule_counts(urls, url, tool_safety=enabled):
+            raise AgentEditError(_OFF, kind="invalid")
         try:
             row = await store.set_rule(
                 session,
@@ -97,4 +142,4 @@ async def set_agent_rule(
                 "This rule changed since you opened it. Reload and try again.", kind="stale"
             ) from exc
         await audited(session, target.agent.name)
-    return _doc(row)
+    return _doc(row, active=True)

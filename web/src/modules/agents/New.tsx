@@ -69,7 +69,7 @@ export function NewAgent() {
                   <span className="block truncate text-xs text-muted-foreground">{x.purpose || "Empty agent"}</span>
                 </span>
                 <span className="text-[11px] text-faint tabular">
-                  {x.id === "blank" ? x.model : `${x.skills} ${x.skills === 1 ? "skill" : "skills"}, ${x.servers} ${x.servers === 1 ? "server" : "servers"}, ${x.model}`}
+                  {x.id === "blank" ? x.model : `${x.skills} ${x.skills === 1 ? "skill" : "skills"}, ${x.model}`}
                 </span>
               </button>
             ))}

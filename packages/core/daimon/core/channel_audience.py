@@ -35,9 +35,11 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
+from daimon.core.stores.platform_names import get_channel_row
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import member_is_internal
+from daimon.core.teams_threads import is_group_chat
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -191,6 +193,30 @@ async def settled_audience(
         thread_id=thread_id,
         mode=mode,
         public_thread=public_thread,
+    )
+
+
+async def teams_audience(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_id: str
+) -> ChannelAudience:
+    """The audience of a Teams room with no record in the registry, from the channel's kind.
+
+    A shared channel has members of other organizations, and a group chat may have them. Only
+    a standard or private channel is its team's own; one whose kind Teams has not told us yet
+    is contained and not known. Connections ask this. The turn hold does not: Teams turns are
+    not held yet, and there no record means open.
+    """
+    if is_group_chat(channel_id):
+        return ChannelAudience(contained=True, known=True, narrow=False, source="facts")
+    row = await get_channel_row(
+        session, tenant_id=tenant_id, platform="teams", channel_id=channel_id
+    )
+    kind = None if row is None else row.kind
+    return ChannelAudience(
+        contained=kind not in ("standard", "private"),
+        known=kind in ("standard", "private", "shared"),
+        narrow=False,
+        source="facts",
     )
 
 
@@ -427,4 +453,5 @@ __all__ = [
     "person_standing",
     "requester_standing",
     "settled_audience",
+    "teams_audience",
 ]

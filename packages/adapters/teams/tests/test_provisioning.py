@@ -15,6 +15,7 @@ from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
+from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -51,9 +52,9 @@ async def _provision(
             defaults_root=Path("defaults"),
             deployment_default=DeploymentDefault(agent_name="daimon"),
             public_url=None,
-            door_names=frozenset(),
             entra_tenant_id=ENTRA_TENANT_ID,
             signup_credit=Decimal("0"),
+            settings=make_settings(),
             admin_ids=admins,
         )
     return await get_tenant_liveness(db_factory, TENANT)

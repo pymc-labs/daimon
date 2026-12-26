@@ -44,10 +44,12 @@ from daimon.core.channel_settings import (
     add_skill,
     clear_provider_pin,
     clear_thread_override,
+    connection_urls,
     list_thread_overrides,
     provider_pin,
     remove_skill,
     retire_channel_copy,
+    rule_counts,
     set_environment,
     set_provider_pin,
     set_tool_rule,
@@ -125,10 +127,15 @@ class ToolRuleJson(BaseModel):
     rule: Literal["allow", "ask", "deny"] | None
     scope: Literal["chat", "chat_and_routines"]
     revision: int
+    active: bool
+    """Whether the rule counts: tool safety with agent rules is on, or it is a connection's."""
 
 
 class ToolRulesJson(BaseModel):
     editable: bool
+    active: bool
+    """Tool safety with agent rules is on; if not, only rules for `connection_urls` can be kept."""
+    connection_urls: list[str]
     rules: list[ToolRuleJson]
 
 
@@ -448,6 +455,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
             rules = await tool_rules.list_rules(db, tenant_id=tenant_id, channel_id=channel_id)
+            urls = await connection_urls(db, tenant_id=tenant_id)
             pin = await provider_pin(
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
@@ -517,7 +525,9 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
             approvals=approvals,
             skills=[SkillJson(skill_id=s.skill_id, name=s.name) for s in skills],
             tool_rules=ToolRulesJson(
-                editable=tool_safety() and is_admin(caller.role),
+                editable=is_admin(caller.role),
+                active=tool_safety(),
+                connection_urls=sorted(urls),
                 rules=[
                     ToolRuleJson(
                         agent=r.agent_name,
@@ -527,6 +537,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                         rule=r.rule,
                         scope=r.scope,
                         revision=r.revision,
+                        active=rule_counts(urls, r.server_url, tool_safety=tool_safety()),
                     )
                     for r in rules
                 ],

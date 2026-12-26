@@ -355,7 +355,7 @@ async def handle_workflows_command(runtime: SlackRuntime, payload: dict[str, Any
     )
 
 
-async def _client_of(runtime: SlackRuntime, tenant_id: uuid.UUID) -> AsyncWebClient | None:
+async def client_of(runtime: SlackRuntime, tenant_id: uuid.UUID) -> AsyncWebClient | None:
     async with runtime.sessionmaker() as session:
         tenant = await get_tenant(session, tenant_id)
     return None if tenant is None else await resolve_web_client(runtime, team_id=tenant.external_id)
@@ -365,7 +365,7 @@ def card_editor(runtime: SlackRuntime) -> chat_cards.CardEditor:
     """The card follower's editor: the workspace client, then `chat.update`."""
 
     async def edit(tenant_id: uuid.UUID, place: ChatPlace, card: PostedCard) -> None:
-        if (client := await _client_of(runtime, tenant_id)) is not None:
+        if (client := await client_of(runtime, tenant_id)) is not None:
             await _Chat(client, place.channel_id, "", None).edit(place, card)
 
     return edit
@@ -375,7 +375,7 @@ def card_sender(runtime: SlackRuntime) -> chat_cards.CardSender:
     """A publish request card to one admin, in their direct message with the app."""
 
     async def send(tenant_id: uuid.UUID, user: str, card: PostedCard) -> ChatPlace | None:
-        if (client := await _client_of(runtime, tenant_id)) is None:
+        if (client := await client_of(runtime, tenant_id)) is None:
             return None
         sent = await client.chat_postMessage(channel=user, **_card_fields(card))  # pyright: ignore[reportUnknownMemberType]
         return ChatPlace("slack", str(sent.get("channel")), str(sent.get("ts")))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
@@ -388,6 +388,7 @@ __all__ = [
     "card_editor",
     "card_sender",
     "card_text",
+    "client_of",
     "handle_workflow_click",
     "handle_workflows_command",
     "is_workflow_action",

@@ -42,7 +42,6 @@ from daimon.core import spaces
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
-from daimon.core.session_exit import on_engine
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -279,6 +278,41 @@ def restriction_for(restrictions: tuple[Restriction, ...], tool_key: str) -> Res
     return next((r for r in restrictions if r.tool_key == key), None)
 
 
+def _one_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of the room, for a member of it."""
+    if (
+        isinstance(decision, Placed)
+        and decision.classification == "space"
+        and decision.standing == "member"
+        and len(decision.spaces) == 1
+        and decision.spaces[0].name != spaces.WORKSPACE
+    ):
+        return decision.spaces[0]
+    return None
+
+
+def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of a room that only its members read, for a member of it; None
+    anywhere else."""
+    space = _one_space(decision)
+    return space if isinstance(decision, Placed) and decision.all_readers_internal else None
+
+
+def one_reading_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space that only reads in this room, for a member of it: its guests read
+    the room too, or a routine posts there, which records nothing about a thread. None where
+    the room does not fit the Space, a turn's thread is not confirmed, or it is contained."""
+    space = _one_space(decision)
+    reading = (
+        isinstance(decision, Placed)
+        and not decision.all_readers_internal
+        and decision.fits
+        and (decision.thread_confirmed or decision.caller.entry == "routine")
+        and decision.room_claim != "contained"
+    )
+    return space if reading else None
+
+
 def receiver_restriction(
     restrictions: tuple[Restriction, ...], *, server: str, tool: str
 ) -> Literal["ask", "deny"] | None:
@@ -372,7 +406,8 @@ def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmak
     bind = sessions.kw.get("bind")
     if not isinstance(bind, AsyncConnection):
         return sessions
-    return on_engine(sessions, bind.engine)
+    options: dict[str, Any] = {**sessions.kw, "bind": bind.engine}
+    return async_sessionmaker(class_=sessions.class_, **options)
 
 
 async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> bool:

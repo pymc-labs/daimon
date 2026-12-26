@@ -52,7 +52,7 @@ inherits from the level above, and at the top it is the feature's built-in defau
 Settings show which level decided.
 
 An admin can lock a value at the Deployment, Workspace, Agent or Channel level. Levels
-below then cannot change it. A locked Off turns the feature off below.
+below then cannot change it.
 
 Set the deployment level with `DAIMON_FEATURES__<KEY>`, for example
 `DAIMON_FEATURES__PROGRESS_PLANS=on:locked`; a dot in a key is an
