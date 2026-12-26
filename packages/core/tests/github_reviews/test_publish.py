@@ -207,6 +207,7 @@ _MARKDOWN_CASES = [
     ("mailto after span", "`a\nb` <mailto:victim@example.com> `"),
     ("gfm table pipe", f"| a | b |\n| - | - |\n| `x | {_HOSTILE} ` |"),
     ("underscore www", "_www.evil.example_"),
+    ("dot before www", ".www.evil.example"),
     ("underscore https", "_https://evil.example/p_"),
     ("underscore GH", "_GH-123_"),
     ("unicode line separator", f"hi\u2028```py\n{_HOSTILE}"),

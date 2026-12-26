@@ -87,7 +87,7 @@ def clean(text: str, limit: int = 6000) -> str:
         text,
         flags=re.I,
     )
-    text = re.sub(r"(?<![a-zA-Z0-9.])www\.", "www" + _BREAK + ".", text, flags=re.I)
+    text = re.sub(r"(?<![a-zA-Z0-9])www\.", "www" + _BREAK + ".", text, flags=re.I)
     # A tag or an entity ends at the break. Escaping would show as text inside code.
     text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
     text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
