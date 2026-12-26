@@ -18,20 +18,23 @@ import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
+from cryptography.fernet import Fernet
 from daimon.adapters.scheduler.workflows import (
     HeadlessLaneTurn,
     WorkflowEngine,
     lane_turn,
     run_once,
 )
-from daimon.core.config import McpSettings
+from daimon.core.config import CryptoSettings, McpSettings
 from daimon.core.headless_runner import StepTurn, run_turn
+from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.stores import accounts, spend_allowances, tenants
 from daimon.core.turn_origin import current_origin_id
 from daimon.core.workflows import step_tools
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults
 from daimon.testing.workflows import NOW, World, make_world
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, sse_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
@@ -106,7 +109,7 @@ async def run_lanes(
         world.sm,
         world.settings,
         SimpleNamespace(agent_name=None),  # type: ignore[arg-type]
-        {},  # type: ignore[arg-type]
+        new_resolver_cache(),
     )
     executor = AgentStepExecutor(world.sm, world.settings, turn, clock=clock)
     engine = WorkflowEngine(world.sm, world.settings, {"agent": executor}, owner="w1", clock=clock)
@@ -345,7 +348,7 @@ async def test_a_steps_session_signs_in_as_the_person_the_run_runs_as(
         world.sm,
         settings,
         SimpleNamespace(agent_name=None),  # type: ignore[arg-type]
-        {},  # type: ignore[arg-type]
+        new_resolver_cache(),
     )
     ticks = iter(range(1000))
 
@@ -362,3 +365,120 @@ async def test_a_steps_session_signs_in_as_the_person_the_run_runs_as(
     signins = [n for v, n in vaults.items() if any(cv == v for cv, _ in credentials)]
     assert any(str(person.id) in n for n in signins), f"their sign-ins vault: {vaults}"
     assert not any(str(world.owner) in n for n in vaults.values()), "never the owner's"
+
+
+@pytest.mark.parametrize(
+    ("refusal", "status"), [(429, "succeeded"), (503, "succeeded"), (None, "succeeded"),
+                            (403, "failed")],
+    ids=["busy", "down", "timeout", "refused for good"],
+)  # fmt: skip
+async def test_a_continued_step_retries_a_brief_vault_failure_and_stops_at_a_refusal(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, refusal: int | None, status: str
+) -> None:
+    """The vault is brought up to date before the step's message, so a blip there costs one
+    attempt and no message. A refusal ends the step: a removed token could still be in it."""
+    world = await make_world(
+        db_session,
+        {
+            "a": {"kind": "agent", "instructions": "First", "output": {"n": {"type": "string"}},
+                  "next": "b"},
+            "b": {"kind": "agent", "instructions": "Second", "output": {"n": {"type": "string"}},
+                  "next": "f"},
+            "f": {"kind": "finish"},
+        },
+        "a",
+    )  # fmt: skip
+    await _linked(db_session, world)
+    await db_session.commit()
+    agent = ma_agent(
+        id="agent_1", name="default", created_at=NOW,
+        mcp_servers=[{"type": "url", "name": "docs", "url": SIGN_IN_URL}],
+    )  # fmt: skip
+    vaults, sent, opened = SignInVaults(), list[str](), list[str]()
+    vaults.refusal, router = refusal, vaults.router
+    router.add_agent(agent)
+    router.add_environment(ma_environment(id="env_1", name="env", created_at=NOW.isoformat()))
+
+    def session(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        if request.url.path == "/v1/sessions":
+            opened.append(f"ses_{len(opened) + 1}")
+        found = ma_session(
+            id=opened[-1], agent=agent, environment_id="env_1", vault_ids=list(vaults.vaults)
+        )
+        return httpx.Response(200, json=found.model_dump(mode="json"))
+
+    def send(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        sent.append(request.content.decode())
+        return httpx.Response(200, json={})
+
+    router.add("POST", r"/v1/sessions", session)
+    router.add("GET", r"/v1/sessions/[^/]+", session)
+    router.add("POST", r"/v1/sessions/[^/]+", session)
+    router.add("POST", r"/v1/sessions/[^/]+/events", send)
+    router.add("GET", r"/v1/sessions/[^/]+/events/stream", lambda _r, _m: sse_response([
+        {"id": "evt_1", "type": "session.status_idle", "processed_at": NOW.isoformat(),
+         "stop_reason": {"type": "end_turn"}},
+    ]))  # fmt: skip
+    ticks = iter(range(0, 10_000, 5))
+
+    def clock() -> datetime:
+        return NOW + timedelta(seconds=next(ticks))
+
+    continued: list[str | None] = []
+
+    async def turn_then_complete(**kw: Any) -> str:
+        """The real turn; vault calls fail while the second step first continues the session."""
+        continued.append(kw["session_id"])
+        vaults.refusing = kw["session_id"] is not None
+        try:
+            text = await run_turn(**kw)
+        finally:
+            vaults.refusing = False
+        found = re.search(r'step="([0-9a-f-]{36})"', kw["trigger_message"])
+        assert found, "the brief names the step"
+        async with world.sm.begin() as s:
+            g = await step_tools.grant(
+                s, attempt_id=uuid.UUID(found.group(1)), account_id=world.owner,
+                tenant_id=world.tenant_id, lock=True,
+            )  # fmt: skip
+            await complete(n="x")(s, g, clock())
+        return text
+
+    monkeypatch.setattr(lane_turn, "run_turn", turn_then_complete)
+    monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="agent_1"))
+    monkeypatch.setattr(lane_turn, "resolve_environment", AsyncMock(return_value="env_1"))
+    monkeypatch.setattr(
+        lane_turn, "resolve", AsyncMock(return_value=SimpleNamespace(environment_name=None))
+    )
+    listing = SimpleNamespace(list_outputs=AsyncMock(return_value=[]), skipped_output_entries=())
+    monkeypatch.setattr(lane_turn, "AnthropicOutputRuntime", lambda *_a, **_kw: listing)
+    settings = world.settings.model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://daimon.example/mcp")
+            ),
+            "crypto": CryptoSettings(keys=[SecretStr(Fernet.generate_key().decode())]),
+        }
+    )
+    turn = HeadlessLaneTurn(
+        vaults.client(),
+        world.sm,
+        settings,
+        SimpleNamespace(agent_name=None),  # type: ignore[arg-type]
+        new_resolver_cache(),
+    )
+    executor = AgentStepExecutor(world.sm, settings, turn, clock=clock)
+    engine = WorkflowEngine(world.sm, settings, {"agent": executor}, owner="w1", clock=clock)
+    run = await world.run()
+    for _ in range(30):
+        await run_once(engine)
+        if (await world.get(run.id)).status != "running":
+            break
+    done, steps = await world.get(run.id), await world.steps(run.id)
+    assert done.status == status, f"{done} {steps}"
+    seconds = [body for body in sent if "Second" in body]
+    if status == "succeeded":
+        assert continued == [None, "ses_1", None], "the second try starts afresh, as for any blip"
+        assert len(seconds) == 1, "the second step's message went once"
+    else:
+        assert (continued, seconds) == ([None, "ses_1"], []), "no message with the token in reach"

@@ -24,6 +24,7 @@ from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core import credential_submit
 from daimon.core._models import PlatformPrincipal
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_mcp_credentials import OWN_SIGN_IN_REFUSAL
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import ENV_FILE_TARGET, build_skill_repo_target
@@ -32,6 +33,7 @@ from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth.discovery import McpProbe
 from daimon.core.posted_controls import (
     EXPIRED_HEADLINE,
@@ -53,7 +55,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -461,19 +463,24 @@ async def test_an_mcp_token_needs_setup_and_a_token_the_server_accepts(
     assert "✅" in _edits(fake)[-1]
 
 
-async def test_mcp_form_issued_before_a_name_was_reserved_saves_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
+@pytest.mark.parametrize("reserved", [True, False])
+async def test_mcp_form_for_a_server_that_takes_no_token_saves_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID, reserved: bool
 ) -> None:
-    row = await _request(db_session_factory, account_id, kind="mcp", target="orchard-ledger")
+    """A form can be older than the rule, so the rule is asked again when it is sent."""
+    target = "orchard-ledger" if reserved else "ledger"
+    row = await _request(db_session_factory, account_id, kind="mcp", target=target)
     runtime = _admin_runtime(db_session_factory, mcp=True)
     runtime.settings.mcp_identity = _door_identity()
+    if not reserved:
+        runtime.settings.mcp.public_url = HttpUrl(MCP_URL)
     probe, store = AsyncMock(), AsyncMock()
     runtime = dataclasses.replace(runtime, mcp_token_probe=probe)
     with patch.object(module, "connect_mcp_server_with_token", store):
         async with _running(TeamsApiFake(), runtime) as (service, dispatch):
             answer = await post_activity(service, _submit(row.token))
             await service.turns.drain(5)
-    assert answer["task"]["value"] == "This connection isn’t ready yet. Nothing was changed."
+    assert answer["task"]["value"] == (DOOR_CONNECTION_REFUSAL if reserved else OWN_SIGN_IN_REFUSAL)
     probe.assert_not_awaited()
     store.assert_not_awaited()
     dispatch.assert_not_awaited()

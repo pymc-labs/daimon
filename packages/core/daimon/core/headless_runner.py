@@ -59,12 +59,13 @@ from typing import TYPE_CHECKING
 
 import anthropic
 import structlog
-from anthropic import AsyncAnthropic
+from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.agent_mcp_credentials import McpVaultIds, sync_session_vault
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
@@ -116,6 +117,7 @@ from daimon.core.turn.posture import (
     PolicyApproval,
     ToolConfirmationResult,
 )
+from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended import (
@@ -321,6 +323,7 @@ async def run_turn(
     routine_destination: str | None = None,
     room_routine: CallPlace | None = None,
     step_dm_channel: str | None = None,
+    mcp_vault_ids: McpVaultIds | None = None,
 ) -> str:
     observation = current_outcome.get()
     owns_observation = observation is None
@@ -366,6 +369,7 @@ async def run_turn(
             routine_destination=routine_destination,
             room_routine=room_routine,
             step_dm_channel=step_dm_channel,
+            mcp_vault_ids=mcp_vault_ids,
         )
     observation.agent_id = agent_id
     observation.account_id = account_id
@@ -411,6 +415,7 @@ async def run_turn(
                 routine_destination=routine_destination,
                 room_routine=room_routine,
                 step_dm_channel=step_dm_channel,
+                mcp_vault_ids=mcp_vault_ids,
             )
     except BaseException as exc:
         # The enclosing scheduler owns its deadline and classifies wait_for cancellation.
@@ -484,6 +489,7 @@ async def run_turn_impl(
     routine_destination: str | None = None,
     room_routine: CallPlace | None = None,
     step_dm_channel: str | None = None,
+    mcp_vault_ids: McpVaultIds | None = None,
 ) -> str:
     """Run a single non-interactive turn end-to-end and return its complete final reply.
 
@@ -572,7 +578,8 @@ async def run_turn_impl(
     (`unattended_capabilities.capability_policy`).
 
     ``session_id`` continues that session instead of opening one: nothing is
-    assembled, and the gate and decider read it as it is now. ``step`` runs the
+    assembled, only the shared tokens in its vault are brought up to date, and
+    the gate and decider read it as it is now. ``step`` runs the
     turn as a workflow step (`StepTurn`): the `workflow_step` entry point with the
     step's tools, its decider, its stamps on a new session, and its brief sent as
     is, without the routine framing.
@@ -832,12 +839,36 @@ async def run_turn_impl(
                     log.warning("session.door_fallback", stage=failure.stage)
         return await create()
 
+    async def _continued_session(session_id: str) -> BetaManagedAgentsSession:
+        """The session, its vault brought up to date as every reused conversation's is: a
+        shared token replaced or removed since the last step reaches this one. Nothing is
+        sent yet, so a blip retries; a refusal stops, as the vault may hold a removed token.
+        A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
+        try:
+            session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+            if session.vault_ids and not (step is not None and step.resume):
+                await sync_session_vault(
+                    anthropic,
+                    mcp=mcp_settings,
+                    sessionmaker=session_factory,
+                    fernet=fernet,
+                    tenant_id=tenant_id,
+                    agent_id=agent_uuid,
+                    account_id=account_id,
+                    server_urls=[server.url for server in session.agent.mcp_servers],
+                    vault_ids=mcp_vault_ids,
+                    hold=hold,
+                )
+        except (MuxError, APIError) as err:
+            if (busy := read_blip(err)) is not None:
+                raise busy from err
+            raise
+        return session
+
     entry_point: UnattendedEntryPoint = "routine" if step is None else "workflow_step"
     try:
         session = await asyncio.wait_for(
-            _assemble_session()
-            if session_id is None
-            else retrieve_session_record(anthropic, session_id, scope=turn_scope),
+            _assemble_session() if session_id is None else _continued_session(session_id),
             timeout=remaining_s(effective_deadline, now=datetime.now(UTC)),
         )
     except TimeoutError as err:

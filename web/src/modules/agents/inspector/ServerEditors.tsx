@@ -55,7 +55,7 @@ export function ServerEditor({ agent, ro, update, select, server: s, changed, un
                   </span>
                 </Field>
               )}
-              {saved && !ro && (
+              {saved && !ro && !agent.no_shared_token?.includes(s.key) && (
                 <Field label="Token">
                   <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (secret.trim()) token.save.mutate(secret.trim(), { onSuccess: () => setSecret("") }) }}>
                     <Input type="password" autoComplete="off" value={secret} placeholder={s.auth === "token" ? "*****" : "Not set"} onChange={(e) => setSecret(e.target.value)} className="h-8 font-mono text-[12.5px]" />
