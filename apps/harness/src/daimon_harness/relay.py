@@ -411,7 +411,7 @@ REFUSALS = {
 }
 # A refused request is sent again, twice at most, after these waits or the provider's own
 # `Retry-After`; a longer one is not waited for.
-RETRIED = frozenset({429, 502, 503})
+RETRIED = frozenset({429, 502, 503, 529})
 RETRY_WAITS_S = (1.0, 3.0)
 RETRY_AFTER_MAX_S = 10.0
 

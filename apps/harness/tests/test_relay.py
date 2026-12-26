@@ -1187,7 +1187,7 @@ def test_an_attached_clip_is_estimated_by_its_length_not_as_an_image() -> None:
     )
 
 
-@pytest.mark.parametrize("status", [429, 502, 503])
+@pytest.mark.parametrize("status", [429, 502, 503, 529])
 async def test_a_refused_request_is_sent_again_and_each_try_is_metered(
     status: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1224,7 +1224,7 @@ async def test_a_refused_request_is_sent_again_and_each_try_is_metered(
         pytest.param(401, {}, {"error": {"code": 401}}, 1, "model_key_refused", id="bad-key"),
         pytest.param(403, {}, {"error": {"code": 403}}, 1, "model_forbidden", id="not-allowed"),
         pytest.param(503, {}, {}, 3, "model_overloaded", id="down"),
-        pytest.param(529, {}, {}, 1, "model_overloaded", id="overloaded"),
+        pytest.param(529, {}, {}, 3, "model_overloaded", id="overloaded"),
         pytest.param(500, {}, {}, 1, "model_failed", id="other"),
         pytest.param(200, {}, {"error": {"code": 429}}, 1, "model_rate_limited", id="in-answer"),
     ],
