@@ -26,6 +26,7 @@ from typing import cast
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
+import aiohttp
 import httpx
 import pytest
 from aioresponses import aioresponses
@@ -62,6 +63,7 @@ from daimon.core.stores.slack_bot_tokens import (
     count_slack_bot_tokens,
     delete_slack_bot_token,
     get_slack_bot_token,
+    upsert_slack_bot_token,
 )
 from daimon.core.stores.slack_user_tokens import get_slack_user_token
 from daimon.core.stores.tenant_ledger import get_balance
@@ -790,7 +792,11 @@ async def _install_with_list(
     listed: tuple[str, ...] | None,
     *,
     path: str = "callback",
+    revoke: dict[str, object] | Exception | None = None,
+    revoked: list[str] | None = None,
 ) -> httpx.Response:
+    """Run an install with the Slack list set. `revoked` collects the tokens that Daimon
+    sent to Slack's auth.revoke; `revoke` is Slack's answer to that call."""
     from daimon.core.config import AllowedWorkspacesSettings
 
     settings = _build_slack_settings().model_copy(
@@ -808,23 +814,74 @@ async def _install_with_list(
         fernet=build_multifernet((Fernet.generate_key().decode(),)),
         client_factory=make_client,
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        if path == "install":
-            return await client.get("/oauth/slack/install")
-        return await client.get(f"/oauth/slack/callback?code={_SLACK_CODE}&state={state}")
+    with aioresponses() as m:
+        m.get(  # pyright: ignore[reportUnknownMemberType]
+            "https://slack.com/api/auth.revoke",
+            **(
+                {"exception": revoke}
+                if isinstance(revoke, Exception)
+                else {"payload": revoke or {"ok": True}}
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            if path == "install":
+                return await client.get("/oauth/slack/install")
+            response = await client.get(f"/oauth/slack/callback?code={_SLACK_CODE}&state={state}")
+        if revoked is not None:
+            revoked.extend(
+                str(req.kwargs["headers"].get("Authorization", ""))
+                for (method, url), reqs in m.requests.items()
+                if url.path == "/api/auth.revoke"
+                for req in reqs
+            )
+    return response
 
 
 async def test_callback_refuses_a_new_workspace_that_is_not_listed(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
     assert r.status_code == 403
     assert "This Daimon does not take new workspaces." in r.text
     async with sessionmaker() as session:
         assert await count_slack_bot_tokens(session) == 0
     assert await list_tenants_by_platform(sessionmaker, platform="slack") == []
+    assert revoked == ["Bearer xoxb-bot-token"], "the token Slack just minted is revoked"
+
+
+@pytest.mark.parametrize(
+    "revoke",
+    [{"ok": False, "error": "invalid_auth"}, TimeoutError(), aiohttp.ClientError()],
+    ids=["slack_says_no", "timeout", "network"],
+)
+async def test_a_failed_revoke_still_shows_the_refusal_and_does_not_log_the_token(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    revoke: dict[str, object] | Exception,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoke=revoke)
+    assert r.status_code == 403
+    assert "This Daimon does not take new workspaces." in r.text
+    assert "xoxb-bot-token" not in caplog.text
+
+
+async def test_a_workspace_we_hold_a_token_for_is_not_revoked_when_refused(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Same app and workspace share one bot token: revoking would cut off the install we hold."""
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    async with sessionmaker.begin() as s:
+        await upsert_slack_bot_token(
+            s, team_id=_SLACK_TEAM_ID, encrypted_token=b"held", expires_at=None, refresh_token=None
+        )
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
+    assert r.status_code == 403
+    assert revoked == []
 
 
 async def test_callback_does_not_bring_back_an_archived_workspace_that_is_not_listed(
@@ -861,12 +918,20 @@ async def test_callback_lets_a_live_workspace_that_is_not_listed_install_again(
         assert await count_slack_bot_tokens(session) == 1
 
 
-async def test_install_page_says_this_daimon_takes_no_new_workspaces_only_when_a_list_is_set(
+async def test_install_page_says_who_can_install_only_when_a_list_is_set(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     closed = await _install_with_list(sessionmaker, ("T0LISTED",), path="install")
-    assert "This Daimon does not take new workspaces" in closed.text
-    assert "in credit" not in closed.text
+    assert (
+        "Only workspaces that this Daimon&#x27;s operator has added, or that it already serves, "
+        "can install it."
+        in closed.text
+        or "Only workspaces that this Daimon's operator has added, or that it already serves, "
+        "can install it."
+        in closed.text
+    )
+    assert "in credit" not in closed.text, "a credit offer is not true for every reader"
+    assert "does not take new workspaces" not in closed.text
     open_page = await _install_with_list(sessionmaker, None, path="install")
     assert "does not take new workspaces" not in open_page.text
     assert "in credit" in open_page.text

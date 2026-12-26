@@ -123,7 +123,8 @@ def _install_landing_html(
     credit = _format_credit(signup_credit)
     safe_name = html.escape(display_name, quote=False)
     offer = (
-        f"{REFUSAL_SENTENCE[:-1]}; a workspace it already serves can add it again."
+        "Only workspaces that this Daimon's operator has added, "
+        "or that it already serves, can install it."
         if closed
         else f"Get {credit} in credit for analysis, code review and research."
     )
@@ -205,6 +206,35 @@ async def _dm_installer_welcome(*, bot_token: str, user_id: str, text: str, team
     except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
         logger.warning(
             "slack install welcome dm failed", team_id=team_id, error_type=type(exc).__name__
+        )
+
+
+_REVOKE_TIMEOUT_S = 3.0
+
+
+async def _revoke_unheld_bot_token(
+    sessionmaker: async_sessionmaker[AsyncSession], team_id: str, token: str
+) -> None:
+    """Best effort: take back the bot token Slack just minted for a refused workspace.
+
+    The same app and workspace share one bot token, so a workspace we already hold a
+    token for (an archived or retired one keeps its install) is left alone: revoking
+    would cut that install off. A failure is logged without the token and never changes
+    what the person reads.
+    """
+    try:
+        async with sessionmaker() as s:
+            if await get_slack_bot_token(s, team_id=team_id) is not None:
+                return
+        await asyncio.wait_for(
+            AsyncWebClient(token=token).auth_revoke(),  # pyright: ignore[reportUnknownMemberType]
+            _REVOKE_TIMEOUT_S,
+        )
+    except (TimeoutError, SlackApiError, aiohttp.ClientError, SQLAlchemyError) as exc:
+        logger.warning(
+            "slack refused install: token revoke failed",
+            team_id=team_id,
+            error_type=type(exc).__name__,
         )
 
 
@@ -498,7 +528,9 @@ def build_oauth_slack_routes(
             )
         except WorkspaceNotAllowed:
             logger.warning("slack install refused: workspace not allowed", team_id=team_id)
-            return _error_html(kind="not_allowed")
+            page = _error_html(kind="not_allowed")
+            await _revoke_unheld_bot_token(sessionmaker, team_id, result.access_token)
+            return page
 
         expires_at = (
             datetime.now(tz=UTC) + timedelta(seconds=result.expires_in)
