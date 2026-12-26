@@ -3984,7 +3984,6 @@ async def test_retirement_and_account_purge_have_one_receiver_obligation(
                 account_id=account_id,
                 doors=declarations,
                 confirmation=confirmation,
-                delete_provider=AsyncMock(),
             )
         except (RuntimeError, purge.StalePurgeConfirmation) as error:
             return error
@@ -4187,7 +4186,6 @@ async def test_github_cleanup_serializes_the_last_links(
                 account_id=accounts[(tenant_id, 101)],
                 doors=(),
                 confirmation=None,
-                delete_provider=AsyncMock(),
             )
             return
         async with sm.begin() as session:

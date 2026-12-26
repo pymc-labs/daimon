@@ -166,8 +166,9 @@ First go the vaults, with your tool-server sign-ins and copies of agents' shared
 keys, including vaults Daimon no longer uses. Your conversations go afterwards,
 because finding them can take some minutes. That includes conversations Daimon
 had archived. Daimon tells you what it is still deleting, and tries again if that
-fails. It tries once to delete your conversations stored at OpenAI. The operator
-can check there and remove the rest.
+fails. That includes your conversations stored at OpenAI, which Daimon keeps
+trying to delete until OpenAI no longer has them. If an OpenAI key is no longer
+set, they wait for the operator to set it again.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
