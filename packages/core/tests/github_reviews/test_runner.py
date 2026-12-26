@@ -1147,6 +1147,35 @@ async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None
     assert model.cleared == [("e", None), ("e", None)]
 
 
+async def test_two_sweeps_start_one_cleanup_per_ask(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GithubAsk).where(GithubAsk.id == ask_id).values(
+                state="done", environment_id="e", cleanup_pending=True
+            )
+        )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class WaitingModel(Model):
+        async def clear(self, environment: str, run_id: str | None) -> bool:
+            self.cleared.append((environment, run_id))
+            entered.set()
+            await release.wait()
+            return True
+
+    model = WaitingModel([])
+    runner = world.runner(model)
+    await runner.sweep()
+    await asyncio.wait_for(entered.wait(), 1)
+    await runner.sweep()
+    await asyncio.sleep(0.01)
+    assert model.cleared == [("e", None)]
+    release.set()
+    await runner.wait()
+
+
 async def test_retirement_captures_review_provider_resources(world: World) -> None:
     ask_id = await world.ask()
     async with world.sm.begin() as db:

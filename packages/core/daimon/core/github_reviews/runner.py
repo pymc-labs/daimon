@@ -155,7 +155,8 @@ class ReviewRunner:
                 self._quietly(ask, self._say(ask, _failed(ask)))
             )
         for ask in cleanup:
-            self.tasks[uuid.uuid4()] = asyncio.create_task(self._quietly(ask, self._cleanup(ask)))
+            if ask.id not in self.tasks:
+                self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._cleanup(ask)))
         full = len(self._running) >= self.settings.github_reviews.max_running
         for ask in waiting:
             if ask.id not in self.tasks and (ask.kind == "stop" or not full):
