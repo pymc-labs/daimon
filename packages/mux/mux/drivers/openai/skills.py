@@ -21,14 +21,15 @@ from mux.contracts.ids import Page, PageRequest, Scope, SkillRef
 from mux.contracts.receipts import DeletionReceipt
 from mux.contracts.resources import Skill, SkillUpload, SkillUploadFile, SkillVersion
 from mux.drivers.openai._common import Context, owned, page_of, query, text, timestamp
-from mux.drivers.openai.transport import Object, segment
+from mux.drivers.openai.transport import SKILL_ARCHIVE_BUSY, Object, segment
 from mux.state.operations import request_digest
 
-_POST_PUBLISH_READ_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0)
+_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0)
 """Bounded ~15.5s backoff applied to the version-metadata and content reads
 inside skill-pin resolution (`skill_bindings.resolve_pins`), to content
 verification, and to the read-back that `create` and `publish_version` wait
-for; never to `retrieve`/`list`/`delete`.
+for (`retry_not_found`); and to their upload while OpenAI's archive check is
+busy (`_upload`). Never to `retrieve`/`list`/`delete`.
 
 Root-caused live against the QA OpenAI key (neutral-core F2-O probe, then
 confirmed independently against the same key): a freshly published version's
@@ -49,20 +50,31 @@ either way.
 """
 
 
-async def retry_not_found[T](call: Callable[[], Awaitable[T]]) -> T:
-    """Retry `call` on a `not_found` ProviderError with the post-publish backoff.
+async def _retry[T](call: Callable[[], Awaitable[T]], passes: Callable[[ProviderError], bool]) -> T:
+    """Repeat `call` on the backoff while it fails with an error that `passes`.
 
-    Any other exception, including a `not_found` that survives every delay,
-    propagates unchanged.
+    A wait the provider asks for replaces a shorter delay, but all waits together stay
+    within the backoff's sum: one that asks for more than is left propagates unchanged, as
+    do any other exception and one that survives every delay. The caller's deadline cancels
+    a wait.
     """
-    for delay in _POST_PUBLISH_READ_RETRY_DELAYS_S:
+    left = sum(_RETRY_DELAYS_S)
+    for delay in _RETRY_DELAYS_S:
         try:
             return await call()
         except ProviderError as error:
-            if error.category != "not_found":
+            asked = error.retry_after_s or 0.0
+            if not passes(error) or left <= 0 or asked > left:
                 raise
-            await asyncio.sleep(delay)
+            wait = min(max(delay, asked), left)
+            left -= wait
+            await asyncio.sleep(wait)
     return await call()
+
+
+async def retry_not_found[T](call: Callable[[], Awaitable[T]]) -> T:
+    """Retry `call` on a `not_found` ProviderError with the post-publish backoff."""
+    return await _retry(call, lambda error: error.category == "not_found")
 
 
 _FRONTMATTER = re.compile(r"\A---\r?\n(.*?\r?\n)---[ \t]*(?=\r?\n|\Z)", re.DOTALL)
@@ -390,6 +402,18 @@ class OpenAISkills:
         )
         return not metadata_differs(stored, bundle)
 
+    async def _upload(self, path: str, body: bytes, *, key: str) -> Object:
+        """Send the archive, again under the same `key` while OpenAI's archive check is busy."""
+        return await _retry(
+            lambda: self._resource.multipart(
+                path,
+                files=(("files", "bundle.zip", body, "application/zip"),),
+                fields={},
+                key=key,
+            ),
+            lambda error: error.native_error_code == SKILL_ARCHIVE_BUSY,
+        )
+
     @owned
     async def create(self, scope: Scope, bundle: SkillUpload, *, key: str) -> Skill:
         self._c.authorize(scope, "skill")
@@ -398,9 +422,7 @@ class OpenAISkills:
         body = bundle_zip(bundle)
         if escaped_metadata(bundle):
             raise _unusable()
-        raw = await self._resource.multipart(
-            "/skills", files=(("files", "bundle.zip", body, "application/zip"),), fields={}, key=key
-        )
+        raw = await self._upload("/skills", body, key=key)
         skill = self._decode(raw)
         if not await self._readable(skill.id, text(raw["latest_version"]), bundle):
             # Every session attaching it would be refused; it costs this skill alone. It
@@ -418,12 +440,7 @@ class OpenAISkills:
         body = bundle_zip(bundle)
         if escaped_metadata(bundle):
             raise _unusable()
-        raw = await self._resource.multipart(
-            f"/skills/{segment(skill_id)}/versions",
-            files=(("files", "bundle.zip", body, "application/zip"),),
-            fields={},
-            key=key,
-        )
+        raw = await self._upload(f"/skills/{segment(skill_id)}/versions", body, key=key)
         if raw.get("skill_id") != skill_id:
             raise ValueError("wrong published skill identity")
         version = text(raw["version"])

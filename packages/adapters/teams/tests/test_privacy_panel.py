@@ -28,13 +28,11 @@ from daimon.adapters.teams.privacy_card import (
 from daimon.adapters.teams.privacy_panel import DELETE_PAUSED, DELETING, NAME_MISMATCH
 from daimon.core.config import DoorServer, MicrosoftAccountsSettings
 from daimon.core.errors import DaimonError, StoreError
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.purge import (
     AccountPurgeFailed,
     AccountPurgeResult,
     AccountPurgeUncertain,
-    AccountPurgeWithPendingMemory,
     ChatConfirmation,
     ErasureRecordingFailed,
     PurgeReport,
@@ -115,66 +113,26 @@ async def test_paused_delete_action_preserves_account(
     assert await _has_principal(db_session_factory, AAD_OBJECT_ID)
 
 
-_MEMORY_WARNING = (
-    "We could not confirm deletion of all your personal memories "
-    "from Anthropic. Ask the person who runs research-bot to check."
-)
-
-
-@pytest.mark.parametrize(
-    ("failed", "upstream_error", "expected"),
-    [
-        (0, False, "Your research-bot account has been deleted."),
-        (1, False, "We could not delete 1 chat transcript from Anthropic."),
-        (3, False, "We could not delete 3 chat transcripts from Anthropic."),
-        (0, True, "We could not confirm deletion of all chat transcripts from Anthropic."),
-        (3, True, "We could not confirm deletion of all chat transcripts from Anthropic."),
-    ],
-)
 @pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("memory_pending", [False, True])
-def test_post_delete_card_copy(
-    failed: int, upstream_error: bool, expected: str, queued: bool, memory_pending: bool
-) -> None:
-    result_type = AccountPurgeWithPendingMemory if memory_pending else AccountPurgeResult
-    card = post_delete_card(
-        result_type(
-            db=PurgeReport(accounts=1),
-            receiver_cleanup_queued=queued,
-            sessions=SessionDeletionReport(deleted=2, failed=failed, upstream_error=upstream_error),
-        ),
-        bot="research-bot",
+@pytest.mark.parametrize("memory_left", [False, True])
+def test_post_delete_card_copy(queued: bool, memory_left: bool) -> None:
+    result = AccountPurgeResult(
+        db=PurgeReport(accounts=1),
+        receiver_cleanup_queued=queued,
+        memory_left=memory_left,
+        conversations_left=True,
     )
+    card = post_delete_card(result, bot="research-bot")
     lines = [item["text"] for item in card.model_dump()["body"] if item.get("text")]
     rendered = "\n".join(lines)
-    assert lines[0] == (
-        "⚠ Deletion incomplete"
-        if failed or upstream_error or memory_pending
-        else "✅ Account deleted"
-    )
-    assert lines.count("✓ 2 conversation transcript(s) deleted from Anthropic") == 1
-    assert lines.count(_MEMORY_WARNING) == int(memory_pending)
-    assert rendered.count(expected) == 1
-    if failed or upstream_error:
-        assert (
-            "Your research-bot account was deleted, but chat transcript deletion is incomplete."
-            in rendered
-        )
-        assert (
-            "Ask the person who runs research-bot to check and help remove them."
-            if upstream_error
-            else "You do not need to retry while research-bot keeps trying."
-        ) in rendered
-        if memory_pending:
-            assert rendered.index(expected) < rendered.index(_MEMORY_WARNING)
-    else:
-        assert "chat transcript deletion is incomplete" not in rendered
-        assert "We could not confirm deletion of all chat transcripts" not in rendered
-        assert "You can start again by using research-bot." in rendered
-    assert "Usage records are retained" in rendered
-    assert "send privacy to retry" not in rendered
-    if upstream_error:
-        assert "We could not delete 3 chat transcripts" not in rendered
+    assert lines[:3] == [
+        "✅ Account deleted",
+        "Your research-bot account has been deleted.",
+        "You can start again by using research-bot.",
+    ]
+    (left,) = result.still_deleting("research-bot")
+    assert lines.count(left) == 1
+    assert rendered.index(left) < rendered.index("Usage records are retained")
     receipt = (
         "Requests to delete your account records on connected servers were saved. "
         "This receipt confirms local deletion only. You don't need to submit the request again."
@@ -182,11 +140,7 @@ def test_post_delete_card_copy(
     assert rendered.count(receipt) == int(queued)
     if queued:
         assert rendered.index(receipt) < rendered.index("Usage records are retained")
-
-    if memory_pending:
-        assert rendered.index(_MEMORY_WARNING) < rendered.index("Usage records are retained")
-        if queued:
-            assert rendered.index(_MEMORY_WARNING) < rendered.index(receipt)
+        assert rendered.index(left) < rendered.index(receipt)
 
 
 def test_no_account_card_copy() -> None:

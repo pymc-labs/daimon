@@ -18,6 +18,7 @@ conditionally when `settings.mcp.public_url` is set.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -49,7 +50,12 @@ from daimon.core.mcp_auth import (
     mint_chat_mcp_token,
     receiver_session_token_label,
 )
-from daimon.core.mcp_hold import hold_from_metadata, hold_metadata_value, hold_vault_suffix
+from daimon.core.mcp_hold import (
+    HOLD_VAULT_SUFFIX,
+    hold_from_metadata,
+    hold_metadata_value,
+    hold_vault_suffix,
+)
 from daimon.core.mcp_identity import RelayBinding, SessionKind, parse_session_kind
 from daimon.core.mcp_server_url import (
     GITHUB_COPILOT_MCP_URL as GITHUB_COPILOT_MCP_URL,  # re-exported: callers import it here
@@ -88,6 +94,9 @@ log = structlog.get_logger(__name__)
 # Namespace prefix for the pg_advisory_xact_lock key — keeps this subsystem's
 # lock keys distinct from any other advisory-lock user in the same database.
 LOCK_NAMESPACE = "mcp_vault"
+
+#: An account's own vaults: `daimon-mcp:<account>[:<agent>[:<suffix>]]`.
+ACCOUNT_VAULT_PREFIX = "daimon-mcp:"
 
 # A shared thread's vault: `daimon-shared:<shared_owner>:<agent_uuid>`. Its own
 # prefix keeps it out of everything that walks `daimon-mcp:` vaults (the orphan
@@ -140,6 +149,35 @@ RELAY_DM_CHANNEL_METADATA_KEY = "daimon_relay_dm_channel"
 RELAY_WORKFLOW_RUN_METADATA_KEY = "daimon_relay_workflow_run"
 #: Display-name prefix of a session's own relay vault.
 RELAY_VAULT_PREFIX = "daimon-relay:"
+_UUID: Final = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+
+
+def account_vault_name(
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *,
+    chat_session_id: str | None = None,
+    slack_turn_context_id: uuid.UUID | None = None,
+    hold: TurnHold | None = None,
+) -> str:
+    """The name of the account's vault for an agent. A new part goes into
+    `is_account_vault_name` too, or deleting the account leaves that vault."""
+    name = f"{ACCOUNT_VAULT_PREFIX}{account_id}:{agent_id}"
+    if chat_session_id is not None:
+        name += f":session:{chat_session_id}"
+    if slack_turn_context_id is not None:
+        name += f":slack-turn:{slack_turn_context_id}"
+    return name if hold is None else name + hold_vault_suffix(hold)
+
+
+def is_account_vault_name(name: str, account_id: uuid.UUID) -> bool:
+    """Whether Daimon gives `name` to a vault of this account, and to no other: a name
+    from `account_vault_name`, a relay vault's, or the older `daimon-mcp:<account>`."""
+    parts = rf"(?::session:{_UUID})?(?::slack-turn:{_UUID})?(?:{HOLD_VAULT_SUFFIX})?"
+    own = rf"{ACCOUNT_VAULT_PREFIX}{account_id}(?::{_UUID}{parts})?"
+    return re.fullmatch(rf"{own}|{RELAY_VAULT_PREFIX}{account_id}:{_UUID}", name) is not None
+
+
 #: The longest Daimon's own read of a signed server's tool list may use its credential,
 #: which is revoked as soon as the read ends (`relay_read_token`).
 RELAY_READ_TTL = dt.timedelta(seconds=30)
@@ -788,13 +826,13 @@ async def _ensure_agent_mcp_vault_locked(
     scope: Scope,
     initialize: bool = True,
 ) -> str:
-    display_name = f"daimon-mcp:{account_id}:{agent_id}"
-    if chat_session_id is not None:
-        display_name += f":session:{chat_session_id}"
-    if slack_turn_context_id is not None:
-        display_name += f":slack-turn:{slack_turn_context_id}"
-    if hold is not None:
-        display_name += hold_vault_suffix(hold)
+    display_name = account_vault_name(
+        account_id,
+        agent_id,
+        chat_session_id=chat_session_id,
+        slack_turn_context_id=slack_turn_context_id,
+        hold=hold,
+    )
     oldest = await _find_vault_by_name(client, display_name=display_name)
     if not initialize:
         vault = oldest or await create_vault(client, display_name, scope=scope)
@@ -1613,10 +1651,14 @@ async def add_external_mcp_credential(
     mcp_server_url: str,
     token: str,
     session_factory: async_sessionmaker[AsyncSession],
+    metadata: Mapping[str, str] | None = None,
     scope: Scope | None = None,
 ) -> None:
     """Create or replace a `static_bearer` credential in the caller's
     per-agent vault for an external (user-supplied) MCP server.
+
+    ``metadata`` carries the stamp of the agent's stored token this one was saved as
+    (`agent_mcp_credentials.METADATA_VERSION_KEY`), so that it is known for a copy of it.
 
     Looks up the vault by ``display_name == f"daimon-mcp:{account_id}:{agent_id}"``.
     Bootstraps the per-agent vault (creates it + mints the daimon-mcp JWT) when
@@ -1680,7 +1722,8 @@ async def add_external_mcp_credential(
                     "type": "static_bearer",
                     "mcp_server_url": mcp_server_url,
                     "token": token,
-                }
+                },
+                **({"metadata": dict(metadata)} if metadata else {}),
             },
             scope=scope,
         )

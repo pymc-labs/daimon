@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import ConnectorToken
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
 from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -280,6 +281,31 @@ async def delete_connector_token(
     )
     if read_at is not None:
         stmt = stmt.where(ConnectorToken.updated_at == read_at)
+    return cast(CursorResult[Any], await session.execute(stmt)).rowcount
+
+
+async def delete_own_connector_tokens(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    server_url: str,
+) -> int:
+    """The person ended their sign-in to one server on one agent; how many rows went.
+
+    Every spelling of the server's URL goes (`same_mcp_url`). Never conditional on
+    `updated_at`: a refresh that holds the row finds it gone and writes nothing.
+    """
+    rows = await session.execute(
+        select(ConnectorToken.id, ConnectorToken.server_url).where(
+            ConnectorToken.tenant_id == tenant_id,
+            ConnectorToken.account_id == account_id,
+            ConnectorToken.agent_id == agent_id,
+        )
+    )
+    ids = [row_id for row_id, url in rows.tuples() if same_mcp_url(url, server_url)]
+    stmt = delete(ConnectorToken).where(ConnectorToken.id.in_(ids))
     return cast(CursorResult[Any], await session.execute(stmt)).rowcount
 
 

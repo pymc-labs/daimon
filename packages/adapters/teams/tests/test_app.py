@@ -54,6 +54,7 @@ from daimon.core.turn.slots import holding, wait_for_slot
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from microsoft_teams.api import AdaptiveCardActionCardResponse, MessageActivity
+from mux.errors import ProviderError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -658,6 +659,21 @@ async def test_a_failing_command_is_answered(
     )
     await teams._handle(make_inbound("new"))
     assert [shown_text(a) for a in sender.activities] == [app_module._FAILED]
+
+
+@pytest.mark.usefixtures("provisioned_tenant")
+async def test_a_message_the_ai_service_refuses_before_its_card_is_told_why(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    sender = FakeSender()
+    teams = _app(db_session_factory, sender)
+    busy = AsyncMock(side_effect=ProviderError("overloaded", retryable=True))
+    with patch("daimon.adapters.teams.app.admit", busy):
+        await teams._handle(make_inbound("hello"))
+    busy.assert_awaited_once()
+    assert [shown_text(a) for a in sender.activities] == [
+        "Daimon's AI service is busy.\n\nTry again in a minute."
+    ]
 
 
 @pytest.mark.usefixtures("provisioned_tenant")

@@ -48,6 +48,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import (
     McpVaultIds,
+    has_external_server,
     resolve_hidden_mcp_server_names,
     resync_mounted_shared_vault,
     sync_agent_mcp_credentials,
@@ -59,8 +60,7 @@ from daimon.core.credential_env import assemble_env_bytes, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
-from daimon.core.mcp_identity import identity_relay_urls, relay_base
-from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
+from daimon.core.mcp_identity import identity_relay_urls
 from daimon.core.mcp_vault import (
     GITHUB_ROUTER_SESSION_TTL,
     promote_receiver_session_credentials,
@@ -634,12 +634,8 @@ async def apply_update_ops(
                     and mcp.jwt_secret is not None
                     # Nothing to mirror or clean in a session with no vault or no external server.
                     and snapshot.vault_id is not None
-                    and any(
-                        not same_mcp_url(server.url, str(mcp.public_url))
-                        and not canonical_mcp_url(server.url).startswith(
-                            relay_base(str(mcp.public_url))
-                        )
-                        for server in agent.mcp_servers
+                    and has_external_server(
+                        (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
                     )
                 ):
                     await sync_agent_mcp_credentials(

@@ -61,6 +61,12 @@ class Transport(Protocol):
     async def download(self, path: str) -> AsyncIterator[bytes]: ...
 
 
+SKILL_ARCHIVE_BUSY = "skill_archive_concurrency_limit_exceeded"
+"""A skill upload refused, not taken, while OpenAI checks as many archives as it does at once."""
+
+NO_CREDIT = "insufficient_quota"
+"""The key's prepaid credit or billing limit is spent; waiting does not bring it back."""
+
 NATIVE_ERROR_CATEGORIES: dict[str, ProviderErrorCategory] = {
     "authentication_error": "auth",
     "permission_denied": "permission",
@@ -69,6 +75,8 @@ NATIVE_ERROR_CATEGORIES: dict[str, ProviderErrorCategory] = {
     "rate_limit_exceeded": "rate_limited",
     "server_overloaded": "overloaded",
     "flex_unavailable": "overloaded",
+    # A 429 for how many uploads OpenAI checks at once, not a rate limit on the key.
+    SKILL_ARCHIVE_BUSY: "overloaded",
     "connection_failed": "transient_network",
     "request_timeout": "transient_network",
     "server_error": "upstream",
@@ -147,14 +155,16 @@ def _native_error_details(error: APIStatusError) -> dict[str, str | None]:
 def suppress_mcp_error_details(secrets: Collection[str] | None) -> Iterator[None]:
     """MCP errors can echo credentials from an earlier vault request: mask this
     flow's MCP secrets (and fragments) in the native fields. A flow on an existing
-    vault (rotation, turns, deletes) can't know every bearer it held: None keeps none."""
+    vault (rotation, turns, deletes) can't know every bearer it held: None keeps nothing
+    but our own constant for an account with no credit."""
     known = _flow_secrets.get() | frozenset(secrets or ())
     active = _flow_secrets.set(known)
     try:
         yield
     except ProviderError as error:
         if secrets is None:
-            error.native_message = error.native_error_code = error.native_param = None
+            error.native_message = error.native_param = None
+            error.native_error_code = NO_CREDIT if error.native_error_code == NO_CREDIT else None
         else:
             error.native_message = _redact(error.native_message, known)
             error.native_error_code = _redact(error.native_error_code, known, identifier=True)
@@ -180,7 +190,10 @@ def provider_error(error: APIError | httpx.HTTPError) -> ProviderError:
     if not isinstance(error, APIStatusError):
         category = error_category(error.code or error.type)
         return ProviderError(
-            category, retryable=category in ("rate_limited", "overloaded", "transient_network")
+            category,
+            retryable=category in ("rate_limited", "overloaded", "transient_network"),
+            # The one code people are told about; any other stays out of the error.
+            native_error_code=NO_CREDIT if error.code == NO_CREDIT else None,
         )
     status = error.status_code
     categories: dict[int, ProviderErrorCategory] = {
@@ -197,14 +210,18 @@ def provider_error(error: APIError | httpx.HTTPError) -> ProviderError:
     category = categories.get(status, "upstream")
     # Keep only bounded/redacted diagnostic fields; never retain the raw body.
     details = _native_error_details(error)
+    code, asked = details.get("native_error_code"), _retry_after(error)
+    archive_busy = code == SKILL_ARCHIVE_BUSY
+    if archive_busy:
+        category = error_category(code)
+    # A spent billing quota never refills, so it names no wait; a busy archive check is
+    # over in seconds, so it names only a wait OpenAI asked for.
+    waits = status == 429 and code != NO_CREDIT and not (archive_busy and asked is None)
     return ProviderError(
         category,
         retryable=status in (408, 429) or status >= 500,
         native_code=str(status),
-        # A spent billing quota never refills, so it names no wait.
-        retry_after_s=bounded_retry_after(_retry_after(error))
-        if status == 429 and details.get("native_error_code") != "insufficient_quota"
-        else None,
+        retry_after_s=bounded_retry_after(asked) if waits else None,
         **details,
     )
 

@@ -172,8 +172,6 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
             links=result.db.principal_links,
             user_skills=result.db.user_skills,
             mcp_tokens=result.db.mcp_tokens,
-            sessions_deleted=result.sessions.deleted,
-            sessions_failed=result.sessions.failed,
         )
         bot_display_name = (
             self.runtime.settings.discord.bot_display_name

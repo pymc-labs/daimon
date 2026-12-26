@@ -18,6 +18,7 @@ from daimon.adapters.mcp.tools.agent_removal import (
     _remove_skill_impl,
 )
 from daimon.adapters.mcp.tools.agents import AgentInfo
+from daimon.core.agent_mcp_credentials import SHARED_TOKEN_COPY_MAY_REMAIN
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
@@ -86,12 +87,14 @@ def _spec_agent_router(
     skills: list[dict[str, Any]] | None = None,
     managed: bool = False,
     vaults: dict[str, list[str]] | None = None,
+    stuck: str | None = None,
 ) -> tuple[dict[str, Any], list[str], AsyncAnthropic]:
     """MARouter + fake client for one agent; captures the PATCH body and a
     request log (method+path) so tests can assert zero requests were issued.
     `managed` stamps the reconciler's provenance marker, i.e. a seeded agent.
     `vaults` maps each vault's display name to the URLs of its static
-    credentials; a credential delete removes its URL from the list."""
+    credentials; a credential delete removes its URL from the list, but is
+    refused in the vault named `stuck`."""
     held = vaults if vaults is not None else {}
     names = list(held)
     listed: dict[str, tuple[str, str]] = {}
@@ -163,6 +166,10 @@ def _spec_agent_router(
     def on_delete_credential(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
         request_log.append("DELETE /v1/vaults/{id}/credentials/{id}")
         name, url = listed.pop(m["cid"])
+        if name == stuck:
+            # synthetic: any refusal will do, and the SDK does not retry this one
+            error = {"type": "permission_error", "message": "no"}
+            return httpx.Response(403, json={"type": "error", "error": error})
         held[name].remove(url)
         return httpx.Response(200, json={"id": m["cid"], "type": "vault_credential_deleted"})
 
@@ -377,12 +384,15 @@ async def test_detach_mcp_server_impl_forgets_the_shared_token_for_that_url(
     assert remaining == (), "the stored token for the detached URL must be gone"
 
 
+@pytest.mark.parametrize("one_is_stuck", [False, True])
 async def test_detach_mcp_server_impl_removes_the_tokens_copies_from_callers_vaults(
     db_session_factory: async_sessionmaker[AsyncSession],
+    one_is_stuck: bool,
 ) -> None:
     """Every caller's vault holds a copy of a bridge key, mirrored in at
     session create. Detaching the key's server must remove those copies, and
-    leave another agent's own key for the same server where it is."""
+    leave another agent's own key for the same server where it is. A copy that
+    cannot be deleted now is no failure: the answer says what helps."""
     tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
     account_id, caller = uuid.uuid4(), uuid.uuid4()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_removal")
@@ -400,10 +410,11 @@ async def test_detach_mcp_server_impl_removes_the_tokens_copies_from_callers_vau
         agent_name="demo",
         mcp_servers=[{"name": "bridge", "type": "url", "url": bridge}],
         vaults=vaults,
+        stuck=f"daimon-mcp:{caller}:{agent_id}" if one_is_stuck else None,
     )
     auth = auth_identity(account_id, tenant_id, token_kind="cli")
 
-    await _detach_mcp_server_impl(
+    info = await _detach_mcp_server_impl(
         _runtime(client, session_factory=db_session_factory),
         auth,
         agent_name="demo",
@@ -412,10 +423,15 @@ async def test_detach_mcp_server_impl_removes_the_tokens_copies_from_callers_vau
 
     assert vaults == {
         f"daimon-mcp:{account_id}:{agent_id}": [daimon_url],
-        f"daimon-mcp:{caller}:{agent_id}": [daimon_url],
+        f"daimon-mcp:{caller}:{agent_id}": [daimon_url, *([bridge] if one_is_stuck else [])],
         f"daimon-mcp:{caller}:{other_agent_id}": [daimon_url, bridge],
     }, "the detached agent's copies go; another agent's own key stays"
     assert request_log.count("DELETE /v1/vaults/{id}/credentials/{id}") == 2
+    notice = info.model_dump().get("saved_token")
+    if one_is_stuck:
+        assert notice == SHARED_TOKEN_COPY_MAY_REMAIN, "no stamp, so no later clean-up"
+    else:
+        assert notice is None, "nothing to tell the person"
 
 
 async def test_detach_mcp_server_impl_rejects_non_admin_when_agent_reachable(

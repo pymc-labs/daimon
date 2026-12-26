@@ -127,13 +127,15 @@ async def delete_credential(
 
 async def replace_token_by_id(
     session: AsyncSession, *, id: uuid.UUID, encrypted_token: bytes
-) -> None:
-    """Rotate one row's ciphertext in place, keeping its stored URL."""
+) -> datetime:
+    """Rotate one row's ciphertext in place, keeping its stored URL; when it was updated."""
+    now = datetime.now(tz=UTC)
     orm = await session.get(AgentMcpCredential, id)
     if orm is not None:
         orm.encrypted_token = encrypted_token
-        orm.updated_at = datetime.now(tz=UTC)
+        orm.updated_at = now
         await session.flush()
+    return now
 
 
 async def delete_credential_by_id(session: AsyncSession, *, id: uuid.UUID) -> None:

@@ -45,7 +45,6 @@ from daimon.core.config import Settings, valid_door_workspace
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.errors import StoreError
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import (
     AccountPurgeResult,
@@ -650,42 +649,25 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
         assert len(await erasure_work.pending_ids(session)) == int(committed and entry == "account")
 
 
-_PERSONAL_MEMORY_WARNING = (
-    "We could not confirm deletion of all your personal memories "
-    "from Anthropic. Ask the person who runs research-bot to check."
-)
-
-
-@pytest.mark.parametrize(
-    ("failure", "session_report", "memory_warning"),
-    [
-        ("clean", SessionDeletionReport(deleted=2), None),
-        ("sessions", SessionDeletionReport(upstream_error=True), None),
-        ("memory-exception", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
-        ("memory-false", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
-        ("both", SessionDeletionReport(upstream_error=True), _PERSONAL_MEMORY_WARNING),
-    ],
-)
+@pytest.mark.parametrize("failure", ["clean", "vaults", "memory-exception", "memory-false", "both"])
 async def test_purge_post_commit_failure_keeps_receiver_receipt(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
-    session_report: SessionDeletionReport,
-    memory_warning: str | None,
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sm.begin() as session:
         tenant = await make_tenant(session, workspace_id="1")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
-    sessions = AsyncMock(return_value=SessionDeletionReport(deleted=2))
+    vaults = AsyncMock(return_value=True)
     memory = AsyncMock(return_value=failure != "memory-false")
-    if failure in ("sessions", "both"):
-        sessions.side_effect = OSError("unavailable")
+    if failure in ("vaults", "both"):
+        vaults.side_effect = OSError("unavailable")
     if failure in ("memory-exception", "both"):
         memory.side_effect = OSError("unavailable")
     monkeypatch.setattr(purge_module, "anthropic_configured", lambda _: True)
-    monkeypatch.setattr(purge_module, "retry_account_session_delete", sessions)
+    monkeypatch.setattr(purge_module, "_delete_owed_vaults", vaults)
     monkeypatch.setattr(purge_module, "delete_personal_memory_stores_for_account", memory)
     result = await purge_account(
         sm=sm,
@@ -695,15 +677,9 @@ async def test_purge_post_commit_failure_keeps_receiver_receipt(
         anthropic=object(),
     )
     assert result.db.accounts == 1
-    assert result.sessions == session_report
-    assert result.personal_memory_warning("research-bot") == memory_warning
-    assert set(type(result).model_fields) == {
-        "db",
-        "sessions",
-        "mux_retained",
-        "receiver_cleanup_queued",
-    }
-    assert set(result.model_dump()) == set(AccountPurgeResult.model_fields)
+    assert result.vaults_left is (failure in ("vaults", "both"))
+    assert result.memory_left is failure.startswith(("memory", "both"))
+    assert result.conversations_left is True
     assert result.receiver_cleanup_queued is True
     async with sm() as session:
         assert await session.get(Account, account.id) is None
@@ -1630,18 +1606,18 @@ def _make_fake_anthropic_with_sessions(
         session_id = match.group(1)
         return httpx.Response(200, json={"id": session_id, "type": "session_deleted"})
 
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     router.add("GET", r"/v1/agents", handle_agents_list)
     router.add("GET", r"/v1/sessions", handle_sessions_list)
     router.add("DELETE", r"/v1/sessions/([^/]+)", handle_session_delete)
     return build_fake_anthropic(router.dispatch)
 
 
-async def test_purge_account_with_anthropic_returns_account_purge_result_with_sessions_deleted(
+async def test_purge_account_leaves_the_sessions_to_the_sweep(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """purge_account with an injected AsyncAnthropic returns AccountPurgeResult
-    whose .sessions.deleted reflects the number of tagged MA sessions deleted."""
+    """The person gets the result at once; the sweep deletes the tagged MA sessions."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_cli_principal(db_session, os_user="cli-up", tenant=tenant, account=account)
@@ -1656,8 +1632,15 @@ async def test_purge_account_with_anthropic_returns_account_purge_result_with_se
     assert isinstance(result, AccountPurgeResult), "must return AccountPurgeResult"
     assert result.db.accounts == 1, "DB purge must still delete the account row"
     assert result.db.cli_principals == 1, "DB purge must still delete the cli principal"
-    assert result.sessions.deleted == 2, "2 tagged MA sessions must be deleted upstream"
-    assert result.sessions.failed == 0, "no upstream failures expected"
+    assert result.conversations_left and not result.vaults_left
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        await sweep_privacy_session_deletes(client, db_session_factory)
+    (done,) = [entry for entry in logs if entry["event"] == "purge.sessions_deleted"]
+    assert (done["deleted"], done["failed"]) == (2, 0)
+    db_session.expire_all()
+    assert await db_session.get(PrivacySessionDelete, account.id) is None
 
 
 async def test_purge_account_without_anthropic_returns_account_purge_result_sessions_zero(
@@ -1665,7 +1648,7 @@ async def test_purge_account_without_anthropic_returns_account_purge_result_sess
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """purge_account without anthropic (default None) does DB-only purge and returns
-    AccountPurgeResult with sessions.deleted==0, sessions.failed==0."""
+    an AccountPurgeResult that leaves nothing at Anthropic."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_cli_principal(db_session, os_user="cli-noup", tenant=tenant, account=account)
@@ -1680,11 +1663,10 @@ async def test_purge_account_without_anthropic_returns_account_purge_result_sess
     )
     assert result.db.accounts == 1, "DB purge must delete the account row"
     assert result.db.cli_principals == 1, "DB purge must delete the cli principal"
-    assert result.sessions.deleted == 0, "no upstream attempt when anthropic=None"
-    assert result.sessions.failed == 0, "no upstream attempt when anthropic=None"
+    assert result.still_deleting("Daimon") == [], "no upstream attempt when anthropic=None"
 
 
-async def test_purge_account_upstream_failure_after_commit_reports_upstream_error(
+async def test_purge_account_upstream_failure_after_commit_is_left_to_the_sweep(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1692,7 +1674,7 @@ async def test_purge_account_upstream_failure_after_commit_reports_upstream_erro
 
     The DB transaction has already committed; raising would make the adapter
     misreport a completed, irreversible erasure as failed. purge_account
-    returns normally with sessions.upstream_error=True instead.
+    returns normally and says what is left instead.
     """
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1703,18 +1685,15 @@ async def test_purge_account_upstream_failure_after_commit_reports_upstream_erro
         raise httpx.ConnectError("upstream unreachable", request=request)
 
     router = MARouter()
-    router.add("GET", r"/v1/agents", raise_connect_error)
-    client = build_fake_anthropic(router.dispatch)
+    router.add("GET", r"/v1/vaults", raise_connect_error)
+    client = build_fake_anthropic(router.dispatch).with_options(max_retries=0)
 
     result = await purge_account(
         doors=(), confirmation=None, sm=db_session_factory, account_id=account.id, anthropic=client
     )
 
     assert result.db.accounts == 1, "DB purge must commit despite the upstream failure"
-    assert result.sessions.upstream_error is True, (
-        "post-commit upstream APIError must be folded into sessions.upstream_error"
-    )
-    assert result.sessions.deleted == 0, "no sessions were deleted before the failure"
+    assert result.vaults_left, "the failure is told, not raised"
 
     # DB-level assertion: the purge really committed.
     assert (
@@ -1762,22 +1741,21 @@ async def test_privacy_delete_can_retry_upstream_after_transient_failure(
         deleted_ids.append(match.group(1))
         return httpx.Response(200, json={"id": match.group(1), "type": "session_deleted"})
 
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     router.add("GET", r"/v1/agents", agents)
     router.add("GET", r"/v1/sessions", sessions)
     router.add("DELETE", r"/v1/sessions/([^/]+)", delete_session)
     client = build_fake_anthropic(router.dispatch)
 
-    first = await purge_account(
+    await purge_account(
         doors=(), confirmation=None, sm=db_session_factory, account_id=account.id, anthropic=client
     )
-    assert first.sessions.upstream_error is True
+    await sweep_privacy_session_deletes(client.with_options(max_retries=0), db_session_factory)
+    assert not deleted_ids
     upstream_available = True
-    second = await purge_account(
-        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id, anthropic=client
-    )
+    await sweep_privacy_session_deletes(client, db_session_factory)
 
-    assert second.sessions.deleted == 1
-    assert len(deleted_ids) == 1
+    assert deleted_ids == ["sesn_privacy_retry"]
 
 
 async def test_privacy_delete_crash_before_upstream_is_recovered_by_sweep(
@@ -1796,6 +1774,7 @@ async def test_privacy_delete_crash_before_upstream_is_recovered_by_sweep(
 
     deleted_ids: list[str] = []
     router = MARouter()
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     agent = ma_agent(id="agent_crash", metadata={"daimon_tenant": str(tenant.id)})
     old_session = ma_session(
         id="sesn_crash",
@@ -1866,8 +1845,11 @@ async def test_privacy_sweep_continues_after_repeated_item_exception(
             await purge_module.privacy_deletes_store.finish_work(session, account_id=account_id)
 
     monkeypatch.setattr(purge_module, "retry_account_session_delete", retry)
+    router = MARouter()
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
+    client = build_fake_anthropic(router.dispatch)
     for _ in range(2):
-        await sweep_privacy_session_deletes(None, db_session_factory)  # type: ignore[arg-type]
+        await sweep_privacy_session_deletes(client, db_session_factory)
 
     db_session.expire_all()
     assert attempted == [failing_id, healthy_id, failing_id]
@@ -1894,6 +1876,7 @@ async def test_privacy_delete_recovers_after_upstream_success_crash(
     await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account.id)
 
     router = MARouter()
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     agent = ma_agent(id="agent_post_delete_crash", metadata={"daimon_tenant": str(tenant.id)})
     old_session = ma_session(
         id="sesn_post_delete_crash",
@@ -1965,6 +1948,7 @@ async def test_privacy_delete_failed_session_stays_queued(
 
     fail = True
     router = MARouter()
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     agent = ma_agent(id="agent_failed", metadata={"daimon_tenant": str(tenant.id)})
     old_session = ma_session(
         id="sesn_failed",
@@ -1992,10 +1976,10 @@ async def test_privacy_delete_failed_session_stays_queued(
 
     router.add("DELETE", r"/v1/sessions/([^/]+)", delete_session)
     client = build_fake_anthropic(router.dispatch)
-    first = await purge_account(
+    await purge_account(
         doors=(), confirmation=None, sm=db_session_factory, account_id=account.id, anthropic=client
     )
-    assert first.sessions.failed == 1
+    await sweep_privacy_session_deletes(client.with_options(max_retries=0), db_session_factory)
     db_session.expire_all()
     work = await db_session.get(PrivacySessionDelete, account.id)
     assert work is not None and work.pending_session_ids[str(tenant.id)] == ["sesn_failed"]
@@ -2021,7 +2005,8 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
     tenant_a = await make_tenant(db_session, workspace_id="mt-guild-a")
     tenant_b = await make_tenant(db_session, workspace_id="mt-guild-b")
     home = await make_tenant(db_session, workspace_id="1")
-    account = await make_account(db_session, id=uuid.UUID(int=1), tenant=home)
+    # Its own id: a sweep skips an account whose lock another test holds.
+    account = await make_account(db_session, id=uuid.UUID(int=0xACC0), tenant=home)
     await make_cli_principal(db_session, os_user="mt-cli", tenant=tenant_a, account=account)
     await make_platform_principal(
         db_session,
@@ -2075,6 +2060,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
         deleted_session_ids.append(session_id)
         return httpx.Response(200, json={"id": session_id, "type": "session_deleted"})
 
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     router.add("GET", r"/v1/agents", handle_agents_list)
     router.add("GET", r"/v1/sessions", handle_sessions_list)
     router.add("DELETE", r"/v1/sessions/([^/]+)", handle_session_delete)
@@ -2088,10 +2074,8 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
         anthropic=client,
     )
 
-    assert report.sessions.deleted == 3, (
-        "sessions under BOTH tenants' agents must be deleted (1 in tenant A + 2 in tenant B)"
-    )
-    assert report.sessions.upstream_error is False, "no upstream failure expected"
+    assert not report.vaults_left
+    await sweep_privacy_session_deletes(client, db_session_factory)
     assert set(deleted_session_ids) == {
         "sesn_agent_tenantA_0",
         "sesn_agent_tenantB_0",
@@ -2104,7 +2088,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
 
     assert report.receiver_cleanup_queued is True
     assert await erasure_work.pending_ids(db_session) == (
-        uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+        uuid.UUID("6203b52b-b43f-58ef-abdb-12db5c6138b2"),
     )
 
 
@@ -2408,6 +2392,7 @@ def _make_fake_anthropic_with_sessions_for_principal(
         session_id = match.group(1)
         return httpx.Response(200, json={"id": session_id, "type": "session_deleted"})
 
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     router.add("GET", r"/v1/agents", handle_agents_list)
     router.add("GET", r"/v1/sessions", handle_sessions_list)
     router.add("DELETE", r"/v1/sessions/([^/]+)", handle_session_delete)
@@ -2938,6 +2923,7 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
         return httpx.Response(200, json={"id": match.group(1), "type": "memory_store_deleted"})
 
     router = MARouter()
+    router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
     router.add("GET", r"/v1/agents", lambda request, match: list_response([]))
     router.add("DELETE", r"/v1/memory_stores/([^/]+)", delete_store)
     client = build_fake_anthropic(router.dispatch).with_options(max_retries=0)
@@ -2947,8 +2933,7 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
     )
 
     assert first.db.accounts == 1
-    assert first.sessions == SessionDeletionReport()
-    assert first.personal_memory_warning("research-bot") == _PERSONAL_MEMORY_WARNING
+    assert first.memory_left and not first.vaults_left
     async with db_session_factory() as session:
         assert (
             await get_personal_memory_store_id(

@@ -89,7 +89,6 @@ NO_SIGN_IN: Final = (
     " An agent step can use the sign-in of the person the workflow runs as."
 )
 _NO_SIGN_IN_STEP: Final = "Ask an admin to connect {server} for the agent."
-_SIGN_IN_REFUSED: Final = (401, 403)
 
 
 def failure_kind(err: McpCallError) -> str:
@@ -211,7 +210,7 @@ class McpToolClient:
                 not own
                 and token is None
                 and not sent
-                and err.status in _SIGN_IN_REFUSED
+                and err.asks_sign_in
                 and not await self._stored(work, agent_id, url)
             )
             text, step = failure_text(kind, server, no_sign_in=turned_away)

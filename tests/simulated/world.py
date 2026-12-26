@@ -52,6 +52,7 @@ from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.sim.openai import OpenAIAPI
 from daimon.testing.sim.script import Script
 from mux.contracts.ids import Provider
+from mux.drivers.openai import skills as openai_skills
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -215,9 +216,12 @@ async def pick_model(
 
 @contextmanager
 def _compressed_waits() -> Iterator[None]:
-    """Output settling and late usage re-reads at 1/100 speed: the same waits, in milliseconds."""
+    """Output settling, late usage re-reads and OpenAI's skill upload backoff at 1/100 speed:
+    the same waits, in milliseconds."""
     saved = output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S  # pyright: ignore[reportPrivateUsage]
     late = LATE_USAGE._delays  # pyright: ignore[reportPrivateUsage]
+    skill = openai_skills._RETRY_DELAYS_S  # pyright: ignore[reportPrivateUsage]
+    openai_skills._RETRY_DELAYS_S = tuple(d / 100 for d in skill)  # pyright: ignore[reportPrivateUsage]
     output_delivery._POLL_DELAYS_S = tuple(d / 100 for d in saved[0])  # pyright: ignore[reportPrivateUsage]
     output_delivery._MIN_SETTLE_S = saved[1] / 100  # pyright: ignore[reportPrivateUsage]
     LATE_USAGE._delays = tuple(d / 100 for d in late)  # pyright: ignore[reportPrivateUsage]
@@ -225,6 +229,7 @@ def _compressed_waits() -> Iterator[None]:
         yield
     finally:
         output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S = saved  # pyright: ignore[reportPrivateUsage]
+        openai_skills._RETRY_DELAYS_S = skill  # pyright: ignore[reportPrivateUsage]
         LATE_USAGE._delays = late  # pyright: ignore[reportPrivateUsage]
         for task in LATE_USAGE._tasks.values():  # pyright: ignore[reportPrivateUsage]
             task.cancel()

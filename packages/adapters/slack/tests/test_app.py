@@ -17,7 +17,7 @@ import json
 import pathlib
 import re
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import anthropic
 import httpx
 import pytest
 import structlog.testing
@@ -39,7 +40,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import allowance_limits
 from daimon.core.config import OutboundSettings
 from daimon.core.defaults.provisioning import provision_tenant
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, TurnError
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -63,8 +64,9 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
-from daimon.core.turn.ceiling import TURN_CEILING_S
+from daimon.core.turn.ceiling import TURN_CEILING_S, ceiling_error
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.posture import Billed, BillingPosture
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
@@ -73,12 +75,14 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.shared_helpers import FakeSocketClient as _FakeSocketClient
 from daimon.testing.turn_fakes import deps_for
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
 from pydantic import SecretStr
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
@@ -744,6 +748,7 @@ async def test_drain_started_during_ack_keeps_pre_drain_mention_admitted(
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         orchestrated_events.append(event_ts)
         orchestration_started.set()
@@ -824,6 +829,7 @@ async def test_handle_app_mention_dedup_when_same_event_ts_drops_second_invocati
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         orchestrate_calls.append({"event_ts": event_ts})
 
@@ -872,6 +878,7 @@ async def test_handle_app_mention_no_token_when_no_token_row_drops(
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         orchestrate_calls.append({"team_id": team_id})
 
@@ -1061,6 +1068,7 @@ async def test_handle_app_mention_failure_posts_error_into_thread(
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         raise DaimonError("agent config is broken")
 
@@ -2361,7 +2369,7 @@ async def test_drain_runs_remaining_authors_when_one_authors_turn_raises(
         for req in reqs
     ]
 
-    assert any("Something went wrong" in str(r.kwargs) for r in posts), (
+    assert any("Slack didn't accept that." in str(r.kwargs) for r in posts), (
         "the author whose turn raised must be told, not silently dropped"
     )
 
@@ -2622,13 +2630,22 @@ async def test_cancelled_drain_clears_the_pending_reaction_of_every_popped_reque
     ]
 
 
-@pytest.mark.parametrize("owner_exit", ["raises", "cancelled"])
+@pytest.mark.parametrize(
+    ("owner_exit", "words"),
+    [
+        ("raises", ("Something went wrong handling that.", "Try again.")),
+        ("busy", ("Daimon's AI service is busy.", "Try again in a minute.", "Ref ")),
+        ("cancelled", ("Something went wrong handling that.", "Try again.")),
+    ],
+)
 async def test_undrained_requests_lose_their_pending_reaction(
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     owner_exit: str,
+    words: tuple[str, ...],
 ) -> None:
-    """Requests still pending when the owning turn ends abnormally are never drained."""
+    """Requests still pending when the owning turn ends abnormally are never drained. Each is
+    told why: the cause of a known failure, else that something went wrong."""
     team_id, channel, thread_ts = (
         f"T_HOURGLASS_UNDRAINED_{owner_exit}",
         "C_TEST",
@@ -2637,10 +2654,15 @@ async def test_undrained_requests_lose_their_pending_reaction(
     app, tenant_id = await _provisioned_drain_app(db_session_factory, team_id)
     fake_slack_web_client.mock.post(_REACTIONS_REMOVE_PATTERN, payload={"ok": True}, repeat=True)
     root_gate = asyncio.Event()
+    escaped = (
+        ProviderError("overloaded", retryable=True)
+        if owner_exit == "busy"
+        else RuntimeError("owner turn escaped")
+    )
 
     async def _spy_turn(event: dict[str, Any], **kwargs: Any) -> None:
         await root_gate.wait()
-        raise RuntimeError("owner turn escaped")
+        raise escaped
 
     app._run_thread_turn = _spy_turn  # type: ignore[method-assign]
     root = _mention(ts=thread_ts, user="U_ROOT", text="<@U_BOT> root", channel=channel)
@@ -2681,9 +2703,9 @@ async def test_undrained_requests_lose_their_pending_reaction(
                 web_client=fake_slack_web_client.client,
                 tenant_id=tenant_id,
             )
-        if owner_exit == "raises":
+        if owner_exit != "cancelled":
             root_gate.set()
-            with pytest.raises(RuntimeError):
+            with pytest.raises(type(escaped)):
                 await task
         else:
             task.cancel()
@@ -2694,6 +2716,37 @@ async def test_undrained_requests_lose_their_pending_reaction(
         "9100000014.000002",
         "9100000014.000003",
     ]
+    notices = _sent(fake_slack_web_client, "chat.postMessage")
+    assert [notice["thread_ts"] for notice in notices] == [thread_ts, thread_ts]
+    for notice in notices:
+        for line in words:
+            assert line in shown_text(notice)
+
+
+async def test_a_mention_queued_behind_a_failed_follow_up_check_reads_the_cause(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    team_id, channel, thread_ts = "T_UNDRAINED_FOLLOW_UP", "C_TEST", "9100000015.000001"
+    app, tenant_id = await _provisioned_drain_app(db_session_factory, team_id)
+    refused = SlackApiError("refused", {"ok": False, "error": "ratelimited"})
+    app._dispatch_continuations = AsyncMock(side_effect=refused)  # type: ignore[method-assign]
+    app._pending[(team_id, channel, thread_ts)] = [
+        _mention(ts="9100000015.000002", user="U_A", text="<@U_BOT> a", channel=channel)
+    ]
+
+    with pytest.raises(SlackApiError):
+        await app.dispatch_continuations_in_thread(
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant_id,
+            channel=channel,
+            thread_id=thread_ts,
+            account_id=uuid.uuid4(),
+            team_id=team_id,
+        )
+
+    [notice] = _sent(fake_slack_web_client, "chat.postMessage")
+    assert "Slack didn't accept that." in shown_text(notice)
 
 
 async def test_drain_clears_the_pending_reaction_of_an_authorless_request(
@@ -4218,106 +4271,272 @@ async def test_run_thread_turn_passes_one_shared_deadline_to_bind_and_run(
     )
 
 
-async def test_run_thread_turn_bind_phase_ceiling_does_not_escape_handle_app_mention(
+@contextlib.contextmanager
+def _bind_raises(error: Exception) -> Iterator[None]:
+    """Admit every turn, then fail its `bind_session` with `error`."""
+    with (
+        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value="agent_test_id")),
+        patch(
+            "daimon.core.turn.admission.resolve_environment", AsyncMock(return_value="env_test_id")
+        ),
+        patch("daimon.core.spend_gate.is_over_balance", AsyncMock(return_value=False)),
+        patch("daimon.adapters.slack.app.bind_session", AsyncMock(side_effect=error)),
+    ):
+        yield
+
+
+def _sent(fake_slack_web_client: Any, method: str) -> list[dict[str, Any]]:
+    return [
+        req.kwargs["json"]
+        for (_, url), reqs in fake_slack_web_client.mock.requests.items()
+        if url == URL(f"https://slack.com/api/{method}")
+        for req in reqs
+    ]
+
+
+def _refuse_card_edits(fake_slack_web_client: Any) -> None:
+    """Slack refuses every `chat.update` from here on."""
+    update_url = URL("https://slack.com/api/chat.update")
+    matches = fake_slack_web_client.mock._matches
+    for key in [k for k, m in matches.items() if m.url_or_pattern == update_url]:
+        del matches[key]
+    fake_slack_web_client.mock.post(
+        update_url, payload={"ok": False, "error": "internal_error"}, repeat=True
+    )
+
+
+_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
+_NO_CREDIT = (
+    "Daimon's account with its AI provider is out of credit.",
+    "Ask whoever runs Daimon to top it up.",
+)
+
+
+async def _turn_with_failed_bind(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-) -> None:
-    """A `bind_session` ceiling breach (D-03/D-10) must surface through
-    Slack's EXISTING generic `DaimonError` boundary in `_handle_app_mention`
-    -- no exception escapes the background task. The status card now posts
-    BEFORE `bind_session`, so a bind-phase ceiling breach leaves
-    exactly two posts in the thread: the status card first, then the
-    boundary's in-thread failure notice last. Pins that the core ceiling
-    raise site lands in Slack's existing boundary with zero new
-    adapter error-handling code. Reuses
-    `test_handle_app_mention_failure_posts_error_into_thread`'s harness
-    shape/assertions rather than inventing a second one.
-    """
-    from daimon.core.turn.ceiling import ceiling_error
-
-    team_id = "T_APP_MENTION_CEILING"
-    channel = "C_TEST"
-    thread_ts = "9000000041.000001"
+    error: Exception,
+    *,
+    queued: bool = False,
+) -> Any:
+    """Send one mention, or run one left in the thread's queue, whose bind raises `error`."""
+    team_id, channel, thread_ts = "T_FAILED_BIND", "C_TEST", "9000000041.000001"
     fernet_key = Fernet.generate_key().decode()
-    fernet = build_multifernet((fernet_key,))
-
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
     await upsert_slack_bot_token(
         db_session,
         team_id=team_id,
-        encrypted_token=encrypt_token(fernet, "xoxb-ceiling"),
+        encrypted_token=encrypt_token(build_multifernet((fernet_key,)), "xoxb-bind"),
     )
     await db_session.flush()
-
     app, _ = make_orchestrate_app(db_session_factory, crypto_key=fernet_key)
+    text = "<@U_BOT> hello"
+    event = _mention(ts=thread_ts, user="U_AUTHOR", text=text, channel=channel, thread_ts=thread_ts)
+    with _bind_raises(error):
+        if queued:
+            app._pending[(team_id, channel, thread_ts)] = [event]
+            await app.dispatch_continuations_in_thread(
+                web_client=fake_slack_web_client.client,
+                tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+                channel=channel,
+                thread_id=thread_ts,
+                account_id=uuid.uuid4(),
+                team_id=team_id,
+            )
+        else:
+            await app._handle_app_mention(event, team_id=team_id)
+    return app
 
-    event: dict[str, Any] = {
-        "type": "app_mention",
-        "channel": channel,
-        "event_ts": thread_ts,
-        "ts": thread_ts,
-        "thread_ts": thread_ts,
-        "user": "U_AUTHOR_CEILING",
-        "text": "<@U_BOT> hello",
-    }
 
-    _override_users_info(
-        fake_slack_web_client.mock,
-        payload={
-            "ok": True,
-            "user": {
-                "id": event["user"],
-                "team_id": team_id,
-                "deleted": False,
-                "is_bot": False,
-                "is_admin": False,
-                "is_owner": False,
-                "is_primary_owner": False,
-            },
-        },
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [
+        (ceiling_error(), ()),
+        (ProviderError("overloaded", retryable=True), _BUSY),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
+            _NO_CREDIT,
+        ),
+    ],
+    ids=["ceiling", "busy", "no credit"],
+)
+@pytest.mark.parametrize("queued", [False, True], ids=["mention", "queued"])
+async def test_a_failed_bind_ends_the_status_card_with_its_notice(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    error: Exception,
+    words: tuple[str, ...],
+    queued: bool,
+) -> None:
+    """The status card is posted before `bind_session`. When the bind raises, nothing escapes
+    the background task, and the card itself becomes the notice: no second post, no Stop
+    button or cancel entry left behind, and nothing for the restart sweep to repair."""
+    app = await _turn_with_failed_bind(
+        db_session, db_session_factory, fake_slack_web_client, error, queued=queued
     )
 
+    [post] = _sent(fake_slack_web_client, "chat.postMessage")
+    assert (post["channel"], post["thread_ts"]) == ("C_TEST", "9000000041.000001")
+    assert "Ref " not in shown_text(post), "the card goes up before the bind"
+    card = _sent(fake_slack_web_client, "chat.update")[-1]
+    for line in (*words, "Ref "):
+        assert line in shown_text(card)
+    assert "actions" not in {block["type"] for block in card["blocks"]}, "no Stop button is left"
+    assert app._cancel_registry == {}
+    async with db_session_factory() as session:
+        assert await list_recoverable_turn_card_intents(session, platform="slack") == []
+
+
+async def test_a_failed_bind_posts_its_notice_when_the_card_cannot_be_edited(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    _refuse_card_edits(fake_slack_web_client)
+
+    app = await _turn_with_failed_bind(
+        db_session,
+        db_session_factory,
+        fake_slack_web_client,
+        ProviderError("overloaded", retryable=True),
+    )
+
+    _, notice = _sent(fake_slack_web_client, "chat.postMessage")
+    assert (notice["channel"], notice["thread_ts"]) == ("C_TEST", "9000000041.000001")
+    for line in (*_BUSY, "Ref "):
+        assert line in shown_text(notice)
+    assert app._cancel_registry == {}
+    async with db_session_factory() as session:
+        intents = await list_recoverable_turn_card_intents(session, platform="slack")
+    assert [intent.status for intent in intents] == ["posted"], "the restart sweep ends the card"
+
+
+async def _turn_ending(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    end: Any,
+    *,
+    pings: bool = False,
+) -> tuple[AsyncMock, list[str]]:
+    """Send one mention whose turn runs `end` on its card, with the watermark write and the
+    replacement of a dead session broken: the break, and the log events."""
+    team_id, channel, thread_ts = "T_ENDED", "C_TEST", "9000000042.000001"
+    fernet_key = Fernet.generate_key().decode()
+    await provision_workspace(
+        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
+    )
+    await upsert_slack_bot_token(
+        db_session,
+        team_id=team_id,
+        encrypted_token=encrypt_token(build_multifernet((fernet_key,)), "xoxb-ended"),
+    )
+    await db_session.flush()
+    if not pings:
+        await _pings_off(
+            db_session_factory, derive_tenant_uuid(platform="slack", workspace_id=team_id)
+        )
+    app, _ = make_orchestrate_app(db_session_factory, crypto_key=fernet_key)
+    broken = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("pool gone")))
+    session = ma_session(
+        id="sess-ended", agent=ma_session_agent(id="agent_test_id"), environment_id="env_test_id"
+    )
+    event = _mention(ts=thread_ts, user="U_ENDED", text="<@U_BOT> hello", channel=channel)
     with (
+        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value="agent_test_id")),
         patch(
-            "daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock
-        ) as mock_resolve_agent,
-        patch(
-            "daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock
-        ) as mock_resolve_env,
-        patch(
-            "daimon.core.spend_gate.is_over_balance", new_callable=AsyncMock
-        ) as mock_over_balance,
-        patch(
-            "daimon.adapters.slack.app.bind_session", new_callable=AsyncMock
-        ) as mock_bind_session,
+            "daimon.core.turn.admission.resolve_environment", AsyncMock(return_value="env_test_id")
+        ),
+        patch("daimon.core.turn.prepare.create_session", AsyncMock(return_value=session)),
+        patch("daimon.core.turn.run.run_turn", end),
+        patch("daimon.core.turn.run._replace_dead_session", broken),
+        patch("daimon.adapters.slack.app.update_watermark", broken),
+        structlog.testing.capture_logs() as logs,
     ):
-        mock_resolve_agent.return_value = "agent_test_id"
-        mock_resolve_env.return_value = "env_test_id"
-        mock_over_balance.return_value = False
-        mock_bind_session.side_effect = ceiling_error()
+        await app._handle_app_mention(event, team_id=team_id)
+    return broken, [entry["event"] for entry in logs]
 
-        await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
 
-    posts = [
-        req
-        for (_, url), reqs in fake_slack_web_client.mock.requests.items()
-        if url == URL("https://slack.com/api/chat.postMessage")
-        for req in reqs
-    ]
-    assert len(posts) == 2, (
-        "the status card posts before bind_session; a bind-phase ceiling "
-        "breach must leave exactly two posts -- the card, then the failure notice"
+@pytest.mark.parametrize(
+    ("ending", "card_edits", "posts"),
+    [("answered", True, 1), ("failed", True, 1), ("failed", False, 2)],
+    ids=["answered", "failed", "last-words-lost"],
+)
+async def test_a_failure_after_the_card_had_its_last_words_is_only_logged(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    ending: str,
+    card_edits: bool,
+    posts: int,
+) -> None:
+    """Bookkeeping that breaks after the answer, or a dead session that cannot be replaced, adds
+    no second notice under a card that already told the person how the turn ended. A card Slack
+    would not edit told them nothing, so then the notice is posted."""
+    if not card_edits:
+        _refuse_card_edits(fake_slack_web_client)
+    gone = anthropic.APIStatusError(
+        "Session not found",
+        response=httpx.Response(404, request=httpx.Request("POST", "https://api.anthropic.com")),
+        body={"type": "not_found_error"},
     )
-    first_body = posts[0].kwargs["json"]
-    assert "Ref " not in shown_text(first_body), (
-        "the FIRST post must be the pre-bind status card, not the failure notice"
+
+    async def _end(*, lifecycle: Any, **_kwargs: Any) -> TurnState:
+        if ending == "answered":
+            state = TurnState(content=[TextBlock(kind="text", text="The answer.")])
+            await lifecycle.on_terminal_success(state)
+        else:
+            state = TurnState(error=TurnError(kind="upstream", message="gone", cause=gone))
+            await lifecycle.on_terminal_failure(state, gone)
+        return state
+
+    broken, logged = await _turn_ending(db_session, db_session_factory, fake_slack_web_client, _end)
+
+    broken.assert_awaited_once()
+    assert "slack.handle_app_mention_failed" in logged
+    assert len(_sent(fake_slack_web_client, "chat.postMessage")) == posts
+    if ending == "answered":
+        card = _sent(fake_slack_web_client, "chat.update")[-1]
+        assert "The answer." in json.dumps(card["blocks"]), "the answer stays on the card"
+
+
+@pytest.mark.parametrize(
+    ("pings", "answer", "edits"),
+    [(True, "The answer.", 1), (False, "The answer. " * 2000, 1), (False, "The answer.", 0)],
+    ids=["after-the-summary", "after-its-first-part", "at-once"],
+)
+async def test_an_answer_refused_on_its_way_out_is_followed_by_a_notice(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    pings: bool,
+    answer: str,
+    edits: int,
+) -> None:
+    """Access is taken away after `edits` of the card. With completion pings the card has by
+    then shrunk to its summary, which tells the person nothing about the missing answer."""
+
+    async def _may_write() -> None:
+        if len(_sent(fake_slack_web_client, "chat.update")) >= edits:
+            raise AdmissionDenied(reason="invoker_not_allowed")
+
+    async def _end(*, lifecycle: Any, **_kwargs: Any) -> TurnState:
+        lifecycle.inner.set_output_authorization(OutputAuthorization(_may_write))
+        state = TurnState(content=[TextBlock(kind="text", text=answer)])
+        await lifecycle.on_terminal_success(state)
+        return state
+
+    _, logged = await _turn_ending(
+        db_session, db_session_factory, fake_slack_web_client, _end, pings=pings
     )
-    failure_posts = [p for p in posts if "Ref " in shown_text(p.kwargs["json"])]
-    assert len(failure_posts) == 1, "exactly one post must be the boundary's failure notice"
-    body = failure_posts[0].kwargs["json"]
-    assert body["channel"] == channel
-    assert body["thread_ts"] == thread_ts, "the failure notice must land in the mention's thread"
+
+    assert "slack.handle_app_mention_failed" in logged
+    assert len(_sent(fake_slack_web_client, "chat.update")) == edits
+    _card, notice = _sent(fake_slack_web_client, "chat.postMessage")
+    assert (notice["channel"], notice["thread_ts"]) == ("C_TEST", "9000000042.000001")
+    assert "Ref " in shown_text(notice)
 
 
 async def test_run_thread_turn_pump_phase_ceiling_renders_terminal_error_in_thread(
@@ -4334,7 +4553,7 @@ async def test_run_thread_turn_pump_phase_ceiling_renders_terminal_error_in_thre
     asserts a rendered terminal error card in-thread, not a boundary catch --
     the bind-phase counterpart (raised from bind_session, unwinding through
     _handle_app_mention's boundary) is already pinned above at
-    test_run_thread_turn_bind_phase_ceiling_does_not_escape_handle_app_mention.
+    test_a_failed_bind_ends_the_status_card_with_its_notice.
 
     A globally-past deadline cannot be used to force this breach:
     _run_thread_turn threads ONE shared deadline into both bind_session and
@@ -4456,92 +4675,6 @@ async def test_run_thread_turn_pump_phase_ceiling_renders_terminal_error_in_thre
 # ---------------------------------------------------------------------------
 # Turn marker + cancel-registry bookkeeping across the pre-bind stretch (20-02)
 # ---------------------------------------------------------------------------
-
-
-async def test_bind_phase_failure_leaves_no_cancel_registry_entry(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """A card left behind by a bind-phase failure must not keep a live Cancel
-    entry for the life of the process -- the outer bookkeeping finally opens
-    at post_initial(), before bind_session, so it still runs on this path."""
-    from daimon.core.turn.ceiling import ceiling_error
-
-    team_id = "T_BIND_FAIL_CANCEL"
-    channel = "C_TEST"
-    thread_ts = "9000000042.000001"
-    fernet_key = Fernet.generate_key().decode()
-    fernet = build_multifernet((fernet_key,))
-
-    await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
-    await upsert_slack_bot_token(
-        db_session,
-        team_id=team_id,
-        encrypted_token=encrypt_token(fernet, "xoxb-bind-fail"),
-    )
-    await db_session.flush()
-
-    app, _ = make_orchestrate_app(db_session_factory, crypto_key=fernet_key)
-
-    event: dict[str, Any] = {
-        "type": "app_mention",
-        "channel": channel,
-        "event_ts": thread_ts,
-        "ts": thread_ts,
-        "thread_ts": thread_ts,
-        "user": "U_AUTHOR_BIND_FAIL",
-        "text": "<@U_BOT> hello",
-    }
-
-    _override_users_info(
-        fake_slack_web_client.mock,
-        payload={
-            "ok": True,
-            "user": {
-                "id": event["user"],
-                "team_id": team_id,
-                "deleted": False,
-                "is_bot": False,
-                "is_admin": False,
-                "is_owner": False,
-                "is_primary_owner": False,
-            },
-        },
-    )
-
-    with (
-        patch(
-            "daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock
-        ) as mock_resolve_agent,
-        patch(
-            "daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock
-        ) as mock_resolve_env,
-        patch(
-            "daimon.core.spend_gate.is_over_balance", new_callable=AsyncMock
-        ) as mock_over_balance,
-        patch(
-            "daimon.adapters.slack.app.bind_session", new_callable=AsyncMock
-        ) as mock_bind_session,
-    ):
-        mock_resolve_agent.return_value = "agent_test_id"
-        mock_resolve_env.return_value = "env_test_id"
-        mock_over_balance.return_value = False
-        mock_bind_session.side_effect = ceiling_error()
-
-        await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
-
-    assert app._cancel_registry == {}, (  # pyright: ignore[reportPrivateUsage]
-        "a card left behind by a bind-phase failure must not keep a live Cancel "
-        "entry -- the outer finally must deregister it even though bind_session "
-        "never returned"
-    )
-    async with db_session_factory() as session:
-        intents = await list_recoverable_turn_card_intents(session, platform="slack")
-    assert len(intents) == 1 and intents[0].status == "posted", (
-        "a pre-terminal bind failure must preserve the intent so boot recovery "
-        "can retire its still-live Cancel card"
-    )
 
 
 async def test_interstitial_failure_clears_the_marker_and_the_cancel_registry(
@@ -5834,8 +5967,6 @@ async def test_ceiling_breach_releases_tenant_slot_and_thread_flag(
     an in-process wedge -- and the core turn ceiling (TURN_CEILING_S, 45
     minutes) now bounds an in-process wedge identically on both adapters.
     """
-    from daimon.core.turn.ceiling import ceiling_error
-
     team_id = f"T_CEILING_RELEASE_{ceiling_phase.upper()}"
     channel = "C_TEST"
     thread_ts_1 = "9000000046.000001"
@@ -6819,6 +6950,7 @@ async def test_handle_app_mention_without_explicit_mention_drops(
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         orchestrate_calls.append({"event_ts": event_ts})
 
@@ -6889,9 +7021,19 @@ async def test_handle_app_mention_external_without_mention_gets_no_ephemeral(
     )
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"payload": {"ok": False, "error": "invalid_auth"}},
+        {"exception": aiohttp.ClientConnectionError("gone")},
+        {"exception": TimeoutError()},
+    ],
+    ids=["refused", "unreachable", "timeout"],
+)
 async def test_handle_app_mention_auth_test_failure_drops_without_raising(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    answer: dict[str, Any],
 ) -> None:
     """A failing auth.test on cold-cache resolution drops the event: nothing
     raises, no turn runs, and no error reply is posted, since whether the event
@@ -6922,6 +7064,7 @@ async def test_handle_app_mention_auth_test_failure_drops_without_raising(
         event_ts: str,
         web_client: Any,
         tenant_id: uuid.UUID,
+        failure: Any = None,
     ) -> None:
         orchestrate_calls.append({"event_ts": event_ts})
 
@@ -6937,11 +7080,7 @@ async def test_handle_app_mention_auth_test_failure_drops_without_raising(
     }
 
     with aioresponses() as mock:
-        mock.post(
-            "https://slack.com/api/auth.test",
-            payload={"ok": False, "error": "invalid_auth"},
-            repeat=True,
-        )
+        mock.post("https://slack.com/api/auth.test", **answer, repeat=True)
         await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
 
     assert orchestrate_calls == [], (

@@ -8,8 +8,10 @@ import type { DeleteReceipt } from "./Profile"
 export function SignedOut() {
   const { state } = useLocation()
   const navigate = useNavigate()
-  const incoming = (state as Pick<DeleteReceipt, "receiver_cleanup_queued"> | null)?.receiver_cleanup_queued
+  const receipt = state as Partial<DeleteReceipt> | null
+  const incoming = receipt?.receiver_cleanup_queued
   const [queued] = useState(() => typeof incoming === "boolean" ? incoming : undefined)
+  const [warnings] = useState(() => receipt?.warnings ?? [])
   useEffect(() => {
     if (typeof incoming === "boolean") {
       void navigate("/signed-out", { replace: true, state: null })
@@ -20,6 +22,7 @@ export function SignedOut() {
     <Card>
       <h1 className="mt-5 text-lg font-semibold">Signed out</h1>
       {queued !== undefined && <p className="mt-3 text-sm">Your account was deleted from this workspace.</p>}
+      {warnings.map((line) => <p key={line} className="mt-3 text-sm">{line}</p>)}
       {queued && <p className="mt-3 text-sm">Requests to delete your account records on connected servers were saved. This receipt confirms local deletion only. You don't need to submit the request again.</p>}
       <Button asChild variant="outline" size="lg" className="mt-6 w-full"><Link to="/signin">Sign in again</Link></Button>
     </Card>

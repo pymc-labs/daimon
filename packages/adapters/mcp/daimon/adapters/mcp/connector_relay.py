@@ -192,7 +192,7 @@ LoadHostedAgent = Callable[
     Awaitable[tuple[Mapping[str, Connector], "BetaManagedAgentsAgent"] | None],
 ]
 TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
-OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
+OpenSession = Callable[[str, str | None], AbstractAsyncContextManager[McpToolSession]]
 SignedDoor = Callable[[SessionRequest], Awaitable[Response]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
@@ -202,7 +202,8 @@ Tools = tuple[dict[str, JsonValue], ...]
 class _Reach:
     """How one request reaches its connector."""
 
-    #: What a cached tool list is kept for: the sign-in, or for a signed server the turn.
+    #: What a cached tool list is kept for: the sign-in, or with none the agent, or for a
+    #: signed server the turn.
     listed_for: str
     open: Callable[[], AbstractAsyncContextManager[McpToolSession]]
     #: Whether Daimon signs for the server, and then the proven turn a card records.
@@ -210,7 +211,7 @@ class _Reach:
     asked: dict[str, str | None] | None = None
 
 
-def interactive_session(url: str, token: str) -> AbstractAsyncContextManager[McpToolSession]:
+def interactive_session(url: str, token: str | None) -> AbstractAsyncContextManager[McpToolSession]:
     return mcp_tool_session(url, token, limits=INTERACTIVE_LIMITS)
 
 
@@ -826,23 +827,15 @@ class ConnectorRelay:
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         progress.failure_kind = "refresh"
+        without_key = False
         try:
             token = await self._token_for(turn, connector)
             progress.failure_kind = "transport"
-            if token is None:
-                log.info(
-                    "connector_relay.reconnect_needed",
-                    server_key=key,
-                    tenant_id=str(turn.tenant_id),
-                    account_id=str(turn.requester),
-                )
-                if provider_turn:
-                    progress.failure_kind = "no_token"
-                else:
-                    self._report(turn, "connector.reconnect_needed", key, "no_token")
-                github = is_github_connector(connector.url, self._public_url)
-                return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
-            reach = _Reach(token, partial(self._open, connector.url, token))
+            without_key = token is None
+            if token is None and await self._needs_sign_in(turn, connector):
+                return self._reconnect(turn, connector, request_id, progress)
+            listed_for = f"no key, agent {turn.agent_id}" if token is None else token
+            reach = _Reach(listed_for, partial(self._open, connector.url, token))
             if method == "tools/list":
                 listed = await self._list(turn, connector, reach)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
@@ -850,6 +843,8 @@ class ConnectorRelay:
                 request_id, await self._call(turn, origin, connector, reach, params, progress)
             )
         except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
+            if without_key and isinstance(error, McpCallError) and error.asks_sign_in:
+                return self._reconnect(turn, connector, request_id, progress)
             if provider_turn:
                 raise
             kind = error.kind if isinstance(error, McpCallError) else progress.failure_kind
@@ -864,6 +859,39 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
+
+    async def _needs_sign_in(self, turn: RelayTurn, connector: Connector) -> bool:
+        """Whether Daimon knows that this server takes a sign-in. Any other server without a
+        saved key is asked without one, as a Managed Agents session asks it."""
+        from daimon.core.mcp_oauth.connector_tokens import server_needs_sign_in
+
+        return is_github_connector(connector.url, self._public_url) or await server_needs_sign_in(
+            self._sessionmaker,
+            tenant_id=turn.tenant_id,
+            agent_id=turn.agent_id,
+            server_url=connector.url,
+            clients=self._settings.mcp_oauth.clients,
+        )
+
+    def _reconnect(
+        self,
+        turn: RelayTurn,
+        connector: Connector,
+        request_id: JsonValue,
+        progress: _RelayProgress,
+    ) -> Response:
+        log.info(
+            "connector_relay.reconnect_needed",
+            server_key=connector.key,
+            tenant_id=str(turn.tenant_id),
+            account_id=str(turn.requester),
+        )
+        if turn.carded:
+            progress.failure_kind = "no_token"  # `_hosted_answer` reports it.
+        else:
+            self._report(turn, "connector.reconnect_needed", connector.key, "no_token")
+        github = is_github_connector(connector.url, self._public_url)
+        return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
 
     async def _signed_request(
         self,
