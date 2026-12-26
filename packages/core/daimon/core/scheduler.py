@@ -75,7 +75,9 @@ SLOT_RELEASE_TIMEOUT_S: Final = 1.0
 CUT_RECORD_TIMEOUT_S: Final = 1.0
 #: How long a fire waits to read its routine's revision before it fires with none
 #: (`RoutineFireStore._claimed_revision`): one lookup by key, outside the turn's own bound.
-REVISION_READ_S: Final = 1.0
+#: A fire with none is placed nowhere for its whole run, so the bound is wide enough that only
+#: a database that is not answering reaches it; a busy one, waiting on a connection, does not.
+REVISION_READ_S: Final = 5.0
 
 
 def starts_streak(row: RoutineRow, reason: str) -> bool:

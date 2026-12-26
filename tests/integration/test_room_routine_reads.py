@@ -471,6 +471,25 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         )
 
 
+async def test_a_fire_whose_revision_read_ran_out_of_time_is_told_to_try_again(
+    world: World,
+) -> None:
+    """A fire that could not read its routine's revision in time is placed nowhere, so the room
+    it reads for cannot be judged and its tool call is told so: the answer a loaded database
+    gave in CI, here with the bound at nothing."""
+    world.monkeypatch.setattr("daimon.core.scheduler.REVISION_READ_S", 0.0)
+    await _start(world)
+    routine = await _routine(world)
+
+    async def read_during_the_fire() -> None:
+        await world.read(tool=_PERSONAL, refused=TRY_AGAIN)
+
+    ended = _during_the_fire(world, read_during_the_fire)
+    await _tick(world)
+    await _finished(world, routine)
+    _done_once(ended)
+
+
 @pytest.mark.parametrize("scenario", ["held", "undeclared", "old address", "no destination"])
 async def test_room_routine_finishes_without_company_data(world: World, scenario: str) -> None:
     await _start(world, declares=scenario != "undeclared")
