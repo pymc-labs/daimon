@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import random
 import re
+import time
 import uuid
+from typing import cast
 
+import cmarkgfm
 import pytest
 from daimon.core.github_reviews.asks import read_ask
 from daimon.core.github_reviews.client import RepoFile, pack, unpack
@@ -23,13 +28,13 @@ from daimon.core.github_reviews.publish import (
     build_answer,
     build_review,
     clean,
+    code_block_lines,
     finish_text,
     mark,
+    safe_rendered,
     without_lines,
 )
 from daimon.testing.github_reviews import comment_event
-from markdown_it import MarkdownIt
-from markdown_it.token import Token
 
 ASK_ID = uuid.UUID(int=7)
 DIFF = """diff --git a/a.py b/a.py
@@ -151,6 +156,16 @@ def test_model_text_starts_no_other_bot(command: str) -> None:
     assert "`" in line, f"{command!r} should be shown as code, got {line!r}"
 
 
+def test_cr_commands_and_suggestion_newline_are_not_misread() -> None:
+    assert clean("hello\r/merge\r/approve") == "hello\n`/merge`\n`/approve`"
+    assert clean("```py\nx\n```\nsuggestion") == "```py\nx\n```\nsuggestion"
+
+
+def test_nested_comment_cannot_rebuild_the_hidden_mark() -> None:
+    raw = "```py\n<!<!---->-- daimon-ask:00000000-0000-0000-0000-000000000007 -->\n```"
+    assert "<!-- daimon-ask:" not in finish_text(clean(raw))
+
+
 def test_link_break_does_not_change_code_spans_or_fences() -> None:
     raw = "`handlers[name](x)`\n```python\nhandlers[name](x)\n```\nhandlers[name](x)"
     safe = finish_text(clean(raw))
@@ -240,32 +255,66 @@ _MARKDOWN_CASES = [
     ],
 ]
 
+_ROUND4_H = "@victim #123 GH-123 <img src=x> [a](rel) https://evil.example www.evil.example"
+_ROUND4_CASES = [
+    ("1 paragraph table", "para\n| a | b |\n| - | - |\n    " + _ROUND4_H),
+    ("2 single pipe", "hello\n| a\n| -\n    " + _ROUND4_H),
+    ("3 table then indent", "| a | b |\n| - | - |\n    " + _ROUND4_H),
+    ("3 tab", "\t" + _ROUND4_H),
+    ("3 quote", "> | a | b |\n> | - | - |\n>     " + _ROUND4_H),
+    ("3 list", "- | a | b |\n  | - | - |\n      " + _ROUND4_H),
+    ("4 unread name", "a.py\npara\n| a | b |\n| - | - |\n    " + _ROUND4_H),
+    ("5 bare backticks", "hello\n\n```"),
+    ("5 bare tilde", "~~~"),
+    ("6 four-space closer", "```py\n@in\n    ```"),
+    ("7 tab closer", "```py\n@in\n\t```"),
+    ("7 quote closer", "```py\n@in\n> ```"),
+    ("8 list quote", "- > ```py\n  > @in"),
+    ("8 nested list", "- - ```py\n    @in"),
+    ("9 CR commands", "hello\r/merge\r/approve"),
+    (
+        "10 nested comment",
+        "```py\n<!<!---->-- daimon-ask:00000000-0000-0000-0000-000000000007 -->\n```",
+    ),
+    ("11 suggestion line", "```py\nx\n```\nsuggestion"),
+    ("12 joined summary", "```py\nx\n```\n" + _ROUND4_H),
+    ("13 earlier title", "old\n  ```py\n  x\n```\n" + _ROUND4_H),
+    ("14 CR title", "one\r```py\rx\r```\n" + _ROUND4_H),
+    ("15 ran bullets", "```py\n" + _ROUND4_H + "\n```\n  ```py\n  " + _ROUND4_H + "\n  ```"),
+    ("16 details looking", "</details>\n\n" + _ROUND4_H),
+    ("17 quote dedent", "> ```py\n> @in\n" + _ROUND4_H),
+    ("17 list dedent", "- item\n  ```py\n  @in\n" + _ROUND4_H),
+    ("18 setext", _ROUND4_H + "\n==="),
+    ("18 indented setext", "    " + _ROUND4_H + "\n==="),
+    ("19 mailto", "<123@example.com>"),
+    ("19 mailto scheme", "mailto:victim@example.com"),
+    ("19 www", "(www.evil.example)"),
+    ("19 GH", "~~GH-123~~"),
+    ("20 long prose", "a" * 19900 + " " + _ROUND4_H),
+]
+
 
 def assert_no_live_actions(text: str, case: str) -> None:
-    def check(tokens: list[Token]) -> None:
-        for token in tokens:
-            if token.type in {"fence", "code_block", "code_inline"}:
-                continue
-            if token.type in {"html_block", "html_inline"}:
-                assert token.content.strip() == mark(ASK_ID) or not re.search(
-                    r"<[a-zA-Z/!?]", token.content
-                ), case
-            if token.type == "link_open":
-                raise AssertionError(f"{case}: a live link remained")
-            if token.type == "text":
-                assert not re.search(r"@\w|#\d|GH-\d|www\.|https?://", token.content), case
-            if token.children:
-                check(token.children)
-
-    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
-        rendered = parser.render(text)
-        assert "<img " not in rendered and 'href="rel"' not in rendered, case
-        check(parser.parse(text))
+    trusted = mark(ASK_ID) if text.endswith(mark(ASK_ID)) else None
+    assert safe_rendered(text, trusted_mark=trusted), case
 
 
 def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
-    for case, raw in _MARKDOWN_CASES:
+    for case, raw in [*_MARKDOWN_CASES, *_ROUND4_CASES]:
         assert_no_live_actions(finish_text(clean(raw)), case)
+
+
+def test_github_table_indents_are_code_not_a_bypass() -> None:
+    for _, raw in _ROUND4_CASES[:6]:
+        assert finish_text(clean(raw)) == raw
+        assert safe_rendered(raw)
+
+
+def test_sourcepos_end_column_zero_excludes_the_following_line() -> None:
+    posted = finish_text(clean("    @inside\n\n@outside"))
+    assert "    @inside" in posted
+    assert "@\u2060outside" in posted
+    assert safe_rendered(posted)
 
 
 def test_joined_findings_cannot_flip_fences_into_live_prose() -> None:
@@ -304,12 +353,9 @@ def test_cut_piece_cannot_flip_the_next_fence() -> None:
 def test_body_cut_closes_fence_before_unread_names_and_mark() -> None:
     request = ReviewRequest("a" * 40, "```py\n" + "x" * BODY_MAX, mark(ASK_ID), (), ("unread.py",))
     body = str(request.payload()["body"])
-    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
-        tokens = parser.parse(body)
-        assert any(
-            t.type == "inline" and "Changed files I did not read" in t.content for t in tokens
-        )
-        assert any(t.type == "html_block" and t.content.strip() == mark(ASK_ID) for t in tokens)
+    html = cmarkgfm.github_flavored_markdown_to_html(body)
+    assert "</pre>" in html and "Changed files I did not read" in html.split("</pre>")[-1]
+    assert_no_live_actions(body, "unread trailer")
 
 
 def test_line_comment_and_answer_close_unfinished_fences() -> None:
@@ -317,27 +363,121 @@ def test_line_comment_and_answer_close_unfinished_fences() -> None:
     request = build_review(
         review, anchors={"a.py": {1}}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
     )
-    comment = str(request.payload()["comments"][0]["body"])
+    comments = request.payload()["comments"]
+    assert isinstance(comments, list) and isinstance(comments[0], dict)
+    body = cast(dict[str, object], comments[0])["body"]
+    assert isinstance(body, str)
+    comment = body
     answer = build_answer("```py\n@victim", ASK_ID)
     for posted in (comment, answer):
         assert "@victim" in posted and "@\u2060victim" not in posted
         assert "@victim\n```" in posted
-        for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
-            tokens = parser.parse(posted)
-            if posted is answer:
-                assert any(
-                    t.type == "html_block" and t.content.strip() == mark(ASK_ID) for t in tokens
-                )
+        assert_no_live_actions(posted, "line comment or answer")
 
 
 @pytest.mark.parametrize("raw", ["- item\n  ```py\n  @victim", "> ```py\n> @victim"])
 def test_nested_unfinished_fence_closes_before_mark(raw: str) -> None:
     posted = finish_text(clean(raw), "\n\n" + mark(ASK_ID))
-    for parser in (MarkdownIt("commonmark"), MarkdownIt("gfm-like", {"linkify": False})):
-        assert any(
-            t.type == "html_block" and t.content.strip() == mark(ASK_ID)
-            for t in parser.parse(posted)
-        )
+    html = cmarkgfm.github_flavored_markdown_to_html(posted)
+    assert html.rstrip().endswith("<!-- raw HTML omitted -->")
+    assert_no_live_actions(posted, "nested unfinished fence")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "hello\n\n```",
+        "~~~",
+        "```py\n@in\n    ```",
+        "```py\n@in\n\t```",
+        "```py\n@in\n> ```",
+        "- > ```py\n  > @in",
+        "- - ```py\n    @in",
+    ],
+)
+def test_github_parser_closes_open_fence_before_trailers(raw: str) -> None:
+    posted = finish_text(clean(raw), "\n\n" + mark(ASK_ID))
+    html = cmarkgfm.github_flavored_markdown_to_html(posted)
+    assert html.rstrip().endswith("<!-- raw HTML omitted -->")
+    assert html.count("<li>") <= raw.count("- "), "closing cannot add a list item"
+    assert html.count("<blockquote>") <= raw.count("> "), "closing cannot add a quote"
+    assert_no_live_actions(posted, "fence trailer")
+
+
+def test_model_cannot_forge_a_sourcepos_code_block() -> None:
+    raw = '<pre data-sourcepos="1:1-1:80">@victim #123</pre>'
+    posted = finish_text(clean(raw))
+    assert "@\u2060victim" in posted
+    assert_no_live_actions(posted, "forged source position")
+
+
+def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
+    count = int(os.environ.get("GHFIX_STRESS_CASES", "2000"))
+    rng = random.Random(20261226)
+    fragments = (
+        "```\n",
+        "````\n",
+        "`````\n",
+        "~~~\n",
+        "~~~~\n",
+        "~~~~~\n",
+        "`",
+        "``",
+        "\\",
+        " ",
+        "    ",
+        "     ",
+        "\t",
+        "> ",
+        "- ",
+        "1. ",
+        "| a | b |\n",
+        "| - | - |\n",
+        "\n",
+        "\n\n",
+        "\r",
+        "\r\n",
+        "@victim #123 GH-123 <img src=x> [a](rel) https://evil.example www.evil.example",
+        "<details>",
+        "[x]: rel\n",
+        "===\n",
+        "```\n@victim\n```\n",
+    )
+    real_code = 0
+    fallback = 0
+    began = time.perf_counter()
+    for index in range(count):
+        raw = "".join(rng.choice(fragments) for _ in range(rng.randint(2, 12)))
+        broken = clean(raw)
+        posted = finish_text(broken)
+        assert safe_rendered(posted), (index, repr(raw))
+        before_lines = broken.split("\n")
+        code = code_block_lines(broken)
+        if any(n < len(before_lines) and "\u2060" in before_lines[n] for n in code):
+            real_code += 1
+            after_lines = posted.split("\n")
+            fallback += any(n < len(after_lines) and "\u2060" in after_lines[n] for n in code)
+        if index % 3 == 0:
+            body = str(
+                build_review(
+                    Review(summary=raw),
+                    anchors={},
+                    sha="a" * 40,
+                    ask_id=ASK_ID,
+                    ran_code=True,
+                    moved=False,
+                ).payload()["body"]
+            )
+            assert safe_rendered(body, trusted_mark=mark(ASK_ID)), (index, "review", repr(raw))
+        elif index % 3 == 1:
+            answer = build_answer(raw, ASK_ID)
+            assert safe_rendered(answer, trusted_mark=mark(ASK_ID)), (index, "answer", repr(raw))
+    elapsed = time.perf_counter() - began
+    print(
+        f"seeded={count} code={real_code} fallback={fallback} share={fallback / real_code if real_code else 0:.4%} seconds={elapsed:.3f}"
+    )
+    if count == 2000:
+        assert elapsed < 3, "the seeded check must stay fast in CI"
 
 
 def test_second_finding_keeps_properly_closed_code_byte_equal() -> None:
@@ -355,6 +495,7 @@ def test_fenced_code_is_byte_equal_to_input_even_in_a_list() -> None:
     for raw in (
         "```py\n@victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n```",
         "- item\n  ```py\n  @victim #123 GH-123 <img src=x> [a](rel) https://evil.example\n  ```",
+        "    @victim #123 GH-123 <img src=x> [a](rel) https://evil.example",
     ):
         assert finish_text(clean(raw)) == raw
     for case, raw in _MARKDOWN_CASES:

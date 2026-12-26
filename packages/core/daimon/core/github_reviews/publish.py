@@ -9,12 +9,13 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from html.parser import HTMLParser
 from typing import Final
 from uuid import UUID
 
+import cmarkgfm
 from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import Finding, Review
-from markdown_it import MarkdownIt
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 _BOT_COMMAND = re.compile(
@@ -25,7 +26,10 @@ _BOT_COMMAND = re.compile(
 _SEVERITY: Final = {"must_fix": "Must fix", "should_fix": "Should fix", "nit": "Nice to have"}
 _STANDING: Final = {"fixed": "Fixed", "open": "Still open", "withdrawn": "Withdrawn"}
 _BREAK = "\u2060"
-_BLOCK_PARSER = MarkdownIt("gfm-like", {"linkify": False})
+_SOURCEPOS = cmarkgfm.Options.CMARK_OPT_SOURCEPOS
+_SENTINEL = "DAIMON_END_OF_POST_9f4b1d6e"
+_ACTIVE = re.compile(r"@\w|#\d|GH-\d|www\.|://", re.I)
+_SOURCE = re.compile(r"(\d+):\d+-(\d+):(\d+)")
 BODY_MAX: Final = 60_000
 """GitHub refuses a body over 65,536 characters."""
 
@@ -46,7 +50,8 @@ class ReviewRequest:
         if len(text) > budget:
             cut = "\n\n(cut here: too long)"
             text = text[: budget - len(cut)] + cut
-        text = _close_open_fence(text)
+        if self.unread:
+            text = _close_open_fence(text)
         if self.unread:
             prefix = "\n\nChanged files I did not read: "
             names = ""
@@ -68,7 +73,7 @@ class ReviewRequest:
             body = comment["body"]
             if not isinstance(body, str):
                 raise ValueError("a line comment needs text")
-            comments.append({**comment, "body": finish_text(body)})
+            comments.append({**comment, "body": finish_text(body, close_fence=True)})
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
@@ -80,14 +85,18 @@ class ReviewRequest:
 def clean(text: str, limit: int = 6000) -> str:
     """Break live GitHub syntax in one piece, then cut it. Full repository commit
     hashes stay linkable because they notify nobody."""
-    text = _HIDDEN.sub("", text)
-    text = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
+    text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    while True:
+        stripped = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
+        if stripped == text:
+            break
+        text = stripped
     # Broken, not cut out: `handlers[name](x)` in code reads as a link too.
     text = text.replace("](", "]" + _BREAK + "(")
     text = text.replace("]:", "]" + _BREAK + ":")
     text = re.sub(
         r"(?<![a-zA-Z0-9])([a-z][a-z0-9+.-]*)(://)",
-        lambda m: m[1] + _BREAK + m[2],
+        lambda m: m[1] + ":" + _BREAK + "//",
         text,
         flags=re.I,
     )
@@ -95,7 +104,7 @@ def clean(text: str, limit: int = 6000) -> str:
     # A tag or an entity ends at the break. Escaping would show as text inside code.
     text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
     text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
-    text = re.sub(r"(```+|~~~+)\s*suggestion", r"\1text", text, flags=re.I)
+    text = re.sub(r"(```+|~~~+)[ \t]*suggestion", r"\1text", text, flags=re.I)
     text = re.sub(r"@(?=\w)", "@" + _BREAK, text)
     text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
     text = re.sub(r"(?<![a-zA-Z0-9])GH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
@@ -103,49 +112,123 @@ def clean(text: str, limit: int = 6000) -> str:
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
 
 
-def finish_text(text: str, trailer: str = "") -> str:
+def finish_text(text: str, trailer: str = "", *, close_fence: bool = False) -> str:
     """Finish one posted text after all joins and cuts. Inline code keeps its breaks."""
-    return _unbreak_code(_close_open_fence(text) + trailer)
+    trusted = trailer.strip()
+    mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
+    ready = _close_open_fence(text) if trailer or close_fence else text
+    return _unbreak_code(ready + trailer, trusted_mark=mark)
+
+
+def _render(text: str) -> str:
+    return cmarkgfm.github_flavored_markdown_to_html(text, options=_SOURCEPOS)
+
+
+class _Rendered(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.code = 0
+        self.ranges: set[int] = set()
+        self.bad = False
+        self.raw = 0
+        self.sentinel_in_code = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"a", "img"}:
+            self.bad = True
+        if tag == "pre":
+            pos = dict(attrs).get("data-sourcepos") or ""
+            found = _SOURCE.fullmatch(pos)
+            if found is None:
+                self.bad = True
+            else:
+                start, end, column = (int(value) for value in found.groups())
+                self.ranges.update(range(start - 1, end - (column == 0)))
+        if tag in {"pre", "code"}:
+            self.code += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"pre", "code"}:
+            self.code -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self.code:
+            self.sentinel_in_code |= _SENTINEL in data
+        elif _ACTIVE.search(data):
+            self.bad = True
+
+    def handle_comment(self, data: str) -> None:
+        if data.strip() == "raw HTML omitted":
+            self.raw += 1
+
+
+def _parsed(text: str) -> tuple[str, _Rendered]:
+    html = _render(text)
+    parsed = _Rendered()
+    parsed.feed(html)
+    return html, parsed
+
+
+def safe_rendered(text: str, *, trusted_mark: str | None = None) -> bool:
+    """The one oracle for what GitHub's parser shows outside code."""
+    try:
+        html, parsed = _parsed(text)
+        allowed = int(trusted_mark is not None and text.endswith(trusted_mark))
+        if allowed and not html.rstrip().endswith("<!-- raw HTML omitted -->"):
+            return False
+        return not parsed.bad and parsed.raw == allowed
+    except Exception:
+        return False
+
+
+def code_block_lines(text: str) -> set[int]:
+    """Zero-based lines GitHub's parser puts in code blocks."""
+    return _parsed(text)[1].ranges
+
+
+def _broken_fences(text: str) -> str:
+    return re.sub(r"(`{3,}|~{3,})", lambda m: m[0][0] + _BREAK + m[0][1:], text)
 
 
 def _close_open_fence(text: str) -> str:
-    """Close a parser-confirmed unfinished fence before a mark or other trailer."""
+    """Ask GitHub's parser whether an appended paragraph stays inside code."""
     try:
+        _, probe = _parsed(text + "\n\n" + _SENTINEL)
+        if not probe.sentinel_in_code:
+            return text
         lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
-        for token in reversed(_BLOCK_PARSER.parse(text)):
-            if token.type != "fence" or token.map is None or token.map[1] != len(lines):
-                continue
-            marker = token.markup
-            closer = rf"[ \t]*(?:>[ \t]*)*{re.escape(marker[0])}{{{len(marker)},}}[ \t]*"
-            if re.fullmatch(closer, lines[-1].rstrip("\r\n")):
-                return text
-            opening = lines[token.map[0]].partition(marker)[0]
-            prefix = re.sub(r"(?:[-+*]|\d+[.)])(?=[ \t]+$)", lambda m: " " * len(m[0]), opening)
-            newline = "" if text.endswith(("\r", "\n")) else "\n"
-            return text + newline + prefix + marker
+        opening = lines[min(probe.ranges)] if probe.ranges else ""
+        marker = re.search(r"`{3,}|~{3,}", opening)
+        if marker is not None:
+            prefix = re.sub(
+                r"(?<!\S)(?:[-+*]|\d+[.)])(?=[ \t])",
+                lambda m: " " * len(m[0]),
+                opening[: marker.start()],
+            )
+            candidate = text + ("" if text.endswith("\n") else "\n") + prefix + marker[0]
+            _, checked = _parsed(candidate + "\n\n" + _SENTINEL)
+            if not checked.sentinel_in_code:
+                return candidate
     except Exception:
-        return text
-    return text
+        pass
+    return _broken_fences(text)
 
 
-def _unbreak_code(text: str) -> str:
-    """Restore only code-block lines whose CommonMark ranges remain stable."""
-
-    def ranges(value: str) -> set[int]:
-        return {
-            line
-            for token in _BLOCK_PARSER.parse(value)
-            if token.type in {"fence", "code_block"} and token.map is not None
-            for line in range(*token.map)
-        }
+def _unbreak_code(text: str, *, trusted_mark: str | None = None) -> str:
+    """Restore only GitHub-rendered code blocks; fail closed on a changed render."""
 
     try:
-        code = ranges(text)
+        _, before = _parsed(text)
         lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
         restored = "".join(
-            line.replace(_BREAK, "") if n in code else line for n, line in enumerate(lines)
+            line.replace(_BREAK, "") if n in before.ranges else line for n, line in enumerate(lines)
         )
-        return restored if ranges(restored) == code else text
+        _, after = _parsed(restored)
+        return (
+            restored
+            if before.ranges == after.ranges and safe_rendered(restored, trusted_mark=trusted_mark)
+            else text
+        )
     except Exception:
         return text
 
@@ -224,13 +307,10 @@ def build_review(
         parts.append(_since(review, earlier))
     if loose:
         parts.append("### Not tied to a changed line\n\n" + "\n\n".join(loose))
-    # Folded: on a phone the findings come first.
-    details = f"**What I ran**\n\n{_bullets(review.ran)}"
+    details = f"### What I ran\n\n{_bullets(review.ran)}"
     if review.not_checked:
-        details += f"\n\n**Not checked**\n\n{_bullets(review.not_checked)}"
-    parts.append(
-        f"<details>\n<summary>What I ran and did not check</summary>\n\n{details}\n\n</details>"
-    )
+        details += f"\n\n### Not checked\n\n{_bullets(review.not_checked)}"
+    parts.append(details)
     return ReviewRequest(
         sha=sha,
         text="\n\n".join(part for part in parts if part),
