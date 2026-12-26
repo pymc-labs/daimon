@@ -1177,6 +1177,37 @@ def _vault(vault_id: str, name: str) -> dict[str, Any]:
     }
 
 
+async def test_retirement_deletes_an_account_vault_the_provider_keeps_archived(
+    settings: Settings,
+) -> None:
+    """A listing without `include_archived` leaves an archived vault, and its credentials."""
+    live = _vault("vlt_live", "daimon-mcp:acct:agent")
+    archived = {
+        **_vault("vlt_archived", "daimon-relay:acct:agent"),
+        "archived_at": "2026-02-01T00:00:00Z",
+    }
+    listed_with: list[str | None] = []
+    deleted: list[str] = []
+
+    def reply(request: httpx.Request, _match: object) -> httpx.Response:
+        if request.method == "DELETE":
+            deleted.append(request.url.path.rsplit("/", 1)[1])
+            return httpx.Response(200, json={"id": deleted[-1]})
+        listed_with.append(request.url.params.get("include_archived"))
+        found = [live, archived] if listed_with[-1] == "true" else [live]
+        return list_response(found)
+
+    router = MARouter()
+    router.add("GET", r"/v1/vaults", reply)
+    router.add("DELETE", r"/v1/vaults/[^/]+", reply)
+    async with ScriptedTransport(router=router).client() as client, httpx.AsyncClient() as http:
+        delete = tenant_retirement.deleters(client, settings, http, uuid.uuid4())
+        await delete["named_vaults"]("acct")
+
+    assert listed_with == ["true"]
+    assert deleted == ["vlt_live", "vlt_archived"]
+
+
 async def test_tenant_retirement_removes_personal_keys_and_their_security_audit(
     db_session,
     db_session_factory,
@@ -3953,7 +3984,6 @@ async def test_retirement_and_account_purge_have_one_receiver_obligation(
                 account_id=account_id,
                 doors=declarations,
                 confirmation=confirmation,
-                delete_provider=AsyncMock(),
             )
         except (RuntimeError, purge.StalePurgeConfirmation) as error:
             return error
@@ -4156,7 +4186,6 @@ async def test_github_cleanup_serializes_the_last_links(
                 account_id=accounts[(tenant_id, 101)],
                 doors=(),
                 confirmation=None,
-                delete_provider=AsyncMock(),
             )
             return
         async with sm.begin() as session:

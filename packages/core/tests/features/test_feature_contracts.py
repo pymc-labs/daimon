@@ -58,6 +58,8 @@ _MAY_WRITE = {
     "core/stores/feature_values.py",
     "core/channel_settings.py",
     "core/features/service.py",
+    # Erasing an owner clears On with their account, in one transaction and with no actor.
+    "core/connections/agent_use.py",
 }
 _LEGACY_MODE = {"progress_plans", "thread_participation"}
 _PLACE = FeaturePlace(uuid.UUID(int=1), "slack", "C1", "T1")
@@ -126,6 +128,8 @@ _NARROWED: dict[str, str] = {
     "watch_approval": "an operator's choice for the team or one agent; a channel or thread cannot loosen it",
     "compute_approval": "an operator's choice for the team or one agent; a channel or thread cannot loosen it",
     "secret_sharing": "a workspace or agent choice: a share has no channel or thread",
+    "connections": "a workspace choice: a connection belongs to the team, not to an agent, channel or thread",
+    "agent_connections": "whether one agent uses connections, so the agent's own choice",
     "bot_access_wait": "a workspace choice, read by background work with no agent or thread",
     "long_jobs_max_usd": "checked when a job starts, from its workspace and agent",
     "long_jobs_max_deadline": "checked when a job starts, from its workspace and agent",
@@ -427,9 +431,13 @@ def test_every_guidance_writer_asks_the_one_predicate() -> None:
     assert writers, "the guidance writers moved; point this test at them"
     for path, calls in writers.items():
         assert "guidance_applies" in _calls(path), f"{path.name} must use guidance_applies"
+        assert "memory_applies" in _calls(path), f"{path.name} must use memory_applies"
         for call in calls:
             assert any(k.arg == "guidance" for k in call.keywords), (
                 f"{path.name}:{call.lineno} must pass guidance="
+            )
+            assert any(k.arg == "memory" for k in call.keywords), (
+                f"{path.name}:{call.lineno} must pass memory= (the agent's memory features)"
             )
 
 
@@ -446,7 +454,7 @@ def test_every_turn_origin_render_gets_the_turn_features() -> None:
 
 
 # Every function that builds a `<turn_controls>` element. Those that open a person's or a
-# routine's turn call `controls_hint` (Knows Daimon); the MCP agent chat and the CLI send their
+# routine's turn call `controls_hint` (Knows Daimon) and `connections_hint`; the MCP agent chat and the CLI send their
 # message as it is, so they render no controls and are not found here.
 _CONTROLS = "core/daimon/core"
 _CONTROLS_RENDERERS = {
@@ -461,7 +469,7 @@ _CONTROLS_EXEMPT = {
 
 def _controls_renderers() -> dict[str, bool]:
     """`path::function` of each function holding a `<turn_controls>` literal, and whether it
-    calls `controls_hint`."""
+    calls both hints' functions."""
     found: dict[str, bool] = {}
     for path in _PRODUCT:
         for fn in ast.walk(ast.parse(path.read_text())):
@@ -475,21 +483,19 @@ def _controls_renderers() -> dict[str, bool]:
                 for n in nodes
             ):
                 where = f"{path.relative_to(_ROOT / 'packages').as_posix()}::{fn.name}"
-                found[where] = any(
-                    isinstance(n, ast.Call) and getattr(n.func, "id", "") == "controls_hint"
-                    for n in nodes
-                )
+                called = {getattr(n.func, "id", "") for n in nodes if isinstance(n, ast.Call)}
+                found[where] = {"controls_hint", "connections_hint"} <= called
     return found
 
 
-def test_every_controls_renderer_adds_the_knows_daimon_hint() -> None:
-    """One core helper (`controls_hint`) puts the hint in a turn's controls, held turns left out."""
+def test_every_controls_renderer_adds_the_knows_daimon_and_connections_hints() -> None:
+    """One core helper each puts the hint in a turn's controls, held turns left out."""
     found = _controls_renderers()
     assert set(found) == {*_CONTROLS_RENDERERS, *_CONTROLS_EXEMPT}, (
-        "a new `<turn_controls>` renderer: call controls_hint or list it as exempt with a reason"
+        "a new `<turn_controls>` renderer: call both hints or list it as exempt with a reason"
     )
     missing = [name for name in _CONTROLS_RENDERERS if not found[name]]
-    assert not missing, f"these renderers must call controls_hint: {missing}"
+    assert not missing, f"these renderers must call controls_hint and connections_hint: {missing}"
 
 
 _LINK_BUILDERS = {"panel_links", "for_tenant", "TenantLinks"}
@@ -746,6 +752,8 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "SignedIdentityServer.requester_meta": _SHAPE,
     "SignedIdentityServer.agent_chat_requester": _SHAPE,
     "SignedIdentityServer.channel_scoped": _OPS,  # how a server scopes its answers, a per-server trust setting
+    "SignedIdentityServer.connection": _OPS,  # whether this server is a connection, a per-server trust setting
+    "SignedIdentityServer.answers_per_person": _SHAPE,
     "SelfHostedSettings.single_tenant": _OPS,
     "NotebookSettings.allow_editable": _OPS,
     "TurnSettings.channel_backends": _ROLLOUT,

@@ -369,6 +369,14 @@ async def _queue_repository_refresh(
     return Response(status_code=200)
 
 
+# A session is credited from either: the first when it completes already paid (a card), the
+# second when a delayed payment method (a bank debit) later succeeds. Both carry the
+# session's payment_status, and the credit waits for "paid".
+_CREDIT_EVENTS = frozenset(
+    {"checkout.session.completed", "checkout.session.async_payment_succeeded"}
+)
+
+
 def build_stripe_webhook(
     *,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -381,12 +389,17 @@ def build_stripe_webhook(
       1. Read raw body bytes (Pitfall 4 — never re-serialize via json.dumps)
       2. Verify signature via stripe.Webhook.construct_event; on fail -> 400
       3. Dispatch on event.type:
-         - checkout.session.completed  -> credit (CAS-gated)
+         - checkout.session.completed  -> credit when the session is paid (CAS-gated)
+         - checkout.session.async_payment_succeeded -> the same credit, for a delayed
+           payment method whose money arrived after the session completed
+         - checkout.session.async_payment_failed -> logged, never credited
          - charge.refunded             -> clawback (idempotent negative row)
          - charge.dispute.created      -> clawback (idempotent negative row)
          - anything else               -> 200 no-op
-      4. For completed: validate metadata (tenant_id, amount_total);
-         missing/malformed -> 200 no-op
+      4. For a credit: payment_status must be "paid" (a delayed payment method completes
+         the session as "unpaid"; Stripe sends async_payment_succeeded when the money
+         arrives); validate metadata (tenant_id, amount_total);
+         unpaid/missing/malformed -> 200 no-op
       5. payment_events.upsert_for_dedup(...) + try_claim_credit(...)
       6. If claimed: tenant_ledger.insert_entry (credit for completed; negative for clawback)
       7. 200
@@ -413,7 +426,7 @@ def build_stripe_webhook(
         event_type: str = event.type
 
         # --- completed checkout: credit the tenant ledger ---
-        if event_type == "checkout.session.completed":
+        if event_type in _CREDIT_EVENTS:
             try:
                 return await _handle_completed(
                     sessionmaker, event_id, event, alert_webhook_url=alert_webhook_url
@@ -432,6 +445,14 @@ def build_stripe_webhook(
                 # ledger state and replay the event. The failed transaction rolls
                 # back the dedup row and claim, so no cross-tenant credit is recorded.
                 return Response(status_code=500)
+
+        if event_type == "checkout.session.async_payment_failed":
+            log.warning(
+                "stripe.webhook.async_payment_failed",
+                event_id=event_id,
+                payment_intent=getattr(event.data.object, "payment_intent", None),
+            )
+            return Response(status_code=200)
 
         # --- refund / dispute: clawback ---
         if event_type in ("charge.refunded", "charge.dispute.created"):
@@ -454,12 +475,27 @@ async def _handle_completed(
     *,
     alert_webhook_url: SecretStr | None = None,
 ) -> Response:
-    """Credit the tenant balance for a completed Checkout Session.
+    """Credit the tenant balance for a paid Checkout Session.
+
+    Only `payment_status == "paid"` credits. A delayed payment method completes the session
+    as "unpaid", and Stripe sends `checkout.session.async_payment_succeeded` when the money
+    arrives (or `async_payment_failed`); that later event credits it. Both events reach the
+    same payment-intent dedup below, so a payment is credited once.
 
     Credit amount is read from session.amount_total (Stripe-authoritative integer
     minor units), NOT from metadata["amount_usd"] which the caller controls. Tenant routing
     still uses metadata.tenant_id (our own value, embedded at checkout creation time).
     """
+    status: Any = getattr(event.data.object, "payment_status", None)  # pyright: ignore[reportExplicitAny]
+    if status != "paid":
+        log.info(
+            "stripe.webhook.not_paid_yet",
+            event_id=event_id,
+            event_type=event.type,
+            payment_status=status,
+        )
+        return Response(status_code=200)
+
     metadata_raw: Any = getattr(event.data.object, "metadata", None) or {}  # pyright: ignore[reportExplicitAny]
     if not isinstance(metadata_raw, dict):
         log.warning("stripe.webhook.non_dict_metadata", event_id=event_id)

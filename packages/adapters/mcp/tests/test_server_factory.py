@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from unittest.mock import patch
 
+import httpx
 import pytest
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.core.config import (
@@ -18,8 +19,18 @@ from daimon.core.config import (
     SignedIdentityServer,
 )
 from daimon.core.errors import BootstrapError
+from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.stores import connection_moves
+from daimon.core.stores.connections import list_connections
+from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import ma_agent
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from mux.testing.drivers.anthropic.ma import build_stub_anthropic
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    build_fake_anthropic,
+    build_stub_anthropic,
+    make_fake_ma_handler,
+)
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -119,6 +130,74 @@ def test_factory_requires_a_key_for_every_bearer_server() -> None:
     )
     with pytest.raises(BootstrapError, match="BEARERS needs a key for bearer servers: tools"):
         create_mcp_app(settings=settings)
+
+
+async def test_a_start_makes_the_connections_the_settings_declare(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, workspace_id="g-start")
+    settings = _settings(
+        jwt_secret=SecretStr("a" * 32),
+        public_url=HttpUrl("https://x/mcp"),
+    )
+    settings.mcp_identity = McpIdentitySettings(
+        signing_key=SecretStr(encode_seed(generate_signing_key())),
+        servers=[
+            SignedIdentityServer(
+                name="team-pack",
+                url="https://pack.example.test/mcp",
+                issuer="daimon-test",
+                audience="https://pack.example.test",
+                workspaces=frozenset({"discord:g-start"}),
+                connection=True,
+            )
+        ],
+    )
+    app = create_mcp_app(settings=settings, sessionmaker=committing_sessionmaker)
+    async with app.router.lifespan_context(app), committing_sessionmaker() as session:
+        (conn,) = await list_connections(session, tenant_id=tenant.id)
+    assert (conn.signed_server, conn.added_by) == ("team-pack", None)
+
+
+@pytest.mark.parametrize("provider_down", [False, True])
+async def test_a_start_lets_in_company_data_and_outlives_a_provider_that_is_down(
+    provider_down: bool, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A release starts this service before the scheduler that sweeps, and calls come at once."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, workspace_id="g-start")
+        await connection_moves.hold(session, tenant_id=tenant.id)
+    state = FakeMAState()
+    state.agents["agent_1"] = ma_agent(
+        id="agent_1", name="analyst", tenant_id=tenant.id
+    ).model_dump(mode="json")
+    fake = make_fake_ma_handler(state)
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={}) if provider_down else fake(request)
+
+    plain = _settings(jwt_secret=SecretStr("a" * 32), public_url=HttpUrl("https://x/mcp"))
+    ledger = {
+        "name": "ledger",
+        "url": "https://ledger.example.test/mcp",
+        "issuer": "daimon-test",
+        "audience": "ledger",
+        "workspaces": ["discord:g-start"],
+        "agents": ["analyst"],
+        "door": {"tools": [["summary", "read"]]},
+    }
+    identity = McpIdentitySettings.model_validate(
+        {"signing_key": encode_seed(generate_signing_key()), "servers": [ledger]}
+    )
+    app = create_mcp_app(
+        settings=plain.model_copy(update={"mcp_identity": identity}),
+        sessionmaker=committing_sessionmaker,
+        anthropic=build_fake_anthropic(provider),
+    )
+    async with app.router.lifespan_context(app), committing_sessionmaker() as session:
+        (conn,) = await list_connections(session, tenant_id=tenant.id)
+    assert (conn.approve_until is None) is provider_down, "else the scheduler lets it in"
 
 
 def test_factory_accepts_valid_settings() -> None:

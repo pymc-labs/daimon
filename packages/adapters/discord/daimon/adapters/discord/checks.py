@@ -55,6 +55,21 @@ def is_member_guild_admin(member: discord.Member, *, guild_owner_id: int | None)
     )
 
 
+async def guild_admin_of(client: discord.Client, guild_id: str, user_id: int) -> bool | None:
+    """Whether the user is an admin of the server now. None when the bot is not in the server or
+    the user is not in it (they left, or Discord would not say)."""
+    guild = client.get_guild(int(guild_id))
+    if guild is None:
+        return None
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            return None
+    return is_member_guild_admin(member, guild_owner_id=guild.owner_id)
+
+
 def member_role_ids(member: discord.Member) -> list[str]:
     """The member's role ids, minus @everyone, which every member holds."""
     return [str(role.id) for role in member.roles if not role.is_default()]

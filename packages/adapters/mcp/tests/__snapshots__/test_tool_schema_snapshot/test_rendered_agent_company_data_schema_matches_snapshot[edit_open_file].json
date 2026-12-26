@@ -1,7 +1,7 @@
 {
   "description": [
     "Edit the file the person opened for this conversation, with one of the file tools",
-    "``find_company_data`` lists. No approval per edit; it says so when the file is closed."
+    "``what_can_i_use`` lists. No approval per edit; it says so when the file is closed."
   ],
   "parameters": {
     "$defs": {

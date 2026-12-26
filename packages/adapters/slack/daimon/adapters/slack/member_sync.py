@@ -4,7 +4,8 @@ Loaded in full from users.list at start and on a workspace's first event after t
 (a new install), then kept current by team_join and user_change. Slack never replays an
 event missed while disconnected, so every list is loaded again after a Socket Mode
 reconnect and every few hours. Bots, Slackbot and deactivated users are not members;
-admin is a workspace admin or owner.
+admin is a workspace admin or owner. Each member's guest flag (a guest of the workspace,
+in one channel or several) is kept with it, so "everyone here" can leave guests out.
 """
 
 from __future__ import annotations
@@ -21,8 +22,10 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.connections import requests as connection_requests
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.member_reloads import ReloadChanges, overlay
+from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
+from daimon.core.slack_guest import user_is_guest
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
 from slack_sdk.errors import SlackApiError
@@ -44,15 +47,17 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def member_entry(user: Mapping[str, Any], *, team_id: str) -> tuple[str, bool] | None:
-    """`(user id, is admin)` for a member of `team_id`; None for anyone else."""
+def member_entry(user: Mapping[str, Any], *, team_id: str) -> tuple[str, MemberState] | None:
+    """`(user id, state)` for a member of `team_id`; None for anyone else. The state says
+    whether they are a guest, unless the user object carries neither guest flag."""
     user_id = user.get("id")
     if not isinstance(user_id, str) or not user_id or user_id == _SLACKBOT:
         return None
     if user.get("is_bot") or user.get("deleted") or user.get("team_id") not in (None, team_id):
         return None
     admin = any(user.get(k) for k in ("is_admin", "is_owner", "is_primary_owner"))
-    return user_id, admin
+    says = "is_restricted" in user or "is_ultra_restricted" in user
+    return user_id, MemberState(is_admin=admin, is_guest=user_is_guest(user) if says else None)
 
 
 async def _all_users(client: AsyncWebClient) -> list[Mapping[str, Any]]:
@@ -165,6 +170,12 @@ class SlackMemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
+                await connection_requests.forget_left(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="slack",
+                    user_ids=[user for user, state in late.items() if state is None],
+                )
         return loaded
 
     async def _replace(self, team_id: str, tenant_id: uuid.UUID) -> bool:
@@ -190,6 +201,9 @@ class SlackMemberSync:
                 workspace_name=name,
                 now=self._clock(),
             )
+            await connection_requests.forget_absent(
+                session, tenant_id=tenant_id, platform="slack", present=members.keys()
+            )
         log.info("slack.members.loaded", team_id=team_id, members=len(members))
         return True
 
@@ -211,11 +225,15 @@ class SlackMemberSync:
                 await members_store.delete_member(
                     session, tenant_id=tenant_id, platform_user_id=user_id, now=self._clock()
                 )
+                await connection_requests.forget_left(
+                    session, tenant_id=tenant_id, platform="slack", user_ids=[user_id]
+                )
             else:
                 await members_store.upsert_member(
                     session,
                     tenant_id=tenant_id,
                     platform_user_id=user_id,
-                    is_admin=entry[1],
+                    is_admin=entry[1].is_admin,
+                    is_guest=entry[1].is_guest,
                     now=self._clock(),
                 )

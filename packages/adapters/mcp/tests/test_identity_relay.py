@@ -682,11 +682,8 @@ async def test_identity_relay_only_accepts_a_relay_credential(db_session_factory
     assert not upstream.requests
 
 
-@pytest.mark.parametrize("selected", [True, False], ids=["installed", "no-selection"])
-async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
-    db_session_factory,
-    monkeypatch,
-    selected,
+async def test_a_room_routine_calls_its_packs_beside_a_data_server_it_does_not_mount(
+    db_session_factory, monkeypatch
 ):
     from daimon.core.call_place import CallPlace
     from daimon.core.headless_runner import run_turn
@@ -746,20 +743,6 @@ async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
         tenant_id, account_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
     )
 
-    if not selected:
-        # Keep the offer valid, then have the final saved-agent check find name clashes.
-        from packages.core.tests.test_session_preparation import _register
-
-        saved = transport.state.ma.agents[agent.id]
-        servers = [
-            {"type": "url", "name": d.name, "url": f"https://other.example/{d.name}"}
-            for d in settings.mcp_identity.doors
-        ]
-        _register(
-            transport.state,
-            type(agent).model_validate({**saved, "mcp_servers": [*saved["mcp_servers"], *servers]}),
-        )
-
     routine_id = await _routine(
         db_session_factory,
         person,
@@ -810,7 +793,8 @@ async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
             assert result == "Routine finished."
             assert transport.creates == 1
             (session,) = transport.state.sessions.values()
-            assert any("/connectors/" in s.url for s in session.agent.mcp_servers) is selected
+            assert settings.mcp_identity.doors
+            assert not [s for s in session.agent.mcp_servers if "/connectors/" in s.url]
             assert len(tokens) == 2
             verifier = DaimonJWTVerifier(secret=secret, sessionmaker=db_session_factory)
             async with _relay(
@@ -2227,6 +2211,51 @@ async def test_an_agent_outside_the_allowlist_is_refused(
     async with _relay(db_session_factory, upstream, None, server, bearers=_BEARERS) as client:
         refused = await _post(client, token, _tool_call())
     assert refused.status_code == 403, "an agent the server does not list is refused"
+    assert upstream.requests == [], "the key is never sent for it"
+
+
+async def test_an_agent_listed_by_id_passes_under_any_name_it_signs(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A rename moves the name a new session signs, never the agent's id."""
+    person = await _person(db_session_factory)
+    old_token, mapping_id = await _chat_session(db_session_factory, person, "thread-1")
+    new_token = await _token(db_session_factory, person, RelayBinding("Renamed", mapping_id))
+    server = BEARER_SERVER.model_copy(update={"agents": (str(person.agent_id).upper(),)})
+    upstream = _Upstream()
+    async with _relay(db_session_factory, upstream, None, server, bearers=_BEARERS) as client:
+        old = await _post(client, old_token, _tool_call())
+        new = await _post(client, new_token, _tool_call())
+    assert (old.status_code, new.status_code) == (200, 200), "an id entry covers either name"
+    assert len(upstream.requests) == 2, "both calls reached the server"
+
+
+async def test_an_agent_named_like_a_listed_id_is_refused(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    _, mapping_id = await _chat_session(db_session_factory, person, "thread-1")
+    other_id = str(uuid.uuid4())
+    token = await _token(db_session_factory, person, RelayBinding(other_id, mapping_id))
+    server = BEARER_SERVER.model_copy(update={"agents": (other_id,)})
+    upstream = _Upstream()
+    async with _relay(db_session_factory, upstream, None, server, bearers=_BEARERS) as client:
+        refused = await _post(client, token, _tool_call())
+    assert refused.status_code == 403, "an id entry never matches a name; this agent's id differs"
+    assert upstream.requests == [], "the key is never sent for it"
+
+
+async def test_a_name_only_entry_refuses_the_agent_under_its_new_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    _, mapping_id = await _chat_session(db_session_factory, person, "thread-1")
+    token = await _token(db_session_factory, person, RelayBinding("Renamed", mapping_id))
+    server = BEARER_SERVER.model_copy(update={"agents": ("Agent A",)})
+    upstream = _Upstream()
+    async with _relay(db_session_factory, upstream, None, server, bearers=_BEARERS) as client:
+        refused = await _post(client, token, _tool_call())
+    assert refused.status_code == 403, "the old name no longer matches the signed name"
     assert upstream.requests == [], "the key is never sent for it"
 
 

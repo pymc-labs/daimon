@@ -3,10 +3,10 @@
 The click mints the row (`create_flow`), `/oauth/mcp/start` fills in the
 registered client (`save_flow_client`), and the callback spends it
 (`consume_flow`), which is the single-use gate: one UPDATE whose WHERE
-clause only matches an unused, unexpired row. `mark_flow_completed` then
-stamps the row whose grant actually reached a vault, and it outlives the
-handshake as the record of who connected what: `list_completed_grants` reads
-those rows so a session mounts only the servers its caller can authenticate.
+clause only matches an unused, unexpired row. A row whose grant actually reached a
+vault carries `completed_at`, and it outlives the handshake as the record of who connected
+what: `list_completed_grants` reads those rows so a session mounts only the servers its
+caller can authenticate.
 No try/except — DB exceptions propagate.
 """
 
@@ -15,12 +15,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Any, cast
 
 from daimon.core._models import McpOAuthFlow
-from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores.domain import McpOAuthFlowRow, McpOAuthGrantRow, McpSignInRow
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -121,19 +119,6 @@ async def consume_flow(
     return None if orm is None else McpOAuthFlowRow.model_validate(orm)
 
 
-async def mark_flow_completed(session: AsyncSession, *, state: str, now: datetime) -> None:
-    """Record that this flow's grant reached the person's vault.
-
-    Separate from `consume_flow`, which spends the row before the callback
-    knows whether the person approved: only a stored credential makes them
-    connected.
-    """
-    await session.execute(
-        update(McpOAuthFlow).where(McpOAuthFlow.state == state).values(completed_at=now)
-    )
-    await session.flush()
-
-
 async def list_completed_grants(
     session: AsyncSession, *, tenant_id: uuid.UUID, server_urls: Iterable[str]
 ) -> tuple[McpOAuthGrantRow, ...]:
@@ -187,33 +172,3 @@ async def list_account_sign_ins(
             McpSignInRow(agent_id=agent_id, server_name=name, mcp_server_url=url),
         )
     return tuple(seen.values())
-
-
-async def forget_account_sign_in(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    server_url: str,
-) -> int:
-    """Clear the completed mark of the person's flows for one agent and server.
-
-    The rows stay as the handshake's record; without the mark the person no longer counts
-    as signed in. Every spelling of the server's URL counts (`same_mcp_url`). Returns how
-    many flows were cleared.
-    """
-    rows = await session.execute(
-        select(McpOAuthFlow.state, McpOAuthFlow.mcp_server_url).where(
-            McpOAuthFlow.tenant_id == tenant_id,
-            McpOAuthFlow.account_id == account_id,
-            McpOAuthFlow.agent_id == agent_id,
-            McpOAuthFlow.completed_at.is_not(None),
-        )
-    )
-    states = [state for state, url in rows.tuples() if same_mcp_url(url, server_url)]
-    result = await session.execute(
-        update(McpOAuthFlow).where(McpOAuthFlow.state.in_(states)).values(completed_at=None)
-    )
-    await session.flush()
-    return cast(CursorResult[Any], result).rowcount

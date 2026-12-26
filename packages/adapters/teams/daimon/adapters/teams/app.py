@@ -44,13 +44,12 @@ from daimon.adapters.teams.attachments import (
     PreparedAttachments,
     prepare_attachments,
 )
-from daimon.adapters.teams.billing_panel import TeamChannels
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
 from daimon.adapters.teams.card import CANCELLED_NOTICE, notice_card
 from daimon.adapters.teams.card_actions import replace_card, toast
 from daimon.adapters.teams.channel_files import ChannelFiles
-from daimon.adapters.teams.channel_listing import list_all_once
+from daimon.adapters.teams.channel_listing import TeamListing, learn_channel, list_all_once
 from daimon.adapters.teams.channel_subscriptions import ChannelSubscriptions, SeenChannel
 from daimon.adapters.teams.commands import CommandHandler
 from daimon.adapters.teams.context import (
@@ -91,6 +90,7 @@ from daimon.adapters.teams.lifecycle import (
     retry_hint,
     send_error_details,
 )
+from daimon.adapters.teams.member_sync import TeamMembers
 from daimon.adapters.teams.names import remember_inbound
 from daimon.adapters.teams.output_delivery import TeamsOutputDelivery
 from daimon.adapters.teams.participation import TeamsParticipation
@@ -128,6 +128,7 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
+from daimon.core.dm_access import private_chat_over
 from daimon.core.dm_debounce import DmBursts, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
@@ -469,7 +470,8 @@ class TeamsApp:
         catch_up: RestartCatchUp | None = None,
         react: React | None = None,
         feed: ActivityFeed | None = None,
-        team_channels: TeamChannels | None = None,
+        team_listing: TeamListing | None = None,
+        members: TeamMembers | None = None,
     ) -> None:
         teams = runtime.settings.teams
         if teams is None:
@@ -512,8 +514,12 @@ class TeamsApp:
         self._catch_up = catch_up
         self._renewals: asyncio.Task[None] | None = None
         # Lists each team's channels under it every few hours; None lists nothing.
-        self._team_channels = team_channels
+        self._team_listing = team_listing
+        self._asked_channels: set[str] = set()
         self._channel_listing: asyncio.Task[None] | None = None
+        # Reads who is in each team, and who is a guest; None leaves it unrecorded.
+        self._members = members
+        self._member_rounds: asyncio.Task[None] | None = None
         self.outputs = TeamsOutputDelivery(
             runtime=runtime, sender=self._sender, spawn=self.spawn, files=channel_files
         )
@@ -627,16 +633,20 @@ class TeamsApp:
                     self._budget_alert_poller = asyncio.create_task(
                         alerts, name="teams.budget-alerts"
                     )
-                if self._team_channels is not None:
+                if self._team_listing is not None:
                     listing = run_channel_listing(
                         functools.partial(
-                            list_all_once, self.runtime.sessionmaker, self._team_channels
+                            list_all_once, self.runtime.sessionmaker, self._team_listing
                         ),
                         platform="teams",
                         should_stop=lambda: self.draining,
                     )
                     self._channel_listing = asyncio.create_task(
                         listing, name="teams.channel-listing"
+                    )
+                if self._members is not None:
+                    self._member_rounds = asyncio.create_task(
+                        self._members.run(should_stop=lambda: self.draining), name="teams.members"
                     )
                 if self._subscriptions is not None:
                     self._renewals = asyncio.create_task(
@@ -924,9 +934,9 @@ class TeamsApp:
             defaults_root=settings.defaults_root,
             deployment_default=self.runtime.deployment_default,
             public_url=public_url,
-            door_names=settings.mcp_identity.door_names,
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
+            settings=settings,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
             allowed=AllowedWorkspaces.of(settings),
         )
@@ -952,6 +962,7 @@ class TeamsApp:
             self._reclaimer,
             self._renewals,
             self._channel_listing,
+            self._member_rounds,
         )
         for poller in pollers:
             if poller is not None:
@@ -1384,6 +1395,17 @@ class TeamsApp:
             return
         # For the billing card's names; in the background, never failing the turn.
         remember_inbound(self.runtime.sessionmaker, self._tenant_id, inbound)
+        if self._team_listing is not None:
+            self.spawn(
+                learn_channel(
+                    self.runtime.sessionmaker,
+                    self._team_listing,
+                    inbound,
+                    tenant_id=self._tenant_id,
+                    asked=self._asked_channels,
+                ),
+                name="teams.learn-channel",
+            )
         try:
             await self._route(inbound)
         except _TURN_ERRORS as exc:
@@ -1781,7 +1803,9 @@ class TeamsApp:
         deps, role = self.runtime.turn_deps, await self._role(inbound)
         org, home_id = _requester_org(inbound)
         # Routed by its burst (`_answer_burst`); the pinned agent's grant is rechecked below.
-        personal = inbound.kind == "dm" and continuation is None and not inbound.setup_thread_id
+        # An answered request card goes on as the person's own next message would.
+        own = continuation is None or continuation.reason == "private_input_applied"
+        personal = inbound.kind == "dm" and own and not inbound.setup_thread_id
         try:
             admission = await admit(
                 deps,
@@ -1810,6 +1834,8 @@ class TeamsApp:
                 raise
             return
         if personal and not await self._personal_grant(inbound, tenant_id, admission):
+            if reraise:
+                raise AdmissionDenied(reason="invoker_not_allowed")
             return
         if continuation is not None:
             # A wake runs only as the agent it was queued for: refused before any card.
@@ -2473,6 +2499,18 @@ class TeamsApp:
             # Native current owner membership has no complete proof on this path.
             # Cancel before preparation or output; never redirect to another destination.
             raise AdmissionDenied(reason="invoker_not_allowed")
+
+        if row.reason == "private_input_applied":
+            async with self.runtime.sessionmaker() as session:
+                over = await private_chat_over(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=row.requester_account_id,
+                    platform="teams",
+                    scope_id=row.thread_id,
+                )
+            if over is not None:
+                raise AdmissionDenied(reason="invoker_not_allowed")
 
         handoff: HandoffFactory | None = None
         if row.reason == "task_handoff":

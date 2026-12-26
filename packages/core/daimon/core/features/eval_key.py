@@ -24,7 +24,7 @@ def _sha256(text: str) -> str:
 
 def sample_controls() -> list[str]:
     """The turn controls of one fixed sample turn, with every optional part present (the
-    Knows Daimon hint too), with and without the web links."""
+    Knows Daimon and connections hints too), with and without the web links."""
     from daimon.core.features.resolver import ResolvedFeature
     from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import Role, TurnOriginRow
@@ -57,10 +57,13 @@ def sample_controls() -> list[str]:
         found = {
             "web_awareness": ResolvedFeature("web_awareness", awareness, "default"),
             "self_knowledge": ResolvedFeature("self_knowledge", "on", "default"),
+            "connections": ResolvedFeature("connections", "on", "workspace"),
+            "agent_connections": ResolvedFeature("agent_connections", "ask", "default"),
         }
         rendered.append(
             render_turn_origin(
-                origin,
+                # One turn a person asks in and one nobody does: each has its own line.
+                origin.model_copy(update={"attended": awareness == "on"}),
                 effective_is_admin=True,
                 responder_handle="@agent",
                 responder_account=ResponderAccount(user_id="U0", mention="<@U0>"),
@@ -88,13 +91,24 @@ def _prompt_hashes() -> tuple[str, str, str]:
     from daimon.core.agent_guidance import (
         CREDENTIAL_GUIDANCE_BLOCK,
         NEW_TOOLS_GUIDANCE_BLOCK,
+        NO_MEMORY_GUIDANCE_BLOCK,
+        NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
         SAFETY_BLOCK,
     )
     from daimon.core.turn_origin import ROUTINE_WEB_SENTENCE
 
     return (
         _sha256(SAFETY_BLOCK),
-        _sha256(CREDENTIAL_GUIDANCE_BLOCK + "\0" + NEW_TOOLS_GUIDANCE_BLOCK),
+        _sha256(
+            "\0".join(
+                [
+                    CREDENTIAL_GUIDANCE_BLOCK,
+                    NEW_TOOLS_GUIDANCE_BLOCK,
+                    NO_MEMORY_GUIDANCE_BLOCK,
+                    NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
+                ]
+            )
+        ),
         _sha256("\0".join([*sample_controls(), ROUTINE_WEB_SENTENCE])),
     )
 

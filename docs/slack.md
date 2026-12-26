@@ -146,9 +146,9 @@ at your workspace".
 
 Every turn in a shared channel is held to that channel, including your own
 members' turns, and has no admin tools. Set agents up from an internal channel
-or a DM. Channel-bound chat tools do not limit an agent's sandbox or
-third-party connectors, so choose an agent whose connectors and repos suit the
-other workspace. If both organisations install Daimon, the installation that
+or a DM. Channel-bound chat tools do not limit an agent's sandbox, so choose an
+agent whose keys and repos suit the other workspace. A [connection](connections.md#use-connections-through-an-agent)
+works there only where an admin opened it. If both organisations install Daimon, the installation that
 receives the event answers.
 
 ### Use private conversations

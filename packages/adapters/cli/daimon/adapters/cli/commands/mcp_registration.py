@@ -62,7 +62,7 @@ _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
     "Invalid deployment choices. Check the required fields and remove unsupported fields."
 )
-_MEMBERS = "Give one workspace and at least one distinct, nonblank agent name."
+_MEMBERS = "Give one workspace."
 _RECEIVER = "Give a valid receiver name, HTTPS address, issuer and public certificate if needed."
 _BOOLEAN = "Use true or false for erasure, personal_claims and private_answers."
 _SETTINGS = "Could not load deployment settings. Check the configuration. Values are hidden."
@@ -79,7 +79,7 @@ _COMBINED = (
 )
 _PUBLIC_ADDRESS = "Set a public MCP address without credentials, a query or a fragment."
 _NO_SIGNED_READS = (
-    "This receiver is unavailable for signed reads. Check its agents, read tools and channel scope."
+    "This receiver is unavailable for signed reads. Check its read tools and channel scope."
 )
 _ADDRESS = (
     "The receiver address conflicts with another connection or cannot be proved distinct. "
@@ -102,8 +102,8 @@ _OFFLINE_LIMIT = (
     "No access was enabled."
 )
 
-_REQUIRED_CHOICES = {"name", "url", "issuer", "workspaces", "agents"}
-_ALLOWED_CHOICES = _REQUIRED_CHOICES | {"ca_certificate", "door"}
+_REQUIRED_CHOICES = {"name", "url", "issuer", "workspaces"}
+_ALLOWED_CHOICES = _REQUIRED_CHOICES | {"agents", "ca_certificate", "door"}
 _PERMISSIONS = ("erasure", "personal_claims", "private_answers")
 
 
@@ -224,20 +224,12 @@ def compose_entry(
     if not isinstance(choices, dict) or choices.keys() - _PERMISSIONS:
         raise InvalidInput(_DEPLOYMENT_SHAPE)
 
-    workspaces, agents = supplied["workspaces"], supplied["agents"]
+    workspaces = supplied["workspaces"]
     if (
         not isinstance(workspaces, list)
         or len(workspaces) != 1
         or not valid_door_workspace(workspaces[0])
-        or not isinstance(agents, list)
-        or not agents
-        or any(
-            not isinstance(agent, str) or not agent or agent != agent.strip() for agent in agents
-        )
     ):
-        raise InvalidInput(_MEMBERS)
-    agent_names = {agent for agent in agents if isinstance(agent, str)}
-    if len(agent_names) != len(agents):
         raise InvalidInput(_MEMBERS)
 
     name, url, issuer = supplied["name"], supplied["url"], supplied["issuer"]
@@ -253,7 +245,8 @@ def compose_entry(
     ):
         raise InvalidInput(_RECEIVER)
     outer: dict[str, JsonValue] = {
-        **{key: value for key, value in supplied.items() if key != "door"},
+        # `agents` decides nothing now: accepted, and left out of the entry.
+        **{key: value for key, value in supplied.items() if key not in ("agents", "door")},
         "auth": "signed",
         "audience": supplied["name"],
         "channel_scoped": False,
@@ -316,10 +309,8 @@ def check_registration(settings: Settings, target: DoorServer) -> DoorRegistrati
     registration = DoorRegistration.from_declaration(target, settings.mcp.public_url)
     if registration is None:
         raise RegistrationRefused(_PUBLIC_ADDRESS)
-    if (
-        target.channel_scoped is not False
-        or not target.agents
-        or not any(kind == "read" for _, kind in target.door.tools)
+    if target.channel_scoped is not False or not any(
+        kind == "read" for _, kind in target.door.tools
     ):
         raise RegistrationRefused(_NO_SIGNED_READS)
     if registration not in eligible_door_registrations(settings):

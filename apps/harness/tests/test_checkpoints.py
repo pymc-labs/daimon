@@ -2026,7 +2026,7 @@ async def test_degraded_fifo_warning_survives_destroyed_home(tmp_path):
 
 
 async def test_output_delete_when_answered_then_checkpointed_and_not_restored(tmp_path):
-    """A delivered file is gone from the checkpoint before the delete is answered."""
+    """The checkpoint knows a file was delivered before the delete is answered."""
     blobs = MemoryBlobs()
     home = tmp_path / "home"
     async with harness(home, blobs) as (supervisor, client):
@@ -2047,7 +2047,12 @@ async def test_output_delete_when_answered_then_checkpointed_and_not_restored(tm
         workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
         assert (workspace / "work/result.txt").read_text() == "durable", "workspace restored"
         listed = (await client.get("/v0/sessions/session-1/outputs")).json()["outputs"]
-        assert listed == [], "a restored workspace must not bring the delivered file back"
+        assert listed == [], "a restored workspace must not send the delivered file again"
+        report = workspace / "work/outputs/report.txt"
+        assert report.read_text() == "delivered", "the agent still has the file"
+        report.write_text("changed")
+        [output] = (await client.get("/v0/sessions/session-1/outputs")).json()["outputs"]
+        assert output["path"] == "report.txt", "a new version is sent"
 
 
 async def test_output_delete_when_checkpoint_fails_then_not_answered_as_done(tmp_path):

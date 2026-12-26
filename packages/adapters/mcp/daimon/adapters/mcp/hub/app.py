@@ -21,7 +21,9 @@ import httpx
 import structlog
 from cryptography.fernet import MultiFernet
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.connection_tools import HUB_INSTRUCTION
 from daimon.adapters.mcp.file_access import FileDesk
+from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_hub_connections
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
@@ -33,6 +35,7 @@ from daimon.adapters.mcp.tools.hub import register_hub_tools
 from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -90,25 +93,28 @@ def build_hub_app(
     runtime: McpRuntime,
     auth: AuthProvider,
     billing_config: BillingConfig | None,
+    connections: CallDeps | None = None,
     desk: ChangeDesk | None = None,
     files: FileDesk | None = None,
 ) -> FastMCP:
     if platform != "discord":
         desk = None
         files = None
-    mcp = FastMCP(
-        name=f"daimon-{platform}",
-        auth=auth,
-        instructions=(
-            "Every daimon reachable here belongs to a chat space. "
-            "Call list_daimons first; every other tool takes a daimon_id from that list."
-            + (_CHANGES if desk is not None else "")
-        ),
+    instructions = (
+        "Every daimon reachable here belongs to a chat space. "
+        "Call list_daimons first; the tools that talk to a daimon take a daimon_id from that list."
     )
+    if desk is not None:
+        instructions += _CHANGES
+    if connections is not None:
+        instructions += f" {HUB_INSTRUCTION}"
+    mcp = FastMCP(name=f"daimon-{platform}", auth=auth, instructions=instructions)
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
     register_hub_tools(mcp, runtime, billing_config=billing_config, desk=desk, files=files)
+    if connections is not None:
+        register_hub_connections(mcp, ConnectionsHub(runtime, connections))
     return mcp
 
 
@@ -220,6 +226,7 @@ def mount_hub_apps(
             runtime=runtime,
             auth=provider,
             billing_config=billing_config,
+            connections=runtime.connections,
             desk=desk,
             files=files,
         )

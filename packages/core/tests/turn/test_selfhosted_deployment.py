@@ -208,12 +208,14 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
 ):
     """Its target is already isolated (`prepare_source`); the runtime adds no platform,
     feature or place skill, no helper workers and no MCP credential. An isolated agent's
-    conversation started without a bundle gets them all, as a plain one does."""
+    conversation started without a bundle gets them all, as a plain one does, but its
+    credential is marked for the few tools it has."""
     from dataclasses import replace
     from datetime import UTC, date, datetime, timedelta
     from decimal import Decimal
 
     from daimon.core.config import McpSettings, Settings
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.pricing import ProviderPrice
     from daimon.core.selfhosted_models import OfferedModel, SelfhostedTurnSetup
     from daimon.core.stores import selfhosted_resources
@@ -269,8 +271,8 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
             )
         ]  # fmt: skip
 
-    async def mint(*_args, **_kwargs):
-        minted.append(True)
+    async def mint(*_args, **kwargs):
+        minted.append(kwargs["isolated"])
         raise LookupError("minted")
 
     async def admit_usage(**_kwargs):
@@ -314,6 +316,7 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
         backend_revision_origin="agent",
         request=asked,
         agent=agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}}),
+        features=FeatureSnapshot(FeaturePlace(TENANT, "slack"), 1, {}),
     )
     deps = replace(
         deps_for(None, None),
@@ -361,4 +364,6 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
                 await call
     finally:
         current_persistence.reset(token)
-    assert (minted, sent) == (([], [None]) if isolated else ([True], [])), "no MCP credential"
+    assert (minted, sent) == (([], [None]) if isolated else ([kind != "plain"], [])), (
+        "no MCP credential for a bundle, and an isolated agent's says that it is one"
+    )

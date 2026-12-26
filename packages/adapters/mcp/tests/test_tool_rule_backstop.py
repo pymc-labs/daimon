@@ -529,18 +529,25 @@ async def test_a_specific_deny_still_exempts_the_proxies_and_refuses_the_inner_c
     assert world.ran == []
 
 
-def test_the_set_agent_tool_rule_tool_resolves_the_wildcard_key_to_the_agents_daimon_url() -> None:
+async def test_the_set_agent_tool_rule_tool_resolves_the_wildcard_key_to_the_agents_daimon_url(
+    db_session: AsyncSession,
+) -> None:
     from types import SimpleNamespace
     from typing import cast
 
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.mcp.tools.agent_tool_rules import (
         _server_url,  # pyright: ignore[reportPrivateUsage]
     )
 
-    agent = SimpleNamespace(mcp_servers=[SimpleNamespace(name="daimon-mcp", url=ENTRY_URL)])
-    assert _server_url(cast("object", agent), "daimon-mcp/*") == ENTRY_URL  # type: ignore[arg-type]
+    server = SimpleNamespace(name="daimon-mcp", url=ENTRY_URL)
+    agent = cast(
+        BetaManagedAgentsAgent, SimpleNamespace(id="agent_x", mcp_servers=[server], tools=[])
+    )
+    tenant_id = uuid.uuid4()
+    assert await _server_url(db_session, tenant_id, agent, "daimon-mcp/*") == ENTRY_URL
     with pytest.raises(ToolError, match="exactly server/tool"):
-        _server_url(cast("object", agent), "daimon-mcp/a/*")  # type: ignore[arg-type]
+        await _server_url(db_session, tenant_id, agent, "daimon-mcp/a/*")
 
 
 async def _schedule(world: _World, *, proxied: bool, **arguments: str) -> object:

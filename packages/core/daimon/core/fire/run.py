@@ -25,6 +25,7 @@ from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
 from daimon.core.call_place import of_routine
 from daimon.core.channel_audience import requester_standing
 from daimon.core.config import Settings, get_repo_memory_settings
+from daimon.core.connections.turn_line import routine_line
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import ApplyReport
@@ -73,6 +74,7 @@ from daimon.core.routine_delivery import (
     agent_delivered_itself,
     render_routine_controls,
     reported_problem,
+    routine_connects,
     routine_knows,
     routine_links,
     split_run_text,
@@ -333,13 +335,13 @@ async def blocked(
 
 
 async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | None) -> bool:
-    """Whether the agent that runs this fire has Daimon's tools; an isolated one has none.
-    Unreadable: the fire's controls carry no hint about them."""
+    """Whether the agent that runs this fire has Daimon's tools; an isolated one has few.
+    Unreadable counts as without them."""
     if agent_id is None:
         return False
     try:
         agent = await deps.retrieve_agent_cached(
-            deps.client, deps.resolver_cache, subject.tenant_id, agent_id
+            deps.client, deps.resolver_cache, subject.tenant_id, agent_id, records=deps.sm
         )
     except Exception:
         log.warning("routine.agent_unreadable", routine_id=str(subject.id), exc_info=True)
@@ -363,9 +365,7 @@ async def _dm_routine_relay(
         return None, None
     settings = deps.settings
     if not settings.mcp_identity.needs_signing_key:
-        candidates = routine_read_receivers(
-            settings, eligible_door_registrations(settings), subject.agent_name
-        )
+        candidates = routine_read_receivers(settings, eligible_door_registrations(settings))
         if not candidates:
             return None, None
         try:
@@ -458,6 +458,7 @@ async def _fire_dm(
         return
     if await _refused_over_channel_budget(deps, subject, store, platform="discord"):
         return
+    connects = await routine_connects(sm, settings, subject, "discord")
     prompt = (
         render_routine_controls(
             subject,
@@ -465,6 +466,7 @@ async def _fire_dm(
             direct_post=direct_post,
             web=await routine_links(sm, settings, subject, "discord"),
             knows=await routine_knows(sm, settings, subject, "discord"),
+            connects=connects,
             daimon_tools=await _has_daimon_tools(deps, subject, subject.agent_id),
         )
         + "\n"
@@ -649,7 +651,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             settings.defaults_root,
             tenant_id=subject.tenant_id,
             public_url=_public_url,
-            door_names=settings.mcp_identity.door_names,
+            settings=settings,
         ),
         cache=deps.resolver_cache,
         records=sm,
@@ -678,7 +680,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             settings.defaults_root,
             tenant_id=subject.tenant_id,
             public_url=_public_url,
-            door_names=settings.mcp_identity.door_names,
+            settings=settings,
         ),
         cache=deps.resolver_cache,
         records=sm,
@@ -728,7 +730,16 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
 
     # A routine with a destination opens with host-supplied
     # controls naming it; one without sends its trigger message as before.
-    trigger_message = subject.trigger_message
+    daimon_tools = await _has_daimon_tools(deps, subject, resolved_agent_id)
+    given = await routine_line(
+        sm,
+        settings,
+        subject,
+        platform=platform,
+        agent_id=resolved_agent_id,
+        held=fire_hold and fire_hold.channel_id,
+    )
+    trigger_message = given + subject.trigger_message
     if subject.destination_kind is not None:
         trigger_message = (
             render_routine_controls(
@@ -737,11 +748,12 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
                 direct_post=verdict.direct_post,
                 web=await routine_links(sm, settings, subject, platform),
                 knows=await routine_knows(sm, settings, subject, platform),
+                connects=await routine_connects(sm, settings, subject, platform),
                 held=fire_hold is not None,
-                daimon_tools=await _has_daimon_tools(deps, subject, resolved_agent_id),
+                daimon_tools=daimon_tools,
             )
             + "\n"
-            + subject.trigger_message
+            + trigger_message
         )
     final_state: list[TurnState] = []
     output_sessions: list[str] = []
@@ -967,6 +979,10 @@ async def _fire_native(
     if healed is None:
         return
     subject = healed
+    message = await routine_line(
+        sm, settings, subject, platform=platform, agent_id=ran.id, held=hold and hold.channel_id
+    )
+    message += subject.trigger_message
     prompt = (
         render_routine_controls(
             subject,
@@ -974,13 +990,14 @@ async def _fire_native(
             direct_post=admitted.direct_post,
             web=await routine_links(sm, settings, subject, platform),
             knows=await routine_knows(sm, settings, subject, platform),
+            connects=await routine_connects(sm, settings, subject, platform),
             held=hold is not None,
-            daimon_tools=await _has_daimon_tools(deps, subject, ran.id),
+            daimon_tools=not is_isolated(ran),
         )
         + "\n"
-        + subject.trigger_message
+        + message
         if subject.destination_kind is not None
-        else subject.trigger_message
+        else message
     )
     try:
         run = await deps.run_provider_routine(

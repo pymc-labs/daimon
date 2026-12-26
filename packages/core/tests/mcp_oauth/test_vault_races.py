@@ -2,7 +2,7 @@
 
 MA keeps one credential per server URL in a vault: a second create at the URL
 is a 409, and an update or delete of an id that is gone is a 404.
-`put_mcp_oauth_credential` (the per-turn grant mirror) and
+`mirror_grants_into_vault` (the per-turn grant mirror) and
 `mirror_credentials_into_vault` (the shared-token mirror) both write that
 slot. Their callers hold the per-(account, agent) vault lock; the unit tests
 below call them bare, as a writer outside the lock would, so each must still
@@ -36,30 +36,22 @@ from daimon.core.agent_mcp_credentials import (
     mirror_credentials_into_vault,
     resolve_agent_mcp_credentials,
     resync_mounted_shared_vault,
-    save_agent_mcp_credential,
     sync_agent_mcp_credentials,
     sync_shared_mcp_credentials,
 )
 from daimon.core.config import McpSettings
-from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_oauth.complete import complete_mcp_oauth_flow
-from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
-from daimon.core.mcp_oauth.vault import put_mcp_oauth_credential
 from daimon.core.mcp_vault import shared_vault_name
-from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
-from daimon.core.stores import credential_requests as requests_store
-from daimon.core.stores import mcp_oauth_flows as flows_store
-from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow, Role
+from daimon.core.stores.domain import ConnectorTokenRow
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.testing.crypto import make_fernet
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
@@ -186,16 +178,15 @@ def _shared(version: str) -> tuple[ResolvedMcpCredential, ...]:
     return (ResolvedMcpCredential(mcp_server_url=_URL, token="agent-tok", version=version),)
 
 
-async def _put_grant(client: AsyncAnthropic) -> str:
-    return await put_mcp_oauth_credential(
+async def _put_grant(client: AsyncAnthropic) -> None:
+    fernet = make_fernet()
+    await agent_mcp_credentials.mirror_grants_into_vault(
         client,
         vault_id=_VAULT,
-        mcp_server_url=_URL,
-        tokens=TokenResponse(access_token="acc", refresh_token="ref", expires_in=3600),
-        client=ClientRegistration(client_id="cid"),
-        token_endpoint="https://mcp.notion.com/token",
-        resource=None,
-        now=_NOW,
+        grants=(_grant_row(fernet, version=_NOW),),
+        shared_urls=(_URL,),
+        fernet=fernet,
+        scope=Scope.legacy_host_authorized(call_site="test"),
     )
 
 
@@ -211,13 +202,12 @@ async def test_a_sign_in_survives_a_mirror_recreating_the_shared_token_mid_write
 
     vault.after_delete = concurrent_mirror
 
-    credential_id = await _put_grant(client)
+    await _put_grant(client)
 
     holder = vault._holder(_URL)  # pyright: ignore[reportPrivateUsage]
     assert holder is not None and holder["auth"]["type"] == "mcp_oauth", (
         "the person's grant must hold the URL once the sign-in finishes"
     )
-    assert holder["id"] == credential_id
 
 
 async def test_a_mirror_update_survives_the_grant_replacing_the_shared_token() -> None:
@@ -419,72 +409,41 @@ class SlowVault(FakeVault):
         return response
 
 
-async def _seed_flow_and_shared_token(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    fernet: MultiFernet,
-    *,
-    url: str,
-    shared: bool = True,
-) -> McpOAuthFlowRow:
+async def _seed_grant_and_shared_token(
+    sessionmaker: async_sessionmaker[AsyncSession], fernet: MultiFernet, *, url: str, shared: bool
+) -> ConnectorTokenRow:
     async with sessionmaker() as session, session.begin():
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
-        await set_role(session, account.id, Role.ADMIN)
-        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_oauth")
-        request = await requests_store.create_credential_request(
+        grant = await connector_tokens_store.upsert_connector_token(
             session,
-            token=mint_request_token(),
-            kind="mcp_oauth",
-            tenant_id=tenant.id,
-            agent_id=agent_id,
-            account_id=account.id,
-            target="notion",
-            mcp_server_url=url,
-            requester_platform_user_id="requester-1",
-            channel_id="chan-1",
-            expires_at=_NOW + dt.timedelta(minutes=30),
-            idempotency_key=uuid.uuid4(),
-            target_ma_agent_id="ag_oauth",
-            target_name="daimon",
-            requested_work=None,
-        )
-        flow = await flows_store.create_flow(
-            session,
-            state="st_" + uuid.uuid4().hex,
-            request_token=request.token,
             tenant_id=tenant.id,
             account_id=account.id,
-            agent_id=agent_id,
-            server_name="notion",
-            mcp_server_url=url,
-            redirect_uri="https://daimon.example/oauth/mcp/callback",
-            code_verifier="v" * 64,
-            expires_at=_NOW + dt.timedelta(minutes=10),
-        )
-        saved = await flows_store.save_flow_client(
-            session,
-            state=flow.state,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_oauth"),
+            server_url=url,
+            access_token_encrypted=encrypt_token(fernet, "at"),
+            refresh_token_encrypted=encrypt_token(fernet, "rt"),
+            token_endpoint="https://mcp.notion.com/token",
             client_id="cid",
             client_secret_encrypted=None,
             token_endpoint_auth_method="none",
-            token_endpoint="https://mcp.notion.com/token",
-            authorization_endpoint="https://mcp.notion.com/authorize",
-            resource="https://mcp.notion.com",
-            scope="default",
+            scope=None,
+            resource=None,
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(hours=1),
+            refresh_owner="daimon",
+            now=dt.datetime.now(dt.UTC),
         )
-        assert saved is not None
-    if not shared:
-        return saved
-    # The agent's shared token for the same server: what every turn mirrors.
-    await save_agent_mcp_credential(
-        sessionmaker=sessionmaker,
-        fernet=fernet,
-        tenant_id=saved.tenant_id,
-        agent_id=saved.agent_id,
-        mcp_server_url=url,
-        plaintext_token="agent-tok",
-    )
-    return saved
+    if shared:
+        # The agent's shared token for the same server: what every turn mirrors.
+        await save_agent_mcp_credential(
+            sessionmaker=sessionmaker,
+            fernet=fernet,
+            tenant_id=grant.tenant_id,
+            agent_id=grant.agent_id,
+            mcp_server_url=url,
+            plaintext_token="agent-tok",
+        )
+    return grant
 
 
 # How each racing turn reaches the vault, and whether the agent also holds a
@@ -498,7 +457,7 @@ _RACER_PATHS = (("remirror", True), ("fresh_session", True), ("remirror", False)
 async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
     db_clean: None, db_schema: str, monkeypatch: pytest.MonkeyPatch, path: str, shared: bool
 ) -> None:
-    """The sign-in stores Daimon's grant; the next three turns for the same
+    """A person holds a sign-in on an agent not yet moved; the next three turns for the same
     (account, agent) each mirror it over the agent's shared token at the URL.
     Each replace opens a delete→create window; without the per-(account,
     agent) vault lock the turns collide in it and end in a 409.
@@ -512,40 +471,20 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
     factories = [async_sessionmaker(bind=e, expire_on_commit=False) for e in engines]
     fernet = make_fernet()
     try:
-        flow = await _seed_flow_and_shared_token(factories[0], fernet, url=url, shared=shared)
-        display = f"daimon-mcp:{flow.account_id}:{flow.agent_id}"
+        grant = await _seed_grant_and_shared_token(factories[0], fernet, url=url, shared=shared)
+        display = f"daimon-mcp:{grant.account_id}:{grant.agent_id}"
         jwt_cred = _static("vcrd_jwt", "v0")
         jwt_cred["auth"] = {"type": "static_bearer", "mcp_server_url": _PUBLIC_URL}
         held = [jwt_cred]
         for stored in await resolve_agent_mcp_credentials(
             sessionmaker=factories[0],
             fernet=fernet,
-            tenant_id=flow.tenant_id,
-            agent_id=flow.agent_id,
+            tenant_id=grant.tenant_id,
+            agent_id=grant.agent_id,
         ):
             held.append(_static("vcrd_shared", stored.version))
         vault = SlowVault(held, display_name=display)
         client = vault.client()
-
-        def token_handler(_req: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600}
-            )
-
-        completion = await complete_mcp_oauth_flow(
-            httpx.AsyncClient(transport=httpx.MockTransport(token_handler)),
-            client,
-            flow=flow,
-            door_names=frozenset(),
-            code="code123",
-            fernet=fernet,
-            jwt_secret=b"x" * 32,
-            public_url=_PUBLIC_URL,
-            now=_NOW,
-            session_factory=factories[0],
-            default=DeploymentDefault(agent_name="daimon", environment_name="default"),
-        )
-        assert vault.writes == [], "the sign-in itself writes no vault"
 
         async def memory_mount(*_args: Any, **_kwargs: Any) -> dict[str, str]:
             return {"type": "memory_store", "memory_store_id": "memstore_test"}
@@ -558,9 +497,9 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
                     client,
                     sessionmaker=factories[nth],
                     fernet=fernet,
-                    tenant_id=flow.tenant_id,
-                    agent_id=flow.agent_id,
-                    account_id=flow.account_id,
+                    tenant_id=grant.tenant_id,
+                    agent_id=grant.agent_id,
+                    account_id=grant.account_id,
                     jwt_secret=b"x" * 32,
                     public_url=_PUBLIC_URL,
                     now=_NOW,
@@ -573,19 +512,15 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
                 mcp_settings=McpSettings(
                     jwt_secret=SecretStr("x" * 32), public_url=HttpUrl(_PUBLIC_URL)
                 ),
-                account_id=flow.account_id,
-                tenant_id=flow.tenant_id,
-                agent_uuid=flow.agent_id,
+                account_id=grant.account_id,
+                tenant_id=grant.tenant_id,
+                agent_uuid=grant.agent_id,
                 session_factory=factories[nth],
                 fernet=fernet,
                 tool_safety=OPEN_TOOL_SAFETY,
             )
 
         results = await asyncio.gather(turn(1), turn(2), turn(3), return_exceptions=True)
-        async with factories[0]() as session:
-            row = await connector_tokens_store.get_connector_token_by_id(
-                session, tenant_id=flow.tenant_id, token_id=completion.connector_token_id
-            )
     finally:
         for engine in engines:
             await engine.dispose()
@@ -597,12 +532,12 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
     assert holder is not None and holder["auth"]["type"] == "mcp_oauth", (
         "the person's grant must hold the URL after the next turn"
     )
-    assert row is not None and holder["metadata"] == {
-        METADATA_VERSION_KEY: row.updated_at.isoformat()
-    }, "the copy is stamped with the grant it carries"
-    grants = [w for w in vault.writes if w["auth"]["type"] == "mcp_oauth"]
-    assert len(grants) == 1, "one turn copies the grant; the others find it current"
-    assert grants[0]["auth"]["access_token"] == "at" and "refresh" not in grants[0]["auth"], (
+    assert holder["metadata"] == {METADATA_VERSION_KEY: grant.updated_at.isoformat()}, (
+        "the copy is stamped with the grant it carries"
+    )
+    copies = [w for w in vault.writes if w["auth"]["type"] == "mcp_oauth"]
+    assert len(copies) == 1, "one turn copies the grant; the others find it current"
+    assert copies[0]["auth"]["access_token"] == "at" and "refresh" not in copies[0]["auth"], (
         "the copy carries the access token only: Daimon, not Anthropic, refreshes"
     )
 
@@ -622,8 +557,7 @@ async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_
     db_clean: None, db_schema: str, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """Trace: a mirror starts while the agent holds the token; the detach then
-    deletes the stored token and clears the vault copy under the vault lock
-    (`forget_mirrored_mcp_token`); the mirror takes the lock last.
+    deletes the stored token and clears the vault copy under the vault lock; the mirror takes the lock last.
 
     A mirror that read the tokens before the lock writes the removed token back,
     and it keeps authenticating. Each path must read under the lock.
@@ -740,7 +674,7 @@ async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_
                 assert await credential_store.delete_credential(
                     session, tenant_id=tenant.id, agent_id=agent_id, mcp_server_url=_URL
                 )
-            vault.creds.pop("vcrd_copy")  # `forget_mirrored_mcp_token`, under the lock
+            vault.creds.pop("vcrd_copy")  # under the lock
             detached.set()
 
         await asyncio.wait_for(asyncio.gather(mirror(), detach()), timeout=10)

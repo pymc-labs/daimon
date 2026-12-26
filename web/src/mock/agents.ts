@@ -78,15 +78,15 @@ const SKILLS: Skill[] = [
   SKILL("file-handling", "Files", "Read and send files people share in chat.",
     "Attachments land in `/mnt/session/uploads`. Send outputs from `/mnt/session/outputs`."),
   SKILL("warehouse-pulls", "Warehouse pulls", "Pull spend and outcomes from BigQuery with saved, reviewed queries.",
-    "## Rules\n\n- Use `run_query` with a saved query from `queries/`.\n- Never select `*` from a raw events table.\n- Record the query and row count in `run/pulls.md`.", { requires: ["bigquery"] }),
+    "## Rules\n\n- Use `run_query` with a saved query from `queries/`.\n- Never select `*` from a raw events table.\n- Record the query and row count in `run/pulls.md`."),
   SKILL("pymc-marketing", "PyMC-Marketing", "Specify, fit and check media mix models with PyMC-Marketing.",
     "## Defaults\n\n- Weekly data, geometric adstock, logistic saturation.\n- Prior predictive check before fitting.\n- Report ROAS with 94% HDI.\n\n## Diagnostics\n\n- R-hat under 1.01, no divergences.\n- Posterior predictive against holdout weeks."),
   SKILL("pr-review", "Pull request review", "Review a pull request for correctness, tests and style.",
     "Read the diff and the touched files. Comment on bugs first, then tests, then style. Approve only when CI passes.", { requires: ["github"] }),
   SKILL("account-brief", "Account brief", "One-page brief on a client account from the CRM and Almanac.",
-    "Sections: who they are, open deals, last three touches, risks. Pull deals from HubSpot.", { requires: ["hubspot"] }),
+    "Sections: who they are, open deals, last three touches, risks. Pull deals from HubSpot."),
   SKILL("triage", "Ticket triage", "Label, prioritise and route support tickets.",
-    "Label by product area. P1 if a customer is blocked. Route to the owning team's Linear project.", { requires: ["linear"] }),
+    "Label by product area. P1 if a customer is blocked. Route to the owning team's Linear project."),
   // Mirrored from the data server (see ./server-skills).
   SKILL("churn-model", "Churn model", "Fit and check a hierarchical churn model per cohort.",
     "Fit per cohort with partial pooling. Check calibration on the last three months."),
@@ -110,7 +110,7 @@ const skill = (id: string) => clone(SKILLS.find((s) => s.skill_id === id)!)
 
 const SERVERS: Record<string, McpServer> = {
   almanac: {
-    key: "almanac", name: "Almanac", url: "https://almanac.example.com/mcp", auth: "oauth", credential: "connected",
+    key: "almanac", name: "Almanac", url: "https://almanac.example.com/mcp",
     tools: [
       { name: "search", description: "Search documents, tables and briefs", effect: "read", rule: "allow" },
       { name: "ask", description: "Ask the librarian a question", effect: "read", rule: "allow" },
@@ -119,25 +119,8 @@ const SERVERS: Record<string, McpServer> = {
       { name: "save_brief", description: "Save a brief to the client's space", effect: "write", rule: "ask" },
     ],
   },
-  bigquery: {
-    key: "bigquery", name: "BigQuery", url: "https://mcp.fernhill.example/bigquery", auth: "token", credential: "connected",
-    tools: [
-      { name: "list_datasets", description: "List datasets and tables", effect: "read", rule: "allow" },
-      { name: "run_query", description: "Run a read-only query", effect: "read", rule: "allow" },
-      { name: "write_table", description: "Create or replace a table", effect: "write", rule: "deny" },
-    ],
-  },
-  linear: {
-    key: "linear", name: "Linear", url: "https://mcp.linear.app/sse", auth: "oauth", credential: "connected",
-    tools: [
-      { name: "list_issues", description: "List issues in a project", effect: "read", rule: "allow" },
-      { name: "create_issue", description: "Create an issue", effect: "write", rule: "allow" },
-      { name: "update_issue", description: "Change status, assignee or labels", effect: "write", rule: "ask" },
-      { name: "add_comment", description: "Comment on an issue", effect: "write", rule: "ask" },
-    ],
-  },
   github: {
-    key: "github", name: "GitHub", url: "https://api.githubcopilot.com/mcp/", auth: "token", credential: "connected",
+    key: "github", name: "GitHub", url: "https://api.githubcopilot.com/mcp/",
     tools: [
       { name: "get_pull_request", description: "Read a pull request and its diff", effect: "read", rule: "allow" },
       { name: "list_files", description: "List changed files", effect: "read", rule: "allow" },
@@ -146,18 +129,10 @@ const SERVERS: Record<string, McpServer> = {
     ],
   },
   daimon: {
-    key: "daimon", name: "Daimon", url: "https://daimon.example.com/mcp", auth: "none", credential: null,
+    key: "daimon", name: "Daimon", url: "https://daimon.example.com/mcp",
     tools: [
       { name: "read_thread", description: "Read a thread the agent is in", effect: "read", rule: "allow" },
       { name: "schedule_routine", description: "Schedule a routine", effect: "write", rule: "ask" },
-    ],
-  },
-  hubspot: {
-    key: "hubspot", name: "HubSpot", url: "https://mcp.hubspot.com/", auth: "oauth", credential: "expired",
-    tools: [
-      { name: "search_crm", description: "Search companies, contacts and deals", effect: "read", rule: "allow" },
-      { name: "get_object", description: "Read one CRM record", effect: "read", rule: "allow" },
-      { name: "create_note", description: "Log a note on a record", effect: "write", rule: "ask" },
     ],
   },
 }
@@ -184,7 +159,6 @@ function effectOf(axis: Axis, backend: Backend): Effect {
 }
 
 const RULE = { allow: "Allow", ask: "Ask", deny: "Deny" }
-const AUTH = { oauth: "OAuth", token: "Token", none: "None" }
 
 /** Every difference from `a` to `b`, tagged with when it reaches conversations. */
 export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
@@ -220,7 +194,6 @@ export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
     const o = ma.get(k)
     if (!o) { add({ key: `mcp:${k}`, node: `mcp:${k}`, label: `${m.name} server`, kind: "add", after: m.url }, "mutable"); continue }
     if (o.url !== m.url) add({ key: `mcp:${k}/url`, node: `mcp:${k}`, label: `${m.name} URL`, kind: "edit", before: o.url, after: m.url }, "mutable")
-    if (o.auth !== m.auth) add({ key: `mcp:${k}/auth`, node: `mcp:${k}`, label: `${m.name} sign-in`, kind: "edit", before: AUTH[o.auth], after: AUTH[m.auth] }, "mutable")
     for (const t of m.tools) {
       const ot = o.tools.find((x) => x.name === t.name)
       if (ot && ot.rule !== t.rule) add({ key: `mcp:${k}/${t.name}`, node: `mcp:${k}`, label: `${m.name} ${t.name}`, kind: "edit", before: RULE[ot.rule], after: RULE[t.rule] }, "mutable")
@@ -290,29 +263,18 @@ You run across more than one chat platform. The \`<channel>\` element in your co
 function seed(): Rec[] {
   const mmm = history({
     name: "MMM Analyst", purpose: "Media mix models with PyMC-Marketing", avatar: face(4), model: m("claude-sonnet-5-5"),
-    system: MMM_SYSTEM.replace("\n- Log open questions as Linear issues in the client's project.", "").replace("Pull spend and outcomes with the warehouse-pulls skill. Never invent spend.", "Never invent spend."),
+    system: MMM_SYSTEM.replace("Pull spend and outcomes with the warehouse-pulls skill. Never invent spend.", "Never invent spend."),
     skills: ["data-validation", "exploratory-data-analysis", "pymc-artifact-style"].map(skill),
     tools: toolset(...CODE_TOOLS), mcp_servers: [server("almanac"), server("daimon")], places: [place("mmm-larkspur", { default: true })],
   }, "p_maya", 960, [
     [720, "p_priya", "Warehouse access", (c) => {
-      c.mcp_servers.push(server("bigquery")); c.skills.push(skill("warehouse-pulls"), skill("pymc-marketing"))
+      c.skills.push(skill("warehouse-pulls"), skill("pymc-marketing"))
       c.system = c.system!.replace("Never invent spend.", "Pull spend and outcomes with the warehouse-pulls skill. Never invent spend.")
     }],
     [600, "p_maya", null, (c) => { c.places!.push(place("analytics")) }],
     [504, "p_maya", "Opus for model fits", (c) => { c.model = m("claude-opus-5-5") }],
     [300, "p_priya", null, (c) => { c.skills.push(skill("eda-storytelling")); c.tools = toolset(...CODE_TOOLS, "web_fetch") }],
-    [216, "p_jonas", "Linear for open questions", (c) => {
-      const l = server("linear")
-      for (const t of l.tools) t.rule = "allow"
-      c.mcp_servers.push(l)
-      c.system += "\n- Log open questions as Linear issues in the client's project."
-    }],
     [74, "p_maya", null, (c) => { c.places!.push(clone(WEB)) }],
-    [5, "p_priya", "Ask before updating issues", (c) => {
-      const l = c.mcp_servers.find((s) => s.key === "linear")!
-      l.tools.find((t) => t.name === "update_issue")!.rule = "ask"
-      l.tools.find((t) => t.name === "add_comment")!.rule = "ask"
-    }],
   ])
   const daimon = history({
     name: "Daimon", purpose: "General assistant", avatar: face(11), model: m("claude-sonnet-5-5"), system: DAIMON_SYSTEM,
@@ -344,14 +306,14 @@ function seed(): Rec[] {
   const sales = history({
     name: "Sales Desk", purpose: "Account briefs from the CRM", avatar: face(14), model: m("claude-haiku-5-5", "low"),
     system: "# Sales Desk\n\nWrite account briefs for Fernhill's sales team from HubSpot and Almanac. One page, no speculation.",
-    skills: [skill("account-brief"), skill("pptx")], tools: toolset("read", "write"), mcp_servers: [server("almanac"), server("hubspot")],
+    skills: [skill("account-brief"), skill("pptx")], tools: toolset("read", "write"), mcp_servers: [server("almanac")],
     places: [place("sales", { default: true }), clone(WEB)],
   }, "p_maya", 900, [[120, "p_maya", null, (c) => { c.skills.push(skill("docx")) }]])
   const support = history({
     name: "Support Triage", purpose: "Labels and routes support tickets", avatar: face(39), model: m("gpt-6-luna", "medium"),
     system: "# Support Triage\n\nLabel every new ticket in #support, set a priority, and file it in the owning team's Linear project.",
-    skills: [skill("triage")], tools: toolset("read"), mcp_servers: [server("linear")], places: [place("support", { default: true })],
-  }, "p_jonas", 500, [[30, "p_jonas", "Comments need approval", (c) => { c.mcp_servers[0]!.tools[3]!.rule = "ask" }]])
+    skills: [skill("triage")], tools: toolset("read"), mcp_servers: [], places: [place("support", { default: true })],
+  }, "p_jonas", 500, [])
   const rec = (id: string, owner: string, co: string[], versions: VersionRec[], used: number | null, usd: number): Rec => ({
     id, owner, co_owners: co, versions, last_used_at: used == null ? null : ago(used), spend_usd: usd, drafts: {},
   })
@@ -387,7 +349,7 @@ const current = (r: Rec) => r.versions.at(-1)!
 /** Strip what this viewer may not read: prompt, credentials, reach detail. */
 function redact(c: AgentConfig, full: boolean): AgentConfig {
   if (full) return c
-  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
+  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "" })) }
 }
 
 /** Agents with the data-server node attached. */
@@ -400,7 +362,6 @@ function view(r: Rec, v: Viewer): Agent {
     id: r.id, version: cur.version, ...redact(cur.config, full), owner: ref(r.owner), recorded_owner: ref(r.owner), co_owners: r.co_owners.map(ref),
     updated_at: cur.at, updated_by: ref(cur.by), last_used_at: r.last_used_at, spend_usd: r.spend_usd,
     can_edit: full && v.edit, can_view_details: full, nodes: full ? [{ kind: "data_server", label: "Data server", server: attached.has(r.id) ? "data" : null }] : [],
-    no_shared_token: [],
   }
 }
 
@@ -434,42 +395,31 @@ function versionsView(r: Rec): AgentVersion[] {
 // ---------- Templates ----------
 
 const TEMPLATES: (Template & { config: () => Omit<AgentConfig, "name" | "avatar"> })[] = [
-  { id: "blank", name: "Blank", purpose: "", icon: "square-dashed", skills: 0, servers: 0, model: "Sonnet 5.5",
+  { id: "blank", name: "Blank", purpose: "", icon: "square-dashed", skills: 0, model: "Sonnet 5.5",
     config: () => ({ purpose: "", model: m("claude-sonnet-5-5"), system: "", skills: [], tools: toolset(...CODE_TOOLS), mcp_servers: [], places: [] }) },
-  { id: "analyst", name: "Data analyst", purpose: "Cleans, explores and explains data", icon: "chart-line", skills: 5, servers: 1, model: "Sonnet 5.5",
+  { id: "analyst", name: "Data analyst", purpose: "Cleans, explores and explains data", icon: "chart-line", skills: 5, model: "Sonnet 5.5",
     config: () => ({ purpose: "Cleans, explores and explains data", model: m("claude-sonnet-5-5"),
       system: "# Data analyst\n\nAnswer questions with data from Almanac. Validate before you analyse, and show the query behind every number.",
       skills: ["data-validation", "data-cleaning", "exploratory-data-analysis", "eda-storytelling", "pymc-artifact-style"].map(skill),
       tools: toolset(...CODE_TOOLS), mcp_servers: [server("almanac")], places: [] }) },
-  { id: "reviewer", name: "Code reviewer", purpose: "Reviews pull requests", icon: "git-pull-request", skills: 1, servers: 1, model: "Sonnet 5.5",
+  { id: "reviewer", name: "Code reviewer", purpose: "Reviews pull requests", icon: "git-pull-request", skills: 1, model: "Sonnet 5.5",
     config: () => ({ purpose: "Reviews pull requests", model: m("claude-sonnet-5-5", "medium"),
       system: "# Code reviewer\n\nBugs first, then tests, then style. Never merge.", skills: [skill("pr-review")],
       tools: toolset("bash", "read", "grep", "glob"), mcp_servers: [server("github")], places: [] }) },
-  { id: "sales", name: "Account briefs", purpose: "Client briefs from the CRM", icon: "briefcase", skills: 2, servers: 2, model: "Haiku 5.5",
+  { id: "sales", name: "Account briefs", purpose: "Client briefs from the CRM", icon: "briefcase", skills: 2, model: "Haiku 5.5",
     config: () => ({ purpose: "Client briefs from the CRM", model: m("claude-haiku-5-5", "low"),
       system: "# Account briefs\n\nOne-page briefs from HubSpot and Almanac. No speculation.", skills: [skill("account-brief"), skill("docx")],
-      tools: toolset("read", "write"), mcp_servers: [server("almanac"), server("hubspot")], places: [] }) },
-  { id: "triage", name: "Support triage", purpose: "Labels and routes tickets", icon: "inbox", skills: 1, servers: 1, model: "GPT-6 Luna",
+      tools: toolset("read", "write"), mcp_servers: [server("almanac")], places: [] }) },
+  { id: "triage", name: "Support triage", purpose: "Labels and routes tickets", icon: "inbox", skills: 1, model: "GPT-6 Luna",
     config: () => ({ purpose: "Labels and routes tickets", model: m("gpt-6-luna", "medium"),
       system: "# Support triage\n\nLabel, prioritise and route every new ticket.", skills: [skill("triage")], tools: toolset("read"),
-      mcp_servers: [server("linear")], places: [] }) },
+      mcp_servers: [], places: [] }) },
 ]
 const FACES = [1, 3, 8, 23, 31, 44]
 
 // ---------- Handlers ----------
 
 const find = (id: string) => DB.find((r) => r.id === id)
-
-async function setCredential(id: string, key: string, credential: McpServer["credential"]) {
-  await wait(250)
-  const r = find(id)
-  const server = r && current(r).config.mcp_servers.find((x) => x.key === key)
-  if (!r || !server) return notFound()
-  server.credential = credential
-  server.auth = "token"
-  save()
-  return HttpResponse.json({ ok: true })
-}
 
 // ---------- Data-server node ----------
 
@@ -675,8 +625,6 @@ export const agentsHandlers = [
     return HttpResponse.json({ ok: true })
   }),
   http.get(`${DATA}/scopes`, () => HttpResponse.json(VISIBLE_SCOPES)),
-  http.put("/api/agents/:id/mcp/:key/token", async ({ params }) => setCredential(String(params.id), String(params.key), "connected")),
-  http.delete("/api/agents/:id/mcp/:key/token", async ({ params }) => setCredential(String(params.id), String(params.key), "missing")),
   http.get("/api/agents/:id/versions", async ({ params }) => {
     await wait()
     const v = viewer(), r = find(String(params.id))

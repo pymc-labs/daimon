@@ -16,8 +16,8 @@ Daimon always asks for its own confirmed actions and permission changes.
 
 When you mention a Claude agent in an eligible public Discord thread, it can
 ask you to approve a change to connected data. The card shows the proposed
-change and updates with the result. In a thread, these changes always need a
-card. A private Discord chat with a Claude agent works the same way, without a
+change and updates with the result. Only a tool an admin gave
+[Full access](connections.md#say-what-each-tool-may-do) skips it. A private Discord chat with a Claude agent works the same way, without a
 mention. There, the agent can save a Gmail draft without a card. Slack and Teams
 have no cards for these changes.
 
@@ -61,8 +61,7 @@ when the agent has none.
 daimon features set dm_approvals on --tier workspace --reason "DMs follow approvals"
 ```
 
-On Discord the card appears in the DM, and only the sender can answer. Slack and Teams
-DMs have no card, so a write that needs approval is refused there. Only a native
+The card appears in the DM, and only the sender can answer. Only a native
 platform admin or the operator can change this setting. See
 [Direct messages](direct-messages.md).
 

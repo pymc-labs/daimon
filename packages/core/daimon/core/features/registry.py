@@ -92,12 +92,14 @@ class Authority:
     an owner or admin at the agent tier, anyone at the thread tier when `thread_anyone`.
     `native` (approvals) asks for a live native platform admin at every tier. With
     `action=None` only a server admin may set it, and `agent_owner=False` keeps an
-    agent's owner from setting the agent tier too (money and background work)."""
+    agent's owner from setting the agent tier too (money and background work).
+    `owner_in_chat` lets the owner set it from chat as well as in the web app."""
 
     action: DelegatedAction | None = None
     thread_anyone: bool = False
     native: bool = False
     agent_owner: bool = True
+    owner_in_chat: bool = False
 
 
 _MARKUP = frozenset("<>@#*_~|`[]\\:")
@@ -167,6 +169,9 @@ class FeatureSpec:
     """An On needs proof only a sign-in flow has (the GitHub connect page): chat, tools, the web
     app, the settings panel and an agent's spec refuse it, and only the operator CLI may set it.
     Off and clearing stay open to anyone who may change it."""
+    server_admin_on: bool = False
+    """Only a server admin, read when the change is made, or the operator turns it On. Whoever
+    may change it otherwise, an agent's owner included, chooses among the other values."""
     zero_unlimited: bool = False
     """A limit whose deployment 0 means no limit, as its legacy variable did: when settings
     combine, 0 is the loosest value, never the smallest."""
@@ -1384,6 +1389,34 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#secret-sharing",
         platforms=_DISCORD,
         authority=_SERVER_ADMIN,
+    ),
+    FeatureSpec(
+        key="connections",
+        name="Connections",
+        category="capabilities",
+        effect="capability",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment", "workspace"),
+        binds="session_mutable",
+        doc="Shared tools, skills and knowledge.",
+        authority=_ADMIN,
+        page="connections.md#turn-connections-off",
+    ),
+    FeatureSpec(
+        key="agent_connections",
+        name="Connections for this agent",
+        category="capabilities",
+        effect="capability",
+        values={"on": "On", "ask": "Ask first", "off": "Blocked"},
+        default="ask",
+        tiers=("agent",),
+        binds="session_mutable",
+        doc="On counts only for admins' agents.",
+        depends_on=("connections",),
+        authority=Authority(DelegatedAction.CHANNEL_PERMISSIONS, owner_in_chat=True),
+        server_admin_on=True,
+        page="connections.md#choose-how-an-agent-uses-connections",
     ),
     FeatureSpec(
         key="bot_access_wait",

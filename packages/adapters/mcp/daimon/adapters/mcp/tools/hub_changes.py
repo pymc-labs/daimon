@@ -14,6 +14,7 @@ from daimon.adapters.mcp.company_data_changes import (
     ChangeDesk,
     ChangeRefused,
     outcome,
+    values_of,
 )
 from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.identity import _hub_auth  # pyright: ignore[reportPrivateUsage]
@@ -32,7 +33,7 @@ SIGN_IN: Final = "Nothing changed. Sign in to Daimon again in your app, then con
 _ASKS: Final = {"anthropic/requiresUserInteraction": True}
 
 
-def _app_asks(ctx: Context) -> bool:
+def app_asks(ctx: Context) -> bool:
     """Whether this app shows its person a prompt for every confirm tool: a Claude Code
     terminal new enough to honour the mark. An app built on its SDK can answer by itself."""
     request = ctx.request_context
@@ -56,6 +57,15 @@ def _instruction(tool: str, asks: bool) -> str:
     )
 
 
+def asked(row: Change, asks: bool) -> tuple[str, dict[str, str]]:
+    """What an app gets of a change that waits: what to do, and the exact values to send back."""
+    tool, given = CONFIRM_TOOLS[row.kind], {"change": row.change, "request": row.code}
+    if row.details is not None:
+        given["details"] = row.details
+    lines = [_instruction(tool, asks), *(f"{name}: {value}" for name, value in given.items())]
+    return "\n".join(lines), {"tool": tool, **given}
+
+
 async def with_waiting_changes(
     ctx: Context,
     desk: ChangeDesk,
@@ -70,24 +80,15 @@ async def with_waiting_changes(
     rows = [] if grant is None else await desk.waiting(conversation=grant, account_id=account)
     if not rows:
         return result
-    asks = _app_asks(ctx)
+    asks = app_asks(ctx)
     said: list[TextContent] = []
     values: list[dict[str, str]] = []
     for row in rows:
-        tool = CONFIRM_TOOLS.get(row.kind)
-        if (
-            tool is None
-            or row.created_at < turn_began
-            or (row.kind == "file" and not file_edits_available)
-        ):
+        if row.created_at < turn_began or (row.kind == "file" and not file_edits_available):
             continue
-        given = {"change": row.change, "request": row.code}
-        if row.details is not None:
-            given["details"] = row.details
-        values.append({"tool": tool, **given})
-        instruction = _instruction(tool, asks)
-        lines = [instruction, *(f"{name}: {value}" for name, value in given.items())]
-        said.append(TextContent(type="text", text="\n".join(lines)))
+        text, given = asked(row, asks)
+        values.append(given)
+        said.append(TextContent(type="text", text=text))
     if not values:
         return result
     return ToolResult(
@@ -97,10 +98,7 @@ async def with_waiting_changes(
 
 
 def _told(row: Change) -> ToolResult:
-    values = {"request": row.code, "state": row.state}
-    if row.data is not None:
-        values["data"] = row.data
-    return ToolResult(content=outcome(row), structured_content=values)
+    return ToolResult(content=outcome(row), structured_content=values_of(row))
 
 
 def register_change_tools(

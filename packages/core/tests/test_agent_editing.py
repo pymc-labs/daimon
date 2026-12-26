@@ -31,15 +31,18 @@ from daimon.core.defaults import reconcile_agents
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_owners
+from daimon.core.stores import agent_owners, connections
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.connection_consents import allow, list_people, private_key
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import door_settings
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -181,7 +184,7 @@ async def test_failed_creation_discards_the_provider_record(
                     spec=spec,
                     account_id=actor.account_id,
                     public_url=None,
-                    door_names=frozenset(),
+                    settings=None,
                     creator_account_id=actor.account_id,
                     taken_message="taken",
                 )
@@ -446,7 +449,7 @@ async def _actor(session: AsyncSession, *, admin: bool = False, owner: bool = Fa
 
 def _deps(router: MARouter, factory: async_sessionmaker[AsyncSession]) -> AgentEditDeps:
     return AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=build_fake_anthropic(router.dispatch),
         session_factory=factory,
         public_url=None,
@@ -467,6 +470,31 @@ async def test_update_agent_by_owner_writes_the_replaced_lists(
     assert updated.version == 4, "the service returns the agent MA wrote"
     assert updates[0]["description"] == "Writes reports", "the description is written"
     assert updates[0]["skills"] == [], "replace writes the empty skill list as given"
+
+
+async def test_an_owners_edit_ends_the_private_yes_others_gave_the_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """They said yes to the agent as it was; the owner's own yes stays."""
+    actor = await _actor(db_session, owner=True)
+    async with db_session_factory.begin() as session:
+        tenant = await get_tenant(session, actor.tenant_id)
+        other = await make_account(session, tenant=tenant)
+        docs = await connections.create_connection(
+            session, tenant_id=actor.tenant_id, key="docs", name="Docs", sign_in="none",
+            url="https://docs.example.com/mcp", signed_server=None, added_by=other.id,
+        )  # fmt: skip
+        for account_id in (actor.account_id, other.id):
+            key = private_key(tenant_id=actor.tenant_id, account_id=account_id, agent_id="ag_x")
+            await allow(session, key, docs.id)
+    deps = _deps(_router(actor.tenant_id, []), db_session_factory)
+    await agent_editing.update_agent(
+        deps, actor=actor, ma_agent_id="ag_x", patch=AgentPatch(system="Do more"),
+        expected_version=3,
+    )  # fmt: skip
+    async with db_session_factory() as session:
+        left = await list_people(session, tenant_id=actor.tenant_id)
+    assert left == {actor.account_id}, "whoever did not change it is asked again"
 
 
 async def test_update_agent_refuses_a_member_who_does_not_own_it(
@@ -823,7 +851,7 @@ async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_
             False,
         ),
         ([("orchard-ledger", "https://old.example/mcp")], [], False),
-        ([], [("other", "https://orchard.example/mcp")], False),
+        ([], [("other", "https://api.githubcopilot.com/mcp")], False),
     ],
 )
 async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
@@ -839,7 +867,7 @@ async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
     after_servers = [{"type": "url", "name": name, "url": url} for name, url in after]
     deps = dataclasses.replace(
         _deps(_router(actor.tenant_id, updates, servers=before_servers), db_session_factory),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
     patch = AgentPatch(mcp_servers=after_servers, merge="replace")  # pyright: ignore[reportArgumentType]
     if refused:
@@ -847,7 +875,7 @@ async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
             await agent_editing.update_agent(
                 deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
             )
-        assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
+        assert str(raised.value) == DOOR_CONNECTION_REFUSAL
         assert raised.value.kind == "invalid"
         assert updates == []
     else:
@@ -897,9 +925,9 @@ async def test_conflict_retry_rechecks_a_reserved_pair_against_the_fresh_agent(
     deps = dataclasses.replace(
         _deps(router, db_session_factory),
         client=build_no_retry_anthropic(router.dispatch),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
-    with pytest.raises(AgentEditError, match="This connection isn’t ready yet"):
+    with pytest.raises(AgentEditError, match="People reach it as a connection"):
         await agent_editing.update_agent(
             deps,
             actor=actor,
@@ -940,7 +968,7 @@ async def test_creation_refuses_a_reserved_connection_before_provider_write(
     )
     deps = dataclasses.replace(
         _deps(router, db_session_factory),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
     spec = AgentSpec(
         name="helper",
@@ -956,4 +984,4 @@ async def test_creation_refuses_a_reserved_connection_before_provider_write(
     )
     with pytest.raises(AgentEditError) as caught:
         await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=False)
-    assert str(caught.value) == "This connection isn’t ready yet. Nothing was changed."
+    assert str(caught.value) == DOOR_CONNECTION_REFUSAL

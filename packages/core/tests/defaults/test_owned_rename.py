@@ -124,7 +124,7 @@ async def test_reconcile_skips_beside_the_renamed_record(db_session, db_session_
         account_id=None,
         managed=True,
         create_only=False,
-        door_names=frozenset(),
+        settings=None,
     )
     assert (outcome.action, outcome.anthropic_id) == (Action.SKIPPED, seeded), (
         "a second `daimon` record must not be created beside the renamed one"
@@ -146,7 +146,7 @@ async def test_reconcile_of_a_users_own_daimon_ignores_the_renamed_record(
         account_id=None,
         managed=False,
         create_only=False,
-        door_names=frozenset(),
+        settings=None,
     )
     assert outcome.action is Action.CREATED, "only the seeded spec is covered by the rename"
 
@@ -163,7 +163,7 @@ async def test_reconcile_of_an_unmanaged_default_still_creates(db_session, db_se
         account_id=None,
         managed=True,
         create_only=False,
-        door_names=frozenset(),
+        settings=None,
     )
     assert outcome.action is Action.CREATED, "a user's `default` does not stand in for `daimon`"
 
@@ -218,5 +218,5 @@ async def test_create_of_daimon_beside_the_renamed_record_is_refused(
             account_id=None,
             managed=False,
             create_only=True,
-            door_names=frozenset(),
+            settings=None,
         )

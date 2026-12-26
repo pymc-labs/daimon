@@ -58,6 +58,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
 from daimon.testing.factories import make_account, make_routine, make_tenant
+from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import FastMCPTransport
 from fastmcp.exceptions import ToolError
@@ -97,6 +98,7 @@ async def _app(
     sessionmaker: async_sessionmaker[AsyncSession], settings: Settings | None = None
 ) -> FastMCP:
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=settings or _set_up(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
@@ -291,7 +293,7 @@ async def test_a_proxied_call_to_a_tool_that_waits_for_approval_says_when_it_is_
     async with Client(mcp) as client:
         message = await _error(client, "call_tool", {"name": call[0], "arguments": call[1]})
     assert (OFF in message) is says_off, message
-    assert ("directly, not through call_tool" in message) is not says_off, message
+    assert ("can't run through call_tool" in message) is not says_off, message
 
 
 async def test_an_agent_key_when_its_channel_turns_the_feature_off_is_refused(
@@ -591,6 +593,22 @@ async def test_a_session_with_two_running_turns_is_refused_when_either_place_has
     assert OFF in refused, f"one turn's channel is Off, yet the call ran: {refused!r}"
     other = await _gate(sessionmaker, auth, "github_connect")
     assert OFF not in other, f"a feature that is On in both places was refused: {other!r}"
+
+
+async def test_connection_tools_need_both_features_in_a_running_session(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claim 10: a session from before the block is refused at its next call, every tool."""
+    tenant_id, auth = await _two_running_origins(sessionmaker, ("chan-a", "chan-a"))
+    await _set(sessionmaker, tenant_id, "connections", "on")
+    tools = sorted(CAPABILITY_TOOLS["connections"])
+    agent = FeatureTarget("agent", agent_id="agent_gate")
+    for value, runs in (("ask", True), ("off", False), ("on", True)):
+        await _set(sessionmaker, tenant_id, "agent_connections", value, agent)
+        said = {tool: await _gate(sessionmaker, auth, tool) for tool in tools}
+        assert all((text == "ran") is runs for text in said.values()), f"{value}: {said}"
+    await _set(sessionmaker, tenant_id, "connections", "off")
+    assert all([OFF in await _gate(sessionmaker, auth, tool) for tool in tools]), "On is no way in"
 
 
 async def test_a_session_with_two_turns_in_one_place_reads_that_place(

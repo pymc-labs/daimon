@@ -1374,6 +1374,54 @@ def test_annotation_credentials_use_the_sessions_agent(
     assert lookup_builder.call_args.kwargs["relay_token"] is None, "no agent, no twin"
 
 
+@pytest.mark.parametrize("caller", ["a signed-in person", "another agent's key"])
+@pytest.mark.parametrize("listed", ["the session's agent", "the caller's agent"])
+def test_a_relay_list_by_id_is_read_for_the_sessions_agent_not_the_caller(
+    caller: str, listed: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+    from daimon.core.turn import unattended
+
+    fake = FakeSession()
+    factory = async_sessionmaker[AsyncSession]()
+    runtime = _runtime(
+        fake,
+        factory,
+        ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
+        public_url=_PUBLIC,
+    )
+    callers_agent = uuid.uuid4()
+    runtime.settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            SignedIdentityServer(
+                name="tools",
+                url="https://tools.example.com/mcp",
+                issuer="daimon",
+                audience="https://tools.example.com",
+                agents=(str(_AGENT_UUID if listed == "the session's agent" else callers_agent),),
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        unattended, "agent_mcp_token_for", MagicMock()
+    )  # patch-ok: the key it makes is not under test
+    lookup_builder = MagicMock()
+    monkeypatch.setattr(
+        unattended, "mcp_annotation_lookup", lookup_builder
+    )  # patch-ok: the test reads the catalogues it is given
+    monkeypatch.setattr(
+        safety, "session_relay_token", MagicMock()
+    )  # patch-ok: the token is not under test
+    auth = replace(_auth(), agent_id=None if caller == "a signed-in person" else callers_agent)
+
+    safety._annotations_for(runtime, auth, fake.model)  # pyright: ignore[reportPrivateUsage]
+
+    entries = lookup_builder.call_args.kwargs["relays"].entries
+    assert bool(entries) is (listed == "the session's agent"), (
+        "the server is read for the agent in the session, whoever drives it"
+    )
+
+
 async def test_a_confirmation_is_gated_before_it_resumes_the_turn(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -2460,7 +2508,7 @@ async def test_after_a_company_data_read_the_listed_reads_still_run(
 ) -> None:
     await _read_company_data(factory)
     names = sorted(AFTER_COMPANY_DATA_ALLOWLIST)
-    proxied: Call = ("daimon-mcp", "call_tool", {"name": "read_company_data", "arguments": {}})
+    proxied: Call = ("daimon-mcp", "call_tool", {"name": "find_tools", "arguments": {}})
     fake = FakeSession(script=[[*(_sink(name) for name in names), proxied]]).with_daimon()
     runtime = _runtime(fake, factory, _WRITES_ALLOWED, public_url=_PUBLIC)
     await _continue_turn_impl(runtime, _auth(), _SESSION, "hi")

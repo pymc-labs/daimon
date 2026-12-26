@@ -130,7 +130,6 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
                     confirmation=ChatConfirmation(self.tenant_id, "discord", platform_user_id),
                     anthropic=self.runtime.anthropic,
                     legacy_anthropic=self.runtime.turn_deps.legacy_anthropic,
-                    openai_project=self.runtime.turn_deps.openai_project,
                 )
             except (DaimonError, anthropic.APIError):
                 raise

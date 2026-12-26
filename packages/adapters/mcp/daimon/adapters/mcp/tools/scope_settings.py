@@ -17,13 +17,14 @@ from daimon.adapters.mcp.tools._authz_facts import mcp_subject
 from daimon.adapters.mcp.tools._card import NEEDS_CARD, require_card
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._owner import caller_owns_agent
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_editing import AgentActor, AgentEditDeps
 from daimon.core.agent_target import agent_names_loader
 from daimon.core.authz import Surface
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.errors import StaleChannelValue
-from daimon.core.features.registry import Tier
+from daimon.core.features.registry import FEATURES, Tier
 from daimon.core.features.service import (
     FeatureActor,
     change_feature,
@@ -53,13 +54,16 @@ class SettingChanged:
     note: str
 
 
-def settings_actor(auth: AuthIdentity, runtime: McpRuntime) -> FeatureActor:
-    """The token's own person, never an argument."""
+def settings_actor(auth: AuthIdentity, runtime: McpRuntime, key: str) -> FeatureActor:
+    """The token's own person, never an argument, who changes `key`."""
 
     async def admin_for(action: DelegatedAction | None) -> bool:
         return auth.admin_for(action)
 
-    subject = mcp_subject(auth)
+    async def owns(ma_agent_id: str) -> bool:
+        return await caller_owns_agent(runtime, auth, ma_agent_id)
+
+    subject, spec = mcp_subject(auth), FEATURES.get(key)
     return FeatureActor(
         auth.tenant_id,
         auth.account_id,
@@ -67,6 +71,7 @@ def settings_actor(auth: AuthIdentity, runtime: McpRuntime) -> FeatureActor:
         auth.platform_user_id,
         admin_for,
         via_agent_key=auth.is_external_agent,
+        owns_agent=owns if spec is not None and spec.authority.owner_in_chat else None,
         inside=subject.origin_channel_ids,
         operator=subject.operator,
         agent_names=agent_names_loader(
@@ -74,7 +79,7 @@ def settings_actor(auth: AuthIdentity, runtime: McpRuntime) -> FeatureActor:
                 runtime.client,
                 runtime.session_factory,
                 None,
-                runtime.settings.mcp_identity.door_names,
+                runtime.settings,
             ),
             AgentActor(auth.tenant_id, auth.account_id, subject, Surface.AGENT_CHAT),
         ),
@@ -131,7 +136,7 @@ async def _change_setting_impl(
 ) -> SettingChanged:
     """Every check before the card, in order; the writer re-checks the key's rule after it."""
     place = await _place(runtime, auth, origin_context_id, change=True)
-    actor = settings_actor(auth, runtime)
+    actor = settings_actor(auth, runtime, key)
     refusal = feature_refusal(
         key, tier, value, locked=locked, place=place, settings=runtime.settings
     ) or await change_refusal(
@@ -197,7 +202,8 @@ def register_scope_settings_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         named. ``locked`` (an admin's, not at the thread tier) makes the value final
         below. Approvals, and approvals in direct messages, need a live admin of the chat
         platform; a thread's participation or progress plans are anyone's; the rest an
-        admin's. Read the returned ``note`` back.
+        admin's, and a few ``agent`` ones also the agent owner's. Read the returned
+        ``note`` back.
         """
         return await _change_setting_impl(
             runtime,

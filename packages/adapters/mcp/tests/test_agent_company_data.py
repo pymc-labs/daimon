@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -19,6 +19,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.hazmat.primitives import serialization
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.door_sender import DoorSender, Routes
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.personal_decision import PersonalRefused
@@ -29,6 +30,8 @@ from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION,
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.company_data_calls import CallLog
+from daimon.core.connections import calls, declared, review
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_PRIVATE_DM,
@@ -40,8 +43,12 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connections
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.company_data_changes import set_switch
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.session_settle_state import has_read_company_data
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import replace_members
@@ -126,11 +133,19 @@ class Setup:
     make_hub: Callable[..., Any]
     make_desk: Callable[..., ChangeDesk]
     provider_agent: BetaManagedAgentsAgent
+    settings: Any
 
     async def ask_hub(self, name: str, *, bearer: str = "hub", **arguments: object) -> Any:
         app = self.hub.http_app(path="/mcp", stateless_http=True, json_response=True)
         app.add_middleware(StampArrival)
         return (await _call_tool(app, "/mcp", bearer, name=name, arguments=arguments))["result"]
+
+    async def read(
+        self, bearer: str, tool: str = "summary", *, server: str = "company", **arguments: object
+    ) -> tuple[bool, str]:
+        return await self.call(
+            "use_tool", bearer, connection=server, tool=tool, arguments=arguments
+        )
 
     async def call(self, tool_name: str, bearer: str, **arguments: object) -> tuple[bool, str]:
         reply: Any = await call_mcp_tool(
@@ -138,6 +153,26 @@ class Setup:
         )
         result = reply["result"]
         return bool(result.get("isError")), result["content"][0]["text"]
+
+
+async def _approve_listed(
+    room: Any, settings: Any, tools: list[dict[str, Any]], *, by: uuid.UUID
+) -> None:
+    """The data servers' connections, their tools approved as listed, in a workspace with
+    connections on."""
+    await declared.refresh(room.sessions, settings.mcp_identity)
+    async with room.sessions.begin() as db:
+        await set_feature_value(
+            db, tenant_id=room.tenant_id, target=FeatureTarget("workspace"), key="connections",
+            value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        for conn in await connections.list_connections(db, tenant_id=room.tenant_id):
+            await review.note_listing(db, conn, tools)
+            for tool in tools:
+                await connections.set_tool(
+                    db, tenant_id=room.tenant_id, connection_id=conn.id, name=tool["name"],
+                    level="full", by=by, now=datetime.now(UTC),
+                )  # fmt: skip
 
 
 @pytest.fixture
@@ -173,7 +208,7 @@ async def chat(
     original = httpx.AsyncHTTPTransport.handle_async_request
 
     async def receiver(transport, request):
-        if request.url.host != "company.example":
+        if request.url.host not in ("company.example", "other.example"):
             return await original(transport, request)
         rpc = json.loads(await request.aread())
         seen.append(rpc["method"])
@@ -214,7 +249,7 @@ async def chat(
     )
     settings.mcp_identity.signing_key = SecretStr(pem.decode())
     DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
-    spaces = {"north": private._member(attachments={"company": {}})}
+    spaces = {"north": private._member(attachments={s["name"]: {} for s in servers})}
     await private._set_spaces(room, spaces)
     async with room.sessions.begin() as db:
         await make_ledger_entry(
@@ -322,6 +357,7 @@ async def chat(
             **desk,
         )
 
+    await _approve_listed(room, settings, tools, by=person.account_id)
     hub = make_hub()
     agent = derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=AGENT_ID)
     stamp = {
@@ -354,9 +390,9 @@ async def chat(
         "daimon.adapters.mcp.server.parse_deployment_default",
         lambda _root: DeploymentDefault(agent_name=AGENT_NAME, environment_name="test-env"),
     )
-    calls = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
+    log = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
     app = create_mcp_app(
-        settings=settings, sessionmaker=room.sessions, call_log=calls, anthropic=client
+        settings=settings, sessionmaker=room.sessions, call_log=log, anthropic=client
     )
 
     async def token(*, agent: uuid.UUID = agent, grant: str = GRANT) -> str:
@@ -379,6 +415,7 @@ async def chat(
         settings=settings,
         signer=signer,
         decide=app.state.decide_personal,
+        allowed=app.state.change_desk._allowed,
     )
     hub = make_hub(desk=app.state.change_desk, files=app.state.file_desk)
     yield Setup(
@@ -398,40 +435,48 @@ async def chat(
         make_hub,
         make_desk,
         provider_agent,
+        settings,
     )
-    await calls.close()
+    await log.close()
 
 
 async def test_the_agent_reads_as_the_person_who_asked(chat: Setup) -> None:
     mine = await chat.token()
-    refused, listed = await chat.call("find_company_data", mine)
-    assert not refused and "summary" in listed
-    assert await chat.call("read_company_data", mine, tool="summary") == (False, "9 clicks")
+    refused, listed = await chat.call("what_can_i_use", mine)
+    assert not refused and "summary (reads)" in listed
+    assert await chat.read(mine) == (False, "9 clicks")
     chat.answer.update(isError=True, content=[{"type": "text", "text": "Not in this run."}])
-    refused, said = await chat.call("read_company_data", mine, tool="summary")
+    refused, said = await chat.read(mine)
     assert refused and "Not in this run." in said, "the server's own words reach the agent"
 
 
 async def test_each_read_is_one_row_the_refused_ones_too(chat: Setup) -> None:
-    """Looking for tools is not a call. A made-up name is never stored."""
+    """Looking for tools is not a call. What the connection refuses is only in its own record."""
     mine = await chat.token()
-    await chat.call("find_company_data", mine)
-    await chat.call("read_company_data", mine, tool="summary", arguments={"q": "private-words"})
-    await chat.call("read_company_data", mine, tool="invented-by-the-agent")
+    await chat.call("find_tools", mine, query="private-words")
+    await chat.read(mine, q="private-words")
+    await chat.read(mine, "invented-by-the-agent")
     chat.answer.update(isError=True)
-    await chat.call("read_company_data", mine, tool="summary")
+    await chat.read(mine)
     del chat.metadata[MA_METADATA_KEY_PRIVATE_DM]
-    await chat.call("read_company_data", mine, tool="summary")
-    await chat.call("read_company_data", await chat.token(grant=str(uuid.uuid4())), tool="summary")
+    await chat.read(mine)
+    await chat.read(await chat.token(grant=str(uuid.uuid4())))
     async with asyncio.timeout(5):
-        while len(rows := await _calls(chat)) < 5:
+        while len(rows := await _calls(chat)) < 3:
             await asyncio.sleep(0.05)
     assert [(row.tool, row.outcome, row.reason) for row in rows] == [
         ("summary", "answered", None),
-        ("other", "refused", "tool"),
         ("summary", "tool_error", None),
         ("summary", "refused", "new_conversation"),
-        ("summary", "refused", "not_a_person"),
+    ]
+    async with chat.room.sessions() as db:
+        events = await list_events(db, tenant_id=chat.room.tenant_id)
+    uses = [(e.tool_name, e.reason) for e in events if e.operation == "connection_call"]
+    assert sorted(uses) == [
+        ("company/invented-by-the-agent", "no_such_tool"),
+        ("company/summary", "ran"),
+        ("company/summary", "ran"),
+        ("company/summary", "ran"),
     ]
     assert {(row.place, row.entry, row.server, row.account_id) for row in rows} == {
         ("app", "coding_tool", "company", chat.person.account_id)
@@ -444,23 +489,6 @@ async def _calls(chat: Setup) -> list[Any]:
         return list(await db.execute(text("SELECT * FROM company_data_calls ORDER BY at")))
 
 
-@pytest.mark.parametrize(
-    ("sent", "expected"),
-    [
-        ({"content": [], "structuredContent": {"result": []}}, (False, '{"result": []}')),
-        ({"content": []}, (False, agent_company_data.EMPTY)),
-        ({"content": [], "isError": True}, (True, agent_company_data.NO_ANSWER)),
-    ],
-    ids=["structured only", "nothing", "error without words"],
-)
-async def test_an_answer_without_text_still_says_something(
-    chat: Setup, sent: dict[str, Any], expected: tuple[bool, str]
-) -> None:
-    chat.answer.update(sent)
-    refused, said = await chat.call("read_company_data", await chat.token(), tool="summary")
-    assert refused is expected[0] and expected[1] in said
-
-
 async def test_a_refused_sign_in_never_suggests_a_key(chat: Setup, monkeypatch) -> None:
     monkeypatch.setattr(
         agent_company_data, "exchange_personal", AsyncMock(side_effect=AssertionError)
@@ -469,44 +497,28 @@ async def test_a_refused_sign_in_never_suggests_a_key(chat: Setup, monkeypatch) 
         "daimon.adapters.mcp.personal_decision.AgentChatDriver.confirm",
         AsyncMock(side_effect=PersonalRefused("invalid")),
     )
-    refused, said = await chat.call("read_company_data", await chat.token(), tool="summary")
+    refused, said = await chat.read(await chat.token())
     assert refused and NOT_A_PERSON in said and "personal key" not in said
 
 
-@pytest.mark.parametrize("chat", [AGENT_NAME], indirect=True, ids=["two of its own"])
-async def test_an_agent_with_two_servers_is_told_their_names(chat: Setup) -> None:
-    bearer = await chat.token()
-    refused, said = await chat.call("find_company_data", bearer)
-    assert refused and "Pass server: company, other." in said and chat.seen == []
-    assert await chat.call("read_company_data", bearer, tool="summary", server="company") == (
-        False,
-        "9 clicks",
-    )
-
-
 @pytest.mark.parametrize("chat", ["other-agent"], indirect=True, ids=["two-servers"])
-async def test_the_agent_uses_its_own_server_by_default(chat: Setup) -> None:
-    assert await chat.call("read_company_data", await chat.token(), tool="summary") == (
-        False,
-        "9 clicks",
-    )
-    assert chat.seen == ["tools/call"]
-
-
-async def test_listed_reads_include_inputs_and_declared_writes_are_refused(chat: Setup) -> None:
+async def test_the_declarations_list_of_agents_does_not_count(chat: Setup) -> None:
+    """The person reaches both, and `other` is declared for another agent."""
     bearer = await chat.token()
-    refused, listed = await chat.call("find_company_data", bearer)
-    assert not refused and json.loads(listed) == [{"name": "summary", "about": "Clicks"}]
-    refused, details = await chat.call("find_company_data", bearer, names=["summary", "edit"])
-    assert not refused
-    assert [(item["name"], item["inputSchema"]) for item in json.loads(details)] == [
-        ("summary", {"type": "object"})
-    ]
-    assert await chat.call("read_company_data", bearer, tool="edit") == (
-        True,
-        "Nothing changed. Ask in a Daimon chat so you can approve it.",
-    )
-    assert chat.seen == ["tools/list", "tools/list"]
+    for server in ("company", "other"):
+        assert await chat.read(bearer, server=server) == (False, "9 clicks")
+
+
+async def test_listed_reads_include_inputs_and_a_change_waits_for_its_own_tools(
+    chat: Setup,
+) -> None:
+    bearer = await chat.token()
+    refused, listed = await chat.call("find_tools", bearer, query="clicks")
+    assert not refused and 'Clicks\nTakes: {"type": "object"}' in listed
+    for how in ("use_tool", "make_change"):
+        refused, said = await chat.call(how, bearer, connection="company", tool="edit")
+        assert refused and calls.PREPARE_FIRST in said
+    assert "tools/call" not in chat.seen
 
 
 async def test_the_conversation_is_private_to_its_person(chat: Setup) -> None:
@@ -514,11 +526,51 @@ async def test_the_conversation_is_private_to_its_person(chat: Setup) -> None:
     assert chat.created["shared_memory_read_only"] is True
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "private"),
+    [
+        ("connections", "on", True),
+        ("connections", "off", False),
+        ("agent_connections", "off", False),
+    ],
+    ids=["reads-it", "connections-off", "agent-blocked"],
+)
+async def test_an_agent_no_entry_lists_starts_private_only_where_it_reads_company_data(
+    chat: Setup, key: str, value: str, private: bool
+) -> None:
+    unlisted = _personal_receiver(
+        "company", "https://company.example/mcp",
+        workspace=f"discord:{GUILD}", agents=["other"], door=DOOR,
+    )  # fmt: skip
+    signing_key = chat.settings.mcp_identity.signing_key
+    chat.settings.mcp_identity = _personal_registration_settings([unlisted]).mcp_identity
+    chat.settings.mcp_identity.signing_key = signing_key
+    of_agent = key == "agent_connections"
+    target = FeatureTarget("agent", agent_id=AGENT_ID) if of_agent else FeatureTarget("workspace")
+    async with chat.room.sessions.begin() as db:
+        await set_feature_value(
+            db, tenant_id=chat.room.tenant_id, target=target, key=key, value=value,
+            set_by=None, surface="cli",
+        )  # fmt: skip
+    chat.hub = chat.make_hub()
+    made = AsyncMock(
+        return_value=ma_session(
+            id=SESSION, agent_id=AGENT_ID, environment_id="env", status="idle", metadata=chat.stamp
+        )
+    )
+    with patch.object(agent_chat, "create_session", new=made):
+        started = await chat.ask_hub("start_turn", daimon_id=str(chat.agent), message="clicks?")
+    await stop_confirmation_workers()
+    assert not started.get("isError"), started
+    assert made.await_args is not None
+    assert (made.await_args.kwargs["private_dm_id"] is not None) is private
+
+
 async def test_a_conversation_without_the_private_stamp_reads_nothing(chat: Setup) -> None:
     """One opened before this release, by a key, or with a file."""
     del chat.metadata[MA_METADATA_KEY_PRIVATE_DM]
-    refused, said = await chat.call("read_company_data", await chat.token(), tool="summary")
-    assert refused and NEW_CONVERSATION in said and not chat.seen
+    refused, said = await chat.read(await chat.token())
+    assert refused and NEW_CONVERSATION in said and "tools/call" not in chat.seen
 
 
 @pytest.mark.parametrize("case", ["ordinary-chat", "not-confirmed"])
@@ -533,19 +585,16 @@ async def test_nobody_else_reads_or_learns_which_servers_exist(chat: Setup, case
             earlier=UNREAD,
             provenance=session_provenance(chat.stamp),
         )
-    said = [
-        await chat.call("read_company_data", bearer, tool="summary", server=server)
-        for server in ("company", "invented")
-    ]
-    assert case == "not-confirmed" or said[0] == said[1], "a real and a made-up server read alike"
-    expected = BUSY if case == "not-confirmed" else NOT_A_PERSON
-    assert said[0][0] and expected in said[0][1] and not chat.seen
+    said = [await chat.read(bearer, server=server) for server in ("company", "invented")]
+    if case == "not-confirmed":
+        assert said[0][0] and BUSY in said[0][1] and "tools/call" not in chat.seen
+    else:
+        assert said[0] == said[1], "a real and a made-up server read alike"
+        assert said[0][0] and not chat.seen
 
 
 async def test_another_agent_reads_nothing(chat: Setup) -> None:
-    refused, _ = await chat.call(
-        "read_company_data", await chat.token(agent=uuid.uuid4()), tool="summary"
-    )
+    refused, _ = await chat.read(await chat.token(agent=uuid.uuid4()))
     assert refused and not chat.seen
 
 
@@ -553,8 +602,6 @@ async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setu
     query = {"query": "company data Google file edit"}
     seen: list[tuple[bool, list[str]]] = []
     company_tools = {
-        "find_company_data",
-        "read_company_data",
         "prepare_company_data_change",
         "prepare_file_access",
         "edit_open_file",
@@ -584,7 +631,7 @@ async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setu
 async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_names(
     chat: Setup,
 ) -> None:
-    for named in (["read_company_data"], ["now", "search_tools", "call_tool"]):
+    for named in (["use_tool"], ["now", "search_tools", "call_tool"]):
         configs = [{"name": name, "enabled": True} for name in named]
         await record_enabled_daimon_tools(
             chat.room.sessions,
@@ -607,8 +654,6 @@ async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_
 
     discovered = (await chat.call("search_tools", bearer, query="company data"))[1]
     for name, arguments in (
-        ("find_company_data", {}),
-        ("read_company_data", {"tool": "summary"}),
         ("prepare_company_data_change", {"tool": "edit", "arguments": {"title": "Plan"}}),
         ("prepare_file_access", {"file": "file"}),
         ("edit_open_file", {"tool": "edit", "arguments": {"file": "file"}}),
@@ -624,16 +669,12 @@ async def test_the_tools_ask_for_these_inputs(chat: Setup) -> None:
     inputs = {
         name: sorted((await app.get_tool(name)).parameters["properties"])
         for name in (
-            "find_company_data",
-            "read_company_data",
             "prepare_company_data_change",
             "prepare_file_access",
             "edit_open_file",
         )
     }
     assert inputs == {
-        "find_company_data": ["names", "server"],
-        "read_company_data": ["arguments", "server", "tool"],
         "prepare_company_data_change": ["arguments", "retry_of", "server", "tool"],
         "prepare_file_access": ["file", "server"],
         "edit_open_file": ["arguments", "server", "tool"],
@@ -649,10 +690,10 @@ async def test_a_read_is_recorded_before_the_agent_sees_a_word(chat: Setup, fail
             return await has_read_company_data(db, managed_session_id=SESSION)
 
     bearer = await chat.token()
-    await chat.call("find_company_data", bearer)
+    await chat.call("find_tools", bearer, query="clicks")
     assert not await recorded()
     chat.answer["isError"] = failed
-    assert (await chat.call("read_company_data", bearer, tool="summary"))[0] is failed
+    assert (await chat.read(bearer))[0] is failed
     assert await recorded()
 
 
@@ -665,32 +706,94 @@ async def test_a_read_that_cannot_be_recorded_gives_no_data(
     chat: Setup, monkeypatch, outcome: dict[str, Any]
 ) -> None:
     monkeypatch.setattr(agent_company_data, "mark_company_data_read", AsyncMock(**outcome))
-    refused, said = await chat.call("read_company_data", await chat.token(), tool="summary")
+    refused, said = await chat.read(await chat.token())
     assert refused and agent_company_data.NO_ANSWER in said
     assert "9 clicks" not in said and "driver words" not in said
 
 
 async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setup) -> None:
-    """These calls reach the server without a pause, so only its own check can stop them."""
+    """These calls reach the server without a pause, so only its own check can stop them. The
+    other connection is everyone's, and full access to its tools changes nothing."""
+    async with chat.room.sessions.begin() as db:
+        notes = await connections.create_connection(
+            db, tenant_id=chat.room.tenant_id, key="notes", name="Notes",
+            url="https://notes.example/mcp", sign_in="none", signed_server=None, added_by=None,
+        )  # fmt: skip
+        await connections.add_share(
+            db, tenant_id=chat.room.tenant_id, connection_id=notes.id, state="approved",
+            audience="everyone", requested_by=None,
+        )  # fmt: skip
+        for tool in ("find", "save"):
+            await review.note_listing(db, notes, [{"name": tool, "inputSchema": {}}])
+            await connections.set_tool(
+                db, tenant_id=chat.room.tenant_id, connection_id=notes.id, name=tool,
+                level="full", by=chat.person.account_id, now=datetime.now(UTC),
+            )  # fmt: skip
     bearer = await chat.token()
+    outside = {"connection": "notes", "arguments": {"q": "9 clicks"}}
     post = {"channel_id": "C1", "content": "9 clicks"}
     calls: list[tuple[str, dict[str, Any]]] = [
         ("send_message", post),
         ("memory_create", {"path": "/clicks.md", "file_text": "9 clicks"}),
         ("call_tool", {"name": "send_message", "arguments": post}),
+        ("use_tool", outside | {"tool": "find"}),
+        ("use_tool", outside | {"tool": "save"}),
+        ("make_change", outside | {"tool": "save"}),
+        ("call_tool", {"name": "use_tool", "arguments": outside | {"tool": "find"}}),
+        ("read_skill", {"connection": "notes", "skill": "9 clicks"}),
+        ("use_tool", {"connection": "9 clicks", "tool": "find", "arguments": {}}),
     ]
 
     async def answers() -> list[tuple[bool, str]]:
         return [await chat.call(name, bearer, **arguments) for name, arguments in calls]
 
     assert all(AFTER_COMPANY_DATA_REFUSAL not in said for _, said in await answers())
-    assert await chat.call("read_company_data", bearer, tool="summary") == (False, "9 clicks")
+    assert await chat.read(bearer) == (False, "9 clicks")
     assert all(refused and AFTER_COMPANY_DATA_REFUSAL in said for refused, said in await answers())
     assert not (await chat.call("now", bearer))[0]
-    assert not (await chat.call("find_company_data", bearer))[0]
+    assert await chat.read(bearer) == (False, "9 clicks"), "more of the same comes in"
+    assert not (await chat.call("find_tools", bearer, query="clicks"))[0]
     async with chat.room.sessions.begin() as db:
         await set_switch(db, enabled=True)
     refused, said = await chat.call(
         "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
     )
     assert not refused and "waits" in said
+    sent = chat.seen.count("tools/call")
+    change = {"connection": "company", "tool": "edit", "arguments": {"title": "9 clicks"}}
+    for name in ("use_tool", "make_change"):
+        assert (await chat.call(name, bearer, **change))[0], "nor a change of its own"
+    assert chat.seen.count("tools/call") == sent
+
+
+async def test_a_persons_own_app_reads_by_connection_as_that_person(chat: Setup) -> None:
+    """From a coding tool nobody sits between the person and the server: the read is theirs,
+    and a sign-in that is not theirs, or that never ends, gets nothing."""
+    signer = identity_signer(chat.settings.mcp_identity)
+    assert signer is not None
+    log = CallLog(chat.room.sessions)
+    sender = DoorSender(chat.settings, signer, log)
+    state = chat.app.state
+    no: Any = None
+    desks = state.change_desk, state.file_desk
+    sender.routes = Routes(no, no, state.decide_personal, *desks, lambda: 5.0)
+    chat.hub = chat.make_hub(
+        connections=build_connection_deps(
+            sessions=chat.room.sessions, client=cast("Any", None), fernet=None,
+            settings=chat.settings, sender=sender,
+        )
+    )  # fmt: skip
+
+    async def hub(name: str, bearer: str, **arguments: object) -> tuple[bool, str]:
+        result = await chat.ask_hub(name, bearer=bearer, **arguments)
+        return bool(result.get("isError")), result["content"][0]["text"]
+
+    assert await hub("company__summary", "fresh") == (False, "9 clicks")
+    refused, said = await hub("company__edit", "fresh", title="Plan")
+    assert refused and "9 clicks" not in said
+    sent = chat.seen.count("tools/call")
+    for bearer in ("hub", "other"):
+        refused, said = await hub("company__summary", bearer)
+        assert refused and "9 clicks" not in said, bearer
+    assert (sent, chat.seen.count("tools/call")) == (1, 1)
+    await log.close()

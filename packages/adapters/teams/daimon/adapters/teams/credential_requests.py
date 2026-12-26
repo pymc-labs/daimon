@@ -6,9 +6,9 @@ submit re-runs them all, and the atomic consume precedes every write, so one
 request yields one write however often its dialog is submitted. The secret
 lives only in the submit payload: never logged, echoed, prefilled or put on a
 card. Env values and `.env` contents take a multi-line field (a dialog has no
-file input, so the file is pasted), MCP and GitHub tokens a password field;
-MCP OAuth hands out a private sign-in link. A GitHub token is checked against
-its repo before the consume: no private reply can reach the requester once
+file input, so the file is pasted), a GitHub token a password field. A connection's
+card is checked here and answered by `connection_cards`. A GitHub token is checked
+against its repo before the consume: no private reply can reach the requester once
 the dialog has closed.
 """
 
@@ -18,7 +18,7 @@ import dataclasses
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Literal, Unpack
+from typing import Literal, Unpack, cast, get_args
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -33,7 +33,9 @@ from daimon.adapters.teams.card_actions import (
     dialog_notice,
     error_text,
     submitted_fields,
+    toast,
 )
+from daimon.adapters.teams.connection_cards import WORKING, TeamsConnectionCards, link_card
 from daimon.adapters.teams.credential_repos import attach_imported_skills, store_agent_pat
 from daimon.adapters.teams.identity import DENIED
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
@@ -43,26 +45,24 @@ from daimon.core.agent_ownership import owns_agent
 from daimon.core.agent_pins import (
     FormPinRefused,
     agent_pin_names,
-    consume_form_unless_pinned,
     request_pin_refusal,
 )
 from daimon.core.agent_reach import load_target_facts
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.connections import connect
+from daimon.core.connections.connect_card import CONNECT_KINDS, Choice
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_env_import_rejected
-from daimon.core.credential_flow import (
-    CardEdit,
-    refuse_spent,
-    submit_env,
-    submit_env_file,
-    token_form_refusal,
-)
+from daimon.core.credential_flow import CardEdit, refuse_spent, submit_env, submit_env_file
 from daimon.core.credential_requests import (
+    RETIRED_KINDS,
+    build_button_value,
+    is_expired,
+    read_button_value,
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
-    begin_oauth_submit,
     consume_credential_submit,
     credential_card_edit,
     env_name_refusal,
@@ -86,19 +86,6 @@ from daimon.core.env_file import (
 )
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.github_visibility import pat_can_access_repo
-from daimon.core.mcp_attach import (
-    McpConnectDecision,
-    McpServerReplaceRefusedError,
-    decide_mcp_connect,
-)
-from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL, invite_copy, start_url
-from daimon.core.mcp_token_check import check_token, rejected_token_message
-from daimon.core.mcp_token_connect import (
-    McpAgentGoneError,
-    McpAttachFailedError,
-    McpTokenWriteFailedError,
-    connect_mcp_server_with_token,
-)
 from daimon.core.operation_policy import (
     OperationKind,
     TargetFacts,
@@ -128,6 +115,8 @@ from daimon.core.stores.agent_files import (
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow, RepoAccessProof
 from daimon.core.teams_threads import conversation_of
 from microsoft_teams.api import (
+    AdaptiveCardInvokeActivity,
+    AdaptiveCardInvokeResponse,
     Attachment,
     InvokeActivity,
     MessageActivityInput,
@@ -140,7 +129,6 @@ from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import (
     AdaptiveCard,
     CardElement,
-    OpenUrlAction,
     SubmitAction,
     SubmitData,
     TextBlock,
@@ -155,7 +143,8 @@ SUBMIT = "credential_submit"
 Dispatch = Callable[[uuid.UUID, str, str | None], Awaitable[None]]
 Refusal = Literal["invalid", "wrong_org", "wrong_requester", "expired", "used"]
 
-_FORM_KINDS = ("env", "env_file", "mcp", "repo", "skill_repo")
+# A connection's card has its own answers.
+_FORM_KINDS = ("env", "env_file", "repo", "skill_repo")
 _REPO_KINDS = ("repo", "skill_repo")
 #: Slack's cap: a GitHub token is short.
 _MAX_GITHUB_TOKEN_CHARS = 255
@@ -173,10 +162,6 @@ _AGENT_GONE = "That agent no longer exists — ask again and a fresh request wil
 _UNCONFIGURED = (
     "Daimon isn't fully set up yet. Ask the operator to finish setup, "
     "then try again. Nothing was saved."
-)
-_UNCONFIGURED_OAUTH = (
-    "Sign-in isn't set up yet. Ask whoever runs Daimon to finish it, "
-    "then ask again. Nothing was saved."
 )
 _MESSAGES: dict[Refusal, str] = {
     "invalid": NO_LONGER_VALID_MESSAGE,
@@ -197,8 +182,6 @@ def refusal(
     now: datetime,
 ) -> Refusal | None:
     """Why this clicker may not use `row` here; None when they may."""
-    if row.kind not in (*_FORM_KINDS, "mcp_oauth"):
-        return "invalid"
     if row.tenant_id != tenant_id or row.platform != "teams":
         return "wrong_org"
     # A channel thread's id carries `;messageid=…`; the card lives in that conversation.
@@ -206,9 +189,15 @@ def refusal(
         return "invalid"
     if row.requester_platform_user_id != user_id:
         return "wrong_requester"
-    if row.expires_at <= now:
+    if is_expired(row, now=now):
         return "expired"
     return "used" if row.used_at is not None else None
+
+
+def read_choice(value: str) -> Choice | None:
+    """What a connection's button answers, as its card wrote it."""
+    _, choice = read_button_value(value)
+    return cast(Choice, choice) if choice in get_args(Choice) else None
 
 
 def _secret_input(kind: str) -> TextInput:
@@ -234,7 +223,7 @@ def _secret_input(kind: str) -> TextInput:
     github = kind in _REPO_KINDS
     return TextInput(
         id="secret",
-        label="Token",
+        label="Key" if kind == "connect" else "Token",
         placeholder="github_pat_…" if github else None,
         style="Password",
         is_required=True,
@@ -243,17 +232,22 @@ def _secret_input(kind: str) -> TextInput:
 
 
 def _title(row: CredentialRequestRow) -> str:
-    if row.kind == "mcp_oauth":
+    if row.kind in RETIRED_KINDS:
         return f"Connect {row.target}"
+    if row.kind == "connect":
+        return "Shared key"
+    if row.kind == "connection_sign_in":
+        return f"Sign in to {row.target}"
     if row.kind == "env":
         return f"{row.target} for {row.target_name or 'the agent'}"
-    if row.kind == "mcp":
-        return f"{row.target} token"
     return "Keys from a file" if row.kind == "env_file" else "Your GitHub token"
 
 
-def credential_form(row: CredentialRequestRow, error: str | None = None) -> TaskModuleResponse:
-    """The private form for one request: the card's facts and one input. Never prefilled."""
+def credential_form(
+    row: CredentialRequestRow, error: str | None = None, *, choice: str | None = None
+) -> TaskModuleResponse:
+    """The private form for one request: the card's facts and one input. Never prefilled.
+    `choice` is what the pressed button of a connection's card answers."""
     # One block per line: a TextBlock does not reliably break on a single newline.
     # A paragraph break in the error is a blank line's gap between its blocks.
     body: list[CardElement] = []
@@ -264,22 +258,17 @@ def credential_form(row: CredentialRequestRow, error: str | None = None) -> Task
         body += lines
     body.append(_secret_input(row.kind))
     facts = teams_wording(card_for_request(row, state="requested")).facts
+    if row.kind == "connect":
+        facts = (f"Everyone who uses {row.target} through Daimon uses this key.",)
     if row.kind == "skill_repo":
         facts = ("Skill repo only — the working repo does not change.", *facts)
     if row.kind in _REPO_KINDS:
         facts = (*facts, "A fine-grained token with read access to the repo.")
     body += [TextBlock(text=fact, is_subtle=True, size="Small", wrap=True) for fact in facts]
-    save = SubmitAction(title="Save", data=SubmitData(SUBMIT, {"token": row.token}))
+    token = build_button_value(row.token, choice)
+    save = SubmitAction(title="Save", data=SubmitData(SUBMIT, {"token": token}))
     title = _title(row)
     return dialog(title, AdaptiveCard(body=body, actions=[save], fallback_text=title))
-
-
-def oauthdialog(row: CredentialRequestRow, url: str) -> TaskModuleResponse:
-    """The requester's own sign-in link, shown only in their dialog."""
-    text = invite_copy(server_name=row.target, agent_name=row.target_name or "the agent")
-    link = OpenUrlAction(title=INVITE_BUTTON_LABEL, url=url)
-    card = AdaptiveCard(body=[TextBlock(text=text, wrap=True)], actions=[link], fallback_text=text)
-    return dialog(_title(row), card)
 
 
 _REQUEST_TITLE = "Credential request"
@@ -290,9 +279,7 @@ def _notice(text: str, row: CredentialRequestRow | None = None) -> TaskModuleRes
     return dialog_notice(_REQUEST_TITLE if row is None else _title(row), text)
 
 
-async def _guarded(
-    work: Awaitable[TaskModuleResponse], failed: TaskModuleResponse
-) -> TaskModuleResponse:
+async def _guarded[T](work: Awaitable[T], failed: T) -> T:
     """Invoke boundary. The failing frames hold the submitted value, so only the
     error's class name is recorded: no traceback, no Sentry event.
 
@@ -318,6 +305,9 @@ class TeamsCredentialRequests:
         self._sender = sender
         self._spawn = spawn
         self._dispatch = dispatch
+        self.connections = TeamsConnectionCards(
+            runtime, sender=sender, spawn=spawn, edit=self._edit
+        )
 
     async def on_dialog_open(
         self, ctx: ActivityContext[TaskFetchInvokeActivity]
@@ -329,13 +319,35 @@ class TeamsCredentialRequests:
     ) -> TaskModuleInvokeResponse:
         return await _guarded(self._submit(ctx.activity), dialog_message(FAILED))
 
+    async def on_press(
+        self, activity: AdaptiveCardInvokeActivity, custom_id: str
+    ) -> AdaptiveCardInvokeResponse:
+        """A press on a connection's card that needs no dialog: answered now, acted on after."""
+        return await _guarded(self._press(activity, custom_id), toast(FAILED))
+
+    async def _press(
+        self, activity: AdaptiveCardInvokeActivity, custom_id: str
+    ) -> AdaptiveCardInvokeResponse:
+        actor, row, reason = await self._checked(activity, {"token": custom_id})
+        choice = read_choice(custom_id)
+        if actor is None:
+            return toast(DENIED)
+        if row is not None and reason == "expired":
+            self._spawn(self._edit(row, "expired", activity.service_url), name="teams.cred.edit")
+            return toast(card_text(card_for_request(row, state="expired")))
+        if row is None or reason is not None:
+            return toast(_MESSAGES[reason or "invalid"])
+        if row.kind != "connect" or choice is None or connect.wants_key(row, choice):
+            return toast(NO_LONGER_VALID_MESSAGE)
+        return toast(await self.connections.answer_later(activity, actor, row, choice))
+
     async def _checked(
         self, activity: InvokeActivity, fields: Mapping[str, object]
     ) -> tuple[Actor | None, CredentialRequestRow | None, Refusal | None]:
         """The verified clicker, the request row, and why it is refused."""
         actor = await card_actor(self._runtime, activity)
-        token = fields.get("token")
-        if actor is None or not isinstance(token, str) or not token:
+        token, _ = read_button_value(str(fields.get("token") or ""))
+        if actor is None or not token:
             return actor, None, "invalid"
         async with self._runtime.sessionmaker() as session:
             row = await store.peek_credential_request(session, token=token)
@@ -351,7 +363,8 @@ class TeamsCredentialRequests:
         return actor, row, reason
 
     async def _open(self, activity: TaskFetchInvokeActivity) -> TaskModuleResponse:
-        actor, row, reason = await self._checked(activity, submitted_fields(activity.value.data))
+        fields = submitted_fields(activity.value.data)
+        actor, row, reason = await self._checked(activity, fields)
         if actor is None:
             return _notice(DENIED)
         if row is not None and reason == "expired":
@@ -362,8 +375,9 @@ class TeamsCredentialRequests:
         if row is None or reason is not None:
             # Untitled by the row: a stranger's refusal must not name its target.
             return _notice(_MESSAGES[reason or "invalid"])
-        if row.kind == "mcp_oauth":
-            return await self._start_oauth(row, activity.service_url)
+        if row.kind in CONNECT_KINDS:
+            choice = read_choice(str(fields.get("token") or ""))
+            return await self._open_connection(activity, actor, row, choice)
         if row.kind == "repo":
             # Gated at the click too, as on Slack: a member is not asked for a
             # token a shared agent would refuse.
@@ -381,61 +395,61 @@ class TeamsCredentialRequests:
                 return _notice(_SHARED_AGENT, row)
         return credential_form(row)
 
-    async def _start_oauth(
-        self, row: CredentialRequestRow, service_url: str | None
+    async def _open_connection(
+        self,
+        activity: InvokeActivity,
+        actor: Actor,
+        row: CredentialRequestRow,
+        choice: Choice | None,
     ) -> TaskModuleResponse:
-        mcp = self._runtime.settings.mcp
-        root = mcp.app_root_url
-        if root is None or mcp.jwt_secret is None or self._runtime.turn_deps.fernet is None:
-            return _notice(_UNCONFIGURED_OAUTH, row)
-        agent = await find_agent_by_derived_uuid(
-            self._runtime.anthropic,
-            tenant_id=row.tenant_id,
-            agent_id=row.agent_id,
-            records=self._runtime.sessionmaker,
-        )
-        async with self._runtime.sessionmaker() as session:
-            pin_refusal = await request_pin_refusal(
-                session, row=row, agent=agent, location_verified=True
-            )
-        if pin_refusal is not None:
-            return _notice(pin_refusal, row)
-        now = datetime.now(UTC)
-        try:
-            consumed, flow = await begin_oauth_submit(
-                self._runtime.sessionmaker,
-                row=row,
-                agent=agent,
-                app_root_url=root,
-                now=now,
-                door_names=self._runtime.settings.mcp_identity.door_names,
-                location_verified=True,
-            )
-        except FormPinRefused as refused:
-            return _notice(refused.refusal, row)
-        if consumed is None or flow is None:
-            return _notice(NO_LONGER_VALID_MESSAGE, row)
-        # The mcp process edits the card again once sign-in completes.
-        self._spawn(self._edit(consumed, "received", service_url), name="teams.cred.edit")
-        return oauthdialog(consumed, start_url(root, state=flow.state))
+        """The key form, or the presser's own sign-in link."""
+        if connect.wants_key(row, choice):
+            return credential_form(row, choice=choice)
+        step = await self.connections.answer(activity, actor, row, choice)
+        if step is None:
+            return _notice(WORKING, row)
+        if step.link is not None:
+            return dialog(_title(row), link_card(row, step.link))
+        if step.row is not None and step.kind == "done":
+            # Nothing was left to enter: they signed in elsewhere since the card was posted.
+            return _notice(card_text(card_for_request(step.row, state=step.state)), row)
+        return _notice(step.text, row)
+
+    async def _submit_key(
+        self,
+        activity: InvokeActivity,
+        actor: Actor,
+        row: CredentialRequestRow,
+        choice: Choice | None,
+        key: str,
+    ) -> TaskModuleResponse:
+        """The press again, with the key typed. A key the server refuses is typed again."""
+        step = await self.connections.answer(activity, actor, row, choice, key)
+        if step is None:
+            return dialog_message(WORKING)
+        if step.kind == "done":
+            return TaskModuleResponse()
+        if step.row is None:
+            return credential_form(row, step.text, choice=choice)
+        return dialog_message(step.text)
 
     async def _submit(self, activity: TaskSubmitInvokeActivity) -> TaskModuleResponse:
         fields = submitted_fields(activity.value.data)
         actor, row, reason = await self._checked(activity, fields)
         if actor is None:
             return dialog_message(DENIED)
+        secret = str(fields.get("secret") or "")
+        if row is not None and reason is None and row.kind == "connect":
+            choice = read_choice(str(fields.get("token") or ""))
+            return await self._submit_key(activity, actor, row, choice, secret)
         if row is None or reason is not None or row.kind not in _FORM_KINDS:
             return dialog_message(NO_LONGER_VALID_MESSAGE)
-        secret = str(fields.get("secret") or "")
         if not secret.strip():
             return credential_form(row, "Value cannot be empty — try again.")
         if row.kind == "env_file" and len(secret.encode()) > MAX_ENV_FILE_BYTES:
             return credential_form(row, f"That is too big. Max {MAX_ENV_FILE_BYTES // 1024} KB.")
         if row.kind != "env_file" and len(secret.encode()) > MAX_SECRET_VALUE_BYTES:
             return credential_form(row, f"Value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes.")
-        mcp = self._runtime.settings.mcp
-        if row.kind == "mcp" and (mcp.public_url is None or mcp.jwt_secret is None):
-            return dialog_message(_UNCONFIGURED)
         if row.kind in _REPO_KINDS and self._runtime.turn_deps.fernet is None:
             return dialog_message(_UNCONFIGURED)
         if row.kind == "env":
@@ -493,15 +507,6 @@ class TeamsCredentialRequests:
             )
         elif row.kind == "env_file":
             work = self._save_env_file(row, agent, entries, service_url=url)
-        elif row.kind == "mcp":
-            if refusal := token_form_refusal(row, self._runtime.settings):
-                return dialog_message(refusal)
-            connect = await self._decide_mcp(row, agent, is_admin=is_admin)
-            if not connect.refused:
-                rejected = await self._mcp_token_refusal(row, secret, url)
-                if rejected is not None:
-                    return rejected
-            work = self._save_mcp(row, agent, secret, connect=connect, service_url=url)
         elif row.kind == "repo":
             work = self._save_repo(row, agent, secret.strip(), service_url=url)
         else:
@@ -854,6 +859,7 @@ class TeamsCredentialRequests:
                 tenant_id=consumed.tenant_id,
                 agent_id=consumed.agent_id,
                 outcomes=imported,
+                by=consumed.account_id,
             )
             log.info(
                 "teams.credential.skill_repo_imported",
@@ -907,173 +913,6 @@ class TeamsCredentialRequests:
             detail=detail,
         )
         await self._edit(row, "partial", service_url, outcome=change)
-
-    async def _decide_mcp(
-        self, row: CredentialRequestRow, agent: BetaManagedAgentsAgent, *, is_admin: bool
-    ) -> McpConnectDecision:
-        """Repointing a server or setting the agent-wide token for a URL the agent
-        already uses is `mcp_replace`: decided against the live submitter before
-        the consume, as on Discord and Slack."""
-        if row.mcp_server_url is None:
-            return McpConnectDecision(replaces=False, replace_allowed=False)
-        return await decide_mcp_connect(
-            self._runtime.sessionmaker,
-            tenant_id=row.tenant_id,
-            agent=agent,
-            agent_id=row.agent_id,
-            server_name=row.target,
-            url=row.mcp_server_url,
-            platform="teams",
-            # Only the requester may submit, so they are the caller.
-            caller=await admin_caller(
-                self._runtime,
-                user_id=row.requester_platform_user_id,
-            ),
-            default=self._runtime.deployment_default,
-            shares_token=True,
-        )
-
-    async def _mcp_token_refusal(
-        self, row: CredentialRequestRow, secret: str, service_url: str | None
-    ) -> TaskModuleResponse | None:
-        """The server's verdict on the token, while the dialog is open; None to save.
-
-        A dialog is the one private place Teams has to answer the submitter, so
-        the probe runs before it closes, as the repo token check does. A refused
-        token keeps the form open with the words Discord and Slack send privately
-        (the sign-in hint only for a server that offers sign-in), the card offers
-        the form again, and nothing is spent.
-        """
-        if row.mcp_server_url is None:
-            return None  # the save refuses it as target_unavailable
-        rejection = await check_token(
-            self._runtime.mcp_token_probe, mcp_server_url=row.mcp_server_url, token=secret
-        )
-        if rejection is None:
-            return None
-        async with self._runtime.sessionmaker.begin() as session:
-            await store.set_credential_request_outcome(
-                session, token=row.token, outcome="token_rejected"
-            )
-        await self._edit(
-            row,
-            "requested",
-            service_url,
-            retry_reason="That token was rejected: it cannot access the requested service. "
-            "Try again.",
-        )
-        return credential_form(row, rejected_token_message(rejection))
-
-    async def _save_mcp(
-        self,
-        row: CredentialRequestRow,
-        agent: BetaManagedAgentsAgent,
-        secret: str,
-        *,
-        connect: McpConnectDecision,
-        service_url: str | None,
-    ) -> None:
-        """Consume, then attach-and-publish (see mcp_token_connect).
-
-        `connect` was decided and the server accepted the token in `_submit`,
-        before the dialog closed.
-        """
-        mcp = self._runtime.settings.mcp
-        if mcp.public_url is None or mcp.jwt_secret is None:
-            return
-        now = datetime.now(UTC)
-        try:
-            async with self._runtime.sessionmaker.begin() as session:
-                consumed = await consume_form_unless_pinned(
-                    session, row=row, agent=agent, now=now, location_verified=True
-                )
-        except FormPinRefused:
-            log.info("teams.credential.pin_refused", kind="mcp")
-            return
-        if consumed is None:
-            log.info("teams.credential.already_used", kind="mcp")
-            return
-        async with guard_credential_save(
-            self._runtime.sessionmaker,
-            row=consumed,
-            edit_retry=lambda retry, reason: self._edit(
-                retry, "requested", service_url, retry_reason=reason
-            ),
-            edit_pending=lambda pending, notice: self._edit(
-                pending, "received", service_url, saving_notice=notice
-            ),
-        ) as attempt:
-            await self._edit(consumed, "received", service_url)
-            url = consumed.mcp_server_url
-            if url is None:
-                attempt.retry_allowed = False
-                log.error("teams.credential.mcp_missing_server_url")
-                return await refuse_spent(self._port(service_url), consumed, "target_unavailable")
-            if connect.refused:
-                attempt.retry_allowed = False
-                return await refuse_spent(
-                    self._port(service_url),
-                    consumed,
-                    "replacement_admin_required" if connect.replaces else "mcp_permission_required",
-                )
-            log.info("teams.credential.mcp", mcp_server_url=url)
-            # Attach first, publish the agent-wide token only after that authorized
-            # attach, then the submitter's own vault copy: no other session may ever
-            # mirror a token this submission is refused for.
-            attached = True
-            try:
-                await connect_mcp_server_with_token(
-                    self._runtime.anthropic,
-                    sessionmaker=self._runtime.sessionmaker,
-                    fernet=self._runtime.turn_deps.fernet,
-                    tenant_id=consumed.tenant_id,
-                    agent_id=consumed.agent_id,
-                    account_id=consumed.account_id,
-                    server_name=consumed.target,
-                    door_names=self._runtime.settings.mcp_identity.door_names,
-                    mcp_server_url=url,
-                    token=secret,
-                    replace_allowed=connect.replace_allowed,
-                    jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
-                    public_url=str(mcp.public_url),
-                    now=now,
-                )
-            except McpServerReplaceRefusedError:
-                attempt.retry_allowed = False
-                return await refuse_spent(
-                    self._port(service_url), consumed, "replacement_admin_required"
-                )
-            except (McpAgentGoneError, McpAttachFailedError) as err:
-                attempt.retry_allowed = not isinstance(err, McpAgentGoneError)
-                log.warning(
-                    "teams.credential.mcp_attach_failed",
-                    err_type=type(err.__cause__ or err).__name__,
-                )
-                return await refuse_spent(self._port(service_url), consumed, "target_unavailable")
-            except McpTokenWriteFailedError as err:
-                log.warning(
-                    "teams.credential.mcp_write_failed",
-                    err_type=type(err.__cause__ or err).__name__,
-                )
-                attached = False
-            queued = await settle_credential_submit(
-                self._runtime.sessionmaker,
-                row=consumed,
-                platform="teams",
-                outcome="applied" if attached else "write_failed",
-                carries_work=attached,
-            )
-            change = ConfigurationChange(
-                target_name=consumed.target_name or agent.name,
-                kind="mcp",
-                detail=consumed.target,
-                availability="next_message" if attached else "preparation_failed",
-            )
-            await self._edit(
-                consumed, "applied" if attached else "partial", service_url, outcome=change
-            )
-            if queued and attached:
-                await self._resume(consumed, service_url)
 
 
 @dataclasses.dataclass(frozen=True)

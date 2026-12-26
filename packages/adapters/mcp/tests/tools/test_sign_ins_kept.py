@@ -13,10 +13,9 @@ import pytest
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_lifecycle import archive_agent_and_cleanup
-from daimon.core.agent_mcp_credentials import remove_agent_mcp_token, save_agent_mcp_credential
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
-from daimon.core.stores import agent_mcp_credentials, connector_tokens, workspace_members
+from daimon.core.stores import connector_tokens, workspace_members
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.web_admin import WebAdmin, change_person
 from daimon.testing.crypto import make_fernet
@@ -30,9 +29,6 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults, record_sign_in, store_token
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..harness import auth_identity
-from .test_agent_removal import _detach_mcp_server_impl, _runtime
-
 _AGENT = "ag_docs"
 
 
@@ -43,45 +39,6 @@ class Place:
     fernet: MultiFernet
     person: WebPersonRow
     admin: uuid.UUID
-
-
-async def _server_removed(p: Place) -> None:
-    await _detach_mcp_server_impl(
-        _runtime(p.client, session_factory=p.sessions),
-        auth_identity(p.admin, p.person.tenant_id, token_kind="cli"),
-        agent_name="docs-bot",
-        server_name="docs",
-    )
-
-
-async def _shared_key_saved(p: Place) -> None:
-    await save_agent_mcp_credential(
-        sessionmaker=p.sessions,
-        fernet=p.fernet,
-        tenant_id=p.person.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=p.person.tenant_id, ma_agent_id=_AGENT),
-        mcp_server_url=SIGN_IN_URL,
-        plaintext_token="shared",
-    )
-
-
-async def _shared_key_removed(p: Place) -> None:
-    await _shared_key_saved(p)
-    await remove_agent_mcp_token(
-        p.client,
-        sessionmaker=p.sessions,
-        tenant_id=p.person.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=p.person.tenant_id, ma_agent_id=_AGENT),
-        mcp_server_url=SIGN_IN_URL,
-        public_url=None,
-    )
-    async with p.sessions() as db:
-        left = await agent_mcp_credentials.list_credentials(
-            db,
-            tenant_id=p.person.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=p.person.tenant_id, ma_agent_id=_AGENT),
-        )
-    assert left == (), "the shared key itself is gone"
 
 
 async def _agent_archived(p: Place) -> None:
@@ -110,9 +67,6 @@ async def _person_left(p: Place) -> None:
 
 # Place: what it does, and whether Daimon's own token stays beside the vault copy.
 _KEPT: dict[str, tuple[Callable[[Place], Awaitable[None]], bool]] = {
-    "the server is removed from the agent": (_server_removed, True),
-    "an admin saves a shared key for the server": (_shared_key_saved, True),
-    "an admin removes the shared key": (_shared_key_removed, True),
     "the person is suspended": (_person_suspended, True),
     "the person leaves the workspace": (_person_left, True),
     # Nothing can use the agent again, so its vault copy is out of reach.

@@ -16,7 +16,6 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import ConnectorToken
-from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
 from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -176,6 +175,81 @@ async def list_connector_tokens(
     return tuple(ConnectorTokenRow.model_validate(row) for row in rows)
 
 
+async def list_holders(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, server_url: str
+) -> tuple[ConnectorTokenRow, ...]:
+    """Every person's own grant for one server on this agent (or connection) that Daimon renews,
+    the latest first."""
+    rows = await session.scalars(
+        select(ConnectorToken)
+        .where(
+            ConnectorToken.tenant_id == tenant_id,
+            ConnectorToken.agent_id == agent_id,
+            func.rtrim(ConnectorToken.server_url, "/") == server_url.rstrip("/"),
+            ConnectorToken.account_id.is_not(None),
+            ConnectorToken.refresh_owner == "daimon",
+        )
+        .order_by(ConnectorToken.updated_at.desc())
+    )
+    return tuple(ConnectorTokenRow.model_validate(row) for row in rows)
+
+
+async def has_token(session: AsyncSession, *, agent_id: uuid.UUID, account_id: uuid.UUID) -> bool:
+    """Whether the person has a sign-in kept for this agent or connection that Daimon renews."""
+    found = select(ConnectorToken.id).where(
+        ConnectorToken.agent_id == agent_id,
+        ConnectorToken.account_id == account_id,
+        ConnectorToken.refresh_owner == "daimon",
+    )
+    return await session.scalar(found.limit(1)) is not None
+
+
+class GrantBusy(Exception):
+    """The grant is being renewed right now: hand it over later."""
+
+
+async def hand_over(
+    session: AsyncSession,
+    *,
+    token_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    server_url: str,
+    stale_before: datetime,
+    now: datetime,
+) -> None:
+    """Copy a person's grant, still sealed, to another holder (`agent_id`: an agent or a
+    connection) that renews it from now on. The old row stays, marked as not Daimon's to renew:
+    a refresh token works once, so two copies that both renew would end the sign-in. Raises
+    `GrantBusy` while a renewal claimed after `stale_before` runs."""
+    old = await session.scalar(
+        select(ConnectorToken).where(ConnectorToken.id == token_id).with_for_update()
+    )
+    if old is None or old.refresh_owner != "daimon":
+        return
+    if old.refresh_started_at is not None and old.refresh_started_at >= stale_before:
+        raise GrantBusy
+    await upsert_connector_token(
+        session,
+        tenant_id=old.tenant_id,
+        account_id=old.account_id,
+        agent_id=agent_id,
+        server_url=server_url,
+        access_token_encrypted=old.access_token_encrypted,
+        refresh_token_encrypted=old.refresh_token_encrypted,
+        token_endpoint=old.token_endpoint,
+        client_id=old.client_id,
+        client_secret_encrypted=old.client_secret_encrypted,
+        token_endpoint_auth_method=old.token_endpoint_auth_method,
+        scope=old.scope,
+        resource=old.resource,
+        expires_at=old.expires_at,
+        refresh_owner="daimon",
+        now=now,
+    )
+    old.refresh_owner, old.updated_at = "ma", now
+    await session.flush()
+
+
 async def claim_refresh(
     session: AsyncSession,
     *,
@@ -281,31 +355,6 @@ async def delete_connector_token(
     )
     if read_at is not None:
         stmt = stmt.where(ConnectorToken.updated_at == read_at)
-    return cast(CursorResult[Any], await session.execute(stmt)).rowcount
-
-
-async def delete_own_connector_tokens(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    server_url: str,
-) -> int:
-    """The person ended their sign-in to one server on one agent; how many rows went.
-
-    Every spelling of the server's URL goes (`same_mcp_url`). Never conditional on
-    `updated_at`: a refresh that holds the row finds it gone and writes nothing.
-    """
-    rows = await session.execute(
-        select(ConnectorToken.id, ConnectorToken.server_url).where(
-            ConnectorToken.tenant_id == tenant_id,
-            ConnectorToken.account_id == account_id,
-            ConnectorToken.agent_id == agent_id,
-        )
-    )
-    ids = [row_id for row_id, url in rows.tuples() if same_mcp_url(url, server_url)]
-    stmt = delete(ConnectorToken).where(ConnectorToken.id.in_(ids))
     return cast(CursorResult[Any], await session.execute(stmt)).rowcount
 
 

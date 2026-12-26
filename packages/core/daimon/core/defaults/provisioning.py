@@ -18,6 +18,7 @@ from pathlib import Path
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.core._models import TENANT_ID_PREFIX_INDEX, Account, Tenant
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults._reconcile import _reconcile_core  # pyright: ignore[reportPrivateUsage]
 from daimon.core.defaults.report import ApplyReport
 from daimon.core.errors import StoreError
@@ -82,6 +83,7 @@ async def provision_tenant(
     workspace_id: str,
     signup_credit: Decimal = Decimal("0"),
     allowed: AllowedWorkspaces | None = None,
+    identity: McpIdentitySettings | None = None,
 ) -> ProvisionResult:
     """Create Tenant + Account in one idempotent transaction (DB only).
 
@@ -97,6 +99,9 @@ async def provision_tenant(
     `signup_credit`: if > 0, seeds one 'trial' ledger row atomically in the same
     transaction. Idempotent on (trial:{tenant_id}) — re-provisioning never double-credits.
     signup_credit=0 (the default) inserts no ledger row.
+
+    `identity`: the operator's servers. Those that are connections here get their rows in the
+    same transaction.
 
     NOTE: kwarg name `workspace_id` is intentional — migration 0014 calls
     derive_tenant_uuid(workspace_id=...) and this signature must match (Critical Warning 4).
@@ -182,6 +187,14 @@ async def provision_tenant(
                 idempotency_key=f"trial:{tenant_id}",
             )
 
+        if identity is not None:
+            # Inline import: the connections reach the turn pipeline, which imports this module.
+            from daimon.core.connections import declared
+
+            await declared.add_new(
+                s, identity, tenant_id=tenant_id, workspace=f"{platform}:{workspace_id}"
+            )
+
     return ProvisionResult(
         tenant_id=confirmed_tenant_id,
         account_id=account_id,
@@ -196,7 +209,7 @@ async def reconcile_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
-    door_names: frozenset[str],
+    settings: Settings | None,
     public_url: str | None = None,
 ) -> ApplyReport:
     """Tenant-scoped MA reconcile orchestrator.
@@ -218,7 +231,7 @@ async def reconcile_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=False,
         run_preflight=True,
-        door_names=door_names,
+        settings=settings,
         public_url=public_url,
     )
 
@@ -229,7 +242,7 @@ async def verify_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
-    door_names: frozenset[str],
+    settings: Settings | None,
     public_url: str | None = None,
 ) -> ApplyReport:
     """Read-only check: does this tenant's live MA state already match the shipped spec?
@@ -261,7 +274,7 @@ async def verify_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=True,
         run_preflight=False,
-        door_names=door_names,
+        settings=settings,
         public_url=public_url,
     )
 

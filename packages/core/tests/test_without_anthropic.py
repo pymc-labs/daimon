@@ -113,7 +113,7 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
         db_session_factory,
         DEFAULTS_ROOT,
         tenant_id=tenant.id,
-        door_names=frozenset(),
+        settings=None,
     )
     actions = {(o.kind, o.name): o.action for o in [*report.environments, *report.agents]}
     assert actions == {
@@ -142,14 +142,14 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
         db_session_factory,
         DEFAULTS_ROOT,
         tenant_id=tenant.id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert {o.action for o in [*again.environments, *again.agents]} == {Action.SKIPPED}, (
         "a rerun changes nothing"
     )
 
     deps = AgentEditDeps(
-        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+        settings=None, client=client, session_factory=db_session_factory, public_url=None
     )
     actor = AgentActor(
         tenant_id=tenant.id,
@@ -195,7 +195,7 @@ async def test_fork_archive_and_purge_without_anthropic(
     await db_session.commit()
     scope = resource_scope(tenant_id=str(tenant.id))
     await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
 
     copy = await fork_agent(
@@ -204,7 +204,7 @@ async def test_fork_archive_and_purge_without_anthropic(
         tenant_id=tenant.id,
         source_name="default",
         new_name="helper",
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True),
         default_agent_name="default",
     )
@@ -213,7 +213,7 @@ async def test_fork_archive_and_purge_without_anthropic(
     assert forked.spec.model.provider == only_key, "the fork stays on the keyed provider"
 
     deps = AgentEditDeps(
-        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+        settings=None, client=client, session_factory=db_session_factory, public_url=None
     )
     actor = AgentActor(
         tenant_id=tenant.id,
@@ -246,7 +246,7 @@ async def test_a_fork_of_an_agent_without_tools_has_none(
     await db_session.commit()
     scope = resource_scope(tenant_id=str(tenant.id))
     await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
     agents = SelfHostedAgents(db_session_factory)
     default = await agents.resolve(scope, "default")
@@ -263,7 +263,7 @@ async def test_a_fork_of_an_agent_without_tools_has_none(
         tenant_id=tenant.id,
         source_name="talker",
         new_name="copy",
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True),
         default_agent_name="default",
     )
@@ -281,7 +281,7 @@ async def test_owned_copy_rolls_back_its_record_when_the_first_backend_write_fai
     calls = AnthropicCalls()
     client = calls.client()
     await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
     backend_ids: list[str] = []
     record_born_backend = channel_backend.record_born_backend
@@ -299,7 +299,7 @@ async def test_owned_copy_rolls_back_its_record_when_the_first_backend_write_fai
             tenant_id=tenant.id,
             source_name="default",
             new_name="helper",
-            public_url=None,
+            settings=None,
             subject=Subject(is_admin=True),
             default_agent_name="default",
         )
@@ -336,7 +336,7 @@ async def test_committed_owned_copy_is_archived_using_its_creation_scope(
     client = calls.client()
     sessions = committing_sessionmaker
     await reconcile_tenant_defaults(
-        client, sessions, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, sessions, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
     name = "helper" if path == "fork" else "channel-c1"
     copy_record = select(SelfHostedAgentRecord).where(
@@ -374,7 +374,7 @@ async def test_committed_owned_copy_is_archived_using_its_creation_scope(
                 tenant_id=tenant.id,
                 source_name="default",
                 new_name=name,
-                public_url=None,
+                settings=None,
                 subject=Subject(is_admin=True),
                 default_agent_name="default",
             )
@@ -514,7 +514,7 @@ async def test_routine_rule_and_roster_on_an_owned_agent(
     await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(tenant.id))
     await db_session.commit()
     await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
     default = DeploymentDefault(agent_name="default")
 

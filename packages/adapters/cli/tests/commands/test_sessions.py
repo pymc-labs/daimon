@@ -25,7 +25,7 @@ from daimon.adapters.cli.commands.sessions import (
     sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY, save_agent_mcp_credential
+from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY
 from daimon.core.config import (
     AnthropicSettings,
     CLISettings,
@@ -51,6 +51,7 @@ from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
 from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
@@ -232,6 +233,33 @@ async def test_sessions_create_bare_prints_session_id(
 
     out = capsys.readouterr().out.strip()
     assert out == "sess_bare_42"
+
+
+async def test_sessions_create_mounts_no_memory_store(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    make_stub_anthropic: Any,
+) -> None:
+    """docs/isolation.md says `daimon sessions create` mounts no memory; this holds it."""
+    tenant_id = await _seed_system_defaults(db_session)
+    router = _create_router(tenant_id, "sess_nomem")
+    seen: list[httpx.Request] = []
+
+    def record(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return router.dispatch(req)
+
+    rt = build_cli_runtime(
+        db_session_factory, anthropic=make_stub_anthropic(record), settings=_fake_settings()
+    )
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+
+    await _sessions_create(rt=rt, console=console)
+
+    [created] = [r for r in seen if r.method == "POST" and r.url.path == "/v1/sessions"]
+    resources = json.loads(created.content).get("resources") or []
+    assert [r for r in resources if r.get("type") == "memory_store"] == []
+    assert not [r for r in seen if "memory_stores" in r.url.path]
 
 
 async def test_sessions_create_without_defaults_exits_one_with_apply_hint(

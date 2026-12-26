@@ -19,7 +19,7 @@ itself. Without one, the result is only recorded, and files stay in the
 workspace.
 
 A reminder ("remind me in two hours") is `schedule` with `at`, or `create_timer`.
-It fires once, where it was set, and needs no cleanup.
+It fires once, where it was set.
 
 ## Create a routine
 
@@ -34,9 +34,9 @@ numbers"), or use a panel:
 
 - **Slack** `/routines` and **Teams** `routines` (in a 1:1 chat): workspace
   admins create and delete. The form's schedule field takes cron, such as
-  `0 9 * * 1-5`, and the panel shows schedules in words.
-- **Discord** `/routines` lists your routines, or all for an admin. Admins
-  create; the creator or an admin can pause, resume or delete.
+  `0 9 * * 1-5`.
+- **Discord** `/routines` lists your routines, or all for an admin
+  ([who may do what](#who-may-do-what)).
 <!-- knowledge: web -->
 - **Web app** Routines page: members manage their own, admins all. Changing one
   needs a linked chat account. **Run now** makes an active routine
@@ -54,6 +54,14 @@ owner's own.
 
 `schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
 token), a bad timezone or cron expression, and an agent outside the tenant.
+
+### Use a connection
+
+A routine uses its owner's [connections](connections.md#use-connections-through-an-agent) only with their yes. It asks once, by private message. The yes ends when they stop it, or the task, room or agent changes.
+
+<!-- knowledge: web -->
+The routine's page lists them, with **Stop**. The owner's own change there keeps the yes.
+<!-- /knowledge -->
 
 ### Set a destination
 
@@ -147,7 +155,7 @@ tools stay off unless an operator opts in.
 A routine with a destination gets a short controls block before its prompt: its
 id, schedule and destination, that nobody is watching, and that Daimon
 posts the final reply unless the agent does. If the destination is
-`writers: none`, the block tells the agent not to post there. Routine turns also
+`writers: none`, the block says not to post there. Routine turns also
 get unattended-run framing, which an agent can override with
 [`context_fragments.routine`](defaults.md#add-invocation-context-fragments).
 
@@ -177,17 +185,16 @@ A run into its owner's private messages also reads limited rooms they can open.
 
 ## Delivery
 
-For a routine with a destination, a successful run queues its full result. If
+A successful run queues its full result for the destination. If
 the agent already posted there, or in a thread under that channel, the result is
 skipped as `agent_posted`. Otherwise the chat adapter
-posts it, in chunks that keep code fences intact. The post reads `Result from
-<agent>'s daily routine at 09:00 UTC:` followed by the result. The Routine
-result header feature turns that line off for a workspace, agent, channel or
-one routine.
+posts it, in chunks that keep code fences intact. The post starts with `Result from
+<agent>'s daily routine at 09:00 UTC:`. The Routine result header feature turns
+that off for a workspace, agent, channel or routine.
 
 Delivery is at most once and checks first:
 
-- **Newest only.** An interruption preserves a queued result. A later queued result replaces it.
+- **Newest only.** An interruption keeps a queued result; a later one replaces it.
 - **Creator first.** If the access policy cannot be read, or the creator may not
   invoke the agent (admins pass unless the admin bypass is off),
   nothing is sent anywhere.
@@ -212,8 +219,8 @@ the agent. On Discord a reply to any delivered message starts a turn.
 
 ### Generated files
 
-After a successful run, Daimon collects the session's output files and
-delivers up to ten with the reply. Discord and Slack attach them, and a Teams
+After a successful run, Daimon delivers up to ten of the session's output files
+with the reply. Discord and Slack attach them, and a Teams
 post says files are not supported there. A file over 200 MB or the
 destination's limit (10 MB in a Discord DM) is named in text and stays in the
 workspace. On OpenAI and Gemini the limit is 24 MB.
@@ -288,8 +295,7 @@ characters. A ceiling breach reads `TurnError: ceiling: ...`.
 
 ## Turn routines on
 
-There is no feature flag. Routines run only while the scheduler process runs; without
-the `scheduler` service they never fire. The process will not boot without `DAIMON_MCP__JWT_SECRET` and
+Routines fire only while the `scheduler` service runs. It will not boot without `DAIMON_MCP__JWT_SECRET` and
 `DAIMON_MCP__PUBLIC_URL`
 ([JWT secret](configuration.md#daimon_mcp__jwt_secret),
 [public URL](configuration.md#daimon_mcp__public_url)).

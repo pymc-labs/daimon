@@ -95,6 +95,20 @@ async def test_expiry_ack_is_the_original_card_and_never_mentions_or_has_buttons
     channel.send.assert_not_called()
 
 
+@pytest.mark.parametrize(("chat", "edited"), [(101, True), (999, False)])
+async def test_an_expired_card_in_a_private_chat_is_edited_in_that_chat_alone(
+    chat: int, edited: bool
+) -> None:
+    client, _, message = client_card()
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.id, message.channel = chat, channel
+    channel.get_partial_message.return_value.fetch = AsyncMock(return_value=message)
+    client.get_channel.return_value = channel
+    row = pending(kind="connect", origin_thread_id=f"dm:{uuid.uuid4()}")
+    assert await edit_expired_posted_card(client, row=row) is edited, "the row names its chat"
+    client.get_channel.assert_called_once_with(101)
+
+
 @pytest.mark.parametrize(
     "change", ["foreign_tenant", "parent", "channel", "message", "author", "none_ack", "wrong_ack"]
 )

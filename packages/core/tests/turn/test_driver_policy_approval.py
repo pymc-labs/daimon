@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -18,9 +17,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import DoorChoice, door_pair, door_pair_present
 from daimon.core.mcp_tool_annotations import RelayCatalogues, mcp_annotation_lookup, no_mcp_token
-from daimon.core.place_decision import Restriction
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -33,10 +30,9 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn import driver
 from daimon.core.turn.approvals import (
+    attached_pause,
     chat_tool_confirmation,
-    door_pause,
     door_posture,
-    installed_read_pause,
     interactive_decider,
     unattended_decider,
 )
@@ -51,7 +47,6 @@ from daimon.core.turn.posture import (
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_origin import ExecutionFlags, current_execution_flags, execution_origin
 from daimon.testing.turn_fakes import FakeAnthropic, RecordingLifecycle, YieldEvent, run_turn_on_leg
-from daimon_door import digest
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -585,7 +580,6 @@ def _replay_script(fa: FakeAnthropic, *tool_uses: tuple[str, str, str]) -> None:
 
 
 _ACCESS = "You can't use this tool here."
-_MENTION = "Please mention me once more in this thread so I can check the data."
 _UNSEEN = (
     "Refused: daimon could not see this call's server, tool or input, so nobody could "
     "approve it. It did not run. If it is still needed, call the tool again."
@@ -610,30 +604,7 @@ def installed_reads():
     )
     (registration,) = eligible_door_registrations(settings)
     registration = registration.for_session(str(settings.mcp.public_url))
-    choice = DoorChoice(registration, ("summary",))
-    server, toolset = door_pair(choice)
-    assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="summary")
-    return settings, _slot(registration), choice
-
-
-@pytest.mark.parametrize("removed", [False, True])
-def test_installed_read_pause_checks_the_live_agent(installed_reads, removed):
-    settings, slot, choice = installed_reads
-    (declaration,) = settings.mcp_identity.doors
-    if removed:
-        declaration = declaration.model_copy(update={"agents": ("another",)})
-    server, toolset = door_pair(choice)
-    result = installed_read_pause(
-        ToolCall(tool_use_id="tu_read", server_name=slot.name, tool_name="summary", input={}),
-        slot,
-        choice.registration,
-        declaration,
-        agent_name="reader",
-        servers=(server,),
-        tools=(toolset,),
-        policy=settings.tool_safety,
-    )
-    assert result.allow is not removed
+    return settings, _slot(registration)
 
 
 def _event(tool_use_id, message=None):
@@ -653,69 +624,30 @@ def _event(tool_use_id, message=None):
     ("case", "message"),
     [
         ("eligible", None),
-        ("missing-mention", _MENTION),
-        ("empty-mention", _MENTION),
-        ("blank-mention", _MENTION),
-        ("missing-proof", _ACCESS),
-        ("removed-read", _ACCESS),
-        ("changed-digest", None),
-        ("url-alias", _ACCESS),
-        ("wrong-scope", _ACCESS),
         ("unknown", _ACCESS),
         ("rewrite", _ACCESS),
         ("publish", _ACCESS),
         ("operator-denial", _ACCESS),
         ("write-override", _ACCESS),
-        ("exact-ask", _ACCESS),
-        ("exact-deny", _ACCESS),
-        ("wildcard-ask", _ACCESS),
-        ("wildcard-deny", _ACCESS),
-        ("read-beside-write", None),
         ("revise", _ACCESS),
     ],
 )
 async def test_generated_read_is_confirmed_without_ordinary_approval(
     installed_reads, replayed, enabled, case, message
 ):
-    settings, slot, choice = installed_reads
+    settings, slot = installed_reads
     fake = FakeAnthropic()
     tool = case if case in ("unknown", "rewrite", "publish", "revise") else "summary"
     (_replay_script if replayed else _script)(fake, ("tu_read", "reports", tool))
     ordinary_calls = []
     observed = []
     generated = []
-    mention = {"missing-mention": None, "empty-mention": "", "blank-mention": "  "}.get(case, "300")
-    if case == "missing-proof":
-        choice = None
-    elif case == "removed-read":
-        choice = replace(choice, reads=("detail",))
-        server, toolset = door_pair(choice)
-        assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="detail")
-        assert not door_pair_present(
-            choice, servers=(server,), tools=(toolset,), tool_name="summary"
-        )
-    elif case in ("read-beside-write", "revise"):
-        choice = replace(choice, writes=("revise",))
-        server, toolset = door_pair(choice)
-        assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name=tool)
-    elif case == "changed-digest":
-        slot = slot.model_copy(update={"digest": digest("changed")})
-    elif case == "url-alias":
-        slot = slot.model_copy(update={"local_url": slot.local_url + "/"})
-    elif case == "wrong-scope":
-        slot = slot.model_copy(update={"channel_scoped": True})
 
     policy = ToolSafetyPolicy(
         enabled=enabled,
         denied=("reports/summary",) if case == "operator-denial" else (),
         effects={"reports/summary": "write"} if case == "write-override" else {},
     )
-    restrictions_by_case = {
-        "exact-ask": (Restriction("reports/summary", "ask", "chat"),),
-        "exact-deny": (Restriction("reports/summary", "deny", "chat"),),
-        "wildcard-ask": (Restriction("reports/*", "ask", "chat_and_routines"),),
-        "wildcard-deny": (Restriction("reports/*", "deny", "chat_and_routines"),),
-    }
 
     async def ordinary(call):
         ordinary_calls.append(call)
@@ -724,15 +656,7 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
     async def decide(call, matched):
         generated.append((call.server_name, call.tool_name, call.tool_use_id))
         assert matched == slot
-        return door_pause(
-            call,
-            slot=matched,
-            settings=settings,
-            choice=choice,
-            policy=policy,
-            restrictions=restrictions_by_case.get(case, ()),
-            direct_mention_message_id=mention,
-        )
+        return attached_pause(call, settings=settings, policy=policy)
 
     posture = door_posture(
         PolicyApproval(decide=ordinary, observe=observed.append), receivers=(slot,), decide=decide
@@ -743,46 +667,6 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
     assert generated == [("reports", tool, "tu_read")]
     assert ordinary_calls == []
     assert len(observed) == 1
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("reads", [(), ("summary", "summary"), ("detail", "summary")])
-def test_pause_rejects_an_invalid_installed_subset(installed_reads, enabled, reads):
-    settings, slot, choice = installed_reads
-    assert door_pause(
-        ToolCall(tool_use_id="tu_read", server_name="reports", tool_name="summary"),
-        slot=slot,
-        settings=settings,
-        choice=replace(choice, reads=reads),
-        policy=ToolSafetyPolicy(enabled=enabled),
-        restrictions=(),
-        direct_mention_message_id="300",
-    ) == ToolConfirmationResult(allow=False, deny_message=_ACCESS)
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_pure_pause_will_not_approve_an_unseen_tool(installed_reads, enabled):
-    initial, _, original = installed_reads
-    door = initial.mcp_identity.doors[0].model_dump(mode="json")
-    door["name"] = "unknown"
-    door["audience"] = "unknown"
-    door["door"] = {"tools": [["unknown", "read"]]}
-    settings = _settings(reports=door)
-    (registration,) = eligible_door_registrations(settings)
-    registration = registration.for_session(str(settings.mcp.public_url))
-    assert registration != original.registration
-    choice = DoorChoice(registration, ("unknown",))
-    server, toolset = door_pair(choice)
-    assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="unknown")
-    assert door_pause(
-        ToolCall(tool_use_id="tu_read", server_name="unknown", tool_name="unknown"),
-        slot=_slot(registration),
-        settings=settings,
-        choice=choice,
-        policy=ToolSafetyPolicy(enabled=enabled),
-        restrictions=(),
-        direct_mention_message_id="300",
-    ) == ToolConfirmationResult(allow=False, deny_message=_UNSEEN)
 
 
 def _customize_pause(fake, *, replayed, custom):
@@ -812,7 +696,7 @@ def _customize_pause(fake, *, replayed, custom):
 async def test_generated_posture_preserves_ordinary_and_unseen_calls(
     installed_reads, replayed, kind, server, message
 ):
-    _, slot, _ = installed_reads
+    _, slot = installed_reads
     fake = FakeAnthropic()
     (_replay_script if replayed else _script)(fake, ("tu_read", "other", "summary"))
     if kind != "ordinary":
@@ -839,7 +723,7 @@ async def test_generated_posture_preserves_ordinary_and_unseen_calls(
 
 @pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
 async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads, replayed):
-    settings, slot, choice = installed_reads
+    settings, slot = installed_reads
     fake = FakeAnthropic()
     (_replay_script if replayed else _script)(
         fake, ("tu_read", "reports", "summary"), _ORDINARY_WRITE
@@ -861,15 +745,7 @@ async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads
 
     async def generated(call, matched):
         await ordinary_finished.wait()
-        return door_pause(
-            call,
-            slot=matched,
-            settings=settings,
-            choice=choice,
-            policy=_ON,
-            restrictions=(),
-            direct_mention_message_id="300",
-        )
+        return attached_pause(call, settings=settings, policy=_ON)
 
     posture = door_posture(
         PolicyApproval(decide=decide_ordinary, observe=observed.append),
@@ -884,7 +760,7 @@ async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads
 
 
 async def test_replayed_generated_id_is_decided_only_once(installed_reads):
-    settings, slot, choice = installed_reads
+    settings, slot = installed_reads
     fake = FakeAnthropic()
     _replay_script(fake, ("tu_read", "reports", "summary"))
     fake.beta.sessions.events.stream_scripts[1].insert(
@@ -899,15 +775,7 @@ async def test_replayed_generated_id_is_decided_only_once(installed_reads):
 
     async def generated(call, matched):
         decided.append(call.tool_use_id)
-        return door_pause(
-            call,
-            slot=matched,
-            settings=settings,
-            choice=choice,
-            policy=_ON,
-            restrictions=(),
-            direct_mention_message_id="300",
-        )
+        return attached_pause(call, settings=settings, policy=_ON)
 
     async def ordinary(call):
         pytest.fail("an ordinary decider received the generated call")
@@ -921,7 +789,7 @@ async def test_replayed_generated_id_is_decided_only_once(installed_reads):
 
 @pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
 async def test_generated_decider_failure_propagates_without_fallback(installed_reads, replayed):
-    _, slot, _ = installed_reads
+    _, slot = installed_reads
     fake = FakeAnthropic()
     (_replay_script if replayed else _script)(fake, ("tu_read", "reports", "summary"))
 
@@ -939,7 +807,7 @@ async def test_generated_decider_failure_propagates_without_fallback(installed_r
 
 @pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
 async def test_stop_during_generated_decision_retires_ordinary_approval(installed_reads, replayed):
-    _, slot, _ = installed_reads
+    _, slot = installed_reads
     fake = FakeAnthropic()
     (_replay_script if replayed else _script)(
         fake, ("tu_read", "reports", "summary"), _ORDINARY_WRITE
@@ -1704,7 +1572,9 @@ async def test_an_approval_tool_sent_through_call_tool_is_refused_without_a_card
     )
 
     [sent] = _confirmations(fa)
-    assert sent["result"] == "deny" and "Call publish_report directly" in str(sent["deny_message"])
+    assert sent["result"] == "deny" and "publish_report can't run through call_tool" in str(
+        sent["deny_message"]
+    )
     assert prompts == []
 
 

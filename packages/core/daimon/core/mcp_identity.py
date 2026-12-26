@@ -874,7 +874,13 @@ class IdentitySigner:
         def encode_approved_write(
             server: DoorServer, workspace: str, now: datetime, document: Document
         ) -> tuple[str, str | None, str]:
-            if not isinstance(document.operation, CardWrite):
+            allowed = document.operation
+            if not isinstance(allowed, CardWrite) and not (
+                # An admin's full access, for a person asking now.
+                isinstance(allowed, GateOff)
+                and allowed.by == "rule"
+                and isinstance(document.caller, LiveCaller)
+            ):
                 raise ReservedAudience("approved write required")
             return encode_document(server, workspace, now, document)
 

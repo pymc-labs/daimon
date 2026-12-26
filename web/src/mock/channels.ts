@@ -106,10 +106,10 @@ const settingsOf = (c: Stored): ChannelSettings => ({
   progress_plans: sw("on", "workspace"),
   approvals: ap("on", "default"),
   skills: c.id === "c_clv" ? [{ skill_id: "data-validation", name: "Data validation" }, { skill_id: "exploratory-data-analysis", name: "Exploratory analysis" }] : [],
-  tool_rules: { editable: true, rules: c.id === "c_clv" ? [
-    { agent: "clv", tool: "search/web_search", tool_label: "Web search", server_name: "Search", rule: "ask", scope: "chat", revision: 2 },
-    { agent: "clv", tool: "mail/send_email", tool_label: "Send email", server_name: "Mail", rule: "deny", scope: "chat_and_routines", revision: 1 },
-    { agent: "retired-analyst", tool: "bigquery/run_query", tool_label: "Run query", server_name: "Bigquery", rule: "allow", scope: "chat", revision: 1 },
+  tool_rules: { editable: true, active: true, connection_urls: [], rules: c.id === "c_clv" ? [
+    { agent: "clv", tool: "search/web_search", tool_label: "Web search", server_name: "Search", rule: "ask", scope: "chat", revision: 2, active: true },
+    { agent: "clv", tool: "mail/send_email", tool_label: "Send email", server_name: "Mail", rule: "deny", scope: "chat_and_routines", revision: 1, active: true },
+    { agent: "retired-analyst", tool: "bigquery/run_query", tool_label: "Run query", server_name: "Bigquery", rule: "allow", scope: "chat", revision: 1, active: true },
   ] : [] },
   provider_pin: c.id === "c_clv" ? { backend: "openai", model: "gpt-6-astra", model_label: null, local: 3 } : null,
   pin_choices: PIN_CHOICES,
@@ -219,12 +219,12 @@ export const channelsHandlers: HttpHandler[] = [
     if (!c) return notFound()
     const body = (await request.json()) as ToolRuleChange
     const s = settingsFor(c)
-    if (!s.tool_rules.editable) return invalid("Tool rules are read only while tool safety is off.")
+    if (!s.tool_rules.editable) return invalid("Tool rules are for admins.")
     const prior = s.tool_rules.rules.find((r) => r.agent === body.agent && r.tool === body.tool)
     if ((prior?.revision ?? 0) !== body.expected_revision) return stale()
     const words = (k: string) => { const w = k.replaceAll(/[_-]+/g, " "); return w.charAt(0).toUpperCase() + w.slice(1) }
     const [server = "", tool = ""] = body.tool.includes("/") ? body.tool.split("/") : ["", body.tool]
-    const rule = { agent: body.agent, tool: body.tool, tool_label: words(tool), server_name: server ? words(server) : "", rule: body.rule, scope: body.scope ?? "chat", revision: body.expected_revision + 1 }
+    const rule = { agent: body.agent, tool: body.tool, tool_label: words(tool), server_name: server ? words(server) : "", rule: body.rule, scope: body.scope ?? "chat", revision: body.expected_revision + 1, active: true }
     s.tool_rules.rules = [...s.tool_rules.rules.filter((r) => r !== prior), rule]
     return changed(c, {}, "tool_rule", prior ?? null, rule)
   }),

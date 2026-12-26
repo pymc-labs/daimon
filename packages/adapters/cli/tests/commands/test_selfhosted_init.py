@@ -613,7 +613,7 @@ def test_init_seeds_the_defaults_with_the_reserved_door_names(cli_db, harness, m
     real = selfhosted.reconcile_tenant_defaults
 
     async def spy(*args: Any, **kwargs: Any) -> Any:
-        seen.append(kwargs["door_names"])
+        seen.append(kwargs["settings"].mcp_identity.door_names)
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(selfhosted, "reconcile_tenant_defaults", spy)

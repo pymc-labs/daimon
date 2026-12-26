@@ -10,7 +10,7 @@ build on what is here.
 Secret hygiene (the same structural guarantees the Discord modals and the
 panel's paste form document): the submitted value exists only in the modal's
 input state and the decision object's own field — it never enters a log
-record (env logs the key name; mcp/repo log a masked tail), an `action_id`,
+record (env logs the key name; repo logs a masked tail), an `action_id`,
 `private_metadata`, or any non-ephemeral message.
 """
 
@@ -61,7 +61,7 @@ _REPO_KINDS: Final[frozenset[str]] = frozenset({"repo", "skill_repo"})
 _TITLE_FALLBACK: Final[dict[CredentialRequestKind, str]] = {
     "env": "Add a key",
     "env_file": "Keys from a file",
-    "mcp": "Your connection token",
+    "connect": "Shared key",
     "repo": "Your GitHub token",
     "skill_repo": "Your GitHub token",
 }
@@ -106,26 +106,20 @@ def refusal_text(
 def _modal_title(kind: CredentialRequestKind, target: str) -> str:
     """The form's title, built to fit Slack's 24-character `view.title` cap.
 
-    The key name is the most useful title the `env` kind can have, and the
-    server name the most useful one for `mcp`; the other kinds' `target` is a
+    The key name is the most useful title the `env` kind can have; the other kinds' `target` is a
     packed URL or the `.env` sentinel, so they take the fixed fallback.
     """
     name = target.strip()
     if kind == "env" and name:
         return name[:MAX_TITLE_CHARS]
-    if kind == "mcp" and name:
-        suffix = " token"
-        return f"{name[: MAX_TITLE_CHARS - len(suffix)]}{suffix}"
     return _TITLE_FALLBACK[kind]
 
 
-def _form_facts(
-    kind: CredentialRequestKind, *, agent_name: str, target: str, mcp_server_url: str | None
-) -> tuple[str, ...]:
+def _form_facts(kind: CredentialRequestKind, *, agent_name: str, target: str) -> tuple[str, ...]:
     """The fixed facts shown above the input — one fact per context line.
 
     Everything the request already decided (which agent, which key, which
-    repo and branch, which server) is stated here as text, never as an
+    repo and branch) is stated here as text, never as an
     editable field: the form collects the one thing the request does not
     already know.
     """
@@ -141,11 +135,8 @@ def _form_facts(
             "one KEY=VALUE per line",
             "Daimon stores the keys, not a retained copy of your uploaded file",
         )
-    if kind == "mcp":
-        return (
-            f"for *{agent_name}* → {mcp_server_url or target}",
-            f"anyone who talks to {agent_name} can use this connection",
-        )
+    if kind == "connect":
+        return (f"Everyone who uses {target} through Daimon uses this key.",)
     repo_url, branch, _path = split_skill_repo_target(target)
     skill_repo_only = (
         ("skill repo only — the working repo does not change",) if kind == "skill_repo" else ()
@@ -191,15 +182,15 @@ def _form_input(kind: CredentialRequestKind) -> dict[str, Any]:
     element: dict[str, Any] = {
         "type": "plain_text_input",
         "action_id": _VALUE_BLOCK,
-        "max_length": 255,
+        "max_length": 3000 if kind == "connect" else 255,
     }
     block: dict[str, Any] = {
         "type": "input",
         "block_id": _VALUE_BLOCK,
-        "label": {"type": "plain_text", "text": "Token"},
+        "label": {"type": "plain_text", "text": "Key" if kind == "connect" else "Token"},
         "element": element,
     }
-    if kind != "mcp":
+    if kind != "connect":
         element["placeholder"] = {"type": "plain_text", "text": "github_pat_…"}
         block["hint"] = {
             "type": "plain_text",
@@ -216,11 +207,10 @@ def build_credential_modal(
     message_ts: str,
     target: str,
     agent_name: str,
-    mcp_server_url: str | None = None,
 ) -> dict[str, Any]:
     """The per-kind private form opened from a live request's button click.
 
-    Every routing fact — the agent, the key or server name, the repo and the
+    Every routing fact — the agent, the key name, the repo and the
     branch — is already fixed by the request row keyed by ``token``, so each
     form states those as context lines and collects exactly ONE input: the
     value, the token, or the `.env` file. Nothing restated here is editable,
@@ -229,7 +219,7 @@ def build_credential_modal(
     ``private_metadata`` carries only routing handles (token, channel, the
     button message's ts) — never a secret, and never the target.
     """
-    facts = _form_facts(kind, agent_name=agent_name, target=target, mcp_server_url=mcp_server_url)
+    facts = _form_facts(kind, agent_name=agent_name, target=target)
     blocks: list[dict[str, Any]] = [_context_block(fact) for fact in facts]
     blocks.append(_form_input(kind))
     return {

@@ -552,6 +552,8 @@ async def run_poller(
     finally:
         if cards is not None:
             cards.cancel()
+            # Its query must let go of the connection before shutdown closes the engine.
+            await asyncio.gather(cards, return_exceptions=True)
 
 
 async def _follow(
@@ -562,4 +564,7 @@ async def _follow(
             await once()
         except Exception:
             log.exception("workflow.run_cards_failed", platform=platform)
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                return  # the error came while this was being stopped, and took the cancel's place
         await asyncio.sleep(RUN_CARD_INTERVAL_S)

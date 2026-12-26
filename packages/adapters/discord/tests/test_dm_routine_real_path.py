@@ -41,9 +41,10 @@ from daimon.core.direct_messages import (
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.mcp_vault import add_external_mcp_credential
+from daimon.core.mcp_vault import ensure_agent_mcp_vault
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_credential
 from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX
 from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
@@ -65,7 +66,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
-from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
+from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenant_ledger import get_channel_spend
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -77,6 +78,7 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.stored_rows import mark_flow_completed
 from daimon.testing.turn_router import turn_events
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -660,22 +662,27 @@ async def harness(
                 expires_at=datetime.now(UTC) + timedelta(hours=1),
             )
             await mark_flow_completed(db, state=state, now=datetime.now(UTC))
-        await add_external_mcp_credential(
+        scope = resource_scope(
+            tenant_id=str(tenant.id),
+            account_id=str(principal.account_id),
+            authorization_id="test-personal-connect",
+        )
+        vault_id = await ensure_agent_mcp_vault(
             upstream.client,
             account_id=principal.account_id,
             agent_id=agent_uuid,
-            mcp_server_url=url,
-            token=f"personal-secret-{owner}",
             jwt_secret=b"t" * 32,
             public_url="https://mcp.example/mcp",
             now=datetime.now(UTC),
             session_factory=db_session_factory,
-            scope=resource_scope(
-                tenant_id=str(tenant.id),
-                account_id=str(principal.account_id),
-                authorization_id="test-personal-connect",
-            ),
+            scope=scope,
         )
+        auth = {
+            "type": "static_bearer",
+            "mcp_server_url": url,
+            "token": f"personal-secret-{owner}",
+        }
+        await create_credential(upstream.client, vault_id, {"auth": auth}, scope=scope)
     real_gate = unattended.gate_session_snapshot
 
     async def gate(client: Any, session: Any, *args: Any, **kwargs: Any) -> None:

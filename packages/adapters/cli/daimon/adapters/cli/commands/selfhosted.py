@@ -387,7 +387,6 @@ async def _move_agents(
 async def _seed_defaults(rt: CliRuntime, tenant: UUID, outcome: _Outcome) -> None:
     """The tenant's default agents, on the self-hosted model just stored."""
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url else None
-    door_names = rt.settings.mcp_identity.door_names
     try:
         if tenant == _LOCAL_TEAM:
             report = await apply_defaults(
@@ -395,7 +394,7 @@ async def _seed_defaults(rt: CliRuntime, tenant: UUID, outcome: _Outcome) -> Non
                 rt.anthropic,
                 rt.settings.defaults_root,
                 public_url=public_url,
-                door_names=door_names,
+                settings=rt.settings,
             )
         else:
             report = await reconcile_tenant_defaults(
@@ -404,7 +403,7 @@ async def _seed_defaults(rt: CliRuntime, tenant: UUID, outcome: _Outcome) -> Non
                 rt.settings.defaults_root,
                 tenant_id=tenant,
                 public_url=public_url,
-                door_names=door_names,
+                settings=rt.settings,
             )
     except DaimonError:
         outcome.todo.append("Seed the default agents: run daimon defaults apply.")

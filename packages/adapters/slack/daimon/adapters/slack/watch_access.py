@@ -13,6 +13,7 @@ from daimon.adapters.slack.routine_delivery import (  # pyright: ignore[reportPr
 from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.routine_destinations import slack_may_deliver
+from daimon.core.slack_guest import user_is_guest
 from daimon.core.stores.domain import TaskContinuationRow
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -35,7 +36,7 @@ async def require_watch_post_access(
         channel = cast("dict[str, object]", info["channel"])
         user = cast("dict[str, object]", (await client.users_info(user=owner))["user"])  # pyright: ignore[reportUnknownMemberType]
         is_private = bool(channel.get("is_private"))
-        is_guest = bool(user.get("is_restricted") or user.get("is_ultra_restricted"))
+        is_guest = user_is_guest(user)
         if channel.get("is_im"):
             allowed = not user.get("deleted") and channel.get("user") == owner
         elif channel.get("is_mpim"):

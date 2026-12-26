@@ -10,8 +10,8 @@ against an arbitrary future `custom_id` and reconstructs per-tap state via
 entries in this adapter's short list of persistent dynamic items (see
 `views.py`'s module docstring for the first, `CredentialRequestButton`).
 `WizardCustomTextModal` is not itself a dynamic item -- it is opened
-directly, mid-callback, exactly like `EnvCredentialModal`/`McpCredentialModal`
-are opened from `CredentialRequestButton.callback`.
+directly, mid-callback, exactly like `EnvCredentialModal`
+is opened from `CredentialRequestButton.callback`.
 
 Authorization is requester-only, with no admin gate: `interaction_check`
 compares `str(interaction.user.id)` against the row's stored
@@ -457,7 +457,7 @@ class WizardCustomTextModal(discord.ui.Modal):
 
     Not itself a dynamic item -- opened directly from `WizardNavButton.callback`
     for the interaction that triggered it, exactly like
-    `EnvCredentialModal`/`McpCredentialModal` are opened from
+    `EnvCredentialModal` is opened from
     `CredentialRequestButton.callback`. Its own `on_submit` runs the same
     rebuild / `build_action` / `apply` / `update_wizard_state` /
     `edit_original_response` sequence as the dynamic items above.

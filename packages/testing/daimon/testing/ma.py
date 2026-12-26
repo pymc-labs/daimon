@@ -14,9 +14,10 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.testing.ma_models import ma_agent, ma_environment
-from mux.testing.drivers.anthropic.ma import MARouter
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 
 # ---------------------------------------------------------------------------
@@ -34,6 +35,14 @@ def require_api_key() -> str:
     if not key:
         pytest.skip("DAIMON_TEST_ANTHROPIC_API_KEY not set — contract tests skipped")
     return key
+
+
+def no_agents() -> AsyncAnthropic:
+    """A provider that answers and has no agents, so the one a chat token names is not isolated.
+    With a provider nobody can read, such a token runs no tool that changes something."""
+    router = MARouter()
+    router.add("GET", r"/v1/agents$", lambda _r, _m: httpx.Response(200, json={"data": []}))
+    return build_fake_anthropic(router.dispatch)
 
 
 def make_agent_env_echo_handler(

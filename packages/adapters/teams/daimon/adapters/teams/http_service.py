@@ -33,6 +33,7 @@ from daimon.adapters.teams.activity_feed import ActivityFeed, ChannelHomes
 from daimon.adapters.teams.app import DRAIN_GRACE_S, TeamsApp
 from daimon.adapters.teams.billing_panel import BillingPanel
 from daimon.adapters.teams.channel_files import ChannelFiles
+from daimon.adapters.teams.channel_listing import sdk_team_listing
 from daimon.adapters.teams.channel_settings import ChannelSettingsDialog
 from daimon.adapters.teams.channel_settings_card import CHANNEL_DIALOG
 from daimon.adapters.teams.channel_subscriptions import (
@@ -50,6 +51,7 @@ from daimon.adapters.teams.here import show_here
 from daimon.adapters.teams.identity import GraphSource
 from daimon.adapters.teams.installations import TeamInstalls
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TimedSender
+from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
 from daimon.adapters.teams.memory import show_memory
 from daimon.adapters.teams.model_search import AGENT_DATASET, THREAD_DATASET
 from daimon.adapters.teams.model_search import results as search_results
@@ -80,6 +82,7 @@ from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.adapters.teams.wizard import TeamsWizards
 from daimon.adapters.teams.workflow_delivery import make_teams_workflow_poster
 from daimon.core.config import TeamsSettings
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.fire.delivery import routine_poster
 from daimon.core.logging_setup import mark_shutting_down
@@ -309,6 +312,12 @@ def create_teams_http_service(
 
     teams_tenant = derive_tenant_uuid(platform="teams", workspace_id=settings.tenant_id)
 
+    members = TeamMembers(
+        runtime.sessionmaker,
+        sdk_roster(teams_app),
+        tenant_id=teams_tenant,
+        entra_tenant_id=settings.tenant_id,
+    )
     installs = TeamInstalls(
         runtime.sessionmaker,
         groups,
@@ -317,6 +326,7 @@ def create_teams_http_service(
         alert_url=runtime.settings.ops.alert_webhook_url,
         reprovision=lambda: turns.reprovision(),  # Built below.
         allowed=AllowedWorkspaces.of(runtime.settings),
+        teams_changed=members.wake,
     )
 
     files = ChannelFiles(SharePoint(graph), groups)
@@ -433,6 +443,13 @@ def create_teams_http_service(
         feed=feed,
         team_members=team_member_lookup(runtime),
     )
+    send_card = workflow_cards.card_sender(
+        runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+    )
+
+    async def resume_presses() -> int:
+        return await turns.credentials.connections.resume()  # Built below.
+
     turns = TeamsApp(
         runtime=runtime,
         sender=teams_app,
@@ -447,7 +464,8 @@ def create_teams_http_service(
         catch_up=catch_up,
         react=react,
         feed=feed,
-        team_channels=billing_panel.sdk_team_channels(teams_app),
+        team_listing=sdk_team_listing(teams_app),
+        members=members,
         routine_poster=routine_poster(runtime.sessionmaker, results, platform="teams"),
         workflow_poster=lambda outputs: make_teams_workflow_poster(
             runtime.sessionmaker,
@@ -459,15 +477,21 @@ def create_teams_http_service(
             client=runtime.anthropic,
             default_agent_name=runtime.deployment_default.agent_name,
         ),
-        run_cards=chat_cards.follower(
-            runtime.sessionmaker,
+        run_cards=connection_chat_cards.follower(
+            lambda: runtime.connections,
             runtime.settings,
             platform="teams",
+            send=send_card,
             links=workflow_cards.web_at(runtime),
-            send=workflow_cards.card_sender(
-                runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+            workflow_round=chat_cards.follower(
+                runtime.sessionmaker,
+                runtime.settings,
+                platform="teams",
+                links=workflow_cards.web_at(runtime),
+                send=send_card,
+                edit=workflow_cards.card_editor(TimedSender(teams_app)),
             ),
-            edit=workflow_cards.card_editor(TimedSender(teams_app)),
+            resume=resume_presses,
         ),
         owner_dm=make_teams_owner_dm(
             runtime.sessionmaker,
@@ -484,6 +508,7 @@ def create_teams_http_service(
     teams_app.use(installs.gate)
     teams_app.on_message(turns.handle_message)
     teams_app.on_install_add(installs.on_install)
+    teams_app.on_conversation_update(members.on_conversation_update)
     if subscriptions is not None:
         watched = subscriptions
 
@@ -510,7 +535,9 @@ def create_teams_http_service(
     teams_app.on_card_action_execute(provider_actions.VERB, turns.provider_actions.on_action)
     teams_app.on_card_action_execute(
         own_cards.VERB,
-        own_cards.TeamsOwnCards(runtime, sender=TimedSender(teams_app), spawn=spawn).on_action,
+        own_cards.TeamsOwnCards(
+            runtime, sender=TimedSender(teams_app), spawn=spawn, credentials=turns.credentials
+        ).on_action,
     )
     teams_app.on_card_action_execute(
         workflow_asks.VERB, workflow_asks.AskActions(runtime).on_action
