@@ -406,9 +406,10 @@ async def test_a_delayed_payment_is_credited_once_by_the_event_sent_when_it_succ
     )
     succeeded["data"]["object"]["payment_intent"] = "pi_evt_ach_done"
 
-    codes = await _deliver(committing_sessionmaker, [completed, succeeded, succeeded])
+    assert await _deliver(committing_sessionmaker, [completed]) == [200]
+    assert await _credits(committing_sessionmaker, "pi_evt_ach_done") == 0, "no money yet"
 
-    assert codes == [200, 200, 200]
+    assert await _deliver(committing_sessionmaker, [succeeded, succeeded]) == [200, 200]
     assert await _credits(committing_sessionmaker, "pi_evt_ach_done") == 1, "once, on success"
 
 
@@ -473,7 +474,7 @@ async def test_missing_metadata_returns_200_logs_warn(
     payload_obj: dict[str, Any] = {
         "id": "evt_no_meta",
         "type": "checkout.session.completed",
-        "data": {"object": {"metadata": {}}},  # missing all keys
+        "data": {"object": {"payment_status": "paid", "metadata": {}}},  # missing all keys
     }
     payload = json.dumps(payload_obj)
     header = _make_signed_header(payload, secret=_WEBHOOK_SECRET)
@@ -569,6 +570,7 @@ async def test_credit_invalid_tenant_id_returns_200_noop(
         "data": {
             "object": {
                 "amount_total": 1000,
+                "payment_status": "paid",
                 "metadata": {
                     "tenant_id": "not-a-valid-uuid",
                 },
