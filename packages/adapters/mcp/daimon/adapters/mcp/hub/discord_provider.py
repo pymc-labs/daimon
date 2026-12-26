@@ -31,6 +31,8 @@ from fastmcp.server.auth.providers.discord import DiscordProvider
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mcp.server.auth.provider import TokenError
+
 _SCOPES = ["identify", "guilds"]
 
 
@@ -63,9 +65,17 @@ class DaimonDiscordProvider(DiscordProvider):
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
 
     async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
-        user_id, guilds = await fetch_discord_workspaces(
-            self._http, access_token=str(idp_tokens["access_token"])
-        )
+        try:
+            user_id, guilds = await fetch_discord_workspaces(
+                self._http, access_token=str(idp_tokens["access_token"])
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 401:
+                raise
+            # The person took the access back, for one: only a new sign-in helps.
+            raise TokenError(
+                "invalid_grant", "Discord no longer accepts this sign-in. Sign in again."
+            ) from None
         tenants = await resolve_hub_tenants(
             self._session_factory, platform="discord", platform_user_id=user_id, workspaces=guilds
         )

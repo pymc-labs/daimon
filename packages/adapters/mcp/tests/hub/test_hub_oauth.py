@@ -43,9 +43,12 @@ class PlatformHTTP:
         self.guilds = [{"id": "19", "name": "Workspace 19"}]
         self.slack_team: dict[str, str | None] = {"id": "T19", "name": "Workspace 19"}
         self.refresh_lifetime = {"refresh_expires_in": 86400}
+        self.user_status = 200  # how Discord answers who a token belongs to
 
     async def dispatch(self, request):
         path = request.url.path
+        if path.endswith("/users/@me") and self.user_status != 200:
+            return httpx.Response(self.user_status, json={"message": "no"})
         if path == "/api/oauth2/token":
             body = {
                 "access_token": "user-one",
@@ -383,6 +386,23 @@ async def test_hub_resource_variants_keep_the_canonical_audience(
                 )
                 claims = jwt.decode(renewed["access_token"], options={"verify_signature": False})
                 assert claims["aud"] == audience
+
+
+@pytest.mark.parametrize("grant", ["authorization_code", "refresh_token"])
+async def test_a_token_discord_refuses_ends_the_sign_in_with_401(hub, grant):
+    serve, upstream = hub
+    async with serve() as client:
+        if grant == "refresh_token":
+            client_id, first = await sign_in(client, "discord")
+            proof = {"refresh_token": first["refresh_token"]}
+        else:
+            client_id, code = await authorization_code(client, "discord")
+            proof = {"code": code, "redirect_uri": REDIRECT, "code_verifier": PROOF}
+        upstream.user_status = 401
+        form = {"client_id": client_id, "grant_type": grant, **proof}
+        refused = await client.post("/base/discord/token", data=form)
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["error"] == "invalid_grant"
 
 
 async def test_refresh_lasts_thirty_days_when_discord_names_no_lifetime(hub, db_session):
