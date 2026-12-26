@@ -1,0 +1,48 @@
+name: Rules check
+
+# One model pass over a pull request against AGENTS.md and CONTRIBUTING.md
+# (scripts/ci/rules_check.py). It keeps one comment up to date, or none when it
+# finds nothing. Advice: it is not a required check and never fails.
+#
+# A pull request from a fork gets no secrets, so it is skipped. Never switch this
+# to pull_request_target: that would hand the key to a fork's code. Someone who
+# can push a branch could read the key, so it is a key of its own with a monthly
+# limit set at the provider. Without the secret the check says so and ends.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rules-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rules-check:
+    name: Rules check (advice)
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # HEAD is the merge of the pull request into its base, so HEAD^1 is the base.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: check the change against the written rules
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.RULES_CHECK_OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        # The script comes from the base too, so a change is not judged by a check it edits.
+        run: |
+          if git show HEAD^1:scripts/ci/rules_check.py > "$RUNNER_TEMP/rules_check.py"; then
+            python3 -I "$RUNNER_TEMP/rules_check.py"
+          else
+            echo "::notice title=Rules check::Not checked: the base branch has no check yet."
+          fi
