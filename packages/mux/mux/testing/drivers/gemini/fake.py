@@ -91,7 +91,7 @@ class FakeTransport:
         self.stream_closed = False
         # Runs whose stream stays open after its last event, as while a run works.
         self.held_streams: set[str] = set()
-        self._attached: set[str] = set()
+        self.attached: set[str] = set()
         # Each environment's workspace folder as the agent left it, or what reading it raises.
         self.workspaces: dict[str, dict[str, FakeFile] | ProviderError] = {}
         self.listed: list[str] = []
@@ -241,7 +241,7 @@ class FakeTransport:
         return deepcopy(self.saved[interaction_id])
 
     async def cancel(self, interaction_id: str) -> Object:
-        if interaction_id in self._attached:  # observed 2026-12-25
+        if interaction_id in self.attached:  # observed 2026-12-25
             raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
         self.cancelled.append(interaction_id)
         return await self.get(interaction_id)
@@ -259,11 +259,11 @@ class FakeTransport:
                         continue
                     yield deepcopy(raw)
                 if interaction_id in self.held_streams:
-                    self._attached.add(interaction_id)
+                    self.attached.add(interaction_id)
                     await asyncio.Event().wait()
             finally:
                 self.stream_closed = True
-                self._attached.discard(interaction_id)
+                self.attached.discard(interaction_id)
 
         async def close() -> None:
             self.stream_closed = True

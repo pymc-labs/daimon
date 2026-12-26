@@ -56,7 +56,8 @@ def comment_event(
 class GitHub:
     """GitHub's REST API for pull request 12 of `acme/model`, where `ana` (5) and `bo` (6) may
     push and `eve` (8) may not. The shapes and statuses are observed
-    (`probes/manual/github_pull_request.py`); the names and numbers are synthetic."""
+    (`probes/manual/github_pull_request.py`); the names, the numbers and the failures that a
+    test switches on (`down`, `fail_*`, `limited_posts`) are synthetic."""
 
     pushers: dict[str, int] = field(default_factory=lambda: {"ana": 5, "bo": 6})
     author: str = "bo"

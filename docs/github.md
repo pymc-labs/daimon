@@ -139,9 +139,9 @@ never runs it.
 
 ### Turn on reviews
 
-1. In the App's settings, give it **Issues** and **Pull requests** read and
-   write, and subscribe to **Issue comment** and **Pull request review
-   comment**. The webhook from [Connect GitHub](#connect-github) receives them.
+1. In the App's settings, give it **Contents** read, and **Issues** and
+   **Pull requests** read and write. Subscribe to **Issue comment** and **Pull
+   request review comment**. The webhook from [Connect GitHub](#connect-github) receives them.
 2. Set `DAIMON_CHANNEL_GEMINI_KEY` on the scheduler. Gemini reads the pull
    requests, with the key that conversations on Gemini use.
 3. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)

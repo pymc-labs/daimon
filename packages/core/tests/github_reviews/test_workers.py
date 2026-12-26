@@ -87,6 +87,13 @@ async def test_a_run_answers_and_its_cost_reaches_the_workspace(
     assert google.deleted_environments == ["environment-1"], "the copy of the code is deleted"
 
 
+async def attached(google: FakeTransport) -> None:
+    """Until the worker reads the run's stream."""
+    async with asyncio.timeout(5):
+        while "run-1" not in google.attached:
+            await asyncio.sleep(0)
+
+
 @pytest.mark.parametrize(
     ("max_usd", "stop", "outcome"), [("0.10", False, "over_budget"), ("5", True, "stopped")]
 )
@@ -100,7 +107,7 @@ async def test_neon_is_cancelled_with_its_stream_closed(
     given = await order(sm, max_usd=max_usd)
     work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given))
     if stop:
-        await asyncio.sleep(0.05)
+        await attached(google)
         assert not work.done(), "it runs until it is stopped"
         given.stop.set()
     answer = await asyncio.wait_for(work, 5)
@@ -116,7 +123,7 @@ async def test_a_neon_run_is_cancelled_when_its_worker_is(
     google.responses = [run("in_progress")]
     google.held_streams.add("run-1")
     work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm)))
-    await asyncio.sleep(0.05)
+    await attached(google)
     work.cancel()
     await asyncio.wait({work}, timeout=5)
     assert work.cancelled() and google.cancelled == ["run-1"], "it does not go on spending"

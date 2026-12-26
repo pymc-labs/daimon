@@ -222,6 +222,9 @@ class NeonWorker:
                 except ProviderError as error:
                     if not error.retryable:
                         raise
+                    log.warning(
+                        "github_reviews.poll_failed", run_id=run_id, error=type(error).__name__
+                    )
                     run = {"status": "in_progress"}  # unknown; a stop must still get through
                 if run.get("status") not in _GOING:
                     break
