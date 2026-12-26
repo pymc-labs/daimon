@@ -80,7 +80,6 @@ from mux.testing.drivers.anthropic.ma import (
     send_events_response,
 )
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
@@ -491,11 +490,14 @@ async def _finished(runtime: McpRuntime, worker: asyncio.Task[bool]) -> bool:
         f"{engine.pool.status()}\n{await _database_activity(engine)}"
     )
     worker.cancel()
-    try:
-        await asyncio.wait_for(worker, timeout=1)
-    except (asyncio.CancelledError, TimeoutError) as stopped:
-        # Chained: the cancelled worker's own stack, down to the call it waited in.
-        raise AssertionError(seen) from stopped
+    # Not `wait_for`: its second cancel could land while the connection is being closed.
+    await asyncio.wait({worker}, timeout=1)
+    if worker.done():
+        try:
+            worker.result()
+        except asyncio.CancelledError as stopped:
+            # Chained: the cancelled worker's own stack, down to the call it waited in.
+            raise AssertionError(seen) from stopped
     raise AssertionError(seen)
 
 
@@ -513,7 +515,7 @@ async def _database_activity(engine: AsyncEngine) -> str:
                 )
             )
             return "\n".join(map(str, rows))
-    except (TimeoutError, OSError, SQLAlchemyError) as err:
+    except Exception as err:  # the driver's own errors too: the caller's message must survive
         return f"the database did not say what it was doing: {err!r}"
     finally:
         await own.dispose()
