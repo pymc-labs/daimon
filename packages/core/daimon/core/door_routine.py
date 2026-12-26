@@ -89,7 +89,7 @@ from daimon.core.door_selection import (
 from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.fire.admit import routine_agent_decision
-from daimon.core.fire.subject import RoutineFacts
+from daimon.core.fire.subject import RoutineFacts, routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     SessionCredential,
@@ -101,7 +101,9 @@ from daimon.core.membership_subject import live_member_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
+from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
+from daimon.core.routine_provider import live_turn_ends
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
@@ -696,7 +698,9 @@ async def decide_private_read(
 
 async def _room_routine(
     db: AsyncSession, credential: SessionCredential, claim: tuple[UUID, UUID]
-) -> RoutineRow:
+) -> tuple[RoutineRow, datetime]:
+    """The routine, and when the fire's own turn on another provider ends. On Claude only the
+    fire's grant ends it."""
     routine = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
     if (
         routine is None
@@ -705,7 +709,14 @@ async def _room_routine(
         != credential.agent_id
     ):
         raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-    return routine
+    if credential.provider == MANAGED_AGENTS.provider:
+        return routine, datetime.max.replace(tzinfo=UTC)
+    ends_at = await live_turn_ends(
+        db, credential, routine_subject(routine), scope_id=routine_scope_thread(routine.id)
+    )
+    if ends_at is None:
+        raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    return routine, ends_at
 
 
 async def _room_step(
@@ -733,7 +744,7 @@ async def _decide_unattended_room(
 ) -> PrivateReadDecision:
     """A routine's read in the room it reports to, or a workflow step's read or granted write
     in the room it works in: one set of checks for both, and only a step may write. Off
-    Claude it takes a step only, whose agent record the relay `saved`."""
+    Claude the relay read their agent's record, `saved`."""
     claim = credential.routine_execution
     unverified = (
         REFUSE_UNVERIFIED_STEP_PLACE if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
@@ -745,7 +756,7 @@ async def _decide_unattended_room(
     step: RunningStep | None = None
     async with read_only_snapshot(sessions) as db:
         if claim is not None:
-            routine = await _room_routine(db, credential, claim)
+            routine, _ = await _room_routine(db, credential, claim)
         else:
             step = await _room_step(db, settings, credential)
     declaration = door_declaration(settings, registration)
@@ -777,9 +788,7 @@ async def _decide_unattended_room(
         authorization_id="unattended-room",
     )
     hosted = credential.provider != MANAGED_AGENTS.provider
-    if hosted and (
-        step is None or saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS
-    ):
+    if hosted and (saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS):
         raise ReadRefused("access", unverified)
     try:
         if hosted:
@@ -870,7 +879,7 @@ async def _decide_unattended_room(
     ) -> tuple[CallerProof, datetime, RoutineFacts]:
         if claim is not None:
             assert routine is not None
-            current = await _room_routine(db, credential, claim)
+            current, ends_at = await _room_routine(db, credential, claim)
             if current.agent_name != routine.agent_name:
                 raise ReadRefused("changed", unverified)
             execution = await read_routine_execution(db, tenant_id, *claim)
@@ -885,7 +894,8 @@ async def _decide_unattended_room(
                 execution=execution,
                 now=now,
             )
-            facts, expires_at = current, execution.expires_at if execution is not None else now
+            facts = current
+            expires_at = min(execution.expires_at, ends_at) if execution is not None else now
         else:
             assert step is not None and credential.workflow_execution is not None
             running = await _room_step(db, settings, credential)

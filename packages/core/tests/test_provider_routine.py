@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.core import provider_routine
@@ -57,6 +58,7 @@ def test_a_fire_takes_the_schedulers_hold_and_its_threads_own_seal() -> None:
         thread_id="thread",
         seal_ids=frozenset({"thread"}),
         private_dm_id="routine:x",
+        reads_inside=True,
     )
     placed = at_fire_place(_admitted(), hold=hold, origin_place=origin)
     assert placed.hold == hold and placed.grant is not None and placed.grant.hold == hold, placed
@@ -64,6 +66,7 @@ def test_a_fire_takes_the_schedulers_hold_and_its_threads_own_seal() -> None:
     assert placed.origin_thread_id == "thread", "stamped in the thread it posts to"
     assert placed.origin_seal_ids == {"channel", "thread"}, "the thread's own seal joins"
     assert placed.memory_read_only, "a routine's memory is read-only, as on Claude"
+    assert placed.unattended_room, "it works inside the room it posts to"
 
 
 def test_an_unplaced_fire_keeps_its_admission_but_reads_memory_only() -> None:
@@ -72,6 +75,7 @@ def test_an_unplaced_fire_keeps_its_admission_but_reads_memory_only() -> None:
     placed = at_fire_place(admitted, hold=None, origin_place=None)
     assert placed.hold is None and placed.origin_thread_id is None, placed
     assert placed.origin_seal_ids == admitted.origin_seal_ids and placed.memory_read_only
+    assert not placed.unattended_room, "it works in no room"
 
 
 def test_a_refused_routine_shows_only_a_person_facing_detail() -> None:
@@ -111,13 +115,14 @@ async def test_a_step_saves_its_snapshot_before_the_session_id(
     async def on_outputs(_outputs: object) -> None:
         calls.append("outputs")
 
+    monkeypatch.setattr(provider_routine, "delete_scope_origins", AsyncMock())
     monkeypatch.setattr(provider_routine, "bind_session", bind)
     monkeypatch.setattr(provider_routine, "turn_output_runtime", no_runtime)
     monkeypatch.setattr(provider_routine, "run_prepared_turn", stop)
     admission = cast("Any", SimpleNamespace(account_id=uuid.UUID(int=1), turn_ceiling_s=60))
     with pytest.raises(Stop):
         await run_provider_routine(
-            cast("Any", None),
+            cast("Any", MagicMock()),
             admission,
             routine_id=uuid.UUID(int=2),
             tenant_id=TENANT,

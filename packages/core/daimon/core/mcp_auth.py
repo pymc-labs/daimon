@@ -438,7 +438,7 @@ class DoorTokenFacts:
 @dataclass(frozen=True, slots=True)
 class SessionCredential:
     """A Managed Agents session's ordinary credential, once the token verifier has admitted it,
-    or that of a workflow step's turn on another `provider`, which the relay proves.
+    or that of a room routine's or workflow step's turn on another `provider`.
 
     It names a person, an agent and a session's grant. The rest of a `DoorAuthority` (the
     session row, the agent's name and the seals) comes from the running turn, so this

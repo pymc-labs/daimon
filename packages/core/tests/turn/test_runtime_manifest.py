@@ -400,7 +400,10 @@ def test_a_self_hosted_agent_asks_before_a_gated_call_whatever_the_switch_says(
         ("room", {"source_sealed": True}, False),
         ("room", {"origin_seal_ids": {"sealed"}}, False),
         ("room", {"relay_scoped": True}, False),
+        (routine_scope_thread(uuid.UUID(int=1)), {"unattended_room": True}, True),
         (routine_scope_thread(uuid.UUID(int=1)), {}, False),
+        ("room", {"unattended_room": True, "hold": object()}, False),
+        ("room", {"unattended_room": True, "origin_seal_ids": {"sealed"}}, True),
         ("dm:owner", {}, True),
         ("dm:owner", {"dm_routine_relay": object()}, True),
     ],
@@ -420,6 +423,7 @@ def test_hosted_receiver_places_keep_a_stable_list(thread_id, changes, eligible)
                 "source_sealed": False,
                 "origin_seal_ids": frozenset(),
                 "relay_scoped": False,
+                "unattended_room": False,
             }
             | changes
         )

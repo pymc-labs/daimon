@@ -109,10 +109,14 @@ _ROOM_SPACE = {
 }
 
 
-async def _start(world: World, *, declared: bool = True) -> None:
+async def _start(world: World, *, declared: bool = True, writes: tuple[str, ...] = ()) -> None:
     world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
     await world.start(
-        management=True, dm=True, declared=declared, reads=("read", _PERSONAL, _TEAMS)
+        management=True,
+        dm=True,
+        declared=declared,
+        reads=("read", _PERSONAL, _TEAMS),
+        writes=writes,
     )
     world.deps.settings.anthropic.api_key = SecretStr("sk-test")
     world.catalogue = json.dumps(
@@ -122,7 +126,7 @@ async def _start(world: World, *, declared: bool = True) -> None:
             "result": {
                 "tools": [
                     {"name": name, "inputSchema": {"type": "object"}}
-                    for name in ("read", _PERSONAL, _TEAMS)
+                    for name in ("read", _PERSONAL, _TEAMS, *writes)
                 ]
             },
         }
@@ -203,7 +207,7 @@ async def _tick(world: World, *, hosted_run=None) -> None:
         deps = replace(
             _fire_deps(**runtime)(),
             admit_provider_routine=AsyncMock(
-                return_value=SimpleNamespace(agent=world.admission.agent)
+                return_value=replace(world.admission, memory_read_only=True)
             ),
             run_provider_routine=hosted_run,
         )

@@ -26,6 +26,7 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import McpIdentitySettings
+from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     GEMINI_PINNED_MCP_LABEL,
@@ -38,9 +39,8 @@ from daimon.core.mcp_auth import (
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
-from daimon.core.provider_routine import ProviderRoutineRun
 from daimon.core.stores.domain import Role
-from daimon.core.turn.state import TurnState
+from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.template_mcp import current_workflow_step
 from daimon.core.turn_origin import current_execution_origin_id, turn_origin
 from mux.contracts.config import BackendConfig
@@ -69,16 +69,16 @@ from .test_workflow_step_data import (
     _step_ends,
 )
 
-_HOSTED = {
+HOSTED = {
     "openai": (PERSISTENT_WORKSPACE, "gpt-6-luna", OPENAI_TEMPLATE_MCP_LABEL),
     "gemini": (INLINE_REUSE, "gemini-3.8-flash", NO_CONFIRMATION_LABEL),
 }
 _NOT_IT = (False, REFUSE_UNVERIFIED_STEP_PLACE)
-each_provider = pytest.mark.parametrize("on", list(_HOSTED))
+each_provider = pytest.mark.parametrize("on", list(HOSTED))
 
 
-async def _set_backend(world: World, on: str) -> None:
-    profile, model, _ = _HOSTED[on]
+async def set_backend(world: World, on: str) -> None:
+    profile, model, _ = HOSTED[on]
     async with world.sessions.begin() as db:
         await set_channel_backend(
             db,
@@ -88,7 +88,7 @@ async def _set_backend(world: World, on: str) -> None:
 
 
 @asynccontextmanager
-async def _turn(
+async def provider_turn(
     world: World,
     thread_id: str,
     *,
@@ -132,6 +132,7 @@ async def _turn(
                     "chat_execution": True,
                     "surface": "provider_turn",
                     "workflow_execution": current_workflow_step(),
+                    "routine_fire": current_routine_fire(),
                     "template_turn": label in TEMPLATE_TURN_LABELS,
                 }
                 | (mint or {}),
@@ -153,34 +154,44 @@ async def _turn(
             world.shared_auth = before
 
 
-async def _hosted_flow(
+def provider_runs(
     world: World,
     on: str,
-    calls: Callable[[Flow], Awaitable[None]],
+    calls: Callable[[], Awaitable[None]],
     *,
-    run: Callable[..., Awaitable[ProviderRoutineRun]] | None = None,
-    **step: Any,
-) -> Flow:
-    """`calls` runs inside each turn of the step, which its provider's own runner (`run`) would
-    drive."""
+    mounted: bool = True,
+    **turn: Any,
+) -> AsyncMock:
+    """`calls` runs inside each turn, which the provider's own session and stream would drive."""
 
+    async def run(*_: Any, thread_id: str, **__: Any) -> Any:
+        async with provider_turn(world, thread_id, label=HOSTED[on][2], **turn):
+            await calls()
+        return SimpleNamespace(state=TurnState(content=[TextBlock("text", "Done.")]), outputs=None)
+
+    session = SimpleNamespace(
+        session_ref=None, ma_session_id="provider_session", hosted_receiver_mounted=mounted
+    )
+    sent = AsyncMock(side_effect=run)
+    world.monkeypatch.setattr(provider_routine, "bind_session", AsyncMock(return_value=session))
+    world.monkeypatch.setattr(provider_routine, "run_prepared_turn", sent)
+    world.monkeypatch.setattr(provider_routine, "turn_output_runtime", lambda *_, **__: None)
+    world.monkeypatch.setenv(DEFAULT_KEY_ENV[HOSTED[on][0].provider], "test")
+    return sent
+
+
+async def _hosted_flow(
+    world: World, on: str, calls: Callable[[Flow], Awaitable[None]], **step: Any
+) -> Flow:
     async def admit(*_: Any, **__: Any) -> Any:
         return replace(world.admission, memory_read_only=True)
 
-    async def turn(*_: Any, scope_id: str, on_session: Any, **__: Any) -> ProviderRoutineRun:
-        await on_session("provider_session")
-        async with _turn(world, scope_id, label=_HOSTED[on][2]):
-            await calls(flow)
-        return ProviderRoutineRun("Done.", TurnState(content=[]))
-
-    lane = ProviderLaneTurn(
-        SimpleNamespace(sessionmaker=world.sessions), admit=admit, run=run or turn
-    )
+    provider_runs(world, on, lambda: calls(flow))
+    lane = ProviderLaneTurn(SimpleNamespace(sessionmaker=world.sessions), admit=admit)
     if on == "openai":  # Its shell is always there, so a step needs its built-ins approved.
         step = {"builtins": "all"} | step
     flow = await _flow(world, provider=lane, **step)
-    world.monkeypatch.setenv(DEFAULT_KEY_ENV[_HOSTED[on][0].provider], "test")
-    await _set_backend(world, on)
+    await set_backend(world, on)
     return flow
 
 
@@ -214,7 +225,7 @@ async def test_a_step_reads_and_makes_only_its_scoped_write(
 
 
 async def _moved(flow: Flow) -> None:
-    await _set_backend(flow.world, "openai")
+    await set_backend(flow.world, "openai")
 
 
 async def _agent_not_listed(flow: Flow) -> None:
@@ -290,7 +301,7 @@ async def test_nothing_but_the_steps_own_turn_is_the_step(world: World) -> None:
             lane = await db.scalar(sql("SELECT thread_id FROM turn_origins"))
         own = {"thread_id": lane, "label": NO_CONFIRMATION_LABEL}
         for name, other in {"itself": {}, **_OTHERS}.items():
-            async with _turn(world, **(own | other)):
+            async with provider_turn(world, **(own | other)):
                 sent = [await flow.call(), await flow.call("move_item", _ARGS | {"title": name})]
             got[name] = [went for went, _ in sent]
 
@@ -377,20 +388,8 @@ async def test_a_step_whose_worker_is_lost_runs_again_only_if_it_changed_nothing
 
 
 async def test_a_step_that_names_company_data_does_not_start_without_it(world: World) -> None:
-    sent = AsyncMock()
-    world.monkeypatch.setattr(
-        provider_routine,
-        "bind_session",
-        AsyncMock(return_value=SimpleNamespace(hosted_receiver_mounted=False)),
-    )
-    world.monkeypatch.setattr(provider_routine, "run_prepared_turn", sent)
-    flow = await _hosted_flow(
-        world,
-        "gemini",
-        AsyncMock(),
-        run=provider_routine.run_provider_routine,
-        tools=["tools/read"],
-    )
+    flow = await _hosted_flow(world, "gemini", AsyncMock(), tools=["tools/read"])
+    sent = provider_runs(world, "gemini", AsyncMock(), mounted=False)
     await flow.start()
 
     assert await flow.step_status() == "ready", "it is tried again later"

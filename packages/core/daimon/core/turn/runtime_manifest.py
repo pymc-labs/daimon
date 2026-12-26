@@ -587,10 +587,16 @@ def _hosted_receiver_place(request: ProviderPreparationRequest) -> bool:
         and admission.shared_owner is None
         and not admission.shared_channel
         and not admission.source_shared
-        and not admission.source_sealed
-        and not admission.origin_seal_ids
         and not admission.relay_scoped
-        and routine_of_scope(request.thread_id) is None
+        # A run in a room uses company data there as on Claude, in a narrow room too.
+        and (
+            admission.unattended_room
+            or (
+                not admission.source_sealed
+                and not admission.origin_seal_ids
+                and routine_of_scope(request.thread_id) is None
+            )
+        )
     )
 
 

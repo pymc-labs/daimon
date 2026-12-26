@@ -821,6 +821,17 @@ async def delete_origin(
     await session.execute(delete(TurnOrigin).where(TurnOrigin.id == origin_id))
 
 
+async def delete_scope_origins(
+    session: AsyncSession, *, tenant_id: uuid.UUID, thread_id: str
+) -> None:
+    """End every turn left in an unattended run's own scope, whose grants go with them."""
+    await session.execute(
+        delete(TurnOrigin).where(
+            TurnOrigin.tenant_id == tenant_id, TurnOrigin.thread_id == thread_id
+        )
+    )
+
+
 async def request_thread_archive(
     session: AsyncSession, *, origin_id: uuid.UUID, thread_id: str, now: datetime
 ) -> bool:

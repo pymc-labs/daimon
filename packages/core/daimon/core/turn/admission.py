@@ -541,6 +541,8 @@ class Admission:
     recorded_identity: SessionIdentity | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
+    # An unattended run that works in a Discord channel or thread (`RoutineOrigin.reads_inside`).
+    unattended_room: bool = field(default=False, compare=False, repr=False)
     # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
     # and its usage is not charged (`daimon.core.turn.run.prepared_billing`).
     billing_exempt: ExemptReason | None = None

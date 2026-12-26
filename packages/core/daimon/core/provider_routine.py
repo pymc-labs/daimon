@@ -25,6 +25,7 @@ from daimon.core.routine_provider import routine_thread_id
 from daimon.core.routine_sandbox import RoutineSandbox, builtins_allowed, provider_run_matches_pin
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
 from daimon.core.stores.domain import Role
+from daimon.core.stores.turn_origins import delete_scope_origins
 from daimon.core.turn.admission import Admission, admit, counterpart_pin
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
@@ -232,7 +233,8 @@ def at_fire_place(
             origin_thread_id=origin_place.thread_id,
             origin_seal_ids=admission.origin_seal_ids | origin_place.seal_ids,
         )
-    return replace(admission, memory_read_only=True)
+    in_room = origin_place is not None and origin_place.reads_inside
+    return replace(admission, memory_read_only=True, unattended_room=in_room)
 
 
 async def with_routine_sandbox(
@@ -291,6 +293,9 @@ async def run_provider_routine(
     session without a data server.
     """
     scope_id = scope_id or routine_scope_thread(routine_id)
+    # A lost worker's turn may still run here. Once this run starts, it must not pass for it.
+    async with deps.sessionmaker.begin() as db:
+        await delete_scope_origins(db, tenant_id=tenant_id, thread_id=scope_id)
     deadline = turn_deadline(now=datetime.now(UTC), ceiling_s=admission.turn_ceiling_s)
     prepared = await bind_session(
         deps,

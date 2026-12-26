@@ -22,12 +22,11 @@ from daimon.core.door_selection import (
 from daimon.core.fire.subject import Subject
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.provider_routine import workflow_scope_thread
-from daimon.core.routine_provider import place_provider
+from daimon.core.routine_provider import live_turn_ends
 from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.identity import find_platform_principal, platform_external_ids
 from daimon.core.stores.lead_intake import workflow_execution_expiry
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.turn.unattended_capabilities import ServerTool
@@ -133,9 +132,8 @@ async def running_step(
     ):
         return None
     if credential.provider != MANAGED_AGENTS.provider:
-        ends_at = await _live_turn_ends(
-            db, credential, bound.subject, work=work, started_at=attempt.started_at
-        )
+        scope_id = workflow_scope_thread(work.run.id, lane_of(work))
+        ends_at = await live_turn_ends(db, credential, bound.subject, scope_id=scope_id)
         if ends_at is None:
             return None
         expires_at = min(expires_at, ends_at)
@@ -150,42 +148,6 @@ async def running_step(
         author,
         author_id,
     )
-
-
-async def _live_turn_ends(
-    db: AsyncSession,
-    credential: SessionCredential,
-    subject: Subject,
-    *,
-    work: StepWork,
-    started_at: datetime,
-) -> datetime | None:
-    """When the turn on OpenAI or Gemini behind the credential ends, None unless it is this
-    attempt's own live turn in the step's lane, with read-only memory, and the step still
-    runs on that provider. A turn a lost worker left is older than the next attempt."""
-    origin = await read_execution_origin(
-        db,
-        tenant_id=credential.tenant_id,
-        account_id=credential.account_id,
-        grant=credential.grant,
-        lock="none",
-    )
-    if (
-        isinstance(origin, str)
-        or origin.attended
-        or origin.helper_of is not None
-        or origin.memory_read_only is not True
-        or origin.thread_id != workflow_scope_thread(work.run.id, lane_of(work))
-        or origin.created_at < started_at
-    ):
-        return None
-    facts = replace(
-        subject, agent_id=origin.responder_ma_agent_id, agent_name=origin.responder_name
-    )
-    provider = await place_provider(
-        db, facts, platform=origin.platform, home=subject.home_channel_id
-    )
-    return origin.expires_at if provider == credential.provider else None
 
 
 async def _author(
