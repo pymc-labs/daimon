@@ -509,8 +509,9 @@ def test_percent_encoded_text_never_leaks_later_params(
         ("GET https://h/uploads/{token} -> https://h/uploads/" + "Zx9" * 10, "/uploads/"),
         ("see https://h/slack/file/eyJ0ZWFtIjoiVDEifQ.c2lnbmF0dXJlLXZhbHVl ok", "/slack/file/"),
         ("open /r/quarterly-review/2026/f47ac10b-58cc-4372-a567-0e02b2c3d479", "f47ac10b-58cc"),
+        ("model openrouter/deepseek/deepseek-v3.1-terminus failed", "deepseek-v3.1-terminus"),
     ],
-    ids=["upload-path", "signed-file-token", "uuid-and-slug-kept"],
+    ids=["upload-path", "signed-file-token", "uuid-and-slug-kept", "dotted-model-id-kept"],
 )
 def test_path_capability_tokens_are_redacted_in_text(text: str, kept: str) -> None:
     from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]

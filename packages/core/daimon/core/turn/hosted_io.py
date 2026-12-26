@@ -67,9 +67,11 @@ from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     DAIMON_UNREACHABLE,
+    MODEL_FORBIDDEN,
     MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
+    MODEL_OVERLOADED,
     MODEL_RATE_LIMITED,
     POOL_FULL,
     SANDBOX_LOST,
@@ -119,6 +121,8 @@ _TOLD_REASONS = frozenset(
         MODEL_RATE_LIMITED,
         MODEL_NO_CREDIT,
         MODEL_KEY_REFUSED,
+        MODEL_FORBIDDEN,
+        MODEL_OVERLOADED,
         THREAD_TOO_LONG,
         MODEL_INCOMPLETE,
         DAIMON_UNREACHABLE,
@@ -129,7 +133,11 @@ _TOLD_REASONS = frozenset(
 def root_failed(native_reason: str | None) -> ProviderError:
     """The error for an errored root; a reason the person is told of keeps its code."""
     return ProviderError(
-        "rate_limited" if native_reason == MODEL_RATE_LIMITED else "upstream",
+        "rate_limited"
+        if native_reason == MODEL_RATE_LIMITED
+        else "overloaded"
+        if native_reason == MODEL_OVERLOADED
+        else "upstream",
         retryable=False,
         native_code=native_reason if native_reason in _TOLD_REASONS else "host_root_failed",
     )
