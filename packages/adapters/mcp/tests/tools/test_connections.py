@@ -531,6 +531,7 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
         "share": (False, False),
         "review": (False, False),
         "ownerless": (False, False),
+        "publish": (False, False),
         "answers": (True, True),
         "routines": (True, True),
     }

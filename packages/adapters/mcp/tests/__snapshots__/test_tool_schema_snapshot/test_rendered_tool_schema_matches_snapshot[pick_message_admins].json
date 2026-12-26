@@ -1,17 +1,19 @@
 {
   "description": [
-    "Choose which admins get a kind of private message about connections. Admin only. Nobody",
-    "gets these until picked, and an admin who turned a kind off stays without it."
+    "Choose which admins get a kind of private message about connections or workflow publish",
+    "requests. Admin only. Nobody gets these until picked, and an admin who turned a kind off",
+    "stays without it."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
       "kind": {
-        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner).",
+        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner), publish (requests to publish a workflow).",
         "enum": [
           "share",
           "review",
-          "ownerless"
+          "ownerless",
+          "publish"
         ],
         "type": "string"
       },

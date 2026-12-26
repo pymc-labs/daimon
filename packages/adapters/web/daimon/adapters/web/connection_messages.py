@@ -1,19 +1,41 @@
-"""`/api/integrations/connections/messages`: which private messages about connections a person
-gets, and for an admin who gets the ones admins pick. The rules are `core.connections.messages`."""
+"""`/api/integrations/connections/messages`: which private messages about connections and publish
+requests a person gets, and for an admin who gets the ones admins pick. The rules are
+`core.connections.messages`. Open to anyone with Connections or Workflows, so it is reachable
+where Connections is off."""
 
 from __future__ import annotations
 
 import uuid
 from typing import Annotated
 
-from daimon.adapters.web.connections import Manager, User, asker_of, settled
+from daimon.adapters.web.caller import NOT_ALLOWED, WebCaller, current_caller, requires
+from daimon.adapters.web.connections import asker_of, settled
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.connections import messages
 from daimon.core.connections.model import Actor, Done, Refused
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 _SHOWN = 20
+
+
+async def _member(caller: Annotated[WebCaller, Depends(current_caller)]) -> WebCaller:
+    """Anyone who has Connections or Workflows here: publish requests are messaged where
+    Connections is off."""
+    if not {"connections.use", "workflows.view"} & caller.capabilities:
+        raise HTTPException(status_code=403, detail=NOT_ALLOWED)
+    return caller
+
+
+async def _manager(
+    _member: Annotated[WebCaller, Depends(_member)],
+    caller: Annotated[WebCaller, Depends(requires("integrations.manage"))],
+) -> WebCaller:
+    return caller
+
+
+User = Annotated[WebCaller, Depends(_member)]
+Manager = Annotated[WebCaller, Depends(_manager)]
 
 
 class Mine(BaseModel):
