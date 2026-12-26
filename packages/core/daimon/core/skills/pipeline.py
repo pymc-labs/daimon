@@ -4,18 +4,58 @@ from __future__ import annotations
 
 import shutil
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.defaults.report import ResourceOutcome
 from daimon.core.errors import DaimonError
-from daimon.core.skills.discover import discover_skills
+from daimon.core.skills.discover import DiscoveredSkill, discover_skills
 from daimon.core.skills.fetch import fetch_repo
 from daimon.core.skills.sync import sync_skills
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
+
+
+@asynccontextmanager
+async def fetched_skills(
+    http_client: httpx.AsyncClient,
+    *,
+    url: str,
+    branch: str = "main",
+    path: str = "",
+    token: str | None = None,
+    max_tarball_bytes: int = 50 * 1024 * 1024,
+    max_tarball_decompressed_bytes: int = 200 * 1024 * 1024,
+) -> AsyncIterator[list[DiscoveredSkill]]:
+    """The skills found in `path` of a repository's branch; the files stay until the block ends.
+
+    Raises:
+        DaimonError: If ``path`` escapes the repo root or does not exist.
+    """
+    result = await fetch_repo(
+        http_client,
+        url,
+        branch=branch,
+        token=token,
+        max_tarball_bytes=max_tarball_bytes,
+        max_tarball_decompressed_bytes=max_tarball_decompressed_bytes,
+    )
+    try:
+        discover_root = result.path / path if path else result.path
+        if path:
+            try:
+                discover_root.resolve().relative_to(result.path.resolve())
+            except ValueError as exc:
+                raise DaimonError(f"path {path!r} escapes the repository root") from exc
+            if not discover_root.exists():
+                raise DaimonError(f"path {path!r} not found in fetched repository")
+        yield discover_skills(discover_root)
+    finally:
+        shutil.rmtree(result.cleanup_dir, ignore_errors=True)
 
 
 async def run_skill_sync(
@@ -32,6 +72,7 @@ async def run_skill_sync(
     max_tarball_bytes: int = 50 * 1024 * 1024,
     max_tarball_decompressed_bytes: int = 200 * 1024 * 1024,
     sessions: async_sessionmaker[AsyncSession],
+    verify: Callable[[list[DiscoveredSkill]], Awaitable[None]] | None = None,
 ) -> list[ResourceOutcome]:
     """Fetch a GitHub repo, discover SKILL.md files, and sync them to MA.
 
@@ -59,6 +100,8 @@ async def run_skill_sync(
     . Defaults to the safe 50 MiB constant.
             max_tarball_decompressed_bytes: Decompressed size cap passed through to
                 ``fetch_repo``. Defaults to the safe 200 MiB constant.
+            verify: Called with the skills found, before any is imported; it raises to stop
+                the import. A confirmation uses it to import only what it was shown.
             sessions: Database sessions; with no Anthropic key the skills go to the
                 team's catalog library through them (see ``sync_skills``). Always
                 passed, since an install can lose its key.
@@ -66,24 +109,17 @@ async def run_skill_sync(
         Raises:
             DaimonError: If ``path`` escapes the repo root or does not exist.
     """
-    result = await fetch_repo(
+    async with fetched_skills(
         http_client,
-        url,
+        url=url,
         branch=branch,
+        path=path,
         token=token,
         max_tarball_bytes=max_tarball_bytes,
         max_tarball_decompressed_bytes=max_tarball_decompressed_bytes,
-    )
-    try:
-        discover_root = result.path / path if path else result.path
-        if path:
-            try:
-                discover_root.resolve().relative_to(result.path.resolve())
-            except ValueError as exc:
-                raise DaimonError(f"path {path!r} escapes the repository root") from exc
-            if not discover_root.exists():
-                raise DaimonError(f"path {path!r} not found in fetched repository")
-        found = discover_skills(discover_root)
+    ) as found:
+        if verify is not None:
+            await verify(found)
         return await sync_skills(
             client,
             found,
@@ -92,5 +128,3 @@ async def run_skill_sync(
             is_admin=is_admin,
             sessions=sessions,
         )
-    finally:
-        shutil.rmtree(result.cleanup_dir, ignore_errors=True)

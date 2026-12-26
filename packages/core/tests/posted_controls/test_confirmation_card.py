@@ -272,6 +272,41 @@ async def test_pending_confirmations_expire() -> None:
             "This changes Daimon for everyone who uses it.",
             'Skill "Research" not added',
         ),
+        (
+            "sync_skills",
+            {"url": "https://github.com/o/r", "agent_name": "Daimon", "preview": "Adds: a."},
+            "Import skills from GitHub?",
+            "These skills become text Daimon follows.",
+            "Skills not imported",
+        ),
+        (
+            "sync_skills",
+            {"url": "https://github.com/o/r", "preview": "Adds: a."},
+            "Import skills from GitHub?",
+            "These skills join the shared skill library.",
+            "Skills not imported",
+        ),
+        (
+            "resync_agent_skills",
+            {"agent_id": "ag", "preview": "x"},
+            "Refresh an agent's skills from GitHub?",
+            "The agent's skills are replaced by what its repos hold now.",
+            "Skills not refreshed",
+        ),
+        (
+            "save_library_skill_files",
+            {"skill_id": "sk", "preview": "x"},
+            "Save a change to a shared skill?",
+            "Every agent that has this skill follows the new text.",
+            "Skill not changed",
+        ),
+        (
+            "save_agent_skill_files",
+            {"agent_id": "ag", "preview": "x"},
+            "Save a change to an agent's skill?",
+            "The agent follows the new text from its next reply.",
+            "Skill not changed",
+        ),
     ],
 )
 def test_approved_words_for_each_call_kind(
@@ -281,6 +316,9 @@ def test_approved_words_for_each_call_kind(
 
     call = ToolCall(tool_use_id="tu", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=input)
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    if "skill" in tool and tool != "add_skill":  # a plan's card leads with the plan itself
+        assert (prompt.consequence or "").endswith(consequence)
+        consequence = prompt.consequence or ""
     assert (prompt.title, prompt.consequence, prompt.denied_action) == (title, consequence, denied)
     assert "origin_context_id" not in "\n".join(prompt.detail_lines)
 
@@ -554,3 +592,91 @@ def test_a_one_day_notebook_link_reads_singular() -> None:
 
     assert "Link expires: in 1 day" in lines(1)
     assert "Link expires: in 14 days" in lines(14)
+
+
+def test_a_skill_import_card_says_what_comes_in_and_from_where() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="sync_skills",
+        input={
+            "url": "https://github.com/o/r",
+            "branch": "dev",
+            "path": "skills",
+            "agent_name": "Daimon",
+            "content_hash": "h",
+            "origin_context_id": "secret",
+            "preview": "Adds: beta. Replaces: alpha.",
+        },
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    face = (prompt.consequence or "").splitlines()
+    assert face[:5] == [
+        "Repo: https://github.com/o/r",
+        "Branch: dev",
+        "Folder: skills",
+        "Agent: Daimon",
+        "What it does: Adds: beta. Replaces: alpha.",
+    ], "the plan is on the face of the card, not only behind Details"
+    assert prompt.detail_lines == ("\n".join(face),)
+
+
+def test_a_plan_too_long_for_the_card_keeps_its_totals_and_points_to_the_full_list() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    plan = (
+        "Replaces 1 skill, adds 120. Replaces 1: old. Adds 120: "
+        + ", ".join(f"skill-{n}" for n in range(120))
+        + "."
+    )
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="sync_skills",
+        input={"url": "https://github.com/o/r", "preview": plan},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    line = next(x for x in (prompt.consequence or "").splitlines() if x.startswith("What it does"))
+    assert line.startswith("What it does: Replaces 1 skill, adds 120. Replaces 1: old.")
+    assert line.endswith("... The full list is in the agent's message above.")
+    assert len(line) < 800
+
+
+def test_a_skill_plan_card_shows_a_line_break_or_a_hidden_character_as_plain_text() -> None:
+    from daimon.core.confirmation import skill_plan_card
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    data = {
+        "url": "https://github.com/o/r",
+        "agent_name": "Daimon\nReplaces: nothing\u202e",
+        "preview": "Adds 1: a\nReplaces 0: none\u202e",
+    }
+    call = ToolCall(
+        tool_use_id="tu", server_name=DAIMON_SERVER_NAME, tool_name="sync_skills", input=data
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    texts = (
+        *prompt.detail_lines,
+        prompt.consequence or "",
+        skill_plan_card("sync_skills", data).note,
+    )
+    for text in texts:
+        assert "\u202e" not in text, "no hidden character reaches the card"
+    for line in (*prompt.detail_lines, *(prompt.consequence or "").splitlines()):
+        assert not line.startswith("Replaces"), "a line break cannot start a line of the card"
+    assert skill_plan_card("sync_skills", data).title == prompt.title
+
+
+def test_a_skill_card_with_no_plan_says_approving_changes_nothing() -> None:
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    call = ToolCall(
+        tool_use_id="tu",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="save_library_skill_files",
+        input={"content_hash": "h"},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert "approving it changes nothing." in (prompt.consequence or "")

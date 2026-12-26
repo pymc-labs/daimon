@@ -268,6 +268,10 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "rotate_watch_key": "watch_id",
     "update_watch": "expected_revision",
     "add_skill": "content_hash",
+    "sync_skills": "content_hash",
+    "save_agent_skill_files": "content_hash",
+    "resync_agent_skills": "content_hash",
+    "save_library_skill_files": "content_hash",
     # Listing names no skill and changes nothing; adding one reaches the whole library.
     "add_server_skill": "skill",
     "lead_intake_resolve": "resolution",
@@ -1513,11 +1517,12 @@ def decide_tool_call(
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
     inner = unwrap_daimon_call(call, trusted_servers)
-    # A provider move's preview changes nothing: a stored ask on it (a self-hosted
-    # harness asks every confirmed tool) runs; only the confirming call asks.
+    # A preview changes nothing: a stored ask on it (a self-hosted harness asks every
+    # confirmed tool) runs; only the call that names the confirming field asks. This is
+    # the one rule for every tool in `CONFIRMED_DAIMON_TOOLS`, on every provider.
     preview = (
         inner.server_name in trusted_servers
-        and inner.tool_name in PROVIDER_MOVE_TOOLS
+        and inner.tool_name in CONFIRMED_DAIMON_TOOLS
         and inner.input.get(CONFIRMED_DAIMON_TOOLS[inner.tool_name]) is None
     )
     if call.permission == "ask" and verdict.outcome == "allow" and not preview:

@@ -827,6 +827,35 @@ async def test_ask_refuses_a_malformed_reach_plan_before_any_card(rig: Rig) -> N
     assert rig.posted == [], "no card is posted"
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["sync_skills", "save_agent_skill_files", "resync_agent_skills", "save_library_skill_files"],
+)
+async def test_a_skill_change_posts_the_plan_in_words_not_the_call_s_values(
+    rig: Rig, name: str
+) -> None:
+    """On OpenAI and Gemini the card is the one Claude's turn shows: its title and the plan, no
+    ids, no hash, and a large SKILL.md cannot make it too long to post."""
+    rig.extra = (name,)
+    _attach(rig)
+    args = {
+        "agent_id": "ag_secret",
+        "skill_id": "sk_secret",
+        "files": {"SKILL.md": "x" * 60_000},
+        "preview": "Replaces 1: notes. Adds 2: a, b.",
+    }
+    await _call(rig, rig.identity(), name, {"content_hash": "h" * 32, **args})
+
+    card = await _card(rig)
+    assert card.reference["values"] is False, "the call's values are not on the card"
+    assert str(card.reference["title"]).endswith("?")
+    assert card.reference["note"] and "Replaces 1: notes. Adds 2: a, b." in card.reference["note"]
+    ((_, _, sent),) = rig.posted
+    assert len(sent) < 3000, "a large file does not reach the posted card"
+    for raw in ("ag_secret", "sk_secret", "h" * 32, "xxxx", name):
+        assert raw not in sent, f"{raw} is not on the card"
+
+
 async def test_approve_moves_the_asking_turns_reach_tally_to_the_wake_turn_once(
     rig: Rig,
 ) -> None:
