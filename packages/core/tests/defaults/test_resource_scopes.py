@@ -461,7 +461,7 @@ def test_core_platform_scopes_are_limited_to_workspace_operations() -> None:
             ("mcp_vault_janitor.py", "archive_idle_relay_vaults"): 1,
             ("tenant_retirement.py", "deleters"): 1,
             # Lists vaults to find a deleted account's own by name, and deletes them.
-            ("purge.py", "_delete_account_vaults"): 1,
+            ("purge.py", "_delete_owed_vaults"): 1,
             ("mcp_credential_sweep.py", "sweep_stale_admin_credentials"): 1,
             # Lists vaults to find one agent's copies of a removed shared token;
             # credential reads and deletes use the vault owner's tenant scope.

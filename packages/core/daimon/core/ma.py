@@ -53,15 +53,13 @@ class SessionDeletionReport:
     `upstream_error` flags that enumeration/deletion aborted on an
     `anthropic.APIError` AFTER the DB purge committed — counts may
     undercount the sessions actually remaining upstream. Set by
-    `purge_account`, not by `delete_sessions_for_account` (which only
-    absorbs per-session status errors into `failed`). `vaults_left` says that a
-    vault of the account may still be there; its deletion stays queued.
+    `purge_principal`, not by `delete_sessions_for_account` (which only
+    absorbs per-session status errors into `failed`).
     """
 
     deleted: int = 0
     failed: int = 0
     upstream_error: bool = False
-    vaults_left: bool = False
 
 
 # Local alias for SDK ergonomics — short import for call sites. No
@@ -432,7 +430,7 @@ async def delete_sessions_for_account(
     """Hard-delete every MA session tagged for `account_id` under `tenant_id`.
 
     Enumeration: list the tenant's live and archived agents, then
-    sessions.list(agent_id=...) per agent, client-side filter on
+    sessions.list(agent_id=...) per agent, archived ones included, client-side filter on
     metadata[MA_METADATA_KEY_ACCOUNT] == str(account_id). Best-effort:
     per-session failures are counted, not raised. 404 = already gone
     (idempotent), counted as deleted.

@@ -65,6 +65,10 @@ class Vaults:
         return self.credentials.setdefault(stored["id"], stored)
 
     def _list(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
+        if int(request.url.params.get("limit", "1")) > 100:
+            # status observed 2026-12-25; synthetic message
+            error = {"type": "invalid_request_error", "message": "limit: must be at most 100"}
+            return httpx.Response(400, json={"type": "error", "error": error})
         # observed 2026-12-25: an archived vault is listed only when asked for
         archived = request.url.params.get("include_archived") == "true"
         return list_response([v for v in self.vaults.values() if archived or not v["archived_at"]])

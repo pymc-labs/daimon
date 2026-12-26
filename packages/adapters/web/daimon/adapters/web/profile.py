@@ -132,7 +132,7 @@ class DeleteBody(BaseModel):
 class DeleteReceiptOut(BaseModel):
     ok: Literal[True]
     receiver_cleanup_queued: bool
-    # What the clean-up at Anthropic has not finished, in the words the chat apps use.
+    # What Daimon is still deleting from Anthropic, in the words the chat apps use.
     warnings: list[str] = Field(default_factory=list[str])
 
 
@@ -487,7 +487,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         return DeleteReceiptOut(
             ok=True,
             receiver_cleanup_queued=result.receiver_cleanup_queued,
-            warnings=result.cleanup_warnings("Daimon"),
+            warnings=result.still_deleting("Daimon"),
         )
 
     return router

@@ -160,12 +160,14 @@ You can:
 - **Delete** your account and its linked personal records.
 
 Deletion covers every server, workspace and organisation linked to your
-account in this deployment. Daimon also tries to delete your conversations
-from Anthropic, and from OpenAI for conversations stored there. That can fail.
-If Daimon reports a failure, ask the operator to check and remove the rest.
-It also deletes the vaults Anthropic keeps for you, with your tool-server
-sign-ins and copies of agents' shared keys, including vaults Daimon no longer
-uses, and tries again until they are gone.
+account in this deployment. Daimon also deletes your data at Anthropic, except
+what the list below says stays.
+First go the vaults, with your tool-server sign-ins and copies of agents' shared
+keys, including vaults Daimon no longer uses. Your conversations go afterwards,
+because finding them can take some minutes. That includes conversations Daimon
+had archived. Daimon tells you what it is still deleting, and tries again if that
+fails. It tries once to delete your conversations stored at OpenAI. The operator
+can check there and remove the rest.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
@@ -186,8 +188,8 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
   confirm.
 - **Shared agents.** Their memory may mention you. Records they own stay, with
   the link to your account cleared.
-- **Anthropic.** Uploaded skill files stay. Transcripts remain if deletion
-  fails.
+- **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
+  keeps refusing to delete them; the operator can remove them.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.
   Blogs stay until deleted. Charts stay in the operator's object storage until
   its lifecycle rule removes them.

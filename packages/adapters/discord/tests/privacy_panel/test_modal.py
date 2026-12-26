@@ -19,7 +19,6 @@ from daimon.adapters.discord.privacy_panel.read import resolve_privacy_account
 from daimon.core.config import DoorServer
 from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError, StoreError
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import (
     AccountPurgeFailed,
     AccountPurgeResult,
@@ -119,8 +118,7 @@ def _make_purge_result(
     routines: int = 0,
     principal_links: int = 0,
     user_configs: int = 0,
-    sessions_deleted: int = 0,
-    sessions_failed: int = 0,
+    conversations_left: bool = False,
 ) -> AccountPurgeResult:
     return AccountPurgeResult(
         db=PurgeReport(
@@ -131,7 +129,7 @@ def _make_purge_result(
             principal_links=principal_links,
             user_configs=user_configs,
         ),
-        sessions=SessionDeletionReport(deleted=sessions_deleted, failed=sessions_failed),
+        conversations_left=conversations_left,
     )
 
 
@@ -374,9 +372,7 @@ async def test_on_submit_success_edits_message_into_controls_less_post_delete_vi
     _set_typed(modal, "carlos")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
-        AsyncMock(
-            return_value=_make_purge_result(accounts=1, platform_principals=1, sessions_deleted=2)
-        ),
+        AsyncMock(return_value=_make_purge_result(accounts=1, platform_principals=1)),
     )
     interaction = _make_interaction_with_response()
     await modal.on_submit(interaction)
@@ -393,15 +389,15 @@ async def test_on_submit_success_edits_message_into_controls_less_post_delete_vi
     assert "embed" not in edit_kwargs, "V2 edit must not carry an embed kwarg"
 
 
-async def test_on_submit_success_view_reflects_upstream_session_deletion(
+async def test_on_submit_success_view_says_what_is_still_deleted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The post-delete view passed to edit_message includes session deletion counts."""
+    """The post-delete view passed to edit_message says what Daimon still deletes."""
     modal = _make_modal(user_name="carlos")
     _set_typed(modal, "carlos")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
-        AsyncMock(return_value=_make_purge_result(accounts=1, sessions_deleted=3)),
+        AsyncMock(return_value=_make_purge_result(accounts=1, conversations_left=True)),
     )
     interaction = _make_interaction_with_response()
     await modal.on_submit(interaction)
@@ -410,15 +406,13 @@ async def test_on_submit_success_view_reflects_upstream_session_deletion(
     view_text = "\n".join(
         item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)
     )
-    assert "3 conversation transcript(s) deleted" in view_text, (
-        f"Post-delete view must report session transcript deletion count; got {view_text!r}"
-    )
+    assert "is still deleting your conversations from Anthropic." in view_text
 
 
-async def test_on_submit_logs_purge_completion_with_upstream_counts_and_without_pii(
+async def test_on_submit_logs_purge_completion_with_counts_and_without_pii(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T-29-13 / D-AUDIT-02: log.info('privacy.delete.completed', ...) has counts + upstream, no PII."""
+    """T-29-13 / D-AUDIT-02: log.info('privacy.delete.completed', ...) has counts, no PII."""
     modal = _make_modal(user_name="carlos")
     _set_typed(modal, "carlos")
     monkeypatch.setattr(
@@ -431,8 +425,6 @@ async def test_on_submit_logs_purge_completion_with_upstream_counts_and_without_
                 routines=2,
                 principal_links=1,
                 user_configs=1,
-                sessions_deleted=3,
-                sessions_failed=1,
             )
         ),
     )
@@ -459,12 +451,10 @@ async def test_on_submit_logs_purge_completion_with_upstream_counts_and_without_
         "links",
         "user_skills",
         "mcp_tokens",
-        "sessions_deleted",
-        "sessions_failed",
     }, (
         "D-AUDIT-02: log kwargs must be EXACTLY "
         "{account_id, principals, routines, links, user_skills, "
-        "mcp_tokens, sessions_deleted, sessions_failed}; "
+        "mcp_tokens}; "
         f"got {log_keys}. Extra/missing keys break the no-PII contract."
     )
     # Explicit PII-key absence checks:
@@ -479,8 +469,6 @@ async def test_on_submit_logs_purge_completion_with_upstream_counts_and_without_
     assert log_kwargs["principals"] == 1, "log principals = cli_principals + platform_principals"
     assert log_kwargs["routines"] == 2
     assert log_kwargs["links"] == 1
-    assert log_kwargs["sessions_deleted"] == 3, "log sessions_deleted must be the upstream count"
-    assert log_kwargs["sessions_failed"] == 1, "log sessions_failed must be the upstream count"
 
 
 async def test_on_submit_mismatch_does_not_emit_completion_log(

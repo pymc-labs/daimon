@@ -31,7 +31,6 @@ from daimon.adapters.slack.privacy_panel.submit import (
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.config import DoorServer
 from daimon.core.errors import DaimonError, StoreError
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import (
     AccountPurgeFailed,
     AccountPurgeResult,
@@ -553,10 +552,8 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
     monkeypatch.setattr(submit_module, "purge_account", real_purge)
     monkeypatch.setattr("daimon.core.purge.anthropic_configured", lambda _: True)
     monkeypatch.setattr(
-        "daimon.core.purge.retry_account_session_delete",
-        AsyncMock(
-            return_value=SessionDeletionReport(failed=int(incomplete)),
-        ),
+        "daimon.core.purge._delete_owed_vaults",
+        AsyncMock(return_value=not incomplete),
     )
     monkeypatch.setattr(
         "daimon.core.purge.delete_personal_memory_stores_for_account", AsyncMock(return_value=True)
@@ -609,7 +606,7 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
         )
         == 1
     )
-    assert ("could not delete 1 chat transcript" in rendered) is incomplete
+    assert ("still deleting your saved sign-ins" in rendered) is incomplete
     async with sm() as session:
         assert await erasure_work.pending_ids(session) == ()
 

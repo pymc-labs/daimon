@@ -677,8 +677,12 @@ def _handle_session_list(state: FakeSessionsState, request: httpx.Request) -> ht
     unknown = sorted(set(params.keys()) - _SESSION_LIST_PARAMS)
     if unknown:
         return _error_response(400, f"Unknown query parameter(s): {unknown}")
+    if int(params.get("limit", "1")) > 100:  # status observed 2026-12-25; synthetic message
+        return _error_response(400, "limit: must be at most 100")
 
     agent_id = params.get("agent_id")
+    # observed 2026-12-25: an archived session is listed only when asked for, and deleting
+    # it answers `session_deleted`; a read afterwards answers 404
     include_archived = params.get("include_archived") == "true"
     statuses = set(params.get_list("statuses[]")) or None
 

@@ -7,18 +7,18 @@ The expected facts were seen in live calls made by hand on 2026-12-25. This
 file has been checked against a stand-in only.
 """
 
-import asyncio
 import sys
 import uuid
 from pathlib import Path
 from typing import NoReturn
 
 import httpx
-from anthropic import APIConnectionError, APIError, APIStatusError, AsyncAnthropic
+from anthropic import AsyncAnthropic
 from daimon.testing.anthropic_ledger import recording_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from answer import cannot_ask, compare, key
+from answer import compare, key
+from ask_anthropic import asked, status
 
 
 async def _listed(client: AsyncAnthropic, vault_id: str) -> dict[str, bool]:
@@ -47,15 +47,10 @@ async def look(
             },
         )
         answer = (await vaults.delete(held.id)).model_dump(mode="json")
-        again: dict[str, int] = {}
-        for call, repeat in (("read", vaults.retrieve), ("delete", vaults.delete)):
-            try:
-                await repeat(held.id)
-                again[call] = 200
-            except APIStatusError as error:
-                if error.status_code in {407, 408, 429} or error.status_code >= 500:
-                    raise
-                again[call] = error.status_code
+        again = {
+            "read": await status(vaults.retrieve(held.id)),
+            "delete": await status(vaults.delete(held.id)),
+        }
 
         kept = await vaults.create(display_name=name)
         await vaults.archive(kept.id)
@@ -69,23 +64,12 @@ async def look(
             "a deleted vault answers": again,
             "an archived vault is listed": archived,
             "a deleted archived vault is listed": await _listed(client, kept.id),
+            "a page of 101 answers": await status(vaults.list(limit=101)),
         }
 
 
 def run(api_key: str, transport: httpx.AsyncBaseTransport | None = None) -> NoReturn:
-    try:
-        seen = asyncio.run(look(api_key, transport))
-    except (APIError, RuntimeError) as error:
-        # If cleanup failed, the ledger names the resource and chains its API error.
-        failure = error.__cause__ if isinstance(error, RuntimeError) else error
-        if isinstance(failure, APIStatusError) and (
-            failure.status_code in {407, 408, 429} or 500 <= failure.status_code < 600
-        ):
-            cannot_ask(str(error) if failure is not error else f"HTTP {failure.status_code}")
-        if isinstance(failure, APIConnectionError):
-            cannot_ask(str(error) if failure is not error else type(failure).__name__)
-        raise
-    compare(__file__, seen)
+    compare(__file__, asked(look(api_key, transport)))
 
 
 if __name__ == "__main__":

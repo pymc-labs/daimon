@@ -323,12 +323,7 @@ def build_post_delete_view(
         rows.append(f"• ✓ {result.db.github_user_links} GitHub account(s) unlinked")
     if result.db.accounts > 0:
         rows.append("• ✓ Account removed")
-    if result.sessions.deleted > 0:
-        rows.append(
-            f"• ✓ {result.sessions.deleted} conversation transcript(s) deleted from Anthropic"
-        )
-    warnings = result.cleanup_warnings(escape_mrkdwn(display_name))
-    rows += [f"• {warning}" for warning in warnings]
+    rows += [f"• {line}" for line in result.still_deleting(escape_mrkdwn(display_name))]
     if result.receiver_cleanup_queued:
         rows.append(f"• {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown.
@@ -339,20 +334,12 @@ def build_post_delete_view(
         "• The GitHub-side OAuth authorization stays on your GitHub account"
         " — revoke it at github.com/settings/applications.",
     ]
-    incomplete = result.sessions.failed > 0 or result.sessions.upstream_error
-    title = "⚠ Deletion incomplete" if warnings else "✅ Account deleted"
-    if incomplete:
-        introduction = (
-            f"*{title}*\n"
-            f"Your {escape_mrkdwn(display_name)} account was deleted, "
-            "but chat transcript deletion is incomplete."
-        )
-    else:
-        introduction = (
-            f"*{title}*\n"
-            f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"
-            f"You can start again by using {escape_mrkdwn(display_name)}."
-        )
+    title = "✅ Account deleted"
+    introduction = (
+        f"*{title}*\n"
+        f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"
+        f"You can start again by using {escape_mrkdwn(display_name)}."
+    )
 
     return {
         "type": "modal",

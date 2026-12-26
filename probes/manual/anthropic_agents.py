@@ -7,18 +7,17 @@ The expected facts come from the former live contract assertions. They have
 been checked against a stand-in for this probe.
 """
 
-import asyncio
 import sys
 import uuid
 from pathlib import Path
 from typing import NoReturn
 
 import httpx
-from anthropic import APIConnectionError, APIError, APIStatusError
 from daimon.testing.anthropic_ledger import recording_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from answer import cannot_ask, compare, key
+from answer import compare, key
+from ask_anthropic import asked
 
 
 async def look(
@@ -48,19 +47,7 @@ async def look(
 
 
 def run(api_key: str, transport: httpx.AsyncBaseTransport | None = None) -> NoReturn:
-    try:
-        seen = asyncio.run(look(api_key, transport))
-    except (APIError, RuntimeError) as error:
-        # If cleanup failed, the ledger names the resource and chains its API error.
-        failure = error.__cause__ if isinstance(error, RuntimeError) else error
-        if isinstance(failure, APIStatusError) and (
-            failure.status_code in {407, 408, 429} or 500 <= failure.status_code < 600
-        ):
-            cannot_ask(str(error) if failure is not error else f"HTTP {failure.status_code}")
-        if isinstance(failure, APIConnectionError):
-            cannot_ask(str(error) if failure is not error else type(failure).__name__)
-        raise
-    compare(__file__, seen)
+    compare(__file__, asked(look(api_key, transport)))
 
 
 if __name__ == "__main__":

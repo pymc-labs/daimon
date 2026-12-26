@@ -128,7 +128,7 @@ def confirm_card(
 
 def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
     """What the purge removed, plus the carve-outs that always apply."""
-    db, sessions = result.db, result.sessions
+    db = result.db
     rows = (
         (db.platform_principals + db.cli_principals, "linked account(s) removed"),
         (db.routines, "routine(s) cancelled"),
@@ -138,25 +138,15 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
         (db.github_user_links, "GitHub account(s) unlinked"),
         (db.microsoft_user_tokens, "Microsoft connection removed"),
         (db.accounts, "account removed"),
-        (sessions.deleted, "conversation transcript(s) deleted from Anthropic"),
     )
     lines = [f"✓ {count} {label}" for count, label in rows if count > 0]
-    warnings = result.cleanup_warnings(bot)
-    lines += warnings
+    lines += result.still_deleting(bot)
     if result.receiver_cleanup_queued:
         lines.append(RECEIVER_DELETE_RECEIPT)
     return text_card(
-        "⚠ Deletion incomplete" if warnings else "✅ Account deleted",
-        (
-            f"Your {bot} account was deleted, but chat transcript deletion is incomplete."
-            if sessions.failed > 0 or sessions.upstream_error
-            else f"Your {bot} account has been deleted."
-        ),
-        *(
-            []
-            if sessions.failed > 0 or sessions.upstream_error
-            else [f"You can start again by using {bot}."]
-        ),
+        "✅ Account deleted",
+        f"Your {bot} account has been deleted.",
+        f"You can start again by using {bot}.",
         *lines,
         _KEPT[1],
     )

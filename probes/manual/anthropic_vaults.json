@@ -7,6 +7,7 @@
     "delete": 404,
     "read": 404
   },
+  "a page of 101 answers": 400,
   "an archived vault is listed": {
     "by default": false,
     "with include_archived": true
