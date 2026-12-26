@@ -206,7 +206,7 @@ class _Verbatim(ToolResult):
     _raw: CallToolResult = PrivateAttr()
 
     def __init__(self, raw: CallToolResult) -> None:
-        super().__init__(content=[TextContent(type="text", text="")])
+        super().__init__(content=[TextContent(type="text", text="")], is_error=raw.is_error)
         self._raw = raw
 
     def to_mcp_result(self) -> CallToolResult:  # pyright: ignore[reportIncompatibleMethodOverride]
