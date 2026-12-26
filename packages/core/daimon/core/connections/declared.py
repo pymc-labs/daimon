@@ -78,10 +78,17 @@ def _kept_to_spaces(server: SignedIdentityServer) -> bool:
     return isinstance(server, DoorServer)
 
 
-def reads_of(identity: McpIdentitySettings) -> list[tuple[SignedIdentityServer, frozenset[str]]]:
-    """The servers kept to Spaces, each with the tools its declaration says only read."""
+def kinds_of(
+    identity: McpIdentitySettings,
+) -> list[tuple[SignedIdentityServer, frozenset[str], frozenset[str]]]:
+    """The servers kept to Spaces, each with the tools its declaration says only read, and with
+    those it says change something."""
     return [
-        (server, frozenset(name for name, kind in server.door.tools if kind == "read"))
+        (
+            server,
+            frozenset(name for name, kind in server.door.tools if kind == "read"),
+            frozenset(name for name, kind in server.door.tools if kind != "read"),
+        )
         for server in identity.doors
     ]
 
@@ -307,11 +314,11 @@ __all__ = [
     "declared_policy",
     "every",
     "fit",
+    "kinds_of",
     "limits",
     "looks_declared",
     "mixes_alphabets",
     "own_card_server",
-    "reads_of",
     "refresh",
     "server_of",
     "servers",

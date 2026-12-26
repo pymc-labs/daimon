@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, cast
 from uuid import UUID
 
+import structlog
 from daimon.core._models import (
     Account,
     CliPrincipal,
@@ -19,6 +20,7 @@ from daimon.core._models import (
     WorkspaceMemberSync,
 )
 from daimon.core.signed_contents import is_canonical_id
+from daimon.core.stores import external_ids
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     CliPrincipalRow,
@@ -28,8 +30,11 @@ from daimon.core.stores.domain import (
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
+
+log = structlog.get_logger(__name__)
 
 
 async def get_or_create_cli_principal(
@@ -59,7 +64,9 @@ async def get_or_create_cli_principal(
 async def get_or_create_platform_principal(
     session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, external_id: str
 ) -> PlatformPrincipalRow:
-    """Reuse the tenant's principal, including when another transaction creates it."""
+    """Reuse the tenant's principal, including when another transaction creates it.
+
+    A new account takes the ties held for its chat user in the same transaction."""
     lookup = select(PlatformPrincipal).where(
         PlatformPrincipal.tenant_id == tenant_id,
         PlatformPrincipal.platform == platform,
@@ -95,7 +102,32 @@ async def get_or_create_platform_principal(
         # READ COMMITTED gives this statement a fresh snapshot of the winner.
         # Only the named uniqueness conflict is ignored; other errors propagate.
         orm = (await session.execute(lookup)).scalar_one()
-    return PlatformPrincipalRow.model_validate(orm)
+        return PlatformPrincipalRow.model_validate(orm)
+    principal = PlatformPrincipalRow.model_validate(orm)
+    await _take_held_ties(session, principal)
+    return principal
+
+
+async def _take_held_ties(session: AsyncSession, principal: PlatformPrincipalRow) -> None:
+    """Move the ties held for a new account's chat user onto it. The person's message goes on
+    without them when that fails: the ties stay held, and importing again adds them."""
+    try:
+        async with session.begin_nested():
+            await external_ids.apply_pending(
+                session,
+                tenant_id=principal.tenant_id,
+                platform=principal.platform,
+                platform_user_id=principal.external_id,
+                account_id=principal.account_id,
+            )
+    except SQLAlchemyError as exc:
+        # The error's own text can hold the tie's value, such as an email.
+        log.warning(
+            "identity.held_links_not_moved",
+            tenant_id=str(principal.tenant_id),
+            account_id=str(principal.account_id),
+            error_type=type(exc).__name__,
+        )
 
 
 async def create_platform_principal(
