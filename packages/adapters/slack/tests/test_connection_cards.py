@@ -94,7 +94,7 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .conftest import CHAT_OK_PAYLOAD, FakeSlackWebClient, shown_text
+from .conftest import FakeSlackWebClient, shown_text
 from .credential_helpers import _EPHEMERAL_URL, _VIEWS_OPEN_URL, _chat_updates
 
 _TEAM, _CHANNEL, _CARD_TS, _THREAD = "T_CONN", "C_CONN", "1700000002.000200", "1700000001.000100"
@@ -492,26 +492,10 @@ _WRITE = ToolCall(
 )
 
 
-def _hold_post_answers(mock: Any) -> asyncio.Event:
-    """Slack shows a posted message at once but answers the post call late: the request is
-    seen by `posted()` and the card can be pressed before Daimon has Slack's answer."""
-    for key, found in list(mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
-        if getattr(found, "url_or_pattern", None) == _POST_URL:
-            del mock._matches[key]  # pyright: ignore[reportPrivateUsage]
-    release = asyncio.Event()
-
-    async def late(_url: Any, **_: object) -> CallbackResult:
-        await release.wait()
-        return CallbackResult(payload=CHAT_OK_PAYLOAD)
-
-    mock.post(_POST_URL, callback=late, repeat=True)
-    return release
-
-
 async def _press_the_card_in_a_private_chat(
     scene: Scene, call: ToolCall, title: str, answer: int, result: str, *, late_post: bool
 ) -> None:
-    release = _hold_post_answers(scene.slack.mock) if late_post else None
+    release = scene.slack.hold_post_answers() if late_post else None
     await scene.press(MEMBER, await scene.card(MEMBER))
     chat = await _Private.of(scene)
     chat.rooms.calls.append(call)
@@ -537,13 +521,14 @@ async def _press_the_card_in_a_private_chat(
     assert title in shown_text(card), shown_text(card)
     [buttons] = [b for a in card["attachments"] for b in a["blocks"] if b["type"] == "actions"]
     press = {"action_id": buttons["elements"][answer]["action_id"]}
+    other = {"action_id": buttons["elements"][1 - answer]["action_id"]}
     if release is None:
         await _press_twice(scene, chat, press)
     else:  # both presses are made while Slack's answer to the post is held back
         admin, person = (
             asyncio.create_task(scene.runtime.confirmations.handle_click(click))
             for click in (
-                scene.click(ADMIN, press, channel="D_MEMBER"),
+                scene.click(ADMIN, other, channel="D_MEMBER"),  # an admin pressing the other button
                 scene.click(MEMBER, press, channel="D_MEMBER"),
             )
         )

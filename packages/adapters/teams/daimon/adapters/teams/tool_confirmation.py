@@ -250,13 +250,14 @@ class TeamsConfirmationCards:
         *,
         feed: ActivityFeed | None = None,
         direct: DirectChats | None = None,
+        post_wait_s: float = 1.5,
     ) -> None:
         self._sender = sender
         self._feed = feed
         self._direct = direct
         # A press is answered inside Teams' 5 s invoke window, which an admin card's own
         # check (database and Graph) already uses: the wait stays short.
-        self._controls = PostedConfirmations[_PostedCard](post_wait_s=1.5)
+        self._controls = PostedConfirmations[_PostedCard](post_wait_s=post_wait_s)
         self._always_tasks: set[asyncio.Task[None]] = set()
 
     def hook(
