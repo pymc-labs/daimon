@@ -74,7 +74,7 @@ class DaimonDiscordProvider(DiscordProvider):
                 raise
             # The person took the access back, for one: only a new sign-in helps.
             raise TokenError(
-                "invalid_grant", "Discord no longer accepts this sign-in. Sign in again."
+                "invalid_grant", "This sign-in no longer works. Sign in again."
             ) from None
         tenants = await resolve_hub_tenants(
             self._session_factory, platform="discord", platform_user_id=user_id, workspaces=guilds
