@@ -1,0 +1,1 @@
+- **Self-hosted agents can install and use Python packages.** `pip install` now puts a package where the agent's Python finds it. The agent's shell also has `curl`, `jq`, `pdftotext`, `ps`, `unzip` and `zip`. It is told which document and data libraries it already has, how long a command may run, and that a command's background processes stop with it.

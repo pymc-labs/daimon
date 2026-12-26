@@ -55,6 +55,9 @@ async def test_builtin_definitions_keep_their_agents_sdk_shape(tmp_path: Path) -
     context, _ = recording(tmp_path)
     tools = {name: agents_sdk_tool(tool) for name, tool in (await tools_of(context)).items()}
     assert list(tools) == ["bash", "read", "write", "edit", "glob", "grep"]
+    told = tools["bash"].description
+    assert "at most 300 seconds" in told and "stopped when it returns" in told
+    assert "pypdf" in told, "a model reads a PDF with what the image has only when told"
     read = tools["read"]
     assert read.description == "read in the persistent workspace"
     assert read.strict_json_schema

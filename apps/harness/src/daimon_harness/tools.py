@@ -8,6 +8,8 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import cache
+from importlib.util import find_spec
 from itertools import count
 from typing import cast
 
@@ -22,7 +24,7 @@ from .credentials import RESERVED_SERVER, mcp_headers
 from .errors import HarnessError, ToolErrorResult
 from .outputs import outputs_note, own_paths
 from .relay import settle
-from .runtime import TurnContext, current_thread
+from .runtime import COMMAND_S, TurnContext, current_thread
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 logger = logging.getLogger("daimon_harness.tools")
@@ -91,6 +93,24 @@ async def gated(
 
 def properties(**fields: str) -> dict[str, JsonValue]:
     return {name: {"type": kind} for name, kind in fields.items()}
+
+
+@cache
+def libraries() -> str:
+    """The image's document and data libraries, which a model otherwise does not look for."""
+    names = {
+        "pandas": "pandas",
+        "matplotlib": "matplotlib",
+        "pymc": "PyMC",
+        "openpyxl": "openpyxl",
+        "pypdf": "pypdf",
+        "pdfplumber": "pdfplumber",
+        "docx": "python-docx",
+        "pptx": "python-pptx",
+        "reportlab": "reportlab",
+    }
+    found = [label for name, label in names.items() if find_spec(name)]
+    return f" Its Python has {', '.join(found)}; `pip install` adds more." if found else ""
 
 
 def builtin_tools(context: TurnContext) -> list[HarnessTool]:
@@ -163,8 +183,16 @@ def builtin_tools(context: TurnContext) -> list[HarnessTool]:
         return await search("grep", args)
 
     text = "in the persistent workspace"
+    seconds = context.request.limits.command_s or COMMAND_S
     return [
-        tool("bash", f"bash {text}", properties(command="string"), ["command"], bash),
+        tool(
+            "bash",
+            f"Run a shell command {text}, for at most {seconds:g} seconds. Anything it leaves "
+            f"running, in the background too, is stopped when it returns.{libraries()}",
+            properties(command="string"),
+            ["command"],
+            bash,
+        ),
         tool("read", f"read {text}", properties(path="string"), ["path"], read),
         tool(
             "write",
