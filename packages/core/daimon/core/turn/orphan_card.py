@@ -119,13 +119,6 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
         return OrphanTurn(False)
 
 
-async def completed_orphan_text(
-    anthropic_client: AsyncAnthropic, row: ThreadSessionRow
-) -> str | None:
-    """The answer of a successful current turn, if the provider holds one."""
-    return (await read_orphan_turn(anthropic_client, row)).text
-
-
 @dataclass(frozen=True)
 class OrphanCardDecision:
     """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so."""

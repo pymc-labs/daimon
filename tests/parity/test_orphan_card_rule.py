@@ -47,7 +47,7 @@ def test_no_adapter_keeps_its_own_reader_of_the_finished_text() -> None:
             for n in ast.walk(ast.parse(path.read_text()))
             if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
         }
-        assert "completed_orphan_text" not in defined, path
+        assert "read_orphan_turn" not in defined, path
 
 
 @pytest.mark.parametrize("platform", sorted(_NO_CARD_READ))
