@@ -205,13 +205,14 @@ def register_agent_company_data_tools(
         return digest(session_setup(agent))
 
     async def _target(
-        auth: AuthIdentity, driver: AgentChatDriver, server: str | None, agent_id: str
+        auth: AuthIdentity, driver: AgentChatDriver, server: str | None
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
         try:
-            sources = (await look(runtime, auth)).sources
+            found = await look(runtime, auth)
         except ToolError:
-            sources = ()
+            found = None
+        sources = () if found is None else found.sources
         names = {source.reach.connection.signed_server for source in sources}
         mine = [
             target
@@ -232,7 +233,7 @@ def register_agent_company_data_tools(
                 # Giving the agent the server back must not bring a permission back.
                 await files.agent_gone(driver, target)
             note("refused", "connection")
-            if mine and not await _theirs_alone(auth, agent_id):
+            if mine and found is not None and found.missing == NOT_YOURS_ALONE:
                 raise ToolError(NOT_YOURS_ALONE)
             raise ToolError(refusal_answer("connection")[1])
         return targets[0]
@@ -243,7 +244,7 @@ def register_agent_company_data_tools(
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
         session_id, driver, token, agent = await _driver(auth)
-        return session_id, driver, token, await _target(auth, driver, server, str(agent.id)), agent
+        return session_id, driver, token, await _target(auth, driver, server), agent
 
     async def _call(
         driver: AgentChatDriver,

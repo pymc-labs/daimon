@@ -550,6 +550,20 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
         # What erasing the owner's account leaves.
         await db.execute(text("UPDATE agent_owner SET owner_account_id = NULL"))
     assert await refused_with_a_next_step(), "nobody can say who can change it"
+
+    async def switch(value: str) -> None:
+        async with chat.room.sessions.begin() as db:
+            await set_feature_value(
+                db, tenant_id=chat.room.tenant_id, target=FeatureTarget("workspace"),
+                key="connections", value=value, set_by=None, surface="cli",
+            )  # fmt: skip
+
+    await switch("off")
+    refused, said = await chat.call(
+        "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
+    )
+    assert refused and NOT_YOURS_ALONE not in said, "an agent of their own would not help here"
+    await switch("on")
     assert "tools/call" not in chat.seen
 
     await give_to(chat.person.account_id)
