@@ -191,7 +191,6 @@ async def test_live_vault_ids_reads_every_page_and_keeps_only_unarchived_visible
         b"",
         b"not json",
         b'{"next_page": null}',
-        b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}]}',
         b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}], "next_page": ""}',
         b'{"data": {"id": "s"}, "next_page": null}',
         b'{"data": [{"archived_at": null, "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
@@ -221,6 +220,28 @@ async def test_live_vault_ids_raises_on_an_unreadable_page(body: bytes) -> None:
             _ = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
     assert isinstance(error.value.__cause__, APIResponseValidationError)
     assert "not json" not in repr(error.value.__cause__.__dict__)
+    transport.assert_consumed()
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+async def test_live_vault_ids_ends_on_a_last_page_without_next_page(pages: int) -> None:
+    """The API leaves a cursor out when there is none: `prev_page` first, `next_page` last."""
+    bodies: list[dict[str, object]] = [
+        {"data": [_wire(id=f"s{n}", vault_ids=[f"v_{n}"])]} for n in range(pages)
+    ]
+    for n, body in enumerate(bodies):
+        if n:
+            body["prev_page"] = f"cursor-{n - 1}"
+        if n < pages - 1:
+            body["next_page"] = f"cursor-{n + 1}"
+    transport = ScriptedTransport()
+    for body in bodies:
+        transport.queue(ScriptedReply("GET", "/v1/sessions", httpx.Response(200, json=body)))
+    granted = frozenset({("session", f"s{n}") for n in range(pages)})
+    async with transport.client() as client:
+        port = AnthropicSessions(client, "org", ResourceAuthorization(SCOPE, granted))
+        ids = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
+    assert ids == [f"v_{n}" for n in range(pages)], "every page is read, and the walk ends"
     transport.assert_consumed()
 
 

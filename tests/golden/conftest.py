@@ -17,9 +17,9 @@ from daimon.testing.pytest_plugin import plain_cards as plain_cards
 _RE_RECORDED = (
     "approval_card, approval_card_discord, billing_replay, blocked_balance, blocked_cap, "
     "cancel_mid_stream, ceiling, cold_discord, cold_slack, dead_session, dm_delivery, dm_turn, "
-    "handoff_continuation, mcp_continue_turn, mcp_degraded, mcp_start_turn, plain_discord, "
-    "plain_slack, plain_turn, rate_limit, reconnect, scheduler_run, sealed_channel, tool_use, "
-    "wake_continuation"
+    "handoff_continuation, handoff_full, handoff_transcript, mcp_continue_turn, mcp_degraded, "
+    "mcp_start_turn, plain_discord, plain_slack, plain_turn, rate_limit, reconnect, "
+    "scheduler_run, sealed_channel, tool_use, wake_continuation"
 )
 _DRIFT = "scenario source node changed: dead_session; canonical golden changed: " + _RE_RECORDED
 
@@ -30,7 +30,7 @@ KNOWN_FAILING = {
             raises=ValueError,
             match=f"^{re.escape(_DRIFT)}$",
             cause=(
-                "25 of the 33 goldens were re-recorded and `dead_session`'s source test was "
+                "27 of the 33 goldens were re-recorded and `dead_session`'s source test was "
                 "renamed after `live/scenarios.json` pinned them; each live recipe needs review "
                 "against its new golden before its pin moves"
             ),
