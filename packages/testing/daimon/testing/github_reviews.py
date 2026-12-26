@@ -14,6 +14,44 @@ SHA = "a" * 40
 DIFF = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n one\n+two\n"
 
 
+def comment_event(
+    body: str = "@pymc-daimon review",
+    *,
+    event: str = "issue_comment",
+    repo: str = "acme/model",
+    **changes: object,
+) -> dict[str, Any]:
+    """What GitHub sends when `ana` comments on pull request 12, or on a line of it.
+
+    The keys and types are observed (deliveries to the staging App, 26 December 2026), cut to what
+    says who, where and what; the names and numbers are synthetic."""
+    user = {"id": 5, "login": "ana", "type": "User", "site_admin": False}
+    comment: dict[str, Any] = {
+        "id": 77,
+        "body": body,
+        "user": user,
+        "author_association": "MEMBER",
+    }
+    payload: dict[str, Any] = {
+        "action": "created",
+        "comment": comment,
+        "installation": {"id": 9, "node_id": "x"},
+        "organization": {"id": 2, "login": repo.partition("/")[0]},
+        "repository": {"id": 3, "full_name": repo, "private": True},
+        "sender": user,
+    }
+    place: dict[str, Any] = {"id": 4, "number": 12, "state": "open", "draft": False}
+    if event == "issue_comment":
+        # Only here does a comment say whether an app wrote it.
+        comment["performed_via_github_app"] = None
+        url = f"https://api.github.com/repos/{repo}/pulls/12"
+        payload["issue"] = {**place, "pull_request": {"url": url, "merged_at": None}}
+    else:
+        comment |= {"path": "a.py", "line": 1, "side": "RIGHT", "subject_type": "line"}
+        payload["pull_request"] = place
+    return payload | changes
+
+
 @dataclass
 class GitHub:
     """GitHub's REST API for pull request 12 of `acme/model`, where `ana` (5) and `bo` (6) may

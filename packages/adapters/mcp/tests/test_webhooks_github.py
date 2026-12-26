@@ -38,6 +38,7 @@ from daimon.core.stores import (
     github_push_resync,
 )
 from daimon.testing.factories import make_tenant
+from daimon.testing.github_reviews import comment_event
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -810,18 +811,6 @@ async def test_other_repository_actions_and_events_without_an_installation_queue
         assert await github_installation_reconciliation.get(session, installation_id=9952) is None
 
 
-def _comment_payload(repo: str = "acme/model") -> dict[str, Any]:
-    user = {"id": 5, "login": "ana", "type": "User"}
-    return {
-        "action": "created",
-        "installation": {"id": 9},
-        "repository": {"id": 3, "full_name": repo},
-        "sender": user,
-        "issue": {"number": 12, "pull_request": {}},
-        "comment": {"id": 77, "body": "@pymc-daimon review", "user": user},
-    }
-
-
 @pytest.mark.parametrize(
     ("repo", "reviews_on", "saved"),
     [
@@ -845,12 +834,12 @@ async def test_a_tagged_comment_is_saved_once_for_the_scheduler(
         ),
     )
     forged = await _post_github(
-        app, payload_dict=_comment_payload(repo), event="issue_comment", bad_signature=True
+        app, payload_dict=comment_event(repo=repo), event="issue_comment", bad_signature=True
     )
     assert forged.status_code == 401, "a forged comment is refused before it is read"
     for delivery in ("one", "two"):
         answer = await _post_github(
-            app, payload_dict=_comment_payload(repo), event="issue_comment", delivery_id=delivery
+            app, payload_dict=comment_event(repo=repo), event="issue_comment", delivery_id=delivery
         )
         assert answer.status_code == 200, "GitHub is always told the comment arrived"
     async with sessionmaker() as session:
