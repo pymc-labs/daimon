@@ -235,7 +235,7 @@ class NeonWorker:
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
         try:
-            saved = asyncio.create_task(order.holds(environment, run_id))
+            saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
             while not saved.done():
                 try:
