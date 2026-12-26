@@ -1178,8 +1178,21 @@ async def test_a_direct_connection_is_told_where_to_make_each_change_instead(
     ]
     for note in notes:
         assert "a direct connection, for example" in note, "the same words add_skill says"
-        assert "open" in note and "make the change there" in note, "and where to do it instead"
+        assert "ask Daimon for it in a chat, where the card shows" in note, "and where instead"
     assert confirm.is_error and created == [] and written == [], "it still cannot be written"
+
+
+async def test_a_chat_preview_without_its_origin_still_shows_the_plan(
+    world: World, tmp_path: Path
+) -> None:
+    repo = _Repo(tmp_path)
+    async with _github(repo, world) as created:
+        for origin in (None, str(uuid.uuid4())):
+            out = await world.call(world.auth, "sync_skills", url=_URL, origin_context_id=origin)
+            summary = out.structured_content["summary"]
+            assert "call sync_skills again" in summary and "your origin_context_id" in summary
+            assert "add_skill" not in summary, summary
+    assert created == []
 
 
 # --- the contract ----------------------------------------------------------------------

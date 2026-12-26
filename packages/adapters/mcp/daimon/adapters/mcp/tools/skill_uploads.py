@@ -263,47 +263,32 @@ def _panel(platform: str | None, agent_name: str, *, foreign: bool | None = Fals
 
 
 def _no_card_preview(
-    platform: str | None,
-    reason: NoCardReason,
-    agent_name: str,
-    *,
-    foreign: bool | None = False,
-    what: str = "Adding it",
-    to: str = "To add it",
-    panel: str | None = None,
+    platform: str | None, reason: NoCardReason, agent_name: str, *, foreign: bool | None = False
 ) -> str:
     why, fix = _no_card_text(reason)
-    then = f"{fix} Otherwise they" if fix else f"{to} they"
-    panel = panel or _panel(platform, agent_name, foreign=foreign)
-    return f"{what} from chat needs a confirmation card, and {why}. {then} {panel}."
+    then = f"{fix} Otherwise they" if fix else "To add it they"
+    panel = _panel(platform, agent_name, foreign=foreign)
+    return f"Adding it from chat needs a confirmation card, and {why}. {then} {panel}."
 
 
 async def no_card_step(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    tool_name: str,
-    origin_context_id: str | None,
-    where: str,
+    runtime: McpRuntime, auth: AuthIdentity, *, tool_name: str, origin_context_id: str | None
 ) -> str | None:
     """For a preview of a skill change: None when the person can approve it on a card here,
-    else why not, and where they do it instead (`add_skill` says it in the same words)."""
+    else why not (in `add_skill`'s words) and where they can."""
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     reason = await _no_card_reason(
         runtime, auth, origin, origin_context_id=origin_context_id, tool_name=tool_name
     )
-    if reason is None:
+    # The plan itself already asks for the origin on the confirming call.
+    if reason is None or reason in ("no_origin_context", "unverified_origin"):
         return None
-    foreign = await _sender_is_foreign(runtime, auth, origin)
-    return _no_card_preview(
-        auth.platform,
-        reason,
-        where,
-        foreign=foreign,
-        what="This change",
-        to="To make it",
-        panel=f"{setup_instruction(auth.platform, foreign=foreign)}, open {where} and make "
-        "the change there: it shows the same plan and applies it on their own click",
+    why, fix = _no_card_text(reason)
+    who = f"{fix} Otherwise they" if fix else "They"
+    return (
+        f"This change needs a confirmation card, and {why}. {who} "
+        "can ask Daimon for it in a chat, where the card shows, or make it in Daimon's web app "
+        "if this install has one."
     )
 
 

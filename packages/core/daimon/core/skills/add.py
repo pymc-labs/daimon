@@ -321,14 +321,15 @@ async def add_agent_skill(
         bundle=bundle,
         dry=dry,
     )
-    _log.info(
-        "skill_upload.added",
-        tenant_id=str(tenant_id),
-        agent_name=agent_name,
-        name=result.name,
-        action=result.action,
-        newly_attached=result.newly_attached,
-    )
+    if not dry:
+        _log.info(
+            "skill_upload.added",
+            tenant_id=str(tenant_id),
+            agent_name=agent_name,
+            name=result.name,
+            action=result.action,
+            newly_attached=result.newly_attached,
+        )
     return SkillAddResult(
         name=result.name,
         skill_id=result.skill_id,

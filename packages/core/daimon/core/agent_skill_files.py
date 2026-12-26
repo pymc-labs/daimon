@@ -240,7 +240,7 @@ async def save_target(
     """Who may save, which skill the files really write, and the version kept files come from.
 
     Refused unless the actor may edit the agent, as `save_skill_files` refuses. The skill is
-    the one SKILL.md names; a `skill_id` that is another skill is refused, never written to.
+    the one SKILL.md names; a `skill_id` that is another skill only gives the kept files.
     """
     from daimon.core.skill_library import library_skill  # it imports this module
 

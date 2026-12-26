@@ -438,7 +438,6 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             tool="save_agent_skill_files",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
-            where="the agent",
         )
         saved = await _save_skill_impl(
             runtime, auth, agent_id, skill_id, version, files, content_hash, preview
@@ -468,7 +467,6 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             tool="resync_agent_skills",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
-            where="the agent",
         )
         resynced = await _resync_impl(runtime, auth, agent_id, content_hash, preview)
         return replace(resynced, note=blocked) if blocked else resynced

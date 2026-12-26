@@ -155,7 +155,6 @@ def register_skill_library_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None
             tool="save_library_skill_files",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
-            where="Skills",
         )
         saved = await _save_impl(
             runtime, auth, skill_id, files, expected_version, content_hash, preview

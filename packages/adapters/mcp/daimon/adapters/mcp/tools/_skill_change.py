@@ -31,10 +31,9 @@ async def is_confirmed_write(
     tool: str,
     content_hash: str | None,
     origin_context_id: str | None,
-    where: str,
 ) -> str | None:
     """For a write, require the card. For a preview, None when a person can approve it on a
-    card here, else why not and where to do it instead (`where` names the place to open).
+    card here, else why not and where to do it instead.
 
     A preview is refused at once when cards are off, since the write could not follow.
     """
@@ -44,7 +43,7 @@ async def is_confirmed_write(
         from daimon.adapters.mcp.tools.skill_uploads import no_card_step  # it imports skills
 
         return await no_card_step(
-            runtime, auth, tool_name=tool, origin_context_id=origin_context_id, where=where
+            runtime, auth, tool_name=tool, origin_context_id=origin_context_id
         )
     await require_card(runtime, auth, tool_name=tool, origin_context_id=origin_context_id)
     return None

@@ -618,7 +618,6 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             tool="sync_skills",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
-            where=agent_name or "Skills",
         )
         synced = await _sync_impl(
             runtime,
