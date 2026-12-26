@@ -28,7 +28,7 @@ URL on to the web app.
    [configuration](configuration.md#daimon_github_app__app_id).
 2. Set [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys), which
    encrypts the short-lived user tokens.
-3. To resync skills on push, set the App's webhook URL to
+3. To resync skills on push, tick **Active** under Webhook, set its URL to
    `<root>/webhooks/github`, the content type to `application/json`, and
    subscribe to **Push**. Put the webhook secret in
    [`DAIMON_GITHUB_APP__WEBHOOK_SECRET`](configuration.md#daimon_github_app__webhook_secret).
