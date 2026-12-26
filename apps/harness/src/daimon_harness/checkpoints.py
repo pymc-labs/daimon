@@ -34,6 +34,7 @@ logger = logging.getLogger("daimon_harness.checkpoints")
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
+UNREADABLE = ".unreadable"
 
 
 @dataclass
@@ -379,6 +380,10 @@ def leave_notice(root: Path, session_id: str) -> None:
     sync_directory(root)
 
 
+def told(journal: Journal, session_id: str) -> bool:
+    return any(event.type == "checkpoint_warning" for event in journal.events(session_id))
+
+
 class UnreadableCheckpoint(ValueError):
     """A checkpoint read in full whose content is unusable: no later read mends it."""
 
@@ -522,7 +527,6 @@ class Checkpoints:
         # No checkpoint yet: a journal that still has the conversation was never lost, so its
         # parked turn waits on. An unfinished restore still counts as lost.
         intact = not cursor_file.exists() and bool(journal.turns(session_id))
-        set_aside = False
         while True:
             fence = (
                 bool(records or remote_seq or after_seq)
@@ -538,8 +542,7 @@ class Checkpoints:
                 # It stays unreadable at every start, so go on from the one before it, or from
                 # none. The write-ahead records still name every turn and cost since.
                 logger.warning("checkpoint_unreadable name=%s reason=%s", exc.name, exc)
-                self.set_aside(exc.name)
-                set_aside = True
+                self.set_aside(session_id, exc.name)
         if fence:
             cursor_file = journal.root / "restore.cursor"
             stage = cursor_file.with_suffix(".next")
@@ -558,7 +561,10 @@ class Checkpoints:
             stage.replace(cursor_file)
             sync_directory(journal.root)
             self.restored_seq = 0
-        if set_aside:
+        # The copy says what was lost, so a start that failed since, or a lost disk, cannot hide
+        # it. The turn that tells it is numbered above it.
+        damaged = self.names(session_id, UNREADABLE)
+        if damaged and damaged[-1][0] > journal.latest_seq(session_id):
             leave_notice(journal.root, session_id)
         Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
         for record in sorted(records, key=lambda value: value.high_water):
@@ -606,21 +612,23 @@ class Checkpoints:
                     )
         return journal
 
-    def set_aside(self, name: str) -> None:
-        """Keep an unreadable checkpoint's bytes under a name no restore looks at."""
+    def set_aside(self, session_id: str, name: str) -> None:
+        """Keep the newest unreadable checkpoint's bytes under a name no restore looks at."""
         with tempfile.TemporaryFile() as content:
             self.store.download(name, content)
             content.seek(0)
-            self.store.upload(name + ".unreadable", content)
+            self.store.upload(name + UNREADABLE, content)
+        for _, copy in self.names(session_id, UNREADABLE)[:-1]:
+            self.store.delete(copy)
         self.store.delete(name)
 
-    def names(self, session_id: str) -> list[tuple[int, str]]:
+    def names(self, session_id: str, kind: str = "") -> list[tuple[int, str]]:
         prefix = f"sessions/{sandbox_id(identifier(session_id))}/"
         result: list[tuple[int, str]] = []
         for name in self.store.list(prefix):
             suffix = name.removeprefix(prefix)
-            if name.startswith(prefix) and suffix.endswith(".tar.zst"):
-                seq = suffix.removesuffix(".tar.zst")
+            if name.startswith(prefix) and suffix.endswith(".tar.zst" + kind):
+                seq = suffix.removesuffix(".tar.zst" + kind)
                 if seq.isascii() and seq.isdigit():
                     result.append((int(seq), name))
         return sorted(result)
@@ -859,7 +867,7 @@ class Checkpoints:
                 workspace_report.get("degraded")
                 or workspace_report.get("skipped_count")
                 or workspace_report.get("skipped")
-            ):
+            ) and not told(restored, session_id):
                 # The local notice is not archived. Recreate it from the durable
                 # omission report before publishing a completed restore.
                 leave_notice(restored.root, session_id)

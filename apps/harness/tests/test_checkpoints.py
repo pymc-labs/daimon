@@ -263,6 +263,55 @@ async def test_an_unreadable_checkpoint_is_set_aside_and_the_conversation_goes_o
         await supervisor.tasks["4"]
 
 
+async def run_turn(supervisor, client, number, status=202):
+    reply = await client.post("/v0/turns", json=turn(turn_id=f"turn-{number}", key=str(number)))
+    assert reply.status_code == status, reply.text
+    if status == 202:
+        await supervisor.tasks[f"turn-{number}"]
+        await supervisor.flush_checkpoints()
+    return reply
+
+
+async def warned_turns(client):
+    events = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+    return [event["turn_id"] for event in events if event["type"] == "checkpoint_warning"]
+
+
+@pytest.mark.parametrize("disk", ["kept", "lost"])
+async def test_every_loss_is_told_once_even_when_the_start_that_found_it_failed(
+    tmp_path, monkeypatch, disk
+):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        for number in (1, 2):
+            await run_turn(supervisor, client, number)
+    older, latest = saved(blobs)
+    blobs.blobs[latest] = b"corrupt"
+    download = blobs.download
+
+    def cut(name, target):
+        if name == older:
+            raise OSError("storage went away")
+        download(name, target)
+
+    async with harness(tmp_path / "kept", blobs) as (supervisor, client):
+        with monkeypatch.context() as patch:
+            patch.setattr(blobs, "download", cut)
+            await run_turn(supervisor, client, 3, 503)
+    assert latest not in blobs.blobs
+    async with harness(tmp_path / disk, blobs) as (supervisor, client):
+        for number in (3, 4):
+            await run_turn(supervisor, client, number)
+        assert await warned_turns(client) == ["turn-3"]
+    again = saved(blobs)[-1]
+    blobs.blobs[again] = b"corrupt"
+    async with harness(tmp_path / "third", blobs) as (supervisor, client):
+        for number in (5, 6):
+            await run_turn(supervisor, client, number)
+        assert await warned_turns(client) == ["turn-3", "turn-5"]
+    assert [name for name in blobs.blobs if name.endswith(".unreadable")] == [again + ".unreadable"]
+
+
 async def test_a_checkpoint_that_cannot_be_read_now_is_not_set_aside(tmp_path, monkeypatch):
     blobs = MemoryBlobs()
     async with harness(tmp_path / "old", blobs) as (supervisor, client):
@@ -2193,6 +2242,12 @@ async def test_degraded_fifo_warning_survives_destroyed_home(tmp_path):
         warnings = [event for event in events if event["type"] == "checkpoint_warning"]
         assert len(warnings) == 1, "restored degraded checkpoint lost warning"
         assert warnings[0]["turn_id"] == "next"
+        # A lasting omission is told once, not after every lost sandbox.
+        os.mkfifo(sandbox / "work" / "omitted.fifo")
+        await supervisor.checkpoint("session-1")
+    async with harness(tmp_path / "again", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 3)
+        assert await warned_turns(client) == ["next"]
 
 
 async def test_output_delete_when_answered_then_checkpointed_and_not_restored(tmp_path):

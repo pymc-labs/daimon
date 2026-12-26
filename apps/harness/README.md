@@ -336,8 +336,9 @@ it. After tool workers stop, every terminal turn (including cancellation) checkp
 and `work/` to `sessions/<sandbox_id>/<seq>.tar.zst`. SQLite's backup API includes
 committed WAL data. Upload failures are logged by stage and exception class and
 mark the session not durable until a later successful snapshot. They never seal
-polls, cancellation or later turns. A `checkpoint_warning` notice is emitted once
-per session as a non-terminal native notice on the next new turn. A durable
+polls, cancellation or later turns. A `checkpoint_warning` notice is emitted as a
+non-terminal native notice on the next new turn: once per session for failed or
+partial snapshots, and once for each damaged one. A durable
 pending marker retains late upload failures after the completed turn's reader
 closes, including across a local process restart. SQLite snapshot capture runs on the
 journal worker; workspace export, upload and retention run separately with one
@@ -400,9 +401,10 @@ cleanup, checkpoint publication and restore.
 
 An authenticated first turn, poll, action or cancel restores the latest snapshot
 when local state is empty. An interrupted restore retries before serving.
-A snapshot that reads in full but is damaged is kept as `<name>.unreadable` and
-logged (`checkpoint_unreadable`); restore goes on from the one before it, or from
-none, and the next turn carries a `checkpoint_warning`. Write-ahead records still
+A snapshot that reads in full but is damaged is kept as `<name>.unreadable` (the
+newest one of a session) and logged (`checkpoint_unreadable`); restore goes on from
+the one before it, or from none, and the next turn carries a `checkpoint_warning`,
+also when that start failed or its sandbox was lost. Write-ahead records still
 name every turn and cost, so no turn runs or bills again. A failing store, a
 damaged write-ahead record and conflicting local workspace state fail closed. Journal
 sequence numbers, history and replay keys continue without re-executing a turn.

@@ -316,7 +316,7 @@ authenticated `/v0/*` requests. Use private ingress and a bearer token.
   `HARNESS_CHECKPOINT_KEEP` defaults to three snapshots. Without one,
   a destroyed sandbox loses its files and history.
 
-If a checkpoint fails or is damaged, the next turn says once that
+If a checkpoint fails or is damaged, the next turn says that
 messages or files may be lost. Paid work is refused with a retryable error when
 the write-ahead record cannot be saved. Variables and guarantees are in the
 [harness README](https://github.com/pymc-labs/daimon/blob/main/apps/harness/README.md).

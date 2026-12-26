@@ -68,7 +68,13 @@ from .auth import Authenticator
 from .budget import spent
 from .catalog import Catalog, ModelsUnavailableError
 from .checkpoint_archive import OverLimit
-from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
+from .checkpoints import (
+    Checkpoints,
+    Snapshot,
+    configured_checkpoints,
+    sync_directory,
+    told,
+)
 from .codex_adapter import CodexModelAdapter
 from .completions import CompleteRefused, Completions
 from .credentials import (
@@ -442,9 +448,7 @@ class Supervisor:
                 await self.io(self.checkpoint_result, session_id, None)
 
     def checkpoint_notice(self, session_id: str) -> None:
-        if not self.checkpoint_warned and not any(
-            event.type == "checkpoint_warning" for event in self.journal.events(session_id)
-        ):
+        if not self.checkpoint_warned and not told(self.journal, session_id):
             # Uploads can finish after the completed turn's reader has closed.
             # Keep the notice durable until a new turn can display it.
             marker = self.journal.root / "checkpoint.notice"
@@ -461,7 +465,8 @@ class Supervisor:
         if marker.read_text() != request.session_id:
             raise ConflictError("session_bound")
         if not any(
-            event.type == "checkpoint_warning" for event in self.journal.events(request.session_id)
+            event.type == "checkpoint_warning" and event.turn_id == request.turn_id
+            for event in self.journal.events(request.session_id)
         ):
             self.journal.append(
                 request,
