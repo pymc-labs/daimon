@@ -40,8 +40,14 @@ def row(*, marker: datetime | None = NOW, account: UUID | None = ACCOUNT) -> Thr
     )
 
 
+STOPS: dict[str, dict[str, object]] = {
+    "failed": {"type": "retries_exhausted"},
+    "waits-for-approval": {"type": "requires_action", "event_ids": ["event-tool"]},
+}
+
+
 def events(
-    *, old: bool = False, user: bool = True, failed: bool = False
+    *, old: bool = False, user: bool = True, stop: dict[str, object] | None = None
 ) -> list[dict[str, object]]:
     processed = NOW - timedelta(seconds=1) if old else NOW
     result: list[dict[str, object]] = (
@@ -63,8 +69,8 @@ def events(
             now=processed,
         )
     )
-    if failed:
-        result[-1]["stop_reason"] = {"type": "retries_exhausted"}
+    if stop:
+        result[-1]["stop_reason"] = stop
     return result
 
 
@@ -98,7 +104,7 @@ def replies(
                         "data": events(
                             old=scenario == "old",
                             user=scenario != "no-user",
-                            failed=scenario == "failed",
+                            stop=STOPS.get(scenario),
                         ),
                         "has_more": False,
                         "next_page": None,
@@ -152,6 +158,21 @@ async def test_status_only_read_and_recovery_match_main(
         assert (await orphan_card.read_orphan_turn(new, mapping)).text == expected
     after.assert_consumed()
     assert all(request.method == "GET" for request in after.requests)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "finished"),
+    [("current", True), ("failed", True), ("no-user", True), ("waits-for-approval", False)],
+)
+async def test_an_idle_session_is_finished_unless_it_waits_for_an_approval(
+    scenario: str, finished: bool
+) -> None:
+    """Such a session refuses the next message until it is interrupted."""
+    after = ScriptedTransport()
+    after.queue(*replies({"status": "idle"}, scenario=scenario))
+    async with after.client() as new:
+        assert (await orphan_card.read_orphan_turn(new, row())).finished is finished
+    after.assert_consumed()
 
 
 @pytest.mark.parametrize("code", [401, 404, 429, 500])

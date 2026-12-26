@@ -40,8 +40,8 @@ ORPHAN_RESULT_READ_TIMEOUT_S = 5.0
 class OrphanTurn:
     """What the provider says of a dead process's turn.
 
-    `finished`: its session is idle, so there is nothing to interrupt. `text`: the answer
-    of a successful current turn, if it holds one.
+    `finished`: its session is idle and waits for nothing, so there is nothing to interrupt.
+    `text`: the answer of a successful current turn, if it holds one.
     """
 
     finished: bool
@@ -92,6 +92,9 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
             state = TurnState()
             for event in current:
                 state = apply(state, event)
+            if state.stop_reason is not None and state.stop_reason.type == "requires_action":
+                # Idle, but held open for an approval nobody can give now: it needs the interrupt.
+                return OrphanTurn(False)
             if (
                 state.error is not None
                 or state.stop_reason is None
@@ -140,7 +143,7 @@ async def decide_orphan_card(
     so it is never overwritten. A working card gets the finished answer when the
     provider holds one, and the cut-off notice otherwise. The people a signed
     read was checked for are lost with the process, so in a thread that had one no
-    answer is posted, and the provider is not read.
+    answer is posted, and `read` is not called.
     """
     if not card_is_working:
         return OrphanCardDecision("leave")
