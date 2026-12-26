@@ -758,7 +758,7 @@ class DiscordSettings(BaseModel):
         le=60,
         description=(
             "Recent Discord activity window in minutes scanned on startup for "
-            "missed mentions and replies. Set 0 to disable catch-up."
+            "missed mentions, replies and private messages. Set 0 to disable catch-up."
         ),
     )
     startup_replay_channels_per_guild: int = Field(
@@ -766,7 +766,8 @@ class DiscordSettings(BaseModel):
         ge=1,
         le=100,
         description=(
-            "Maximum recently active Discord channels and threads scanned per guild on startup."
+            "Maximum recently active Discord channels and threads scanned per guild on startup. "
+            "The same number caps the private chats scanned in all."
         ),
     )
     startup_replay_messages_per_channel: int = Field(

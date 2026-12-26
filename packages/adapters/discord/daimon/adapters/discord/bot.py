@@ -207,6 +207,7 @@ from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
+from daimon.core.stores.direct_messages import list_recent_private_chats
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -2936,27 +2937,17 @@ class DaimonBot(commands.Bot):
                         after = max(
                             discord.utils.time_snowflake(cutoff), int(watermark) if watermark else 0
                         )
-                        messages = [
-                            message
-                            async for message in channel.history(
-                                after=discord.Object(id=after),
-                                oldest_first=True,
-                                limit=settings.startup_replay_messages_per_channel,
-                            )
-                        ]
-
-                    async def dispatch(messages: list[discord.Message]) -> None:
-                        for message in messages:
-                            # Preserve each channel's order; other channels do
-                            # not wait for a long turn to finish here.
-                            await self.on_message(message, startup_replay=True)
-
-                    self._spawn(dispatch(messages))
+                        messages = await self._replay_history(
+                            channel,
+                            after=after,
+                            limit=settings.startup_replay_messages_per_channel,
+                            deliver=functools.partial(self.on_message, startup_replay=True),
+                        )
                     log.info(
                         "startup_replay.channel_scanned",
                         guild_id=str(guild.id),
                         channel_id=channel_id,
-                        messages=len(messages),
+                        messages=messages,
                     )
                 except (
                     discord.HTTPException,
@@ -2970,6 +2961,86 @@ class DaimonBot(commands.Bot):
                         channel_id=channel_id,
                         error_type=type(err).__name__,
                     )
+        await self._replay_private_chats(cutoff)
+
+    async def _replay_history(
+        self,
+        channel: discord.abc.Messageable,
+        *,
+        after: int,
+        limit: int,
+        deliver: Callable[[discord.Message], Awaitable[None]],
+        keep: Callable[[discord.Message], bool] = lambda _message: True,
+    ) -> int:
+        """Read one place's recent history and hand each kept message to `deliver`, in order.
+
+        Server channels and private chats both replay through here. Which messages
+        count as already handled is up to `deliver`, which is the live path.
+        """
+        messages = [
+            message
+            async for message in channel.history(
+                after=discord.Object(id=after), oldest_first=True, limit=limit
+            )
+            if keep(message)
+        ]
+
+        async def dispatch() -> None:
+            for message in messages:
+                # Preserve each channel's order; other channels do
+                # not wait for a long turn to finish here.
+                await deliver(message)
+
+        self._spawn(dispatch())
+        return len(messages)
+
+    async def _replay_private_chats(self, cutoff: datetime) -> None:
+        """Replay the recent private chats a restart could have made miss a message.
+
+        Only chats that were active inside the window, at most as many as one server
+        gets. A message goes through the private-message cog as a live one does, so
+        its checks apply, and one the chat already holds is skipped.
+        """
+        from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+
+        settings = self.runtime.settings.discord
+        cog = self.get_cog("DirectMessageCog")
+        if settings is None or not isinstance(cog, DirectMessageCog):
+            return
+        async with self.runtime.sessionmaker() as session:
+            chats = await list_recent_private_chats(
+                session,
+                platform="discord",
+                cutoff=cutoff,
+                limit=settings.startup_replay_channels_per_guild,
+            )
+        for chat in chats:
+            try:
+                async with asyncio.timeout(30):
+                    channel = self.get_channel(int(chat.route_key)) or await self.fetch_channel(
+                        int(chat.route_key)
+                    )
+                    if not isinstance(channel, discord.DMChannel):
+                        continue
+                    messages = await self._replay_history(
+                        channel,
+                        after=discord.utils.time_snowflake(cutoff),
+                        limit=settings.startup_replay_messages_per_channel,
+                        deliver=cog.on_message,
+                        keep=lambda message, chat=chat: (
+                            str(message.author.id) == chat.external_user_id
+                            and not message.author.bot
+                            and str(message.id) not in chat.recent_message_ids
+                        ),
+                    )
+                log.info("startup_replay.private_chat_scanned", messages=messages)
+            except (
+                discord.HTTPException,
+                discord.ClientException,
+                TimeoutError,
+                ValueError,
+            ) as err:
+                log.warning("startup_replay.private_chat_failed", error_type=type(err).__name__)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         """Async two-phase provisioning: provision (pending) → immediate welcome →

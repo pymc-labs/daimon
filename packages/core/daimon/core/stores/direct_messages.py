@@ -150,6 +150,22 @@ async def get_conversation(
     return None if row is None else DirectMessageRow.model_validate(row)
 
 
+async def list_recent_private_chats(
+    session: AsyncSession, *, platform: str, cutoff: datetime, limit: int
+) -> list[DirectMessageRow]:
+    """The private chats active since `cutoff`, newest first, at most `limit`."""
+    rows = await session.scalars(
+        select(DirectMessageConversation)
+        .where(
+            DirectMessageConversation.platform == platform,
+            DirectMessageConversation.updated_at >= cutoff,
+        )
+        .order_by(DirectMessageConversation.updated_at.desc())
+        .limit(limit)
+    )
+    return [DirectMessageRow.model_validate(row) for row in rows]
+
+
 async def get_conversation_in_scope(
     session: AsyncSession, *, tenant_id: uuid.UUID, scope_id: str
 ) -> DirectMessageRow | None:

@@ -2677,6 +2677,149 @@ async def test_startup_scan_replays_unseen_addressed_messages_through_live_gates
     assert channel.history.call_args.kwargs["oldest_first"]
 
 
+async def _private_chat(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    *,
+    route_key: str,
+    user_id: str,
+    handled: tuple[str, ...] = (),
+    idle_minutes: int = 1,
+    workspace_id: str,
+) -> None:
+    """One private chat, last active `idle_minutes` ago, that already holds `handled` messages."""
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.core._models import DirectMessageConversation
+    from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+
+    async with db_session_factory() as session:
+        tenant = await make_tenant(session, workspace_id=workspace_id)
+        account = await make_account(session, tenant=tenant)
+        await make_dm_conversation(
+            session,
+            tenant=tenant,
+            account_id=account.id,
+            route_key=route_key,
+            external_user_id=user_id,
+            workspace_id=workspace_id,
+            scope_id=f"dm:{route_key}",
+        )
+        row = await session.get(DirectMessageConversation, ("discord", route_key, user_id))
+        assert row is not None
+        row.recent_message_ids = list(handled)
+        row.updated_at = datetime.now(UTC) - timedelta(minutes=idle_minutes)
+        await session.commit()
+
+
+def _private_message(message_id: int, *, user_id: int, bot: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(id=message_id, author=SimpleNamespace(id=user_id, bot=bot))
+
+
+def _private_channel(*messages: SimpleNamespace) -> MagicMock:
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.history = MagicMock(return_value=_AsyncIter(list(messages)))
+    return channel
+
+
+async def _replay_private(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    channels: dict[int, MagicMock],
+    *,
+    chats_per_guild: int = 25,
+) -> tuple[AsyncMock, MagicMock]:
+    from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+
+    runtime = _make_runtime(db_session_factory)
+    runtime.settings.discord.startup_replay_minutes = 15
+    runtime.settings.discord.startup_replay_channels_per_guild = chats_per_guild
+    runtime.settings.discord.startup_replay_messages_per_channel = 100
+    bot = make_bot(runtime)
+    cog = DirectMessageCog(bot)
+    live_path = AsyncMock()
+    cog.on_message = live_path  # type: ignore[method-assign]  # the live path is what a message must reach
+    bot.get_cog = MagicMock(return_value=cog)  # type: ignore[method-assign]
+    bot.get_channel = MagicMock(side_effect=lambda channel_id: channels.get(channel_id))  # type: ignore[method-assign]
+    bot.fetch_channel = AsyncMock(side_effect=AssertionError("no chat outside the window is read"))  # type: ignore[method-assign]
+    try:
+        async with asyncio.timeout(5):
+            await bot._replay_missed_messages()  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await _finish_bot_work(bot)
+    return live_path, bot.get_channel
+
+
+async def test_startup_scan_replays_a_private_message_missed_during_the_restart(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _private_chat(
+        db_session_factory,
+        route_key="9001",
+        user_id="71",
+        handled=("100",),
+        workspace_id="801100001",
+    )
+    already = _private_message(100, user_id=71)
+    missed = _private_message(101, user_id=71)
+    someone_else = _private_message(102, user_id=72)
+    ours = _private_message(103, user_id=71, bot=True)
+    channel = _private_channel(already, missed, someone_else, ours)
+
+    live_path, _ = await _replay_private(db_session_factory, {9001: channel})
+
+    live_path.assert_awaited_once_with(missed)
+    assert channel.history.call_args.kwargs["limit"] == 100
+    assert channel.history.call_args.kwargs["oldest_first"]
+
+
+async def test_startup_scan_leaves_private_chats_outside_the_window_and_over_the_cap(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _private_chat(
+        db_session_factory, route_key="9011", user_id="81", workspace_id="801100011"
+    )
+    await _private_chat(
+        db_session_factory, route_key="9012", user_id="82", idle_minutes=5, workspace_id="801100012"
+    )
+    await _private_chat(
+        db_session_factory,
+        route_key="9013",
+        user_id="83",
+        idle_minutes=60,
+        workspace_id="801100013",
+    )
+    channels = {
+        9011: _private_channel(_private_message(201, user_id=81)),
+        9012: _private_channel(_private_message(202, user_id=82)),
+        9013: _private_channel(_private_message(203, user_id=83)),
+    }
+
+    live_path, _ = await _replay_private(db_session_factory, channels, chats_per_guild=1)
+
+    assert [call.args[0].id for call in live_path.await_args_list] == [201], (
+        "only the newest chat inside the window is read when the cap is one"
+    )
+    channels[9012].history.assert_not_called()
+    channels[9013].history.assert_not_called()
+
+
+async def test_one_unreadable_private_chat_does_not_stop_the_next(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _private_chat(
+        db_session_factory, route_key="9021", user_id="91", workspace_id="801100021"
+    )
+    await _private_chat(
+        db_session_factory, route_key="9022", user_id="92", idle_minutes=3, workspace_id="801100022"
+    )
+    broken = _private_channel()
+    broken.history = MagicMock(side_effect=discord.Forbidden(MagicMock(status=403), "no access"))
+    channels = {9021: broken, 9022: _private_channel(_private_message(301, user_id=92))}
+
+    live_path, _ = await _replay_private(db_session_factory, channels)
+
+    assert [call.args[0].id for call in live_path.await_args_list] == [301]
+
+
 @pytest.mark.parametrize("status", ["pending", "failed"])
 async def test_replay_does_not_repeat_a_provisioning_notice(
     db_session_factory: async_sessionmaker[AsyncSession],

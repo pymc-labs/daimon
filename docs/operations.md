@@ -123,6 +123,8 @@ within that same window. With a five-minute window, it skips a channel last
 used six minutes earlier. To cover more channels, choose a longer window
 (up to 60 minutes) and warm up for the same length of time.
 
+The same window also covers private chats. Daimon reads the private chats active inside it, as many as the [channel cap](configuration.md#daimon_discord__startup_replay_channels_per_guild), and answers a private message that arrived during the restart. A private chat needs no warm-up.
+
 ## Back up and recover
 
 Use managed Postgres with point-in-time recovery in production. Set a recovery
