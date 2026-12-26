@@ -1,0 +1,362 @@
+"""The locked worker: Gemini reads a pull request, for a review or an answer.
+
+It holds the repository's files and the pull request's text and nothing else: no GitHub
+token, agent keys, memory, connectors, web search or web page tool. Its network reaches
+Python package sites only. An order without files gets an empty sandbox with no network; that
+is how a pull request from someone who cannot push is read, so its code never runs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Final, Literal, Protocol, cast
+
+import structlog
+from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
+from daimon.core.mux_compat import model_provider
+from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_price_on
+from daimon.core.stores.github_asks import RunCost, Step
+from daimon.core.usage_recording import record_auxiliary_usage
+from mux.drivers.gemini import EnvironmentTransport, Transport
+from mux.errors import ProviderError
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
+
+MODEL: Final = "gemini-4-neon"
+PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
+_ANTIGRAVITY: Final = "antigravity-preview-05-2026"
+
+_GOING: Final = ("in_progress", "queued")
+_MAY_HAVE_STARTED: Final = ("transient_network", "upstream", "overloaded")
+"""Errors after which Google may still run what it was sent."""
+
+type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
+
+
+async def _nothing(*_: object) -> None: ...
+
+
+@dataclass(frozen=True)
+class Order:
+    """One model run. `files` is a .tar.gz of `repo/` and `pr/`; None: text only."""
+
+    ask_id: uuid.UUID
+    tenant_id: uuid.UUID
+    step: Step
+    prompt: str
+    files: bytes | None
+    max_usd: Decimal
+    deadline: datetime
+    stop: asyncio.Event
+    #: Called with the sandbox's id, then again with the run's, before either is used: a
+    #: process that dies leaves both for the next one to `clear`.
+    holds: Callable[[str, str | None], Awaitable[None]] = _nothing
+    #: Called once a run that had to wait for room, or might have, is under way.
+    started: Callable[[], Awaitable[None]] = _nothing
+
+
+@dataclass(frozen=True)
+class Answer:
+    outcome: Outcome
+    text: str
+    cost: RunCost
+
+
+class Worker(Protocol):
+    async def run(self, order: Order) -> Answer: ...
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        """End what a process that died left: its run, and the sandbox with the code."""
+        ...
+
+
+class NotStarted(Exception):
+    """The worker could not start, so nothing was spent. `later`: the same try may work soon."""
+
+    def __init__(self, why: str, *, later: bool = False) -> None:
+        super().__init__(why)
+        self.later = later
+
+
+@dataclass
+class NeonWorker:
+    """Gemini reports no cost to a plain read until a run ends, so its event stream is
+    followed for the money stop. Google also refuses to cancel while a stream is attached:
+    the stream is closed first."""
+
+    transport: Transport | None
+    """None: the deployment has no Gemini key."""
+    sm: async_sessionmaker[AsyncSession]
+    settings: Settings
+    poll_s: float = 5.0
+
+    async def run(self, order: Order) -> Answer:
+        started = time.monotonic()
+        transport = self.transport
+        if transport is None:
+            raise NotStarted("the deployment has no Gemini key")
+        assert isinstance(transport, EnvironmentTransport)
+        # Its one tool both reads and runs code, so an order without files gets no network.
+        network: JsonValue = (
+            "disabled"
+            if order.files is None
+            else {"allowlist": [{"domain": site} for site in PACKAGE_SITES]}
+        )
+        try:
+            environment = await transport.create_environment({"network": network})
+        except ProviderError as error:
+            raise _unpaid(error) from error
+        try:
+            await order.holds(environment, None)
+            if order.files is not None:
+                try:
+                    await transport.upload_archive(
+                        environment, "/workspace", order.files, overwrite=False
+                    )
+                except ProviderError as error:
+                    raise _unpaid(error) from error
+            request: dict[str, JsonValue] = {
+                "agent": _ANTIGRAVITY,
+                "agent_config": {
+                    "type": "antigravity",
+                    "model": MODEL,
+                    # Google's own stop, for when this process dies: it counts new input
+                    # and output. 200,000 tokens cost about $1 at the usual mix.
+                    "max_total_tokens": int(order.max_usd * 200_000),
+                },
+                "tools": [{"type": "code_execution"}],
+                "environment": environment,
+                "background": True,
+                "store": True,
+                "input": [
+                    {
+                        "type": "user_input",
+                        "content": [{"type": "text", "text": order.prompt}],
+                    }
+                ],
+            }
+            try:
+                made = await transport.create(request)
+            except ProviderError as error:
+                if error.category in _MAY_HAVE_STARTED:
+                    raise
+                raise _unpaid(error) from error
+            return await self._follow(transport, order, environment, str(made["id"]), started)
+        finally:
+            await self._delete(transport, environment)
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        transport = self.transport
+        if transport is None:
+            return
+        assert isinstance(transport, EnvironmentTransport)
+        if run_id is not None:
+            try:
+                if (await transport.get(run_id)).get("status") in _GOING:
+                    await self._cancel(transport, run_id)
+            except ProviderError as error:
+                log.warning(
+                    "github_reviews.run_left", run_id=run_id, causes=backend_refusal_causes(error)
+                )
+        await self._delete(transport, environment)
+
+    async def _delete(self, transport: EnvironmentTransport, environment: str) -> None:
+        for again in (True, True, False):
+            try:
+                return await transport.delete_environment(environment)
+            except ProviderError as error:
+                if error.category == "not_found":
+                    return
+                if not again:
+                    log.warning(
+                        "github_reviews.sandbox_left",
+                        environment=environment,
+                        causes=backend_refusal_causes(error),
+                    )
+            await asyncio.sleep(self.poll_s)
+
+    async def _follow(
+        self, transport: Transport, order: Order, environment: str, run_id: str, started: float
+    ) -> Answer:
+        live: dict[str, JsonValue] = {}
+
+        async def watch() -> None:
+            after: str | None = None
+            while True:
+                try:
+                    async for event in await transport.open_stream(run_id, after=after):
+                        inner = event.get("interaction")
+                        usage = event.get("usage") or (
+                            inner.get("usage") if isinstance(inner, dict) else None
+                        )
+                        if isinstance(usage, dict):
+                            live.update(usage)
+                        if isinstance(event.get("event_id"), str):
+                            after = cast(str, event["event_id"])
+                except Exception as error:  # without it the money stop sees nothing
+                    log.warning(
+                        "github_reviews.stream_lost", run_id=run_id, error=type(error).__name__
+                    )
+                await asyncio.sleep(self.poll_s)
+
+        watcher = asyncio.create_task(watch())
+        why: Outcome | None = None
+        try:
+            await order.holds(environment, run_id)
+            await order.started()
+            while True:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(order.stop.wait(), self.poll_s)
+                try:
+                    run = await transport.get(run_id)
+                except ProviderError as error:
+                    if not error.retryable:
+                        raise
+                    log.warning(
+                        "github_reviews.poll_failed",
+                        run_id=run_id,
+                        causes=backend_refusal_causes(error),
+                    )
+                    run = {"status": "in_progress"}  # unknown; a stop must still get through
+                if run.get("status") not in _GOING:
+                    break
+                spent = _spent(live)
+                why = (
+                    "stopped"
+                    if order.stop.is_set()
+                    else "timed_out"
+                    if datetime.now(UTC) >= order.deadline
+                    else "over_budget"
+                    if spent >= order.max_usd
+                    else None
+                )
+                if why is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                    run = await self._cancel(transport, run_id)
+                    break
+        except BaseException:
+            # Nobody will read this run, so it must not go on spending.
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            with suppress(ProviderError):
+                await self._cancel(transport, run_id)
+            raise
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        if not run.get("usage"):
+            run = {**run, "usage": dict(live)}
+        usage = cast(Mapping[str, JsonValue], run["usage"])
+        fresh, cached, output = _tokens(usage)
+        # The workspace's usage and balance, as for any other call on a provider's key.
+        await record_auxiliary_usage(
+            purpose="github_answer" if order.step == "answer" else "github_review",
+            provider=model_provider(MODEL),
+            sessionmaker=self.sm,
+            tenant_id=order.tenant_id,
+            platform_user_id=None,
+            model_id=MODEL,
+            input_tokens=fresh,
+            output_tokens=output,
+            cache_read_input_tokens=cached,
+            managed_session_id=run_id,
+            event_id=order.step,
+            markup=self.settings.billing.markup,
+            summed=True,
+        )
+        status = run.get("status")
+        ended: Outcome = (
+            "done"
+            if status == "completed"
+            else "over_budget"
+            if status == "incomplete"
+            else "failed"
+        )
+        outcome = why or ended
+        cost = RunCost(
+            step=order.step,
+            provider=model_provider(MODEL),
+            model=MODEL,
+            native_id=run_id,
+            outcome=outcome,
+            input_tokens=fresh,
+            cached_tokens=cached,
+            output_tokens=output,
+            # With nothing reported the cost is unknown, so it counts as the most it can be.
+            cost_usd=_spent(usage) or order.max_usd,
+            cost_estimated=not _spent(usage),
+            seconds=round(time.monotonic() - started, 1),
+        )
+        return Answer(outcome, _last_text(run), cost)
+
+    async def _cancel(self, transport: Transport, run_id: str) -> dict[str, JsonValue]:
+        """Cancel, and try again while Google still counts the closed stream as attached."""
+        for wait_s in (1, 2, 4, 8, 16):
+            try:
+                await transport.cancel(run_id)
+                break
+            except ProviderError as error:
+                log.warning(
+                    "github_reviews.cancel_refused",
+                    run_id=run_id,
+                    causes=backend_refusal_causes(error),
+                )
+                await asyncio.sleep(min(wait_s, self.poll_s))
+        else:
+            await transport.cancel(run_id)
+        return await transport.get(run_id)
+
+
+def _unpaid(error: ProviderError) -> NotStarted:
+    """Google refused before the model ran."""
+    return NotStarted(f"Google refused: {error.category}", later=error.retryable)
+
+
+def _tokens(usage: Mapping[str, JsonValue]) -> tuple[int, int, int]:
+    """New input, cached input and output with thinking; one not reported yet is 0."""
+
+    def count(name: str) -> int:
+        value = usage.get(name)
+        return value if isinstance(value, int) else 0
+
+    cached = count("total_cached_tokens")
+    fresh = max(count("total_input_tokens") - cached, 0)
+    return fresh, cached, count("total_output_tokens") + count("total_thought_tokens")
+
+
+def _spent(usage: Mapping[str, JsonValue]) -> Decimal:
+    price = provider_price_on(MODEL, datetime.now(UTC).date())
+    assert price is not None, "the model has a price"
+    fresh, cached, output = _tokens(usage)
+    # Google reports the run's total, not each request, so no request is known to be long.
+    cost = provider_cost_of_bucket(UsageTokens(fresh, output, 0, cached), price, long_prompt=False)
+    assert cost is not None, "only a long request can have no price"
+    return cost
+
+
+def _last_text(run: Mapping[str, JsonValue]) -> str:
+    """The run's last message."""
+    steps = run.get("steps")
+    for step in reversed(steps if isinstance(steps, list) else []):
+        if not isinstance(step, dict) or step.get("type") != "model_output":
+            continue
+        content = step.get("content")
+        texts = [
+            str(part.get("text") or "")
+            for part in (content if isinstance(content, list) else [])
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        if any(texts):
+            return "".join(texts)
+    return ""

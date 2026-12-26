@@ -28,7 +28,7 @@ URL on to the web app.
    [configuration](configuration.md#daimon_github_app__app_id).
 2. Set [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys), which
    encrypts the short-lived user tokens.
-3. To resync skills on push, set the App's webhook URL to
+3. To resync skills on push, tick **Active** under Webhook, set its URL to
    `<root>/webhooks/github`, the content type to `application/json`, and
    subscribe to **Push**. Put the webhook secret in
    [`DAIMON_GITHUB_APP__WEBHOOK_SECRET`](configuration.md#daimon_github_app__webhook_secret).
@@ -114,6 +114,60 @@ sessions restart, because the migration does not revoke vault-side
 credentials. GitHub Copilot MCP credentials for `https://api.githubcopilot.com/mcp`
 are left alone. During the rollout, an old-image process may briefly reuse a
 marked session until it refreshes.
+
+## Review pull requests
+
+Daimon can review a pull request, and answer questions about it, inside GitHub.
+Start a comment on the pull request with the App's tag:
+
+| Comment | What happens |
+| --- | --- |
+| `@your-app review` | Daimon posts a review, with each finding on its line |
+| `@your-app` and a question | Daimon answers in the same thread |
+| `@your-app stop` | Daimon stops the work running on this pull request |
+
+Only people who can push to the repository can ask. Daimon ignores everyone else
+and posts nothing. A review is always a comment: it never approves or blocks a
+merge. If you ask for another review later, it says which earlier findings are
+fixed and which are still open.
+
+Daimon works from the repository's code and the pull request alone. It has no
+access to your chat, your agents or your company data there. It runs code in a
+sandbox that reaches only Python package sites. When the pull request's author
+cannot push, or its commits are in someone else's fork, Daimon reads the code and
+never runs it.
+
+### Turn on reviews
+
+1. In the App's settings, give it **Contents** read, and **Issues** and
+   **Pull requests** read and write. Subscribe to **Issue comment** and **Pull
+   request review comment**. The webhook from [Connect GitHub](#connect-github) receives them.
+2. Set `DAIMON_CHANNEL_GEMINI_KEY` on the scheduler. Gemini reads the pull
+   requests, with the key that conversations on Gemini use.
+3. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)
+   to the workspace that pays, and
+   [`DAIMON_GITHUB_REVIEWS__OWNERS`](configuration.md#daimon_github_reviews__owners)
+   to the GitHub organizations or accounts whose repositories may ask.
+4. Restart the MCP server and the scheduler.
+
+### Limit and track the cost
+
+Each request stops at
+[`DAIMON_GITHUB_REVIEWS__MAX_USD`](configuration.md#daimon_github_reviews__max_usd),
+and a month stops at
+[`DAIMON_GITHUB_REVIEWS__MONTHLY_USD`](configuration.md#daimon_github_reviews__monthly_usd).
+A request starts only if its whole limit still fits in the month. Otherwise
+Daimon says so on the pull request. A model can pass its limit by one step
+before it stops.
+
+Every request is recorded with its repository, pull request, person, model,
+tokens and cost. Add the costs up with:
+
+```bash
+daimon github spend --by person --days 31
+```
+
+`--by` takes `repo`, `person`, `model`, `month` or `ask`.
 
 ## The agent's GitHub MCP tool
 

@@ -1,0 +1,216 @@
+"""What the worker sends and records, with the provider's shared stand-in."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.github_reviews.client import RepoFile, pack
+from daimon.core.github_reviews.workers import PACKAGE_SITES, NeonWorker, NotStarted, Order
+from daimon.core.stores.github_asks import Step
+from daimon.testing.factories import make_tenant
+from mux.errors import ProviderError
+from mux.testing.drivers.gemini.fake import FakeTransport
+from pydantic import JsonValue, PostgresDsn, SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+type Sessions = async_sessionmaker[AsyncSession]
+
+SETTINGS = Settings(
+    database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+    anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+)
+FILES = pack([RepoFile("repo/a.py", b"1")])
+
+
+async def order(sm: Sessions, *, files: bytes | None = FILES, max_usd: str = "5") -> Order:
+    async with sm.begin() as db:
+        tenant = await make_tenant(db)
+    return Order(
+        ask_id=uuid.uuid4(),
+        tenant_id=tenant.id,
+        step="review",
+        prompt="Review it.",
+        files=files,
+        max_usd=Decimal(max_usd),
+        deadline=datetime.now(UTC) + timedelta(minutes=5),
+        stop=asyncio.Event(),
+    )
+
+
+async def ledger(sm: Sessions) -> list[tuple[str, Decimal]]:
+    async with sm() as db:
+        rows = await db.execute(text("SELECT reason, delta_usd FROM tenant_ledger"))
+        return [(row.reason, row.delta_usd) for row in rows]
+
+
+def run(status: str, **more: Any) -> dict[str, Any]:
+    return {"id": "run-1", "status": status, **more}
+
+
+# The counts are synthetic; their names and places are observed (probes/manual).
+USAGE: dict[str, JsonValue] = {
+    "total_input_tokens": 100_000,
+    "total_cached_tokens": 60_000,
+    "total_output_tokens": 2_000,
+}
+SAID = [{"type": "model_output", "content": [{"type": "text", "text": "Because."}]}]
+
+
+@pytest.mark.parametrize("step", ["review", "answer"])
+async def test_a_run_answers_and_its_cost_reaches_the_workspace(
+    committing_sessionmaker: Sessions, step: Step
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [
+        run("in_progress"),
+        run("completed", usage={**USAGE, "total_thought_tokens": 1_000}, steps=SAID),
+    ]
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+        replace(await order(sm), step=step)
+    )
+    assert (answer.outcome, answer.text) == ("done", "Because."), "the last message is the answer"
+    # 40,000 new at $3, 60,000 cached at $0.15 and 3,000 out at $15, per million.
+    assert answer.cost.cost_usd == Decimal("0.174"), "thinking is output, cached input is cheaper"
+    assert await ledger(sm) == [(f"github_{step}_debit", Decimal("-0.174"))], "and it is charged"
+    assert google.environments["environment-1"]["network"] == {
+        "allowlist": [{"domain": site} for site in PACKAGE_SITES]
+    }, "package sites only"
+    assert google.deleted_environments == ["environment-1"], "the copy of the code is deleted"
+
+
+async def attached(google: FakeTransport) -> None:
+    """Until the worker reads the run's stream."""
+    async with asyncio.timeout(5):
+        while "run-1" not in google.attached:
+            await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    ("max_usd", "stop", "outcome"), [("0.10", False, "over_budget"), ("5", True, "stopped")]
+)
+async def test_neon_is_cancelled_with_its_stream_closed(
+    committing_sessionmaker: Sessions, max_usd: str, stop: bool, outcome: str
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.held_streams.add("run-1")
+    google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
+    given = await order(sm, max_usd=max_usd)
+    work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given))
+    if stop:
+        await attached(google)
+        assert not work.done(), "it runs until it is stopped"
+        given.stop.set()
+    answer = await asyncio.wait_for(work, 5)
+    assert answer.outcome == outcome, "the run ends early and says why"
+    assert google.cancelled == ["run-1"], "Google was told once, with no stream attached"
+    assert answer.cost.cost_usd == Decimal("0.159"), "what the stream reported is charged"
+
+
+async def test_a_neon_run_is_cancelled_when_its_worker_is(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.held_streams.add("run-1")
+    work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm)))
+    await attached(google)
+    work.cancel()
+    await asyncio.wait({work}, timeout=5)
+    assert work.cancelled() and google.cancelled == ["run-1"], "it does not go on spending"
+    assert google.deleted_environments == ["environment-1"], "and its copy of the code is deleted"
+
+
+async def test_neon_gets_no_network_for_an_outsiders_pull_request(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("completed")]
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm, files=None))
+    assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
+    assert not google.uploads, "no files go in"
+    assert answer.cost.cost_usd == 5, "a run that reports no cost counts as the most it can be"
+
+
+@pytest.mark.parametrize(
+    ("at", "error", "later"),
+    [
+        ("upload", ProviderError("overloaded", retryable=True), True),
+        ("upload", ProviderError("invalid_request", retryable=False), False),
+        ("create", ProviderError("rate_limited", retryable=True), True),
+    ],
+)
+async def test_a_run_google_refuses_before_the_model_starts_is_free(
+    committing_sessionmaker: Sessions, at: str, error: ProviderError, later: bool
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    if at == "upload":
+        google.upload_errors = [error]
+    else:
+        google.responses = [error]
+    with pytest.raises(NotStarted) as raised:
+        await NeonWorker(google, sm, SETTINGS).run(await order(sm))
+    assert raised.value.later is later, "a busy provider is tried again"
+    assert await ledger(sm) == [], "no model ran, nothing is charged"
+    assert google.deleted_environments == ["environment-1"], "the sandbox is deleted"
+
+
+async def test_a_start_google_may_have_taken_is_not_free(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [ProviderError("transient_network", retryable=True)]
+    with pytest.raises(ProviderError):
+        await NeonWorker(google, sm, SETTINGS).run(await order(sm))
+    assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
+
+
+async def test_a_stop_gets_through_while_google_answers_no_reads(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [
+        ProviderError("overloaded", retryable=True),
+        run("cancelled", usage=USAGE),
+    ]
+    given = await order(sm)
+    given.stop.set()
+    work = NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given)
+    answer = await asyncio.wait_for(work, 5)
+    assert (answer.outcome, google.cancelled) == ("stopped", ["run-1"]), "it is cancelled at once"
+
+
+@pytest.mark.parametrize(
+    ("status", "cancelled"), [("in_progress", ["run-1"]), ("completed", list[str]())]
+)
+async def test_what_a_dead_process_left_is_cleared_by_its_ids(
+    committing_sessionmaker: Sessions, status: str, cancelled: list[str]
+) -> None:
+    sm, google, held = committing_sessionmaker, FakeTransport(), list[tuple[str, str | None]]()
+    google.responses = [run(status, usage=USAGE)]
+
+    async def holds(environment: str, run_id: str | None) -> None:
+        held.append((environment, run_id))
+        if run_id is not None:
+            raise asyncio.CancelledError  # the last thing the process did
+
+    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01)
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run(replace(await order(sm), holds=holds))
+    assert held == [("environment-1", None), ("environment-1", "run-1")], "both ids are handed over"
+    google.cancelled.clear()
+    google.deleted_environments.clear()
+    google.environment_files["environment-1"] = {}
+    await worker.clear("environment-1", "run-1")
+    assert google.cancelled == cancelled, "a run that still goes is cancelled"
+    assert google.deleted_environments == ["environment-1"], "and the code is deleted"

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import getpass
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 import httpx
 import typer
 from anthropic import AsyncAnthropic
 from daimon.adapters.cli.errors import run_cli
+from daimon.adapters.cli.flags import JSON_OPTION
+from daimon.adapters.cli.output import emit_rows
 from daimon.core.config import load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.errors import UserFacingError
 from daimon.core.github_app_session import (
     archive_app_vault,
     effective_repo_urls,
@@ -38,6 +41,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_session, delete_credential, list_credentials, list_vaults
 from daimon.core.session_mutation import session_mutation_fence
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores import github_asks
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.github_access import (
@@ -45,6 +49,7 @@ from daimon.core.stores.github_access import (
     remove_grant,
     stage_grant,
 )
+from daimon.core.stores.github_asks import SpendBy
 from daimon.core.stores.github_connect import (
     admin_account_for_platform_user,
     cli_account_id,
@@ -213,6 +218,38 @@ async def preview_legacy_retirement(session: AsyncSession, console: Console) -> 
         for failure in failures:
             console.print(f"STOP: {failure}")
         raise RuntimeError("GitHub retirement would remove or cannot verify another agent's access")
+
+
+@github_app.command("spend")
+def spend_command(
+    by: Annotated[
+        SpendBy, typer.Option(help="Add up by repo, person, model, month or single ask.")
+    ] = "repo",
+    days: Annotated[int, typer.Option(min=1, max=3650, help="How many days back.")] = 31,
+    as_json: Annotated[bool, JSON_OPTION] = False,
+) -> None:
+    """Show what reviews and questions asked on GitHub cost."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def _run() -> None:
+        workspace_id = settings.github_reviews.workspace_id
+        if workspace_id is None:
+            raise UserFacingError(
+                "GitHub reviews are off. Set DAIMON_GITHUB_REVIEWS__WORKSPACE_ID first."
+            )
+        engine = build_engine(str(settings.database.url), role="app")
+        try:
+            async with build_session_factory(engine)() as session:
+                since = datetime.now(UTC) - timedelta(days=days)
+                rows = await github_asks.spend(session, tenant_id=workspace_id, by=by, since=since)
+            emit_rows(
+                console, rows, columns=("name", "asks", "cost_usd", "estimated"), as_json=as_json
+            )
+        finally:
+            await engine.dispose()
+
+    run_cli(_run(), console=console)
 
 
 @github_app.command("retirement-preview")

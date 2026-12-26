@@ -70,6 +70,8 @@ SPEND_LEDGER_REASONS: tuple[str, ...] = (
     "classifier_debit",
     "thread_naming_debit",
     "owner_notice_debit",
+    "github_answer_debit",
+    "github_review_debit",
     "eval_simulator_debit",
     "eval_cli_debit",
     "eval_judge_debit",
@@ -635,6 +637,8 @@ _AUXILIARY_PURPOSES = {
     "eval_simulator": ("eval_simulator_debit", "eval-simulator"),
     "eval_cli": ("eval_cli_debit", "eval-cli"),
     "owner_notice": ("owner_notice_debit", "owner-notice"),
+    "github_answer": ("github_answer_debit", "github-answer"),
+    "github_review": ("github_review_debit", "github-review"),
     "eval_judge": ("eval_judge_debit", "eval-judge"),
 }
 

@@ -161,6 +161,7 @@ from daimon.core.provider_purge import ProviderNotAnswering, delete_provider_ses
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import artifact_pages, erasure_capture, erasure_work
 from daimon.core.stores import dm_access as dm_access_store
+from daimon.core.stores import github_asks as github_asks_store
 from daimon.core.stores import github_issued_tokens as github_issued_tokens_store
 from daimon.core.stores import github_links as github_links_store
 from daimon.core.stores import github_router_sessions as github_router_sessions_store
@@ -735,9 +736,12 @@ async def _purge_account_transaction(
     github_user_links_count = 0
     if account_count:
         for github_user_id in github_user_ids:
-            github_user_links_count += await github_links_store.delete_unlinked_user(
+            removed = await github_links_store.delete_unlinked_user(
                 session, github_user_id=github_user_id
             )
+            if removed:  # no other account is this person
+                await github_asks_store.forget_person(session, github_user_id=github_user_id)
+            github_user_links_count += removed
     if account_count or principal_ids or mux_erased.total or mux_retained.total:
         await mux_erasure_store.mark_erased(
             session, account_id=account_id, principal_ids=principal_ids

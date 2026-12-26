@@ -1,0 +1,670 @@
+"""An ask from the queue to GitHub, on a real database, with GitHub and the models stood in."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.core._models import AccountGitHubLink, GitHubUserLink
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    GithubAppSettings,
+    GithubReviewsSettings,
+    Settings,
+)
+from daimon.core.github_reviews.runner import ReviewRunner
+from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
+from daimon.core.purge import purge_account
+from daimon.core.stores import github_asks as store
+from daimon.core.stores import github_links
+from daimon.core.stores.github_asks import GithubAskRow, RunCost
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.github_reviews import SHA, GitHub
+from pydantic import PostgresDsn, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+type Sessions = async_sessionmaker[AsyncSession]
+
+FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
+_KEY = (
+    rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    .private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    .decode()
+)
+
+
+@dataclass
+class Model:
+    """A worker that answers from a list, and records its orders."""
+
+    texts: list[str]
+    outcome: Outcome = "done"
+    cost: Decimal = Decimal("1.20")
+    wait_for_stop: bool = False
+    error: Exception | None = None
+    hangs: bool = False
+    orders: list[Order] = field(default_factory=list[Order])
+    cleared: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+
+    async def clear(self, environment: str, run_id: str | None) -> None:
+        self.cleared.append((environment, run_id))
+
+    async def run(self, order: Order) -> Answer:
+        self.orders.append(order)
+        if self.error is not None:
+            raise self.error
+        outcome = self.outcome
+        if self.hangs:
+            await asyncio.Event().wait()
+        if self.wait_for_stop:
+            await asyncio.wait_for(order.stop.wait(), 5)
+            outcome = "stopped"
+        return Answer(
+            outcome,
+            self.texts[len(self.orders) - 1] if outcome == "done" else "",
+            RunCost(
+                step=order.step,
+                provider="p",
+                model="m",
+                native_id=uuid.uuid4().hex,
+                outcome=outcome,
+                input_tokens=10,
+                cost_usd=self.cost,
+            ),
+        )
+
+
+def review_text(*findings: Mapping[str, object], **more: object) -> str:
+    return json.dumps({"summary": "S", "findings": findings, "files_read": ["a.py"], **more})
+
+
+@dataclass
+class World:
+    sm: Sessions
+    tenant_id: uuid.UUID
+    github: GitHub
+    http: httpx.AsyncClient
+    now: datetime = datetime(2026, 12, 25, tzinfo=UTC)
+    count: int = 0
+
+    async def ask(self, kind: str = "review", **values: object) -> uuid.UUID:
+        self.count += 1
+        async with self.sm.begin() as db:
+            added = await store.add(
+                db,
+                tenant_id=self.tenant_id,
+                values={
+                    "kind": kind,
+                    "comment_key": f"issue_comment:{self.count}",
+                    "installation_id": 9,
+                    "repo_id": 3,
+                    "repo_full_name": "acme/model",
+                    "pr_number": 12,
+                    "asker_id": 5,
+                    "asker_login": "ana",
+                    "question": "why?",
+                    "comment_path": f"issues/comments/{self.count}",
+                    "reply_to": None,
+                    "created_at": self.now + timedelta(seconds=self.count),
+                    **values,
+                },
+            )
+            assert added, "a new comment is saved"
+            waiting = await store.queued(db, limit=50)
+        return next(a.id for a in waiting if a.comment_key == f"issue_comment:{self.count}")
+
+    def runner(self, model: Model, **limits: Any) -> ReviewRunner:
+        settings = Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+            anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+            github_app=GithubAppSettings(
+                app_id="1", app_slug="pymc-daimon", private_key=SecretStr(_KEY)
+            ),
+            github_reviews=GithubReviewsSettings(
+                workspace_id=self.tenant_id, owners=("acme",), **limits
+            ),
+        )
+        return ReviewRunner(
+            self.sm,
+            settings,
+            self.http,
+            model,
+            clock=lambda: self.now,
+            heartbeat_s=0.02,
+            grace_s=0.5,
+            waits_s=(0, 0),
+        )
+
+    async def started(self, runner: ReviewRunner, model: Model) -> None:
+        """Sweep, and return once the model works."""
+        await runner.sweep()
+        while not model.orders:
+            await asyncio.sleep(0.01)
+
+    async def drain(self, runner: ReviewRunner) -> None:
+        await runner.sweep()
+        await asyncio.gather(*runner.tasks.values())
+
+    async def row(self, ask_id: uuid.UUID) -> GithubAskRow:
+        async with self.sm() as db:
+            row = await store.get(db, ask_id)
+        assert row is not None, "asks are kept"
+        return row
+
+
+@pytest.fixture
+async def world(committing_sessionmaker: Sessions) -> AsyncIterator[World]:
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db)
+    github = GitHub()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        yield World(committing_sessionmaker, tenant.id, github, http)
+
+
+async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([review_text(FINDING)])
+    await world.drain(world.runner(model))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("done", Decimal("1.20"), 0), (
+        "the run is charged and nothing stays reserved"
+    )
+    assert [(o.step, o.max_usd) for o in model.orders] == [("review", 5)], "one run, one limit"
+    assert len(world.github.reviews) == 1, "one review is posted"
+    posted = world.github.reviews[0]
+    assert posted["commit_id"] == SHA and posted["comments"][0]["line"] == 2, "it is on the line"
+    assert "https://r/1" in world.github.comments[100], "the status comment links to it"
+    assert world.github.token_bodies[0]["permissions"]["contents"] == "read", "no right to push"
+    assert world.github.token_bodies[0]["repositories"] == ["model"], "one repository only"
+
+
+async def test_the_next_review_is_told_what_the_last_one_found(world: World) -> None:
+    await world.ask()
+    await world.drain(world.runner(Model([review_text(FINDING)])))
+    await world.ask()
+    model = Model([review_text(earlier=[{"index": 0, "status": "fixed"}])])
+    await world.drain(world.runner(model))
+    assert "Wrong sign" in model.orders[0].prompt, "the reviewer sees its earlier finding"
+    assert "Fixed: Wrong sign" in world.github.reviews[1]["body"], "and says it was fixed"
+    third = await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert "Wrong sign" not in model.orders[0].prompt, "a fixed finding is not carried on"
+    assert (await world.row(third)).state == "done", "the third review ends too"
+
+
+async def test_a_file_left_unread_is_said(world: World) -> None:
+    await world.ask()
+    await world.drain(world.runner(Model([review_text(files_read=[])])))
+    assert "did not read: a.py" in world.github.reviews[0]["body"], "the reader is told"
+
+
+async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:
+    world.github.author = "eve"
+    ask_id = await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert model.orders[0].files is None, "the pull request goes in as text"
+    assert "+two" in model.orders[0].prompt, "the text holds the change"
+    assert (await world.row(ask_id)).ran_code is False, "the record says so"
+    assert "without running its code" in world.github.reviews[0]["body"], "and so does the review"
+
+
+@pytest.mark.parametrize(("owner", "ran"), [(6, True), (8, False)])
+async def test_code_from_someone_elses_fork_is_not_run(world: World, owner: int, ran: bool) -> None:
+    world.github.head_owner = owner  # bo, who can push, opened the pull request
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(ask_id)).ran_code is ran, "who wrote the commits counts"
+
+
+@pytest.mark.parametrize(
+    "asker", [{"asker_id": 8, "asker_login": "eve"}, {"asker_id": 99, "asker_login": "ana"}]
+)
+async def test_someone_who_cannot_push_gets_silence(world: World, asker: dict[str, Any]) -> None:
+    ask_id = await world.ask(**asker)
+    model = Model([])
+    await world.drain(world.runner(model))
+    assert (await world.row(ask_id)).state == "ignored", "no right to push, no answer"
+    assert not world.github.comments and not world.github.reactions, (
+        "a stranger makes it post nothing"
+    )
+    assert not model.orders, "and spends nothing"
+
+
+async def test_someone_who_cannot_push_stops_nothing(world: World) -> None:
+    waiting = await world.ask()
+    await world.ask("stop", asker_id=8, asker_login="eve")
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(waiting)).state == "done", "a stranger's stop is ignored"
+
+
+async def test_the_model_reads_what_people_said_and_not_its_own_posts(world: World) -> None:
+    world.github.author = "eve"  # an outsider's pull request goes in as text
+    world.github.said = [("ana", "Is sigma right?"), ("pymc-daimon[bot]", "Wrong sign")]
+    await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model))
+    assert "Is sigma right?" in model.orders[0].prompt, "the discussion is part of the change"
+    assert "Wrong sign" not in model.orders[0].prompt, "Daimon does not feed on itself"
+
+
+async def test_a_paid_run_is_not_paid_for_again_when_its_post_fails(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([review_text()])
+
+    class Falls(Model):
+        async def run(self, order: Order) -> Answer:
+            answer = await model.run(order)
+            world.github.down = True
+            return answer
+
+    runner = world.runner(Falls([]))
+    await world.drain(runner)
+    world.github.down = False
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", Decimal("1.20")), "it ends, and costs one run"
+    assert len(model.orders) == 1, "the model ran once"
+
+
+async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World) -> None:
+    model = Model(["Because of `a.py`, says @bo.", "In the thread."])
+    runner = world.runner(model)
+    await world.ask("question")
+    await world.drain(runner)
+    assert world.github.comments[100].startswith("Because of `a.py`"), "the answer is the comment"
+    assert "@bo" not in world.github.comments[100], "it notifies no one"
+    done = await world.ask("question", reply_to=70)
+    await world.drain(runner)
+    assert world.github.replies[0][0] == "70", "a line question is answered in its thread"
+    assert list(world.github.comments) == [100], "its status comment is gone"
+    assert (await world.row(done)).result_url == "https://r/reply", "the record links to it"
+
+
+async def test_stop_ends_the_running_review(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], wait_for_stop=True)
+    runner = world.runner(model)
+    await runner.sweep()
+    while not model.orders:
+        await asyncio.sleep(0.01)
+    stop_id = await world.ask("stop")
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "stopped", "the review stopped"
+    assert (await world.row(stop_id)).state == "done", "the stop was carried out"
+    assert not world.github.reviews, "nothing was posted"
+    assert "Stopped" in world.github.comments[100], "the status says it stopped"
+
+
+async def test_a_stop_reaches_an_ask_that_still_waits(world: World) -> None:
+    waiting = await world.ask()
+    async with world.sm.begin() as db:
+        await store.request_stop(db, repo_id=3, pr_number=12)
+    model = Model([])
+    await world.drain(world.runner(model))
+    assert (await world.row(waiting)).state == "stopped" and not model.orders, "it never starts"
+
+
+async def test_a_restart_ends_the_run_and_the_next_process_starts_it_again(world: World) -> None:
+    ask_id = await world.ask()
+    first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(first)
+    await world.started(runner, first)
+    await runner.close()
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", Decimal("0.30"), 0), (
+        "it waits again and is charged only what it spent"
+    )
+    second = Model([review_text()])
+    await world.drain(world.runner(second))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.50")), "both runs are on its bill"
+    assert second.orders[0].max_usd == Decimal("4.70"), "the second run gets what is left"
+    assert len(world.github.comments) == 1, "the person sees one status comment"
+
+
+async def test_a_run_that_does_not_end_in_time_is_charged_in_full(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], hangs=True)
+    runner = world.runner(model)
+    runner.grace_s = 0.05
+    await world.started(runner, model)
+    await runner.close()
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown"
+    assert "failed on our side" in world.github.comments[100], "the person is told"
+
+
+async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.fail_posts = 1
+    await world.drain(world.runner(Model([review_text()])))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.20")), "the paid review arrives"
+    assert len(world.github.reviews) == 1, "once"
+
+
+async def test_a_rate_limit_only_delays_a_paid_review(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.limited_posts = 1
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(ask_id)).state == "done", "a 403 for the limit is no refusal"
+    assert len(world.github.reviews) == 1, "it is posted when GitHub takes calls again"
+
+
+async def test_an_answer_arrives_without_its_status_comment(world: World) -> None:
+    ask_id = await world.ask("question")
+    world.github.fail_comments = 1
+    await world.drain(world.runner(Model(["Because."])))
+    assert (await world.row(ask_id)).result_url == "https://r/c", "the record links to it"
+    assert world.github.comments[100].startswith("Because."), "the answer is a new comment"
+
+
+async def test_github_failing_before_the_model_starts_costs_nothing(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([review_text()]))
+    real = world.github.__class__.__call__
+
+    def no_archive(request: httpx.Request) -> httpx.Response:
+        if "/tarball/" in request.url.path:
+            return httpx.Response(502)
+        return real(world.github, request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_archive)) as http:
+        runner.http = http
+        await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("queued", 0), "it tries again and nothing is charged"
+
+
+async def test_an_ask_taken_for_lost_posts_nothing_more(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], hangs=True)
+    runner = world.runner(model)
+    await world.started(runner, model)
+    async with world.sm.begin() as db:
+        lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    assert [ask.id for ask in lost] == [ask_id], "another process ended it"
+    await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
+    assert (await world.row(ask_id)).cost_usd == 5, "it is charged once"
+    assert not world.github.reviews, "the first process stops working on it"
+
+
+async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -> None:
+    first = await world.ask()
+    runner = world.runner(
+        Model([review_text(), review_text()], cost=Decimal(4)), monthly_usd=Decimal(8)
+    )
+    await world.drain(runner)
+    refused = await world.ask()
+    await world.drain(runner)
+    assert (await world.row(first)).state == "done", "5 of 8 dollars fits"
+    assert (await world.row(refused)).state == "refused", "4 spent and 5 more could pass 8"
+    assert "this month's limit of $8" in world.github.comments[101], "the person is told why"
+    world.now = datetime(2027, 1, 1, tzinfo=UTC)
+    later = await world.ask()
+    await world.drain(runner)
+    assert (await world.row(later)).state == "done", "a new month starts at zero"
+
+
+async def test_money_a_running_ask_may_not_need_only_delays_the_next(world: World) -> None:
+    await world.ask()
+    model = Model([], wait_for_stop=True, cost=Decimal("0.10"))
+    runner = world.runner(model, monthly_usd=Decimal(9))
+    await world.started(runner, model)
+    second = await world.ask(pr_number=13)
+    await runner.sweep()
+    await runner.tasks[second]
+    assert (await world.row(second)).state == "queued", "5 are held and 5 more could pass 9"
+    await runner.close()
+
+
+async def test_asks_at_once_cannot_reserve_the_same_money(world: World) -> None:
+    ids = [await world.ask(pr_number=n, repo_id=n) for n in (1, 2, 3)]
+
+    async def claim(ask_id: uuid.UUID) -> object:
+        async with world.sm.begin() as db:
+            return await store.claim(
+                db,
+                ask_id,
+                owner=uuid.uuid4(),
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(10),
+                max_running=6,
+            )
+
+    got = await asyncio.gather(*(claim(i) for i in ids))
+    assert sorted(isinstance(g, GithubAskRow) for g in got) == [False, True, True], (
+        "ten dollars hold two asks of five"
+    )
+
+
+async def test_one_review_at_a_time_on_a_pull_request(world: World) -> None:
+    await world.ask()
+    model = Model([], wait_for_stop=True)
+    runner = world.runner(model)
+    await runner.sweep()
+    while not model.orders:
+        await asyncio.sleep(0.01)
+    second = await world.ask()
+    await runner.sweep()
+    await runner.tasks[second]
+    assert (await world.row(second)).note == "already_running", "the second one is refused"
+    await world.ask("stop")
+    await world.drain(runner)
+
+
+async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        await store.claim(
+            db,
+            ask_id,
+            owner=uuid.uuid4(),
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        await store.note(db, ask_id, environment_id="e", run_id="r")
+    model = Model([])
+    runner = world.runner(model)
+    await world.drain(runner)
+    assert not model.cleared, "nor its run be touched"
+    assert (await world.row(ask_id)).state == "running", "its process may still be alive"
+    world.now += store.LEASE + timedelta(seconds=1)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown, so all counts"
+    assert row.cost_estimated, "and is marked as a guess"
+    assert model.cleared == [("e", "r")], "its run and its copy of the code are ended"
+    assert "failed on our side" in world.github.comments[100], "the person is told"
+
+
+async def test_a_crash_in_the_worker_is_charged_and_said(world: World) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", 5), "an unknown cost counts in full"
+    assert "boom" not in world.github.comments[100], "the reason stays with the operator"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "words"),
+    [("over_budget", "limit of $5"), ("timed_out", "90 minutes"), ("failed", "model run failed")],
+)
+async def test_a_run_without_a_result_says_why(world: World, outcome: Outcome, words: str) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([], outcome=outcome)))
+    assert words in world.github.comments[100], "the status comment gives the reason"
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == (outcome, Decimal("1.20")), "its real cost is kept"
+
+
+@pytest.mark.parametrize(("later", "state"), [(True, "queued"), (False, "failed")])
+async def test_a_worker_that_cannot_start_costs_nothing(
+    world: World, later: bool, state: str
+) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([], error=NotStarted("full", later=later))))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == (state, 0), "it waits for room, or ends unpaid"
+    words = "starts by itself" if later else "Ask a Daimon admin"
+    assert words in world.github.comments[100], "and the comment says which"
+
+
+async def test_a_review_that_waited_says_working_only_once_it_runs(world: World) -> None:
+    await world.ask()
+    await world.drain(world.runner(Model([], error=NotStarted("full", later=True))))
+    model = Model([], wait_for_stop=True)
+    runner = world.runner(model)
+    await world.started(runner, model)
+    assert "starts by itself" in world.github.comments[100], "a new try may wait again"
+    await model.orders[0].started()
+    assert "Working on the review" in world.github.comments[100], "now it runs"
+    await runner.close()
+
+
+async def test_a_line_github_refuses_goes_in_the_text(world: World) -> None:
+    world.github.refuse_lines = True
+    await world.ask()
+    await world.drain(world.runner(Model([review_text(FINDING)])))
+    assert len(world.github.reviews) == 1, "it is posted once"
+    assert "Wrong sign" in world.github.reviews[0]["body"], "with the finding in its text"
+
+
+async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.down = True
+    runner = world.runner(Model([review_text()]))
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "queued", "the next pass tries again"
+    world.github.down = False
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "done", "and it runs then"
+
+
+async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> None:
+    runner = world.runner(Model([review_text(FINDING), "yes"]))
+    await world.ask()
+    await world.drain(runner)
+    await world.ask("question", asker_id=6, asker_login="bo")
+    await world.drain(runner)
+    since = world.now - timedelta(days=1)
+
+    async def spend(by: store.SpendBy) -> list[tuple[str, int, Decimal]]:
+        async with world.sm() as db:
+            rows = await store.spend(db, tenant_id=world.tenant_id, by=by, since=since)
+        return [(r.name, r.asks, r.cost_usd) for r in rows]
+
+    assert await spend("repo") == [("acme/model", 2, Decimal("2.40"))], "by repository"
+    assert await spend("person") == [("ana", 1, Decimal("1.20")), ("bo", 1, Decimal("1.20"))], (
+        "by the person who asked"
+    )
+    assert await spend("model") == [("m", 2, Decimal("2.40"))], "by model"
+    assert await spend("month") == [("2026-12", 2, Decimal("2.40"))], "by month"
+    assert [r[0].startswith("acme/model#12 ") for r in await spend("ask")] == [True, True], (
+        "by single ask"
+    )
+
+
+async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
+    await world.ask()
+    first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(first)
+    await world.started(runner, first)
+    await runner.close()
+    await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
+    async with world.sm() as db:
+        rows = await store.spend(
+            db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
+        )
+    assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
+        ("unknown (the run was lost)", Decimal("4.70"), True),
+        ("m", Decimal("0.30"), False),
+    ], "the two add up to the 5 dollars the month was charged"
+
+
+async def test_erasing_a_person_leaves_only_the_costs_and_disconnecting_changes_nothing(
+    world: World,
+) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+
+    async def linked() -> uuid.UUID:
+        async with world.sm.begin() as db:
+            tenant = await make_tenant(db)
+            account = await make_account(db, tenant=tenant)
+            db.add(
+                GitHubUserLink(
+                    github_user_id=5,
+                    login="ana",
+                    encrypted_access_token=b"a",
+                    encrypted_refresh_token=b"r",
+                    access_expires_at=world.now + timedelta(hours=8),
+                    refresh_expires_at=world.now + timedelta(days=180),
+                )
+            )
+            await db.flush()
+            db.add(
+                AccountGitHubLink(
+                    account_id=account.id,
+                    github_user_id=5,
+                    platform="discord",
+                    platform_user_id="730000000000000003",
+                    verified_via="discord_oauth",
+                )
+            )
+            return account.id
+
+    first = await linked()
+    async with world.sm.begin() as db:
+        assert await github_links.unlink_account(db, account_id=first) == 5, "it was connected"
+    assert (await world.row(ask_id)).asker_login == "ana", "the spend still names who asked"
+    await purge_account(doors=(), confirmation=None, sm=world.sm, account_id=await linked())
+    row = await world.row(ask_id)
+    assert (row.asker_id, row.asker_login) == (0, "(deleted person)"), "the name is gone"
+    assert (row.question, row.cost_usd) == ("", Decimal("1.20")), "the cost stays"
+
+
+async def test_a_comment_delivered_twice_is_one_ask(world: World) -> None:
+    await world.ask()
+    async with world.sm.begin() as db:
+        first = (await store.queued(db, limit=1))[0]
+        again = await store.add(
+            db,
+            tenant_id=world.tenant_id,
+            values=first.model_dump(
+                include={
+                    "kind",
+                    "comment_key",
+                    "installation_id",
+                    "repo_id",
+                    "repo_full_name",
+                    "pr_number",
+                    "asker_id",
+                    "asker_login",
+                    "question",
+                    "comment_path",
+                    "reply_to",
+                }
+            ),
+        )
+    assert again is False, "GitHub may deliver one comment more than once"

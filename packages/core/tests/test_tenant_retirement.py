@@ -106,6 +106,8 @@ PURGED_DESPITE_MONEY = {
     "web_messages": "a message's cost is shown to people; usage_events bill it",
     "long_job": "a job's cost is shown to people; usage_events bill it",
     "agent_chat_conversation": "a conversation's cost is shown to people; usage_events bill it",
+    "github_asks": "an ask's cost is shown to people; usage_events and the ledger bill it",
+    "github_ask_runs": "a run's cost is shown to people; usage_events and the ledger bill it",
     "turn_outcomes": "turn diagnostics; usage_events bill the turn",
     "eval_runs": "a run's cap is configuration; usage_events bill its spend",
     "eval_suite_version_cases": "a case's scoring weight, not an amount of money",

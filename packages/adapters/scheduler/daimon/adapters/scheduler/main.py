@@ -68,6 +68,8 @@ from daimon.core.github_app_session import (
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.github_installation_reconcile import drain_github_installation_reconciliations
 from daimon.core.github_issued_token_sweep import sweep_closed_github_issued_tokens
+from daimon.core.github_reviews.build import build_runner
+from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.headless_runner import run_turn
 from daimon.core.health import start_liveness_responder
 from daimon.core.hub_oauth_kv_sweep import sweep_expired_hub_oauth_kv
@@ -704,6 +706,16 @@ async def _send_held_owner_notices(
     asks again whether Daimon may DM the owner (`held_discord_dm`)."""
     if discord_dm is not None:
         await poll_owner_notices_once(sm, platform="discord", send=discord_dm)
+
+
+@scheduler_step
+async def _sweep_github_reviews(github_reviews: ReviewRunner | None, *, wait: bool = False) -> None:
+    """Start the reviews and questions asked on GitHub; each runs in its own task. With
+    `wait` (`--once`), until they end."""
+    if github_reviews is not None:
+        await github_reviews.sweep()
+        if wait:
+            await github_reviews.wait()
 
 
 @scheduler_step
@@ -2180,6 +2192,11 @@ async def run(
             markup=settings.billing.markup,
         )
         dispatch_resources.push_async_callback(long_jobs.close)
+        github_reviews = build_runner(
+            sm, settings, await dispatch_resources.enter_async_context(httpx.AsyncClient())
+        )
+        if github_reviews is not None:
+            dispatch_resources.push_async_callback(github_reviews.close)
         lane_turn = workflows.HeadlessLaneTurn(
             client,
             sm,
@@ -2264,6 +2281,7 @@ async def run(
                         notify_owner=notify_owner,
                     )
                     await _send_held_owner_notices(sm, held_dm)
+                    await _sweep_github_reviews(github_reviews, wait=True)
                     await _sweep_long_jobs(long_jobs)
                     await _sweep_compute(compute)
                     await _poll_compute_tasks(compute)
@@ -2349,6 +2367,7 @@ async def run(
         async def housekeeping() -> None:
             await _send_held_owner_notices(sm, held_dm)
             await _reattach_agent_chats(agent_chats)
+            await _sweep_github_reviews(github_reviews)
             await _sweep_long_jobs(long_jobs)
             await _drain_pending_usage(
                 sm,

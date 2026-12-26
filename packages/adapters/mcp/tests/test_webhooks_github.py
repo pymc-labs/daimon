@@ -24,6 +24,7 @@ from daimon.core.config import (
     CryptoSettings,
     DatabaseSettings,
     GithubAppSettings,
+    GithubReviewsSettings,
     McpSettings,
     Settings,
 )
@@ -31,7 +32,13 @@ from daimon.core.github_installation_reconcile import (
     drain_github_installation_reconciliations,
 )
 from daimon.core.stores import github_app_installations as install_store
-from daimon.core.stores import github_installation_reconciliation, github_push_resync
+from daimon.core.stores import (
+    github_asks,
+    github_installation_reconciliation,
+    github_push_resync,
+)
+from daimon.testing.factories import make_tenant
+from daimon.testing.github_reviews import comment_event
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -62,6 +69,8 @@ def _sign_payload(body: bytes, secret: str) -> str:
 
 def _build_app(
     sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    reviews: GithubReviewsSettings | None = None,
 ) -> Starlette:
     """Build the MCP app with GitHub App settings configured."""
     return create_mcp_app(
@@ -71,10 +80,12 @@ def _build_app(
             mcp=McpSettings(jwt_secret=SecretStr("a" * 32), public_url=HttpUrl("https://x/mcp")),
             github_app=GithubAppSettings(
                 app_id="123456",
+                app_slug="pymc-daimon",
                 private_key=SecretStr("stub-pem-not-used-in-these-tests"),
                 webhook_secret=SecretStr(_WEBHOOK_SECRET),
             ),
             crypto=CryptoSettings(keys=(SecretStr(_FERNET_KEY),)),
+            github_reviews=reviews or GithubReviewsSettings(),
         ),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
@@ -798,3 +809,40 @@ async def test_other_repository_actions_and_events_without_an_installation_queue
     assert archived.status_code == bare.status_code == 200
     async with db_session_factory() as session:
         assert await github_installation_reconciliation.get(session, installation_id=9952) is None
+
+
+@pytest.mark.parametrize(
+    ("repo", "reviews_on", "saved"),
+    [
+        ("acme/model", True, 1),
+        ("acme/left-out", True, 0),
+        ("stranger/model", True, 0),
+        ("acme/model", False, 0),
+    ],
+)
+async def test_a_tagged_comment_is_saved_once_for_the_scheduler(
+    sessionmaker: async_sessionmaker[AsyncSession], repo: str, reviews_on: bool, saved: int
+) -> None:
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+    app = _build_app(
+        sessionmaker,
+        reviews=GithubReviewsSettings(
+            workspace_id=tenant.id if reviews_on else None,
+            owners=("acme",),
+            excluded_repos=("acme/left-out",),
+        ),
+    )
+    forged = await _post_github(
+        app, payload_dict=comment_event(repo=repo), event="issue_comment", bad_signature=True
+    )
+    assert forged.status_code == 401, "a forged comment is refused before it is read"
+    for delivery in ("one", "two"):
+        answer = await _post_github(
+            app, payload_dict=comment_event(repo=repo), event="issue_comment", delivery_id=delivery
+        )
+        assert answer.status_code == 200, "GitHub is always told the comment arrived"
+    async with sessionmaker() as session:
+        asks = await github_asks.queued(session, limit=10)
+    assert len(asks) == saved, f"{repo} should save {saved} ask(s)"
+    assert all(a.tenant_id == tenant.id and a.kind == "review" for a in asks), "for the workspace"

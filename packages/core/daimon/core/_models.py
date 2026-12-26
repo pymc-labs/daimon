@@ -1893,6 +1893,89 @@ class GitHubInstallationDelivery(Base):
     received_at: Mapped[TsNow]
 
 
+class GithubAsk(Base):
+    """One review, question or stop asked in a pull request comment (`core.github_reviews`).
+
+    The scheduler process holding `lease_owner` runs it. While `state` is `running`,
+    `reserved_usd` counts against the month; afterwards `cost_usd` does."""
+
+    __tablename__ = "github_asks"
+    __table_args__ = (
+        UniqueConstraint("comment_key", name="uq_github_asks_comment_key"),
+        CheckConstraint("kind IN ('review', 'question', 'stop')", name="ck_github_asks_kind"),
+        CheckConstraint(
+            "state IN ('queued', 'running', 'done', 'stopped', 'failed', 'over_budget', "
+            "'timed_out', 'refused', 'ignored')",
+            name="ck_github_asks_state",
+        ),
+        Index("ix_github_asks_state_created", "state", "created_at"),
+        Index("ix_github_asks_repo_pr", "repo_id", "pr_number", "created_at"),
+        Index("ix_github_asks_tenant_created", "tenant_id", "created_at"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    comment_key: Mapped[str]
+    installation_id: Mapped[int] = mapped_column(BigInteger)
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    repo_full_name: Mapped[str]
+    pr_number: Mapped[int]
+    asker_id: Mapped[int] = mapped_column(BigInteger)
+    asker_login: Mapped[str]
+    kind: Mapped[str]
+    question: Mapped[str]
+    comment_path: Mapped[str]
+    reply_to: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(server_default=text("'queued'"))
+    # Why it ended as it did, for an operator; never shown on GitHub.
+    note: Mapped[str | None]
+    head_sha: Mapped[str | None]
+    ran_code: Mapped[bool | None]
+    reserved_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
+    # The provider's sandbox and model run, for whoever cleans up after a dead process.
+    environment_id: Mapped[str | None]
+    run_id: Mapped[str | None]
+    status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
+    result_url: Mapped[str | None]
+    # What the review said, so the next one can say what was fixed.
+    findings: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True))
+    stop_requested: Mapped[bool] = mapped_column(server_default=text("false"))
+    lease_owner: Mapped[uuid.UUID | None]
+    lease_expires_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class GithubAskRun(Base):
+    """One model run an ask paid for: a review or an answer."""
+
+    __tablename__ = "github_ask_runs"
+    __table_args__ = (
+        UniqueConstraint("ask_id", "native_id", name="uq_github_ask_runs_ask_native"),
+        CheckConstraint("step IN ('review', 'answer')", name="ck_github_ask_runs_step"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    ask_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("github_asks.id", ondelete="CASCADE"))
+    step: Mapped[str]
+    provider: Mapped[str]
+    model: Mapped[str]
+    # The provider's own id for the run, to find it in the provider's console.
+    native_id: Mapped[str]
+    outcome: Mapped[str]
+    input_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    cached_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    output_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
+    seconds: Mapped[float] = mapped_column(server_default=text("0"))
+    created_at: Mapped[TsNow]
+
+
 class GitHubPushResync(Base):
     """Coalesced durable work for one GitHub repository ref."""
 
