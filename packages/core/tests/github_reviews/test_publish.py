@@ -310,6 +310,46 @@ def test_github_table_indents_are_code_not_a_bypass() -> None:
         assert safe_rendered(raw)
 
 
+def test_round4_inputs_through_review_builder() -> None:
+    h = _ROUND4_H
+    reviews = [
+        (Review(summary="```py\nx", findings=[Finding(body="```\n" + h)]), ()),
+        (
+            Review(findings=[Finding(body="```\n" + h + "\n```")]),
+            [Finding(title="old\n  ```py\n  x")],
+        ),
+        (Review(findings=[Finding(title="one\r```py\rx", body="```\n" + h)]), ()),
+        (Review(ran=["```py\n" + h + "\n```", "  ```py\n  " + h + "\n  ```", "    " + h]), ()),
+        (Review(ran=["</details>\n\n" + h]), ()),
+    ]
+    for review, earlier in reviews:
+        body = str(
+            build_review(
+                review,
+                anchors={},
+                sha="a" * 40,
+                ask_id=ASK_ID,
+                ran_code=True,
+                moved=False,
+                earlier=earlier,
+            ).payload()["body"]
+        )
+        assert_no_live_actions(body, "round4 review builder")
+    unread = "a.py\npara\n| a | b |\n| - | - |\n    " + h
+    body = str(
+        build_review(
+            Review(),
+            anchors={},
+            sha="a" * 40,
+            ask_id=ASK_ID,
+            ran_code=True,
+            moved=False,
+            unread=[unread],
+        ).payload()["body"]
+    )
+    assert_no_live_actions(body, "round4 unread filename")
+
+
 def test_sourcepos_end_column_zero_excludes_the_following_line() -> None:
     posted = finish_text(clean("    @inside\n\n@outside"))
     assert "    @inside" in posted
