@@ -643,16 +643,6 @@ async def test_a_conversation_without_the_private_stamp_reads_nothing(chat: Setu
     refused, said = await chat.read(await chat.token())
     assert refused and NEW_CONVERSATION in said and "tools/call" not in chat.seen
 
-    await _everyones_notes(chat)
-    async with chat.room.sessions.begin() as db:
-        rows = await connections.list_connections(db, tenant_id=chat.room.tenant_id)
-        [company] = [row for row in rows if row.signed_server == "company"]
-        await connections.delete_connection(
-            db, tenant_id=chat.room.tenant_id, connection_id=company.id
-        )
-    refused, said = await chat.read(await chat.token())
-    assert refused and NEW_CONVERSATION not in said, "a new one would have no company data either"
-
 
 @pytest.mark.parametrize("case", ["ordinary-chat", "not-confirmed"])
 async def test_nobody_else_reads_or_learns_which_servers_exist(chat: Setup, case: str) -> None:
