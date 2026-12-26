@@ -65,7 +65,7 @@ SAID = [{"type": "model_output", "content": [{"type": "text", "text": "Because."
 
 
 @pytest.mark.parametrize("step", ["review", "answer"])
-async def test_a_run_answers_and_its_cost_reaches_the_workspace(
+async def test_a_run_answers_and_reports_its_cost_for_settlement(
     committing_sessionmaker: Sessions, step: Step
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
@@ -80,7 +80,7 @@ async def test_a_run_answers_and_its_cost_reaches_the_workspace(
     assert (answer.outcome, answer.text) == ("done", "Because."), "the last message is the answer"
     # 40,000 new at $3, 60,000 cached at $0.15 and 3,000 out at $15, per million.
     assert answer.cost.cost_usd == Decimal("0.174"), "thinking is output, cached input is cheaper"
-    assert await ledger(sm) == [(f"github_{step}_debit", Decimal("-0.174"))], "and it is charged"
+    assert await ledger(sm) == [], "the runner settles the reported cost with the ask"
     assert google.environments["environment-1"]["network"] == {
         "allowlist": [{"domain": site} for site in PACKAGE_SITES]
     }, "package sites only"

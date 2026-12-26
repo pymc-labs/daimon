@@ -137,7 +137,7 @@ class ReviewRunner:
             return
         self.tasks = {key: task for key, task in self.tasks.items() if not task.done()}
         async with self.sm.begin() as db:
-            lost = await store.take_lost(db, now=self.clock())
+            lost = await store.take_lost(db, now=self.clock(), markup=self.settings.billing.markup)
             waiting = await store.queued(db, limit=50)
         for ask in lost:
             log.warning("github_reviews.lost", ask_id=str(ask.id), repo=ask.repo_full_name)
@@ -236,7 +236,9 @@ class ReviewRunner:
             if again:
                 await store.put_back(db, ask.id, owner=self.owner)
             elif spending:
-                await store.charge_reserve(db, ask.id)
+                await store.charge_reserve(
+                    db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                )
         if again:
             if isinstance(error, NotStarted):
                 await self._quietly(ask, self._say(ask, _WAITING))
@@ -418,6 +420,7 @@ class ReviewRunner:
                 tenant_id=order.tenant_id,
                 owner=self.owner,
                 run=answer.cost,
+                markup=self.settings.billing.markup,
             )
         self._spending.discard(order.ask_id)
         if not owned:

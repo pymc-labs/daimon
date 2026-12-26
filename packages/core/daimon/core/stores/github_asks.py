@@ -14,6 +14,8 @@ from decimal import Decimal
 from typing import Any, Literal, cast
 
 from daimon.core._models import GithubAsk, GithubAskRun
+from daimon.core.pricing import UsageTokens
+from daimon.core.stores import tenant_ledger, usage_events
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     ColumnElement,
@@ -231,8 +233,9 @@ async def record_run(
     tenant_id: uuid.UUID,
     owner: uuid.UUID,
     run: RunCost,
+    markup: Decimal = Decimal(1),
 ) -> bool:
-    """Save one model run only while its runner still owns the ask."""
+    """Settle a run on the ask and workspace in the runner's transaction, once."""
     ask = await session.scalar(
         select(GithubAsk)
         .where(
@@ -251,6 +254,7 @@ async def record_run(
         .returning(GithubAskRun.id)
     )
     if added.scalar_one_or_none() is not None:
+        before = ask.cost_usd
         if ask.cost_estimated and not run.cost_estimated:
             recorded = await session.scalar(
                 select(func.coalesce(func.sum(GithubAskRun.cost_usd), 0)).where(
@@ -262,8 +266,38 @@ async def record_run(
         else:
             ask.cost_usd += run.cost_usd
             ask.cost_estimated = ask.cost_estimated or run.cost_estimated
+        await _debit(session, ask, ask.cost_usd - before, key=f"run:{run.native_id}", markup=markup)
+        if not run.cost_estimated:
+            await usage_events.record(
+                session,
+                tenant_id=tenant_id,
+                platform_user_id=None,
+                managed_session_id=run.native_id,
+                model=run.model,
+                model_usage=UsageTokens(run.input_tokens, run.output_tokens, 0, run.cached_tokens),
+                event_id=run.step,
+            )
         await session.flush()
     return True
+
+
+async def _debit(
+    session: AsyncSession,
+    ask: GithubAsk,
+    amount: Decimal,
+    *,
+    key: str,
+    markup: Decimal = Decimal(1),
+) -> None:
+    if not amount:
+        return
+    await tenant_ledger.insert_entry(
+        session,
+        tenant_id=ask.tenant_id,
+        delta_usd=-(amount * markup).quantize(Decimal("0.000001")),
+        reason=f"github_{'answer' if ask.kind == 'question' else 'review'}_debit",
+        idempotency_key=f"github-ask:{ask.id}:{key}",
+    )
 
 
 async def owned(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
@@ -281,16 +315,31 @@ async def owned(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -
     ) is not None
 
 
-async def charge_reserve(session: AsyncSession, ask_id: uuid.UUID) -> None:
-    """Charge a running ask all it had reserved: what its last model run cost is unknown."""
-    await session.execute(
-        update(GithubAsk)
-        .where(GithubAsk.id == ask_id, GithubAsk.state == "running")
-        .values(
-            cost_usd=func.greatest(GithubAsk.cost_usd, GithubAsk.reserved_usd),
-            cost_estimated=True,
+async def charge_reserve(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    markup: Decimal = Decimal(1),
+) -> None:
+    """Settle an unread created run at its reservation, idempotently."""
+    ask = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.run_id.is_not(None),
         )
+        .with_for_update()
     )
+    if ask is None:
+        return
+    before = ask.cost_usd
+    ask.cost_usd = max(ask.cost_usd, ask.reserved_usd)
+    ask.cost_estimated = True
+    await _debit(session, ask, ask.cost_usd - before, key=f"reserve:{ask.run_id}", markup=markup)
+    await session.flush()
 
 
 async def put_back(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
@@ -298,7 +347,14 @@ async def put_back(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID
     back = await session.execute(
         update(GithubAsk)
         .where(GithubAsk.id == ask_id, GithubAsk.state == "running", GithubAsk.lease_owner == owner)
-        .values(state="queued", reserved_usd=0, lease_owner=None, lease_expires_at=None)
+        .values(
+            state="queued",
+            reserved_usd=0,
+            lease_owner=None,
+            lease_expires_at=None,
+            environment_id=None,
+            run_id=None,
+        )
     )
     return bool(cast(CursorResult[Any], back).rowcount)
 
@@ -335,24 +391,40 @@ async def finish(
     return bool(cast(CursorResult[Any], done).rowcount)
 
 
-async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRow]:
+async def take_lost(
+    session: AsyncSession, *, now: datetime, markup: Decimal = Decimal(1)
+) -> list[GithubAskRow]:
     """End asks whose process went away, each charged all it had reserved."""
-    rows = await session.scalars(
-        update(GithubAsk)
-        .where(GithubAsk.state == "running", GithubAsk.lease_expires_at < now)
-        .values(
-            state="failed",
-            note="the process running it went away",
-            question="",
-            cost_usd=func.greatest(GithubAsk.cost_usd, GithubAsk.reserved_usd),
-            cost_estimated=True,
-            reserved_usd=0,
-            finished_at=now,
-            lease_owner=None,
-            lease_expires_at=None,
+    rows = (
+        await session.scalars(
+            select(GithubAsk)
+            .where(
+                GithubAsk.state == "running",
+                GithubAsk.lease_expires_at < now,
+            )
+            .with_for_update(skip_locked=True)
         )
-        .returning(GithubAsk)
-    )
+    ).all()
+    for ask in rows:
+        before = ask.cost_usd
+        if ask.run_id is not None:
+            ask.cost_usd = max(ask.cost_usd, ask.reserved_usd)
+            ask.cost_estimated = True
+            await _debit(
+                session,
+                ask,
+                ask.cost_usd - before,
+                key=f"lost:{ask.run_id}",
+                markup=markup,
+            )
+        ask.state = "failed"
+        ask.note = "the process running it went away"
+        ask.question = ""
+        ask.reserved_usd = Decimal(0)
+        ask.finished_at = now
+        ask.lease_owner = None
+        ask.lease_expires_at = None
+    await session.flush()
     return [GithubAskRow.model_validate(row) for row in rows]
 
 

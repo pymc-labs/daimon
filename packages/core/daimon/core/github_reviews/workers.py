@@ -21,10 +21,8 @@ from typing import Final, Literal, Protocol, cast
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
-from daimon.core.mux_compat import model_provider
 from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_price_on
 from daimon.core.stores.github_asks import RunCost, Step
-from daimon.core.usage_recording import record_auxiliary_usage
 from mux.drivers.gemini import EnvironmentTransport, Transport
 from mux.errors import ProviderError
 from pydantic import JsonValue
@@ -259,22 +257,6 @@ class NeonWorker:
             run = {**run, "usage": dict(live)}
         usage = cast(Mapping[str, JsonValue], run["usage"])
         fresh, cached, output = _tokens(usage)
-        # The workspace's usage and balance, as for any other call on a provider's key.
-        await record_auxiliary_usage(
-            purpose="github_answer" if order.step == "answer" else "github_review",
-            provider=model_provider(MODEL),
-            sessionmaker=self.sm,
-            tenant_id=order.tenant_id,
-            platform_user_id=None,
-            model_id=MODEL,
-            input_tokens=fresh,
-            output_tokens=output,
-            cache_read_input_tokens=cached,
-            managed_session_id=run_id,
-            event_id=order.step,
-            markup=self.settings.billing.markup,
-            summed=True,
-        )
         status = run.get("status")
         ended: Outcome = (
             "done"
@@ -286,7 +268,7 @@ class NeonWorker:
         outcome = why or ended
         cost = RunCost(
             step=order.step,
-            provider=model_provider(MODEL),
+            provider="gemini",
             model=MODEL,
             native_id=run_id,
             outcome=outcome,

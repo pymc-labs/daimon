@@ -15,7 +15,13 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from daimon.core._models import AccountGitHubLink, GithubAskRun, GitHubUserLink
+from daimon.core._models import (
+    AccountGitHubLink,
+    GithubAskRun,
+    GitHubUserLink,
+    TenantLedger,
+    UsageEvent,
+)
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -69,6 +75,8 @@ class Model:
         self.orders.append(order)
         if self.error is not None:
             raise self.error
+        native_id = uuid.uuid4().hex
+        await order.holds("environment", native_id)
         outcome = self.outcome
         if self.hangs:
             await asyncio.Event().wait()
@@ -82,7 +90,7 @@ class Model:
                 step=order.step,
                 provider="p",
                 model="m",
-                native_id=uuid.uuid4().hex,
+                native_id=native_id,
                 outcome=outcome,
                 input_tokens=10,
                 cost_usd=self.cost,
@@ -192,6 +200,71 @@ async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
     assert "https://r/1" in world.github.comments[100], "the status comment links to it"
     assert world.github.token_bodies[0]["permissions"]["contents"] == "read", "no right to push"
     assert world.github.token_bodies[0]["repositories"] == ["model"], "one repository only"
+
+
+async def test_settlement_writes_the_ask_and_workspace_once(world: World) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+    async with world.sm() as db:
+        rows = (
+            await db.scalars(
+                select(TenantLedger).where(
+                    TenantLedger.tenant_id == world.tenant_id,
+                    TenantLedger.reason == "github_review_debit",
+                )
+            )
+        ).all()
+    assert (await world.row(ask_id)).cost_usd == Decimal("1.20")
+    assert [row.delta_usd for row in rows] == [Decimal("-1.20")]
+
+
+async def test_an_estimate_keeps_tokens_unknown_and_reaches_the_workspace(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        await store.note(db, ask_id, run_id="unknown")
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="unknown",
+                outcome="failed",
+                cost_usd=Decimal(5),
+                cost_estimated=True,
+            ),
+        )
+    async with world.sm() as db:
+        assert (
+            await db.scalar(select(UsageEvent.id).where(UsageEvent.managed_session_id == "unknown"))
+            is None
+        )
+        rows = (
+            await db.scalars(
+                select(TenantLedger).where(
+                    TenantLedger.tenant_id == world.tenant_id,
+                    TenantLedger.reason == "github_review_debit",
+                )
+            )
+        ).all()
+    assert (await world.row(ask_id)).cost_estimated
+    assert [row.delta_usd for row in rows] == [Decimal(-5)]
 
 
 async def test_the_next_review_is_told_what_the_last_one_found(world: World) -> None:
@@ -422,6 +495,8 @@ async def test_a_lost_owner_cannot_settle_a_late_result(world: World) -> None:
         )
     assert isinstance(claimed, GithubAskRow)
     async with world.sm.begin() as db:
+        await store.note(db, ask_id, run_id="late")
+    async with world.sm.begin() as db:
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     async with world.sm.begin() as db:
         await store.record_run(
@@ -450,13 +525,26 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
 
     class Late(Model):
         async def run(self, order: Order) -> Answer:
+            self.orders.append(order)
+            await order.holds("environment", "late")
             await release.wait()
-            return await super().run(order)
+            return Answer(
+                "done",
+                review_text(),
+                RunCost(
+                    step="review",
+                    provider="p",
+                    model="m",
+                    native_id="late",
+                    outcome="done",
+                    cost_usd=Decimal("1.20"),
+                ),
+            )
 
     model = Late([review_text()])
     runner = world.runner(model)
     await runner.sweep()
-    while not world.github.comments:
+    while (await world.row(ask_id)).run_id != "late":
         await asyncio.sleep(0.01)
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
@@ -482,7 +570,8 @@ async def test_a_measured_run_replaces_an_estimate(world: World) -> None:
             ),
             GithubAskRow,
         )
-        await store.charge_reserve(db, ask_id)
+        await store.note(db, ask_id, run_id="measured")
+        await store.charge_reserve(db, ask_id, owner=owner)
     async with world.sm.begin() as db:
         assert await store.record_run(
             db,
@@ -594,11 +683,11 @@ async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
     assert "failed on our side" in world.github.comments[100], "the person is told"
 
 
-async def test_a_crash_in_the_worker_is_charged_and_said(world: World) -> None:
+async def test_a_crash_before_a_run_starts_is_free_and_said(world: World) -> None:
     ask_id = await world.ask()
     await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
     row = await world.row(ask_id)
-    assert (row.state, row.cost_usd) == ("failed", 5), "an unknown cost counts in full"
+    assert (row.state, row.cost_usd) == ("failed", 0), "no provider run was created"
     assert "boom" not in world.github.comments[100], "the reason stays with the operator"
 
 
@@ -681,7 +770,9 @@ async def test_spend_adds_up_by_repo_person_model_and_month(world: World) -> Non
     )
 
 
-async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
+async def test_spend_by_model_keeps_a_previous_run_when_the_next_never_started(
+    world: World,
+) -> None:
     await world.ask()
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
@@ -693,9 +784,8 @@ async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
         )
     assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
-        ("unknown (the run was lost)", Decimal("4.70"), True),
         ("m", Decimal("0.30"), False),
-    ], "the two add up to the 5 dollars the month was charged"
+    ], "a failure before the second provider run cannot add a phantom charge"
 
 
 async def test_erasing_a_person_leaves_only_the_costs_and_disconnecting_changes_nothing(
