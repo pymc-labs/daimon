@@ -2687,7 +2687,10 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))
-                await asyncio.wait_for(looked.wait(), 1)
+                # The look, or an answer that came without one: its own error is then raised.
+                look = asyncio.create_task(looked.wait())
+                await asyncio.wait((look, listing), return_when=asyncio.FIRST_COMPLETED)
+                look.cancel()
                 if signed_in is not None:
                     await record_driver(
                         committing_sessionmaker,

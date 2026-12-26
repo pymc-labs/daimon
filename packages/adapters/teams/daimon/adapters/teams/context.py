@@ -111,6 +111,7 @@ def _files(message: GraphMessage) -> list[SharedFile]:
     return shared + [SharedFile(name, url) for name, url in linked_files(message)]
 
 
+_BRACKETS = re.compile(r"[\[\]]")
 # Headed daimon's file links until the list stood alone; older answers still carry it.
 _LEGACY_HEADING = "Saved to this channel's files:"
 
@@ -130,7 +131,11 @@ def _without_saved_links(text: str, message: GraphMessage) -> str:
         if all(stripped[n] in ("", "[image]") or stripped[n].startswith("- ") for n in tail):
             dropped = {start, *(n for n in tail if stripped[n].startswith("- "))}
     else:
-        links = [{f"- {name}", file_link(name, url)} for name, url in linked_files(message)]
+        links = [
+            # The last is how an older answer wrote the name: only its brackets escaped.
+            {f"- {name}", file_link(name, url), f"- [{_BRACKETS.sub(r'\\\g<0>', name)}]({url})"}
+            for name, url in linked_files(message)
+        ]
         index = len(lines)
         while index and links:
             index -= 1

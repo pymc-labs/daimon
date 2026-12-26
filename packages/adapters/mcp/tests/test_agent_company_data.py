@@ -519,6 +519,7 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
     """No card asks the person in their own app, so a member who can change the agent must not
     get their data by it. Their own agent, and one only admins change, read as before."""
     bearer = await chat.token()
+    await _everyones_notes(chat)
     ids = {"tenant_id": chat.room.tenant_id, "agent_id": chat.agent}
     async with chat.room.sessions.begin() as db:
         tenant = await get_tenant(db, chat.room.tenant_id)
@@ -550,6 +551,25 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
         # What erasing the owner's account leaves.
         await db.execute(text("UPDATE agent_owner SET owner_account_id = NULL"))
     assert await refused_with_a_next_step(), "nobody can say who can change it"
+
+    async def switch(value: str) -> None:
+        async with chat.room.sessions.begin() as db:
+            await set_feature_value(
+                db, tenant_id=chat.room.tenant_id, target=FeatureTarget("workspace"),
+                key="connections", value=value, set_by=None, surface="cli",
+            )  # fmt: skip
+
+    await switch("off")
+    for kept in ({MA_METADATA_KEY_PRIVATE_DM: stamp}, {}):
+        chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM, None)
+        chat.metadata.update(kept)
+        refused, said = await chat.call(
+            "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
+        )
+        assert refused and NOT_YOURS_ALONE not in said, "an agent of their own would not help"
+        assert NEW_CONVERSATION not in said, "nor would a new conversation"
+    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
+    await switch("on")
     assert "tools/call" not in chat.seen
 
     await give_to(chat.person.account_id)
@@ -762,9 +782,8 @@ async def test_a_read_that_cannot_be_recorded_gives_no_data(
     assert "9 clicks" not in said and "driver words" not in said
 
 
-async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setup) -> None:
-    """These calls reach the server without a pause, so only its own check can stop them. The
-    other connection is everyone's, and full access to its tools changes nothing."""
+async def _everyones_notes(chat: Setup) -> None:
+    """A connection that is not company data, which everyone's agent may use."""
     async with chat.room.sessions.begin() as db:
         notes = await connections.create_connection(
             db, tenant_id=chat.room.tenant_id, key="notes", name="Notes",
@@ -780,6 +799,12 @@ async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setu
                 db, tenant_id=chat.room.tenant_id, connection_id=notes.id, name=tool,
                 level="full", by=chat.person.account_id, now=datetime.now(UTC),
             )  # fmt: skip
+
+
+async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setup) -> None:
+    """These calls reach the server without a pause, so only its own check can stop them. The
+    other connection is everyone's, and full access to its tools changes nothing."""
+    await _everyones_notes(chat)
     bearer = await chat.token()
     outside = {"connection": "notes", "arguments": {"q": "9 clicks"}}
     post = {"channel_id": "C1", "content": "9 clicks"}

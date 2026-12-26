@@ -508,7 +508,8 @@ def _only_reads(reach: Reach, room: Room) -> bool:
 @dataclass(frozen=True, slots=True)
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show; `closed` is
-    why nothing more of the person's can be used now, the same whatever they have. `lacking` is
+    why nothing more of the person's can be used now, the same whatever they have, except in an
+    app: there `NOT_YOURS_ALONE` says that something kept to its Spaces is held back. `lacking` is
     what the person's yes for one connection would open here: of a task's, only the task's
     owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list shows
     it only by name, in `closing`. `spaces_unread` is `Reached`'s."""

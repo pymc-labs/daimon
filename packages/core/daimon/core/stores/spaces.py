@@ -518,7 +518,7 @@ async def mark_prepared(
     now: datetime,
 ) -> None:
     """Record that a workspace's rows were given their Spaces, for this default agent. It
-    must be checked again (`mark_verified`) before its switch can turn on."""
+    must be checked (`mark_verified`) before its switch can turn on."""
     values = {
         "default_agent_name": default_agent_name,
         "prepared_at": now,

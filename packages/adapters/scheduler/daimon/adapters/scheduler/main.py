@@ -1883,8 +1883,12 @@ async def _run_loops(
         await _repeat_until_stopped(
             _tick_progress(tick), interval_s=interval_s, stop_event=stop_event
         )
-        for task in background:
-            task.cancel()
+        # After a lost lock `_watch_lock_loss` ends the group, and that cancels each of them. A
+        # second cancel here would stop a cancelled query while it closes its connection, and
+        # the pool would never get the connection back.
+        if lock_loss_event is None or not lock_loss_event.is_set():
+            for task in background:
+                task.cancel()
 
 
 async def run(
