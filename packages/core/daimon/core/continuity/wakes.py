@@ -114,6 +114,9 @@ WAKE_MAX_ATTEMPTS: Final[int] = 5
 #: blocked it to finish.
 WAKE_RETRY_DELAY: Final[timedelta] = timedelta(seconds=30)
 
+#: How long after its first claim a wake keeps waiting for a provider or harness that refuses it.
+WAKE_WAIT_LIMIT: Final[timedelta] = timedelta(days=1)
+
 #: How far a thread the adapter could not open is pushed back, so the poll
 #: moves on to other threads instead of offering the same ones every time.
 WAKE_UNAVAILABLE_DELAY: Final[timedelta] = timedelta(minutes=5)
@@ -416,6 +419,15 @@ def is_transient_denial(denied: AdmissionDenied) -> bool:
     )
 
 
+def _waited_out(row: TaskContinuationRow, now: datetime) -> bool:
+    """Whether a wake has waited `WAKE_WAIT_LIMIT`. A handoff waits for its thread's next turn."""
+    return (
+        row.available_at is not None
+        and row.claimed_at is not None
+        and now - row.claimed_at >= WAKE_WAIT_LIMIT
+    )
+
+
 async def retry_unsent(
     sessionmaker: async_sessionmaker[AsyncSession],
     claim: WakeClaim,
@@ -425,12 +437,15 @@ async def retry_unsent(
     now: Callable[[], datetime],
 ) -> bool:
     """Release a timer or a report whose turn ended before its harness was sent anything, else
-    False. Such a turn shows nobody its failure, unlike one with a card in a thread."""
+    False, as once it waited `WAKE_WAIT_LIMIT`. Such a turn shows nobody its failure, unlike one
+    with a card in a thread."""
     cause = error.cause if isinstance(error, TurnError) else error
     if not isinstance(cause, ProviderError) or cause.native_code not in (
         HARNESS_BUSY,
         HARNESS_UNREACHABLE,
     ):
+        return False
+    if _waited_out(row, now()):
         return False
     async with sessionmaker.begin() as session:
         if await release_wake_row(
@@ -452,7 +467,7 @@ async def retry_admission_denial(
     now: Callable[[], datetime],
 ) -> bool:
     """Release a retryable refusal, or let the caller settle an exhausted wake."""
-    if denied.send_attempted or not is_transient_denial(denied):
+    if denied.send_attempted or not is_transient_denial(denied) or _waited_out(row, now()):
         return False
     refund = denied.reason != "membership_unavailable"
     if not refund and claim.attempts >= WAKE_MAX_ATTEMPTS:

@@ -49,6 +49,7 @@ from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.hosted_io import SelfHostedTurnIO
+from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.persistence import current_persistence
@@ -100,7 +101,7 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
-from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
+from mux.drivers.selfhosted.wire import HISTORY_UNREADABLE, WORKSPACE_TOO_LARGE, Workers
 from mux.errors import (
     CERTIFICATE_UNVERIFIED,
     BindingConflict,
@@ -460,9 +461,9 @@ async def _with_checkout(
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
 REFUSED_FOR = timedelta(seconds=30)
-FULL_OR_UNREACHABLE = ("rate_limited", "transient_network")
-_refused: dict[str, datetime] = {}
-"""When this process first saw the harness refuse each session it still refuses."""
+REFUSAL_FORGOTTEN_AFTER = timedelta(minutes=10)
+_refused: dict[str, tuple[datetime, datetime]] = {}
+"""When this process first and last saw the harness refuse each session it still refuses."""
 # What the harness applies to a live session: every turn carries the agent's pins.
 UPDATABLE_FIELDS: frozenset[BindingField] = frozenset({"config_revision", "model", "plan_digest"})
 
@@ -557,18 +558,24 @@ async def _served(
     ref: ResourceRef,
     *,
     another: Callable[[], Awaitable[None]],
+    attended: bool,
     now: datetime,
 ) -> Session | None:
-    """The thread's session, or None when the harness refuses it for good: it still does
-    `REFUSED_FOR` after the first refusal, while it serves `another`. A person told to try
-    again then gets an answer, and an outage never costs a conversation its files."""
+    """The thread's session, or None when the harness refuses it for good: it cannot read the
+    history or gives a conflict, still does `REFUSED_FOR` after the first refusal, and serves
+    `another`. A person told to try again then gets an answer. An outage, a refusal that clears
+    by itself or a turn nobody waits on never costs a conversation its files."""
     try:
         native = await backend.sessions.retrieve(scope, ref)
-    except (ProviderError, ContinuityLost) as error:
-        if isinstance(error, ProviderError) and error.category in FULL_OR_UNREACHABLE:
+    except ProviderError as error:
+        if error.category != "conflict" and error.native_error_code not in HISTORY_UNREADABLE:
             raise
-        again = now - _refused.setdefault(ref.id, now) >= REFUSED_FOR
-        if not again and isinstance(error, ProviderError) and error.retryable:
+        first, last = _refused.get(ref.id, (now, now))
+        if now - last > REFUSAL_FORGOTTEN_AFTER:
+            first = now
+        _refused[ref.id] = first, now
+        again = attended and now - first >= REFUSED_FOR
+        if not again and error.retryable:
             raise
         try:
             await another()
@@ -893,6 +900,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             scope,
             session_ref(binding),
             another=partial(serves_another, f":g{binding.generation}"),
+            attended=admitted is None
+            or not unattended_invocation(admitted.origin, admitted.attended),
             now=request.now(),
         )
         if native is None:

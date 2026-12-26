@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from daimon.core.turn import selfhosted_host, steering
 from daimon.core.turn.errors import AdmissionDenied
@@ -51,13 +52,29 @@ def refusing(status: int, detail: Any, *, session: str = "") -> Fault:
     return answer
 
 
+def served_by(harness: httpx.AsyncClient, session: str) -> Fault:
+    """`harness` answers every request about `session`."""
+
+    async def answer(request: Request, call_next: CallNext) -> Response:
+        body = await request.body()
+        if session not in str(request.url) + body.decode():
+            return await call_next(request)
+        sent = await harness.request(
+            request.method, str(request.url), content=body, headers=dict(request.headers)
+        )
+        return Response(sent.content, sent.status_code, dict(sent.headers))
+
+    return answer
+
+
 UNREADABLE = {"kind": "durability_unavailable", "message": "unavailable", "retryable": True}
+AGENT_SERVER_AWAY = ("Daimon's agent server isn't available right now.", "Try again in a minute.")
 
 
-async def refused(e2e: E2E, text: str) -> tuple[str, str]:
+async def refused(e2e: E2E, text: str, *, wake: str | None = None) -> tuple[str, str]:
     """What the person reads when `text` is refused before it reaches the agent."""
     with pytest.raises(AdmissionDenied) as denied:
-        await e2e.reply(text)
+        await e2e.reply(text, wake=wake)
     return admission_refusal_lines(
         denied.value.reason,
         RefusalNouns.for_platform("slack"),
@@ -74,8 +91,7 @@ async def test_a_conversation_the_harness_refuses_for_good_goes_on_in_a_new_one(
     first = await e2e.reply("Plan the launch")
     e2e.fault = refusing(status, detail, session=first.outcome.ma_session_id)
 
-    told = await refused(e2e, "Go on")
-    assert told == ("Daimon's agent server isn't available right now.", "Try again in a minute.")
+    assert await refused(e2e, "Go on") == AGENT_SERVER_AWAY
     monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
     e2e.pi.script(replying("Going on"))
     second = await e2e.reply("Go on")
@@ -86,6 +102,42 @@ async def test_a_conversation_the_harness_refuses_for_good_goes_on_in_a_new_one(
     assert second.outcome.continuity.applied == ("history_unreadable",)
     [_, resumed, _] = [c["message"] for c in e2e.pi.records("command") if c["type"] == "prompt"]
     assert "Plan the launch" in resumed and "The plan is ready" in resumed
+
+
+@pytest.mark.parametrize("record", ["wal/*.json", "reservations/*"])
+async def test_a_conversation_whose_saved_record_is_damaged_goes_on_in_a_new_one(
+    e2e: E2E, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str
+) -> None:
+    """Each conversation has a harness of its own in the pool: this one's cannot restore it, and
+    the others work."""
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "single")
+    monkeypatch.setenv("HARNESS_CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    await e2e.start_harness()
+    e2e.pi.script(replying("The plan is ready"))
+    first = await e2e.reply("Plan the launch")
+    await e2e.stop_harness()
+    for path in (saved := list((tmp_path / "checkpoints").rglob(record))):
+        path.write_bytes(b"\0" * path.stat().st_size)
+    assert saved
+    damaged = e2e.app()
+    e2e.home = tmp_path / "others"
+    e2e.home.mkdir()
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    monkeypatch.delenv("HARNESS_CHECKPOINT_DIR")
+    await e2e.start_harness()
+    async with (
+        damaged.router.lifespan_context(damaged),
+        httpx.AsyncClient(transport=httpx.ASGITransport(damaged), base_url="http://own") as own,
+    ):
+        e2e.fault = served_by(own, first.outcome.ma_session_id)
+
+        assert await refused(e2e, "Go on") == AGENT_SERVER_AWAY
+        monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
+        e2e.pi.script(replying("Going on"))
+        second = await e2e.reply("Go on")
+
+    assert "Going on" in second.text
+    assert second.outcome.continuity.applied == ("history_unreadable",)
 
 
 async def test_an_outage_never_replaces_a_conversation(
@@ -101,6 +153,49 @@ async def test_an_outage_never_replaces_a_conversation(
     e2e.fault = None
     second = await e2e.reply("Go on")
     assert second.outcome.ma_session_id == first.outcome.ma_session_id
+
+
+@pytest.mark.parametrize("kind", ["workers_active", "pool_start_failed", "checkpoint_newer"])
+async def test_a_refusal_that_clears_by_itself_never_replaces_a_conversation(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
+    e2e.pi.script(replying("Done"))
+    first = await e2e.reply("Work")
+    detail = kind if kind.startswith("pool") else {**UNREADABLE, "kind": kind}
+    e2e.fault = refusing(503, detail, session=first.outcome.ma_session_id)
+    for _ in range(2):
+        assert await refused(e2e, "Go on") == AGENT_SERVER_AWAY
+    e2e.fault = None
+    second = await e2e.reply("Go on")
+    assert second.outcome.ma_session_id == first.outcome.ma_session_id
+
+
+async def test_two_refusals_far_apart_never_replace_a_conversation(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(microseconds=1))
+    monkeypatch.setattr(selfhosted_host, "REFUSAL_FORGOTTEN_AFTER", timedelta(0))
+    e2e.pi.script(replying("Done"))
+    first = await e2e.reply("Work")
+    e2e.fault = refusing(503, UNREADABLE, session=first.outcome.ma_session_id)
+    for _ in range(2):
+        assert await refused(e2e, "Go on") == AGENT_SERVER_AWAY
+
+
+@pytest.mark.parametrize(("status", "detail"), [(503, UNREADABLE), (409, "session_bound")])
+async def test_only_a_persons_message_replaces_a_conversation(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, status: int, detail: Any
+) -> None:
+    monkeypatch.setattr(selfhosted_host, "REFUSED_FOR", timedelta(0))
+    e2e.pi.script(replying("Done"))
+    first = await e2e.reply("Work")
+    e2e.fault = refusing(status, detail, session=first.outcome.ma_session_id)
+    for _ in range(2):
+        assert await refused(e2e, "Time is up", wake="timer") == AGENT_SERVER_AWAY
+    e2e.pi.script(replying("Going on"))
+    second = await e2e.reply("Go on")
+    assert second.outcome.ma_session_id != first.outcome.ma_session_id
 
 
 def losing(path: str, *, arrives: bool = True) -> Fault:

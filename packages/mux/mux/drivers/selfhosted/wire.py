@@ -47,6 +47,7 @@ __all__ = [
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
+    "HISTORY_UNREADABLE",
     "MODEL_FORBIDDEN",
     "MODEL_INCOMPLETE",
     "MODEL_KEY_REFUSED",
@@ -137,6 +138,10 @@ PROTOCOL = "daimon-harness/0"
 # Error kind for a conversation sealed because its tools could not be stopped.
 # It is never retryable; the person starts a new conversation.
 CLEANUP_EXHAUSTED = "cleanup_exhausted"
+# How the harness refuses a conversation whose history it cannot read: its local journal, or its
+# saved records. Failing storage gives the same answers. Other refusals of one conversation clear
+# by themselves, or with the harness that wrote its newer checkpoint.
+HISTORY_UNREADABLE = frozenset({"durability_unavailable", "Session restore unavailable"})
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"

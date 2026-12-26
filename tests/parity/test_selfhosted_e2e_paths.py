@@ -670,14 +670,21 @@ async def due_again(e2e: E2E) -> None:
         await db.execute(text("UPDATE task_continuations SET available_at = now()"))
 
 
+async def bindings(e2e: E2E) -> int | None:
+    async with e2e.sessionmaker() as db:
+        return await db.scalar(text("SELECT count(*) FROM provider_binding"))
+
+
 async def test_a_timer_due_while_the_harness_is_away_runs_once_it_is_back(
     discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     discord_e2e.pi.script(replying("Time to stretch"))
     discord, discord_e2e.fault = SelfHostedDiscord(e2e=discord_e2e), unavailable
     assert not await discord.channel_timer_comes_due(monkeypatch, "remind the room to stretch")
+    kept = await bindings(discord_e2e)
     await due_again(discord_e2e)
     assert "Time to stretch" in await discord.poll_timers(monkeypatch)
+    assert await bindings(discord_e2e) == kept, "each try runs on the same session"
 
 
 async def test_a_report_due_while_the_harness_is_away_is_sent_once_it_is_back(
@@ -691,8 +698,10 @@ async def test_a_report_due_while_the_harness_is_away_is_sent_once_it_is_back(
     discord_e2e.pi.script(replying("The deploy finished"))
     discord_e2e.fault = unavailable
     assert not await discord.watch_reports_by_dm(monkeypatch, "deploy finished")
+    kept = await bindings(discord_e2e)
     await due_again(discord_e2e)
     assert "The deploy finished" in await discord.poll_watch_reports()
+    assert await bindings(discord_e2e) == kept, "each try runs on the same session"
 
 
 async def test_a_watch_reports_a_self_hosted_reply_in_its_owners_dm(
