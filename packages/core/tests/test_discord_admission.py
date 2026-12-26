@@ -26,6 +26,7 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores import discord_admission_kv
 from daimon.core.stores.discord_admission_kv import COLLECTION, ROW_CODEC, mark_material_change
+from daimon.testing.settings_mock import bare_settings
 from sqlalchemy import event, select
 from structlog.testing import capture_logs
 
@@ -713,7 +714,7 @@ async def test_gateway_outage_invalidates_and_forgets_member_state(
     host = SimpleNamespace(
         guilds=[guild],
         _allows_guild=lambda guild_id: True,
-        runtime=SimpleNamespace(sessionmaker=store._sessions),
+        runtime=SimpleNamespace(sessionmaker=store._sessions, settings=bare_settings()),
         _admission_events=AdmissionEvents(),
         _admission_invalidations=AdmissionInvalidations(),
         _invalidate_admission=invalidate,

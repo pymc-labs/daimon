@@ -367,8 +367,8 @@ async def claim_budget_alert_post(
     if prior_level >= level:
         return None
     tenant = await get_tenant(session, tenant_id)
-    if tenant is None:
-        return None
+    if tenant is None or tenant.archived_at is not None:
+        return None  # an archived workspace is told nothing; the alert waits for it
     destination = await _alert_destination(session, budget, tenant, settings)
     if destination is None:
         log.warning(

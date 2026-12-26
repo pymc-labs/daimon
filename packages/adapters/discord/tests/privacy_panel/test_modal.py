@@ -245,9 +245,9 @@ async def test_confirmed_delete_records_work_and_edits_private_receipt(
     async def defer():
         trace.append("defer")
 
-    async def tenant_lookup(*args):
+    async def tenant_lookup(*args, **kwargs):
         trace.append("tenant")
-        return await resolve_tenant_for_interaction(*args)
+        return await resolve_tenant_for_interaction(*args, **kwargs)
 
     async def account_lookup(*args, **kwargs):
         trace.append("principal")

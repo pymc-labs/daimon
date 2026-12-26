@@ -22,6 +22,7 @@ from daimon.core._models import (
     Workflow,
 )
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
+from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import and_, delete, exists, false, func, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -174,7 +175,13 @@ async def clear_episode(
 
 async def configured_tenants(sessions: async_sessionmaker[AsyncSession]) -> list[UUID]:
     async with sessions() as session:
-        return list(await session.scalars(select(LeadIntakeConfig.tenant_id)))
+        return list(
+            await session.scalars(
+                select(LeadIntakeConfig.tenant_id).where(
+                    LeadIntakeConfig.tenant_id.in_(live_tenant_ids())
+                )
+            )
+        )
 
 
 async def deliveries(

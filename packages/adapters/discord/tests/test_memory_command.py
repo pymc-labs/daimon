@@ -13,6 +13,7 @@ from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
+from daimon.testing.settings_mock import bare_settings
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -65,6 +66,7 @@ async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
     runtime = MagicMock(spec=DiscordRuntime)
     runtime.anthropic = client
     runtime.sessionmaker = db_session_factory
+    runtime.settings = bare_settings()
     runtime.turn_deps = MagicMock(membership_resolver=None)
     # deployment_default supplies agent_name when no channel/tenant override exists
     from daimon.core.scope import DeploymentDefault

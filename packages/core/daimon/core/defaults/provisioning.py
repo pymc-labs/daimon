@@ -30,6 +30,7 @@ from daimon.core.stores.slack_connect_prompts import delete_connect_prompts_for_
 from daimon.core.stores.slack_event_dedup import delete_event_dedup_for_team
 from daimon.core.stores.tenants import drop_retirement_queue
 from daimon.core.stores.workspace_members import clear_members
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from pydantic import BaseModel
 from sqlalchemy import case, func, null, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -81,9 +82,15 @@ async def provision_tenant(
     platform: Platform,
     workspace_id: str,
     signup_credit: Decimal = Decimal("0"),
+    allowed: AllowedWorkspaces | None = None,
     identity: McpIdentitySettings | None = None,
 ) -> ProvisionResult:
     """Create Tenant + Account in one idempotent transaction (DB only).
+
+    `allowed`: the deployment's workspace lists (`AllowedWorkspaces.of(settings)`). A
+    workspace that is not on its platform's list is refused with `WorkspaceNotAllowed`
+    when it is new, archived or retired; a live one passes. Every platform adapter
+    passes it (a contract test finds each call); None is for the CLI, tests and tools.
 
     Keyed on the deterministic derive_tenant_uuid(platform, workspace_id). Idempotent:
     ON CONFLICT DO NOTHING + re-SELECT per resource. Does NOT call apply_defaults / MA
@@ -103,6 +110,17 @@ async def provision_tenant(
     account_id = _derive_account_uuid(tenant_id)
 
     async with session_factory() as s, s.begin():
+        if allowed is not None and not allowed.allows(platform, workspace_id):
+            # Under the row lock, so an archive in flight cannot slip past the check.
+            state = (
+                await s.execute(
+                    select(Tenant.archived_at, Tenant.retired_at)
+                    .where(Tenant.id == tenant_id)
+                    .with_for_update()
+                )
+            ).first()
+            if state is None or state.archived_at is not None or state.retired_at is not None:
+                raise WorkspaceNotAllowed(platform=platform, workspace_id=workspace_id)
         # Step 1: Tenant upsert — explicit id (the derived uuid5) + platform/external_id.
         # The id is derived, so it can't be re-rolled: one whose first 8 hex
         # chars another tenant has (skill titles name a tenant by those) is refused.
@@ -294,6 +312,7 @@ async def teardown_slack_install(
     team_id: str,
     now: datetime,
     event_time: datetime | None = None,
+    allowed: AllowedWorkspaces | None = None,
 ) -> None:
     """Soft-archive the Slack tenant and delete its workspace-scoped Slack rows.
 
@@ -302,6 +321,10 @@ async def teardown_slack_install(
     rowcount when absent, never raises). Token-existence is the liveness
     signal: after teardown, any event handler that reads the token row will
     see None and drop the event. The workspace's member list goes too.
+
+    `allowed`: for a workspace the list does not name, one that is already archived or
+    retired is cleaned up (token, prompts, members) but its archive and retirement are left
+    exactly as they were: a removal event must not restart the 30-day clock.
 
     `event_time` is when Slack says the uninstall (or bot-token revocation)
     happened. A bot token stored after that moment belongs to a reinstall, so
@@ -313,22 +336,39 @@ async def teardown_slack_install(
     """
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with session_factory() as s, s.begin():
-        await s.execute(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
+        state = (
+            await s.execute(
+                select(Tenant.archived_at, Tenant.retired_at)
+                .where(Tenant.id == tenant_id)
+                .with_for_update()
+            )
+        ).first()
         if event_time is not None:
             stored = await get_slack_bot_token(s, team_id=team_id)
             if stored is not None and stored.updated_at > event_time:
                 _log.info("slack.teardown_skipped_stale_event", team_id=team_id)
                 return
-        await s.execute(
-            update(Tenant)
-            .where(Tenant.id == tenant_id)
-            .values(
-                archived_at=func.greatest(
-                    now, Tenant.archived_at + text("interval '1 microsecond'")
-                ),
-                retired_at=None,
+        keeps_clock = (
+            allowed is not None
+            and state is not None
+            and allowed.refuses(
+                "slack",
+                team_id,
+                archived=state.archived_at is not None,
+                retired=state.retired_at is not None,
             )
         )
+        if not keeps_clock:
+            await s.execute(
+                update(Tenant)
+                .where(Tenant.id == tenant_id)
+                .values(
+                    archived_at=func.greatest(
+                        now, Tenant.archived_at + text("interval '1 microsecond'")
+                    ),
+                    retired_at=None,
+                )
+            )
         await delete_slack_bot_token(s, team_id=team_id, stored_at_or_before=event_time)
         await delete_connect_prompts_for_team(s, team_id=team_id)
         await delete_event_dedup_for_team(s, team_id=team_id)

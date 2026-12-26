@@ -17,6 +17,7 @@ from typing import Any, Final, Literal, cast
 
 from daimon.core._models import ConnectionRequest, ConnectionRunAsk, Tenant
 from daimon.core.stores import CLAIM_LAPSES, claimable, locked_batch_ids
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -217,7 +218,7 @@ async def sent(session: AsyncSession, request_id: uuid.UUID) -> None:
 
 
 def _on(platform: str) -> ColumnElement[bool]:
-    return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
+    return ConnectionRequest.tenant_id.in_(live_tenant_ids(platform))
 
 
 async def claim_uncarded(

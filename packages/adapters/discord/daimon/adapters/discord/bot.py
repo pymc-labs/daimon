@@ -34,7 +34,12 @@ from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_b
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.adapters.discord.card import TURN_RESTARTED_TITLE, card_edit, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
-from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
+from daimon.adapters.discord.checks import (
+    NOT_REGISTERED_NOTICE,
+    admin_caller,
+    is_member_guild_admin,
+    member_role_ids,
+)
 from daimon.adapters.discord.context import (
     build_channel_context_xml,
     build_context_xml,
@@ -322,6 +327,7 @@ from daimon.core.turn_keys import answering_env_sha256, list_mounted_key_names
 from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import chat_cards
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
@@ -386,6 +392,12 @@ _DRAIN_NOTICES_S: float = 10.0
 # a cold sweep of 16 tenants exceeded it and the promote of 2026-08-20 landed
 # only 5 of 16 tenants' skills before 429ing; the agent reconcile then failed
 # attaching skills the sweep had never created.
+#: Gateway events that are not a server's to refuse.
+_SERVERLESS_EVENTS = frozenset({"ready", "connect", "disconnect"})
+#: A server being joined or left: setting one up is refused inside provisioning itself.
+_SETTING_UP_EVENTS = frozenset(
+    {"guild_join", "guild_remove", "guild_available", "guild_unavailable"}
+)
 _SWEEP_CONCURRENCY = 2
 MESSAGE_LEDGER_HORIZON = timedelta(minutes=60)
 """How long the message admission ledger remembers a message before it is pruned."""
@@ -889,6 +901,11 @@ class DaimonBot(commands.Bot):
             workspace_ids=workspace_ids,
         )
         self._admission_invalidations = AdmissionInvalidations()
+        # The way-in gate: events of a server the allowed list may refuse wait here for one
+        # read of that server's row. Per guild, in the order they came.
+        self._gate_tasks: set[asyncio.Task[None]] = set()
+        self._gate_tail: dict[int, asyncio.Task[None]] = {}
+        self._gate_passed = ContextVar[bool]("gate_passed", default=False)
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
             "live_gateway_message", default=None
@@ -907,9 +924,27 @@ class DaimonBot(commands.Bot):
         parse_interaction = self._connection.parsers["INTERACTION_CREATE"]
 
         def parse_allowed_interaction(data: dict[str, Any]) -> None:
-            guild_id = data.get("guild_id")
-            if self._allows_guild(int(guild_id) if guild_id is not None else None):
+            raw_guild = data.get("guild_id")
+            guild_id = int(raw_guild) if raw_guild is not None else None
+            if not self._allows_guild(guild_id):
+                return
+            if (
+                guild_id is None
+                or self._gate_passed.get()
+                or not self._needs_gate(guild_id)
+                or self._answers_when_refused(data)
+            ):
                 parse_interaction(data)
+                return
+            # A server the list may refuse: a button on an old card, a command and /new
+            # included. Discord shows an error to anyone who gets no answer, so the one
+            # card goes out; nothing else runs.
+            self._after_gate(
+                guild_id,
+                lambda: parse_interaction(data),
+                refused=lambda: self._tell_not_registered(data),
+                ordered=False,
+            )
 
         self._connection.parsers["INTERACTION_CREATE"] = parse_allowed_interaction
 
@@ -987,6 +1022,8 @@ class DaimonBot(commands.Bot):
         # tenant provision/archive transitions so an earlier remove cannot
         # overwrite a later join's archive clear.
         self._guild_lifecycle_locks: dict[int, asyncio.Lock] = {}
+        # Servers already logged as not allowed, so a busy one logs once, not per mention.
+        self._refused_guild_ids: set[int] = set()
         # Track spawned background tasks so they aren't GC'd; discard on done.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
@@ -1457,11 +1494,7 @@ class DaimonBot(commands.Bot):
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
-                    lambda: list_guilds_once(
-                        self.runtime.sessionmaker,
-                        [g for g in self.guilds if self._allows_guild(g.id)],
-                        lookup=bot_channel_lookup(self),
-                    ),
+                    self._list_served_guilds,
                     platform="discord",
                     should_stop=lambda: self.draining or self.is_closed(),
                 )
@@ -1982,19 +2015,29 @@ class DaimonBot(commands.Bot):
             # a remove callback updated the gateway cache. Do not revive it.
             if self.get_guild(guild.id) is None:
                 return None
-            result = await provision_tenant(
-                self.runtime.sessionmaker,
-                platform="discord",
-                workspace_id=guild_id,
-                signup_credit=self.runtime.settings.billing.signup_credit,
-                identity=self.runtime.settings.mcp_identity,
-            )
-            await set_provision_status(
-                self.runtime.sessionmaker,
-                tenant_id=result.tenant_id,
-                status="pending",
-                clear_archive=True,
-            )
+            allowed = AllowedWorkspaces.of(self.runtime.settings)
+            try:
+                result = await provision_tenant(
+                    self.runtime.sessionmaker,
+                    platform="discord",
+                    workspace_id=guild_id,
+                    signup_credit=self.runtime.settings.billing.signup_credit,
+                    identity=self.runtime.settings.mcp_identity,
+                    allowed=allowed,
+                )
+                await set_provision_status(
+                    self.runtime.sessionmaker,
+                    tenant_id=result.tenant_id,
+                    status="pending",
+                    clear_archive=True,
+                    allowed=allowed,
+                )
+            except WorkspaceNotAllowed:
+                # Silent in the server: no welcome, no credit, no alert per mention.
+                if guild.id not in self._refused_guild_ids:
+                    self._refused_guild_ids.add(guild.id)
+                    log.warning("guild_not_allowed", guild_id=guild_id, guild_name=guild.name)
+                return None
         return result.tenant_id
 
     async def _ensure_provisioning(self, guild: discord.Guild) -> None:
@@ -2586,19 +2629,169 @@ class DaimonBot(commands.Bot):
         """Whether a DM may be answered through `tenant`, whose external id is its guild."""
         return tenant is not None and self._allows_guild(int(tenant.external_id))
 
-    def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
-        """Stop guild events before any registered cog listener sees them."""
-        if args and event not in {"ready", "connect", "disconnect"}:
-            subject = args[0]
+    def _needs_gate(self, guild_id: int | None) -> bool:
+        """Whether the allowed list is set for Discord and this server is not on it.
+
+        A deployment with no list never reads for this; a listed server never waits on a read.
+        """
+        if guild_id is None:
+            return False
+        allowed = AllowedWorkspaces.of(self.runtime.settings)
+        return allowed.restricts("discord") and not allowed.allows("discord", str(guild_id))
+
+    async def serves_now(self, guild_id: int) -> bool:
+        """The one check for anything the bot is about to handle for a server without an
+        inbound event (a start-up replay, a sweep, a timer): False when the allowed list
+        refuses it. No list, or a listed server: True with no read."""
+        return not self._needs_gate(guild_id) or await self._guild_is_served(guild_id)
+
+    def _has_listener(self, event: str) -> bool:
+        name = f"on_{event}"
+        waiting = cast("dict[str, list[object]]", self._listeners)  # pyright: ignore[reportUnknownMemberType]
+        return hasattr(self, name) or name in self.extra_events or bool(waiting.get(event))
+
+    async def _list_served_guilds(self) -> int:
+        served = [
+            g for g in self.guilds if self._allows_guild(g.id) and await self.serves_now(g.id)
+        ]
+        return await list_guilds_once(
+            self.runtime.sessionmaker, served, lookup=bot_channel_lookup(self)
+        )
+
+    async def _remember_served_channels(self) -> None:
+        for guild in self.guilds:
+            if self._allows_guild(guild.id) and await self.serves_now(guild.id):
+                remember_guild_channels(
+                    self.runtime.sessionmaker, guild_id=guild.id, channels=guild.channels
+                )
+
+    async def _guild_is_served(self, guild_id: int) -> bool:
+        """Read this server's row now (never kept between events, so a retire takes effect).
+
+        A server that is archived, retired or unknown to the list is not served; so is one
+        whose row cannot be read.
+        """
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
+        try:
+            row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
+        except Exception:  # an unreadable row is not a reason to answer an unlisted server
+            log.warning("workspace_gate_unread", guild_id=str(guild_id))
+            return False
+        return not AllowedWorkspaces.of(self.runtime.settings).refuses_row(
+            "discord", str(guild_id), row
+        )
+
+    def _after_gate(
+        self,
+        guild_id: int,
+        proceed: Callable[[], None],
+        *,
+        refused: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        ordered: bool = True,
+    ) -> None:
+        """Run `proceed` once this server is read as served; otherwise `refused`, if given.
+
+        Events of one server keep their order (`ordered`). An interaction is not one of
+        them: it does its own read and never waits behind a message, because Discord
+        wants its answer within seconds.
+        """
+        previous = self._gate_tail.get(guild_id) if ordered else None
+
+        async def gate() -> None:
+            if previous is not None:
+                await asyncio.wait([previous])
+            if await self._guild_is_served(guild_id):
+                token = self._gate_passed.set(True)
+                try:
+                    proceed()
+                finally:
+                    self._gate_passed.reset(token)
+            elif refused is not None:
+                try:
+                    await refused()
+                except Exception as err:  # a card Discord will not take is not worth more
+                    log.warning("workspace_gate_notice_failed", err_type=type(err).__name__)
+
+        task = asyncio.create_task(gate())
+        self._gate_tasks.add(task)
+        if ordered:
+            self._gate_tail[guild_id] = task
+
+        def done(finished: asyncio.Task[None]) -> None:
+            self._gate_tasks.discard(finished)
+            if ordered and self._gate_tail.get(guild_id) is finished:
+                del self._gate_tail[guild_id]
+            log_bg_task_exception(finished)
+
+        task.add_done_callback(done)
+
+    def _answers_when_refused(self, data: dict[str, Any]) -> bool:
+        """/privacy, and the panel it opens, stay available to a person in any server."""
+        kind = data.get("type")
+        inner = cast("dict[str, Any]", data.get("data") or {})
+        if kind == 2:
+            return inner.get("name") == "privacy"
+        custom_id = cast("str", inner.get("custom_id", ""))
+        store = self._connection._view_store  # pyright: ignore[reportPrivateUsage]
+        if kind == 3:
+            message = cast("dict[str, Any]", data.get("message") or {})
+            key = (cast("int", inner.get("component_type", 0)), custom_id)
+            views = store._views  # pyright: ignore[reportPrivateUsage]
+            item = views.get(int(message["id"]), {}).get(key) if "id" in message else None
+            item = item or views.get(None, {}).get(key)
+            return bool(getattr(getattr(item, "view", None), "answers_when_refused", False))
+        if kind == 5:
+            modal = store._modals.get(custom_id)  # pyright: ignore[reportPrivateUsage]
+            return bool(getattr(modal, "answers_when_refused", False))
+        return False
+
+    async def _tell_not_registered(self, data: dict[str, Any]) -> None:
+        interaction = discord.Interaction(data=data, state=self._connection)  # pyright: ignore[reportArgumentType]
+        if data.get("type") == 4:
+            await interaction.response.autocomplete([])
+        else:
+            await interaction.response.send_message(
+                view=notice_card(NOT_REGISTERED_NOTICE), ephemeral=True
+            )
+
+    @staticmethod
+    def _event_guild_id(event: str, subject: object) -> int | None:
+        guild_id = getattr(subject, "guild_id", None)
+        if guild_id is None and isinstance(subject, discord.Guild):
+            guild_id = subject.id
+        if guild_id is None:
             guild = getattr(subject, "guild", None)
-            guild_id = getattr(subject, "guild_id", None)
-            if guild_id is None and isinstance(subject, discord.Guild):
-                guild_id = subject.id
-            if guild_id is None and guild is not None:
-                guild_id = getattr(guild, "id", None)
+            if guild is None:  # a reaction carries its message
+                guild = getattr(getattr(subject, "message", None), "guild", None)
+            guild_id = getattr(guild, "id", None)
+        return guild_id
+
+    def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        """The one gate at the way in: guild events are stopped before any listener sees them.
+
+        A server outside this bot's lane is dropped. When the allowed list is set and the
+        server is not on it, the event waits for one read of its row and goes on only if
+        the server is live (archived, retired and unknown servers are not served). The
+        listeners, cogs and views added later are covered without a check of their own.
+        """
+        if args and event not in _SERVERLESS_EVENTS:
+            guild_id = self._event_guild_id(event, args[0])
             guild_event = event in {"message", "interaction"} or guild_id is not None
             if guild_event and not self._allows_guild(guild_id):
                 return
+            if (
+                guild_event
+                and event not in _SETTING_UP_EVENTS
+                and guild_id is not None
+                and not self._gate_passed.get()
+                and self._has_listener(event)
+                and self._needs_gate(guild_id)
+            ):
+                self._after_gate(guild_id, lambda: self._dispatch_served(event, *args, **kwargs))
+                return
+        self._dispatch_served(event, *args, **kwargs)
+
+    def _dispatch_served(self, event: str, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         # On resume, missed events arrive before RESUMED. discord.py dispatches
         # connect from parse_ready. The SDK schedules message callbacks in this context.
         if event == "disconnect":
@@ -2640,11 +2833,7 @@ class DaimonBot(commands.Bot):
         )
         if non_production and not command_guild_ids:
             log.warning("discord_command_allowlist_empty", environment=environment_name)
-        for guild in self.guilds:
-            if self._allows_guild(guild.id):
-                remember_guild_channels(
-                    self.runtime.sessionmaker, guild_id=guild.id, channels=guild.channels
-                )
+        await self._remember_served_channels()
         # First, so no slower step of the ready holds up the room facts.
         self._audience_sync.connected()
         self._start_audience_renewal()
@@ -2729,6 +2918,8 @@ class DaimonBot(commands.Bot):
                             self._spawn(self._reconcile_unjoined_tenant_defaults(tr.id))
                         )
                     continue
+                if tr.archived_at is not None and tr.id not in recovered_tenant_ids:
+                    continue  # still archived: the list refused it, so nothing is seeded
                 if tr.id not in recovered_tenant_ids and not reconciled:
                     boot_tasks.append(
                         self._spawn(
@@ -2918,7 +3109,7 @@ class DaimonBot(commands.Bot):
             return
         cutoff = datetime.now(UTC) - timedelta(minutes=settings.startup_replay_minutes)
         for guild in self.guilds:
-            if not self._allows_guild(guild.id):
+            if not self._allows_guild(guild.id) or not await self.serves_now(guild.id):
                 continue
             tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
             async with self.runtime.sessionmaker() as session:
@@ -3034,7 +3225,12 @@ class DaimonBot(commands.Bot):
             if self.get_guild(guild.id) is not None:
                 log.info("stale_guild_remove_skipped", guild_id=guild_id, guild_name=guild.name)
                 return
-            await set_provision_status(self.runtime.sessionmaker, tenant_id=tenant_id, archive=True)
+            await set_provision_status(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                archive=True,
+                allowed=AllowedWorkspaces.of(self.runtime.settings),
+            )
             await self._member_sync.removed(guild.id)
         log.warning("guild_removed", guild_id=guild_id, guild_name=guild.name)
 
@@ -3758,7 +3954,12 @@ class DaimonBot(commands.Bot):
             # Only a rule we could read says "not allowed here"; an unknown
             # state stays fully silent, and a replayed backlog is not re-told.
             if post_state is ProtectionState.PROTECTED and not startup_replay:
-                await self._signal_protected_channel(message)
+                # A server the list refuses (archived, retired or never set up) hears nothing.
+                refused = self._needs_gate(int(guild_id)) and not await self._guild_is_served(
+                    int(guild_id)
+                )
+                if not refused:
+                    await self._signal_protected_channel(message)
             return
         claimed_message = False
         queued_message = False
@@ -3769,8 +3970,8 @@ class DaimonBot(commands.Bot):
                 # Unprovisioned OR archived → provision + un-archive + seed in background.
                 await self._ensure_provisioning(guild)
                 tr = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
-            if tr is None:
-                return
+            if tr is None or tr.archived_at is not None:
+                return  # not provisioned, or refused: this server is not one we serve
 
             async with self.runtime.sessionmaker() as session:
                 claimed = await claim_message(
@@ -4743,6 +4944,12 @@ class DaimonBot(commands.Bot):
         """
         if self.draining:
             return True
+        tenant = await get_tenant_liveness(self.runtime.sessionmaker, wake.tenant_id)
+        if tenant is None or tenant.archived_at is not None:
+            # Archived, whatever the scope (thread, private chat or channel): no new post. The
+            # rows are pushed back, not offered every poll, and run if the server comes back
+            # (as on Slack and Teams).
+            return False
         if wake.thread_id.startswith(DM_SCOPE_PREFIX):
             self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)

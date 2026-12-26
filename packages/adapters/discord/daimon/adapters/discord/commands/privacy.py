@@ -69,7 +69,9 @@ class PrivacyCog(commands.Cog):
                 if runtime.settings.discord is not None
                 else "daimon"
             )
-            tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+            tenant_id = await resolve_tenant_for_interaction(
+                interaction.client, interaction, include_archived=True
+            )
             if tenant_id is None:
                 # DM context or unprovisioned guild — no tenant, so no stored
                 # data for this user under any tenant: render deleted-state.

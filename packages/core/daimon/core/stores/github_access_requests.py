@@ -19,6 +19,7 @@ from daimon.core._models import (
 )
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -358,6 +359,8 @@ async def claim_due_expiry_group(
             GitHubAccessRequest.expires_at <= now,
             GitHubAccessRequest.expiry_notice_sent_at.is_(None),
             GitHubAccessRequest.status.in_((*_ACTIVE, "expired")),
+            # An archived workspace is told nothing; its rows wait for it to come back.
+            GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
         )
         .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id)
         .limit(1)

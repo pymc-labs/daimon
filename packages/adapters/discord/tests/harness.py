@@ -17,6 +17,7 @@ from daimon.core.config import TurnQueueSettings
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_queue import TurnQueue
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 
 
@@ -25,6 +26,7 @@ def make_bot(runtime: DiscordRuntime) -> DaimonBot:
     mentioned in every message, so `on_message` reaches orchestration."""
     intents = discord.Intents.default()
     intents.message_content = True
+    with_open_workspace_list(runtime.settings)
     if not isinstance(runtime, DiscordRuntime):
         runtime = DiscordRuntime(
             settings=runtime.settings,

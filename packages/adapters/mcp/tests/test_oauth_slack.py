@@ -22,10 +22,11 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
+import aiohttp
 import httpx
 import pytest
 from aioresponses import aioresponses
@@ -62,11 +63,13 @@ from daimon.core.stores.slack_bot_tokens import (
     count_slack_bot_tokens,
     delete_slack_bot_token,
     get_slack_bot_token,
+    upsert_slack_bot_token,
 )
 from daimon.core.stores.slack_user_tokens import get_slack_user_token
 from daimon.core.stores.tenant_ledger import get_balance
 from daimon.core.stores.tenants import (
     get_tenant,
+    get_tenant_liveness,
     list_expired_archived_tenants,
     list_tenants_by_platform,
     set_provision_status,
@@ -666,7 +669,11 @@ async def test_callback_reinstall_after_uninstall_unarchives_tenant(
         return old
 
     async def clear(
-        factory: async_sessionmaker[AsyncSession], *, tenant_id: UUID, clear_archive: bool
+        factory: async_sessionmaker[AsyncSession],
+        *,
+        tenant_id: UUID,
+        clear_archive: bool,
+        allowed: object,
     ) -> bool:
         assert factory is sm and clear_archive
         async with db_committing_engine.connect() as connection:
@@ -778,6 +785,186 @@ async def test_callback_grants_advertised_signup_credit(
     assert settings.billing.signup_credit > 0, (
         "test precondition: configured signup credit should be non-zero"
     )
+
+
+async def _install_with_list(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    listed: tuple[str, ...] | None,
+    *,
+    path: str = "callback",
+    revoke: dict[str, object] | Exception | None = None,
+    revoked: list[str] | None = None,
+) -> httpx.Response:
+    """Run an install with the Slack list set. `revoked` collects the tokens that Daimon
+    sent to Slack's auth.revoke; `revoke` is Slack's answer to that call.
+
+    Slack's answers are DOCUMENTED, not observed: `{"ok": true}` for a revoked token and
+    `{"ok": false, "error": "invalid_auth"}` for one it does not know. A live call would
+    revoke a real install's token, so none was made; the one to check on staging is whether
+    Slack then sends `tokens_revoked` for the workspace (see the pull request)."""
+    from daimon.core.config import AllowedWorkspacesSettings
+
+    settings = _build_slack_settings().model_copy(
+        update={"allowed_workspaces": AllowedWorkspacesSettings(slack=listed)}
+    )
+    handler = _make_slack_exchange_handler()
+
+    def make_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10.0)  # type: ignore[arg-type]
+
+    state = mint_state(signing_secret=_SIGNING_SECRET, now=time.time())
+    app = _build_isolated_slack_app(
+        sessionmaker,
+        settings=settings,
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+        client_factory=make_client,
+    )
+    with aioresponses() as m:
+        m.get(  # pyright: ignore[reportUnknownMemberType]
+            "https://slack.com/api/auth.revoke",
+            **(
+                {"exception": revoke}
+                if isinstance(revoke, Exception)
+                else {"payload": revoke or {"ok": True}}
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            if path == "install":
+                return await client.get("/oauth/slack/install")
+            response = await client.get(f"/oauth/slack/callback?code={_SLACK_CODE}&state={state}")
+        if revoked is not None:
+            revoked.extend(
+                str(req.kwargs["headers"].get("Authorization", ""))
+                for (method, url), reqs in m.requests.items()
+                if url.path == "/api/auth.revoke"
+                for req in reqs
+            )
+    return response
+
+
+async def test_callback_refuses_a_new_workspace_that_is_not_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
+    assert r.status_code == 403
+    assert "This Daimon does not take new workspaces." in r.text
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    assert await list_tenants_by_platform(sessionmaker, platform="slack") == []
+    assert revoked == ["Bearer xoxb-bot-token"], "the token Slack just minted is revoked"
+
+
+@pytest.mark.parametrize(
+    "revoke",
+    [{"ok": False, "error": "invalid_auth"}, TimeoutError(), aiohttp.ClientError()],
+    ids=["slack_says_no", "timeout", "network"],
+)
+async def test_a_failed_revoke_still_shows_the_refusal_and_does_not_log_the_token(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    revoke: dict[str, object] | Exception,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoke=revoke)
+    assert r.status_code == 403
+    assert "This Daimon does not take new workspaces." in r.text
+    assert "xoxb-bot-token" not in caplog.text
+
+
+async def test_a_workspace_we_hold_a_token_for_is_not_revoked_when_refused(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Same app and workspace share one bot token: revoking would cut off the install we hold."""
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    async with sessionmaker.begin() as s:
+        await upsert_slack_bot_token(
+            s, team_id=_SLACK_TEAM_ID, encrypted_token=b"held", expires_at=None, refresh_token=None
+        )
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
+    assert r.status_code == 403
+    assert revoked == []
+
+
+async def test_a_workspace_archived_during_the_install_is_refused_with_no_token_and_a_revoke(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live at the first call, archived before the second: the token is taken out and revoked."""
+    from daimon.adapters.mcp import oauth_slack
+
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    real = oauth_slack.provision_tenant
+
+    async def live_then_archived(*args: Any, **kwargs: Any) -> Any:
+        found = await real(*args, **kwargs)
+        await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+        return found
+
+    # patch-ok: the window between two calls cannot be hit any other way; the body is unchanged.
+    monkeypatch.setattr(oauth_slack, "provision_tenant", live_then_archived)
+    revoked: list[str] = []
+    r = await _install_with_list(sessionmaker, ("T0LISTED",), revoked=revoked)
+    assert r.status_code == 403
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    assert revoked == ["Bearer xoxb-bot-token"]
+
+
+async def test_callback_does_not_bring_back_an_archived_workspace_that_is_not_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    assert r.status_code == 403
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 0
+    row = await get_tenant_liveness(sessionmaker, tenant.tenant_id)
+    assert row is not None and row.archived_at is not None
+
+
+async def test_callback_brings_back_an_archived_workspace_that_is_listed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    await set_provision_status(sessionmaker, tenant_id=tenant.tenant_id, archive=True)
+    r = await _install_with_list(sessionmaker, (_SLACK_TEAM_ID,))
+    assert r.status_code == 200
+    row = await get_tenant_liveness(sessionmaker, tenant.tenant_id)
+    assert row is not None and row.archived_at is None
+
+
+async def test_callback_lets_a_live_workspace_that_is_not_listed_install_again(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
+    r = await _install_with_list(sessionmaker, ("T0LISTED",))
+    assert r.status_code == 200
+    async with sessionmaker() as session:
+        assert await count_slack_bot_tokens(session) == 1
+
+
+async def test_install_page_says_who_can_install_only_when_a_list_is_set(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    closed = await _install_with_list(sessionmaker, ("T0LISTED",), path="install")
+    assert (
+        "Only workspaces that this Daimon&#x27;s operator has added, or that it already serves, "
+        "can install it."
+        in closed.text
+        or "Only workspaces that this Daimon's operator has added, or that it already serves, "
+        "can install it."
+        in closed.text
+    )
+    assert "in credit" not in closed.text, "a credit offer is not true for every reader"
+    assert "does not take new workspaces" not in closed.text
+    open_page = await _install_with_list(sessionmaker, None, path="install")
+    assert "does not take new workspaces" not in open_page.text
+    assert "in credit" in open_page.text
 
 
 async def test_enterprise_install_rejected_stores_nothing(

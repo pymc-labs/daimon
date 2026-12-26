@@ -35,6 +35,7 @@ from daimon.core.stores.domain import FundingMode, Platform, TenantDependentCoun
 from daimon.core.stores.security_audit import erase_tenant
 from daimon.core.stores.session_settle_state import erase_agent_chat_provenance_for_tenant
 from daimon.core.stores.slack_user_tokens import delete_workspace_tokens
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from sqlalchemy import CompoundSelect, Select, delete, func, or_, select, text, union, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -47,6 +48,13 @@ if TYPE_CHECKING:
         TenantCapture,
         TenantTarget,
     )
+
+
+def live_tenant_ids(platform: str | None = None) -> Select[tuple[uuid.UUID]]:
+    """Tenants that are not archived (on `platform`, when given): a claim query for a post or
+    a run reads only these, so an archived workspace gets nothing new and holds up no one."""
+    live = select(Tenant.id).where(Tenant.archived_at.is_(None))
+    return live if platform is None else live.where(Tenant.platform == platform)
 
 
 def background_tenant_ids() -> Select[tuple[uuid.UUID]]:
@@ -133,10 +141,17 @@ async def set_provision_status(
     status: str | None = None,
     archive: bool = False,
     clear_archive: bool = False,
+    allowed: AllowedWorkspaces | None = None,
     reason: str | None = None,
     clear_reason: bool = False,
 ) -> bool:
     """Update provision_status, archived_at, and/or last_reconcile_error for a tenant.
+
+    `allowed`: with `clear_archive`, an archived or retired tenant whose platform list
+    does not name it is refused with `WorkspaceNotAllowed` and nothing changes; a live
+    tenant has nothing to clear. With `archive`, the same tenant keeps `archived_at` and
+    `retired_at` as they were, so a removal never restarts its 30-day clock. Every
+    platform adapter passes it.
 
     Raises StoreError when archive and clear_archive are both set, or when
     reason and clear_reason are both set (each pair is mutually exclusive).
@@ -175,6 +190,31 @@ async def set_provision_status(
         return False
     update_status = update(Tenant).where(Tenant.id == tenant_id)
     async with session_factory() as session, session.begin():
+        if (clear_archive or archive) and allowed is not None:
+            state = (
+                await session.execute(
+                    select(
+                        Tenant.platform, Tenant.external_id, Tenant.archived_at, Tenant.retired_at
+                    )
+                    .where(Tenant.id == tenant_id)
+                    .with_for_update()
+                )
+            ).first()
+            if state is not None and allowed.refuses(
+                state.platform,
+                state.external_id,
+                archived=state.archived_at is not None,
+                retired=state.retired_at is not None,
+            ):
+                if clear_archive:
+                    raise WorkspaceNotAllowed(
+                        platform=state.platform, workspace_id=state.external_id
+                    )
+                # Archiving what is already archived or retired, and refused: keep its clock.
+                values.pop("archived_at", None)
+                values.pop("retired_at", None)
+                if not values:
+                    return False
         if clear_archive and status is None and reason is None and not clear_reason:
             # A conditional update alone can skip an archive that has yet to commit.
             lock = select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()

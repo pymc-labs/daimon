@@ -35,6 +35,7 @@ from daimon.core.config import (
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.turn.io import TurnEvent, TurnStream
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_router import build_turn_router
 from discord import app_commands
@@ -190,6 +191,7 @@ async def drain(app: SlackApp) -> None:
 
 def make_app() -> SlackApp:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.crypto.keys = (SecretStr("dummykey"),)
     settings.slack.max_concurrent_turns_per_tenant = 3
     runtime = SlackRuntime(

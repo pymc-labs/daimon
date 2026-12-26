@@ -1947,3 +1947,49 @@ async def test_unmapped_mcp_vault_survives_followups_until_the_turn_ceiling(
         await github_issued_tokens.touch_unmapped_app_session(db_session, session_id="mcp-session")
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_an_archived_workspace_gets_no_connect_notice_until_it_is_back(
+    db_session: AsyncSession,
+) -> None:
+    """Its notice stays unsent, does not block another workspace's, and ages out in 24 hours."""
+    from sqlalchemy import update
+
+    now = datetime.now(UTC)
+    ids: dict[str, uuid.UUID] = {}
+    for name in ("archived", "live"):
+        tenant_id, admin_id = uuid.uuid4(), uuid.uuid4()
+        ids[name] = tenant_id
+        db_session.add(Tenant(id=tenant_id, platform="slack", external_id=f"T-{name}"))
+        await db_session.flush()
+        db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+        await db_session.flush()
+        token = await github_connect.mint_invitation(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=admin_id,
+            requester_label="U1",
+            requester_platform_user_id="U1",
+            origin_platform="slack",
+        )
+        invitation = await github_connect.get_invitation(db_session, github_connect.digest(token))
+        assert invitation is not None
+        row = await db_session.get(GitHubConnectInvitation, invitation.token_hash)
+        assert row is not None
+        row.used_at = now - timedelta(minutes=5 if name == "archived" else 1)
+        repo = github_connect.RepoConfirmation(
+            repo_id=1, owner_id=1, installation_id=1, full_name="private/repo", max_access="read"
+        )
+        await github_connect.queue_connect_followup(db_session, invitation=invitation, repos=[repo])
+    await db_session.execute(
+        update(Tenant).where(Tenant.id == ids["archived"]).values(archived_at=now)
+    )
+    first = await claim_next(db_session, platform="slack", now=now)
+    assert first is not None and first.tenant_id == ids["live"]
+    assert await claim_next(db_session, platform="slack", now=now) is None
+    await db_session.execute(
+        update(Tenant).where(Tenant.id == ids["archived"]).values(archived_at=None)
+    )
+    back = await claim_next(db_session, platform="slack", now=now)
+    assert back is not None and back.tenant_id == ids["archived"]

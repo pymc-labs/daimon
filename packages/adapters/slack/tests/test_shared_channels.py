@@ -57,6 +57,7 @@ from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.builders import provision_workspace
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
@@ -577,6 +578,7 @@ class _FakeSocketClient:
 
 def _make_app() -> SlackApp:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.outbound = OutboundSettings()
     settings.crypto.keys = (SecretStr("dummykey"),)
     settings.slack.max_concurrent_turns_per_tenant = 3
@@ -990,6 +992,7 @@ def test_admission_refusals_never_send_an_external_member_to_commands_or_admins(
     from daimon.adapters.slack.runtime import admission_refusal_message
 
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.outbound = OutboundSettings()
     settings.slack.bot_display_name = "daimon"
     text = admission_refusal_message(reason, settings, foreign=True)
@@ -1001,6 +1004,7 @@ def test_an_external_member_is_told_daimon_has_no_credit_yet_when_it_never_had_a
     from daimon.adapters.slack.runtime import admission_refusal_message
 
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.outbound = OutboundSettings()
     settings.slack.bot_display_name = "daimon"
     text = admission_refusal_message(
@@ -1052,6 +1056,7 @@ def test_an_external_members_provider_refusal_keeps_its_cause_and_fix_together(c
     from daimon.core.turn.notices import admission_refusal_text
 
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.outbound = OutboundSettings()
     settings.slack.bot_display_name = "daimon"
     text = admission_refusal_message(

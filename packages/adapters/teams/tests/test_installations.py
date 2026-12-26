@@ -12,6 +12,7 @@ from daimon.adapters.teams.installations import (
     welcome_message,
     welcome_text,
 )
+from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import erasure_work, tenant_retirement
 from daimon.core.stores.teams_installations import (
@@ -22,6 +23,7 @@ from daimon.core.stores.teams_installations import (
 from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.testing.factories import make_account
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -386,3 +388,175 @@ async def test_a_chat_recorded_after_the_last_removal_archived_clears_the_archiv
     async with sm() as observer:
         row = await get_tenant(observer, TENANT)
         assert row is not None and (row.archived_at, row.retired_at) == (None, None)
+
+
+_OTHER_ORG = AllowedWorkspacesSettings(teams=("6f2e8c1a-0000-4000-8000-000000000001",))
+
+
+@pytest.fixture
+def ops_alerts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    sent: list[str] = []
+    # patch-ok: the ops webhook is an outbound edge; the test only records what would be sent.
+    monkeypatch.setattr(
+        adapter_installations, "alert_ops", lambda _url, *, key, message: sent.append(key)
+    )
+    return sent
+
+
+async def _refused_sees_nothing(
+    factory: async_sessionmaker[AsyncSession],
+    api: TeamsApiFake,
+    alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Install and message from an organisation the list refuses: no welcome, nothing kept."""
+    reprovisions: list[uuid.UUID] = []
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, api) as service:
+        monkeypatch.setattr(service.turns, "reprovision", lambda: reprovisions.append(TENANT))
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add", team="19:second@thread.tacv2"))
+        await post_activity(
+            service,
+            make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID),
+        )
+    assert api.activity_requests == [], "nothing is sent: no welcome, no DENIED card, no reply"
+    assert alerts == [], "no ops alert"
+    async with factory() as session:
+        assert await list_teams_installations(session, tenant_id=TENANT) == []
+    assert reprovisions == []
+
+
+async def test_an_archived_organisation_that_is_not_listed_gets_no_row_alert_or_welcome(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await set_provision_status(factory, tenant_id=TENANT, archive=True)
+    await _refused_sees_nothing(factory, teams_api_fake, ops_alerts, monkeypatch)
+    assert await _archived(factory), "and the archive stays"
+
+
+async def test_an_organisation_with_no_workspace_row_that_is_not_listed_gets_nothing(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        await session.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": TENANT})
+    await _refused_sees_nothing(factory, teams_api_fake, ops_alerts, monkeypatch)
+    async with factory() as session:
+        assert await get_tenant(session, TENANT) is None
+
+
+async def test_a_failed_read_of_an_unlisted_organisation_sends_no_welcome_and_no_alert(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await set_provision_status(factory, tenant_id=TENANT, archive=True)
+
+    async def unreadable(*_a: object, **_k: object) -> None:
+        raise OperationalError("select", {}, ConnectionError("pool gone"))
+
+    # patch-ok: a database that cannot be read is a failure only a stand-in can cause.
+    monkeypatch.setattr(adapter_installations, "get_tenant_liveness", unreadable)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+        await post_activity(
+            service, make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID)
+        )
+    assert teams_api_fake.activity_requests == []
+    assert ops_alerts == []
+
+
+async def test_a_retire_reaches_the_next_message_without_waiting_for_the_minute(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))  # live, unlisted: welcomed as before
+        assert len(teams_api_fake.activity_requests) == 1
+        await set_provision_status(factory, tenant_id=TENANT, archive=True)
+        await post_activity(
+            service, make_channel_activity(text="<at>daimon</at> hi", tenant_id=ENTRA_TENANT_ID)
+        )
+    assert len(teams_api_fake.activity_requests) == 1, "the second message is not answered"
+    assert await _archived(factory), "and the archive stays"
+
+
+@pytest.mark.parametrize("read_fails", [False, True], ids=["archived", "read-fails"])
+async def test_a_removal_from_a_refused_organisation_cleans_up_and_changes_no_clock(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+    read_fails: bool,
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add", team="19:second@thread.tacv2"))
+        await set_provision_status(factory, tenant_id=TENANT, archive=True)
+        async with factory.begin() as session:
+            await session.execute(
+                text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": TENANT}
+            )
+            before = await get_tenant(session, TENANT)
+        if read_fails:
+
+            async def unreadable(*_a: object, **_k: object) -> None:
+                raise OperationalError("select", {}, ConnectionError("pool gone"))
+
+            # patch-ok: a database that cannot be read is a failure only a stand-in can cause.
+            monkeypatch.setattr(adapter_installations, "get_tenant_liveness", unreadable)
+        await post_activity(service, _installation("remove"))
+        await post_activity(service, _installation("remove", team="19:second@thread.tacv2"))
+    async with factory() as session:
+        assert await list_teams_installations(session, tenant_id=TENANT) == []
+        after = await get_tenant(session, TENANT)
+    assert before is not None and after is not None
+    assert (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
+
+
+async def test_a_live_organisation_that_is_not_listed_is_welcomed_and_recorded_as_before(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    ops_alerts: list[str],
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    runtime = build_teams_runtime(factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        await post_activity(service, _installation("add"))
+    assert len(teams_api_fake.activity_requests) == 1
+    assert ops_alerts == [f"install:teams:{TEAM}"]
+    assert await _row(factory) is not None
+
+
+async def test_activity_from_an_organisation_that_is_not_listed_does_not_bring_back_its_archive(
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    reprovisions: list[uuid.UUID] = []
+    runtime = build_teams_runtime(db_session_factory, allowed_workspaces=_OTHER_ORG)
+    async with running_service(runtime, teams_api_fake) as service:
+        monkeypatch.setattr(service.turns, "reprovision", lambda: reprovisions.append(TENANT))
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("remove"))
+        assert await _archived(db_session_factory)
+        await post_activity(service, _installation("add"))
+        await post_activity(service, _installation("add"))
+    assert await _archived(db_session_factory), "an install must not clear the archive"
+    assert reprovisions == []

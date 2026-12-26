@@ -29,9 +29,10 @@ from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
 )
-from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
 from daimon.core.stores.workspace_members import clear_members, unlist_member
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
+from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
 from microsoft_teams.api import (
     ActivityBase,
     InstalledActivity,
@@ -98,6 +99,7 @@ class TeamInstalls:
         entra_tenant_id: str,
         alert_url: SecretStr | None = None,
         reprovision: Callable[[], None] | None = None,
+        allowed: AllowedWorkspaces,
         teams_changed: Callable[[], None] | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
@@ -106,6 +108,8 @@ class TeamInstalls:
         self._entra_tenant_id = canonical_uuid(entra_tenant_id)
         self._alert_url = alert_url
         self._reprovision = reprovision
+        self._allowed = allowed
+        self._refused = False
         self._teams_changed = teams_changed or (lambda: None)
         # Team id -> the name last recorded (None when the activity named none).
         self._recorded: dict[str, str | None] = {}
@@ -121,6 +125,34 @@ class TeamInstalls:
         conversation_tenant = canonical_uuid(activity.conversation.tenant_id)
         return self._entra_tenant_id is not None and conversation_tenant == self._entra_tenant_id
 
+    async def refused_now(self) -> bool:
+        """Whether the list of allowed organisations refuses this organisation right now.
+
+        A listed organisation, or no list, never reads the database. Otherwise the row is
+        read afresh each time (a retire must take effect on the next event), and one that
+        cannot be read is refused.
+        """
+        organisation = self._entra_tenant_id or ""
+        if self._allowed.allows("teams", organisation):
+            return False
+        try:
+            row = await get_tenant_liveness(self._sessionmaker, self._tenant_id)
+        except SQLAlchemyError as err:
+            log.warning("teams.tenant.read_failed", error=type(err).__name__)
+            return True
+        return self._allowed.refuses_row("teams", organisation, row)
+
+    async def gate(self, ctx: ActivityContext[ActivityBase]) -> None:
+        """Middleware for every activity: stop one from a refused organisation, silently."""
+        # A removal always goes through: it cleans up, and archives only a live tenant.
+        if (
+            not isinstance(ctx.activity, UninstalledActivity)
+            and self.is_ours(ctx.activity)
+            and await self.refused_now()
+        ):
+            return
+        await ctx.next()
+
     async def observe(self, activity: ActivityBase) -> bool:
         """Record the activity's team or chat; True when a team was new to the table.
 
@@ -131,6 +163,8 @@ class TeamInstalls:
         if time.monotonic() >= self._live_until:
             await self.restore()
             self._live_until = time.monotonic() + _LIVE_CHECK_S
+        if self._refused:
+            return False  # the list refuses this organisation: record nothing
         data = activity.channel_data
         team = data.team if data is not None else None
         if team is None or not team.id:
@@ -180,7 +214,8 @@ class TeamInstalls:
         activity = ctx.activity
         if not self.is_ours(activity):
             return
-        await self.restore()
+        if not await self.restore():
+            return  # refused by the list: no row, no ops alert, no welcome
         kind = activity.conversation.conversation_type
         if kind in _CHAT_KINDS:
             await self._record_chat(activity)
@@ -204,20 +239,42 @@ class TeamInstalls:
         except TEAMS_SEND_ERRORS as err:
             log.warning("teams.welcome.send_failed", error=type(err).__name__)
 
-    async def restore(self) -> None:
-        """Clear the tenant's archive and provision it again; a live tenant is left alone."""
+    async def restore(self) -> bool:
+        """Clear the tenant's archive and provision it again; a live tenant is left alone.
+
+        Returns False when the list of allowed organisations refuses this one: it is archived
+        or has no workspace row, and is not on the list. Then nothing is written.
+        """
         try:
+            if await self.refused_now():
+                return self._refuse()
             restored = await set_provision_status(
-                self._sessionmaker, tenant_id=self._tenant_id, clear_archive=True
+                self._sessionmaker,
+                tenant_id=self._tenant_id,
+                clear_archive=True,
+                allowed=self._allowed,
             )
-            if not restored:
-                return
+        except WorkspaceNotAllowed:
+            return self._refuse()
         except SQLAlchemyError as err:
             log.warning("teams.tenant.restore_failed", error=type(err).__name__)
-            return
-        log.info("teams.tenant.restored", tenant_id=str(self._tenant_id))
-        if self._reprovision is not None:
-            self._reprovision()
+            # A listed organisation goes on as before; one the list does not name is held
+            # back until the database can say it is live.
+            if not self._allowed.allows("teams", self._entra_tenant_id or ""):
+                return self._refuse()
+            return not self._refused
+        self._refused = False
+        if restored:
+            log.info("teams.tenant.restored", tenant_id=str(self._tenant_id))
+            if self._reprovision is not None:
+                self._reprovision()
+        return True
+
+    def _refuse(self) -> bool:
+        if not self._refused:
+            log.warning("teams.tenant.not_allowed", tenant_id=str(self._tenant_id))
+        self._refused = True
+        return False
 
     async def on_uninstall(self, ctx: ActivityContext[UninstalledActivity]) -> None:
         """Forget a team or chat the bot was removed from, archiving the tenant with the last."""

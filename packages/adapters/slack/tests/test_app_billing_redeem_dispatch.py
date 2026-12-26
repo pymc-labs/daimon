@@ -11,6 +11,7 @@ import httpx
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.shared_helpers import drain as _drain
 from daimon.testing.turn_fakes import deps_for
 from pydantic import SecretStr
@@ -30,6 +31,7 @@ class _FakeSocketClient:
 
 def _app() -> SlackApp:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.crypto.keys = (SecretStr("dummykey"),)
     settings.slack.max_concurrent_turns_per_tenant = 3
     return SlackApp(

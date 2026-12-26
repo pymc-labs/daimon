@@ -18,7 +18,7 @@ from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.core import dm_access
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
-from daimon.core.config import DirectMessagePolicy
+from daimon.core.config import AllowedWorkspacesSettings, DirectMessagePolicy
 from daimon.core.direct_messages import DirectMessageReply
 from daimon.core.discord_card import component_text
 from daimon.core.dm_access import DmAgent
@@ -127,6 +127,7 @@ async def setup(db_session_factory, monkeypatch, count=1):
         ops=SimpleNamespace(alert_webhook_url=None),
         discord=None,
         table_rendering={},
+        allowed_workspaces=AllowedWorkspacesSettings(),
     )
     bot.runtime.turn_deps = replace(
         deps_for(None, db_session_factory), membership_resolver=resolver
@@ -201,8 +202,10 @@ async def offered(cog, msg):
     raise AssertionError("no selector was offered")
 
 
-def interaction(selector_id=888, user=999, route=555, channel=None):
+def interaction(selector_id=888, user=999, route=555, channel=None, guild_id=None, client=None):
     it = MagicMock(spec=discord.Interaction)
+    it.guild_id = guild_id  # None: a direct message
+    it.client = client
     it.id = 7777
     it.user = SimpleNamespace(id=user)
     it.channel = channel if channel is not None else MagicMock(spec=discord.DMChannel)
@@ -623,7 +626,11 @@ async def test_new_command_outside_dms_or_without_conversation_changes_nothing(
     db_session_factory, monkeypatch
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
-    in_guild = interaction(channel=MagicMock(spec=discord.TextChannel))
+    in_guild = interaction(
+        channel=MagicMock(spec=discord.TextChannel),
+        guild_id=int(tenants[0].external_id),
+        client=cog.bot,
+    )
     await cog.new.callback(cog, in_guild)
     assert "DMs" in in_guild.response.send_message.await_args.args[0]
     first = interaction()
@@ -1048,7 +1055,9 @@ async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owne
     thread = MagicMock(spec=discord.Thread)
     thread.owner_id, thread.parent_id = owner_id, 77
     thread.guild = SimpleNamespace(id=int(tenants[0].external_id))
-    asked = interaction(route=4242, channel=thread)
+    asked = interaction(
+        route=4242, channel=thread, guild_id=int(tenants[0].external_id), client=cog.bot
+    )
     await cog.new.callback(cog, asked)
     async with db_session_factory() as session:
         after = await get_thread_session_by_id(session, id=row.id)

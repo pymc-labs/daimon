@@ -95,6 +95,8 @@ async def list_all_once(
     """
     stored = 0
     for tenant in await list_tenants_by_platform(sessionmaker, platform="slack"):
+        if tenant.archived_at is not None:
+            continue  # an archived workspace is not listed, whatever token it still holds
         client = await client_for(tenant.external_id)
         if client is None:
             continue
