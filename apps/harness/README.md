@@ -400,7 +400,11 @@ cleanup, checkpoint publication and restore.
 
 An authenticated first turn, poll, action or cancel restores the latest snapshot
 when local state is empty. An interrupted restore retries before serving.
-Corrupt snapshots and conflicting local workspace state fail closed. Journal
+A snapshot that reads in full but is damaged is kept as `<name>.unreadable` and
+logged (`checkpoint_unreadable`); restore goes on from the one before it, or from
+none, and the next turn carries a `checkpoint_warning`. Write-ahead records still
+name every turn and cost, so no turn runs or bills again. A failing store, a
+damaged write-ahead record and conflicting local workspace state fail closed. Journal
 sequence numbers, history and replay keys continue without re-executing a turn.
 Every request includes `after_seq`, seeded from the host's persisted session
 projection, including after a host process restart.

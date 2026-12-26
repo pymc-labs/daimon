@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import gzip
 import io
 import shutil
@@ -215,23 +216,70 @@ async def test_failed_checkpoint_warns_without_blocking_polls_or_new_turns(tmp_p
         assert supervisor.checkpoint_pending is None
 
 
-async def test_restore_corruption_refuses_new_work_without_losing_remote_blob(tmp_path):
+def saved(blobs):
+    """The session's checkpoints a restore looks at, oldest first."""
+    names = [name for name in blobs.blobs if name.endswith(".tar.zst")]
+    return sorted(names, key=lambda name: int(name.rsplit("/", 1)[1].split(".")[0]))
+
+
+@pytest.mark.parametrize("damage", [lambda _: b"corrupt", lambda whole: whole[:-40]])
+@pytest.mark.parametrize("older", [True, False])
+async def test_an_unreadable_checkpoint_is_set_aside_and_the_conversation_goes_on(
+    tmp_path, damage, older
+):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        for number in (1, 2):
+            body = turn("tool", turn_id=f"turn-{number}", key=str(number))
+            await client.post("/v0/turns", json=body)
+            await supervisor.tasks[f"turn-{number}"]
+            await supervisor.flush_checkpoints()
+        before = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+    first, latest = saved(blobs)
+    if not older:
+        del blobs.blobs[first]
+    blobs.blobs[latest] = bad = damage(blobs.blobs[latest])
+    model = FakeModelAdapter()
+    async with harness(tmp_path / "new", blobs, model) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=body)).status_code == 202
+        assert model.calls == 0, "a turn it ran before never runs again"
+        workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
+        assert (workspace / "work/result.txt").exists() is older
+        reply = await client.post("/v0/turns", json=turn(turn_id="turn-3", key="3"))
+        assert reply.status_code == 202
+        await supervisor.tasks["turn-3"]
+        after = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+        assert any(event["type"] == "checkpoint_warning" for event in after)
+        await supervisor.flush_checkpoints()
+
+    def costs(events):
+        return [(e["seq"], e["data"]) for e in events if e["type"] == "usage"]
+
+    assert costs(after)[:-1] == costs(before), "each paid request is still billed once"
+    assert blobs.blobs[latest + ".unreadable"] == bad
+    assert latest not in blobs.blobs
+    async with harness(tmp_path / "third", blobs) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn(turn_id="4", key="4"))).status_code == 202
+        await supervisor.tasks["4"]
+
+
+async def test_a_checkpoint_that_cannot_be_read_now_is_not_set_aside(tmp_path, monkeypatch):
     blobs = MemoryBlobs()
     async with harness(tmp_path / "old", blobs) as (supervisor, client):
         await client.post("/v0/turns", json=turn())
         await supervisor.tasks["turn-1"]
-
         await supervisor.flush_checkpoints()
-    latest = max(
-        (name for name in blobs.blobs if name.endswith(".tar.zst")),
-        key=lambda name: int(name.rsplit("/", 1)[1].split(".")[0]),
-    )
-    blobs.blobs[latest] = b"corrupt"
-    model = FakeModelAdapter()
-    async with harness(tmp_path / "new", blobs, model) as (supervisor, client):
-        assert (await client.post("/v0/turns", json=turn())).status_code == 503
-        assert model.calls == 0
-        assert blobs.blobs[latest] == b"corrupt"
+    kept = dict(blobs.blobs)
+
+    def full_disk(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    async with harness(tmp_path / "new", blobs) as (_, client):
+        with monkeypatch.context() as patch:
+            patch.setattr("daimon_harness.checkpoints.restore_work", full_disk)
+            assert (await client.post("/v0/turns", json=turn())).status_code == 503
+        assert blobs.blobs == kept
+        assert (await client.post("/v0/turns", json=turn())).status_code == 202
 
 
 @pytest.mark.parametrize(

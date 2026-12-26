@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -28,6 +29,8 @@ from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_wo
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
 from .journal import MAX_CURSOR, Journal, identifier, request_body
+
+logger = logging.getLogger("daimon_harness.checkpoints")
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
@@ -367,6 +370,35 @@ def place_work(incoming: Path, sandbox: Path, user: int | None) -> None:
     sync_directory(sandbox.parent)
 
 
+def leave_notice(root: Path, session_id: str) -> None:
+    """Have the session's next turn say that messages and files may be lost."""
+    with (root / "checkpoint.notice").open("w") as output:
+        output.write(session_id)
+        output.flush()
+        os.fsync(output.fileno())
+    sync_directory(root)
+
+
+class UnreadableCheckpoint(ValueError):
+    """A checkpoint read in full whose content is unusable: no later read mends it."""
+
+    def __init__(self, name: str, reason: str) -> None:
+        super().__init__(reason)
+        self.name = name
+
+
+@contextmanager
+def content_of(name: str) -> Iterator[None]:
+    """Only the content's own faults: a full disk or a failing store passes through, to be
+    tried again."""
+    try:
+        yield
+    except sqlite3.OperationalError:
+        raise
+    except (ValueError, tarfile.TarError, zstandard.ZstdError, sqlite3.DatabaseError) as exc:
+        raise UnreadableCheckpoint(name, f"{type(exc).__name__}: {exc}") from exc
+
+
 class Checkpoints:
     def __init__(self, store: CheckpointStore, *, keep: int = 3) -> None:
         if not 1 <= keep <= 100:
@@ -490,12 +522,25 @@ class Checkpoints:
         # No checkpoint yet: a journal that still has the conversation was never lost, so its
         # parked turn waits on. An unfinished restore still counts as lost.
         intact = not cursor_file.exists() and bool(journal.turns(session_id))
-        if (
-            (records or remote_seq or after_seq)
-            and not intact
-            and not self.names(session_id)
-            and not pending.exists()
-        ):
+        set_aside = False
+        while True:
+            fence = (
+                bool(records or remote_seq or after_seq)
+                and not intact
+                and not self.names(session_id)
+                and not pending.exists()
+            )
+            try:
+                if not fence:
+                    journal = self.restore_checkpoint(journal, session_id, after_seq, remote_seq)
+                break
+            except UnreadableCheckpoint as exc:
+                # It stays unreadable at every start, so go on from the one before it, or from
+                # none. The write-ahead records still name every turn and cost since.
+                logger.warning("checkpoint_unreadable name=%s reason=%s", exc.name, exc)
+                self.set_aside(exc.name)
+                set_aside = True
+        if fence:
             cursor_file = journal.root / "restore.cursor"
             stage = cursor_file.with_suffix(".next")
             with stage.open("w") as output_file:
@@ -513,8 +558,8 @@ class Checkpoints:
             stage.replace(cursor_file)
             sync_directory(journal.root)
             self.restored_seq = 0
-        else:
-            journal = self.restore_checkpoint(journal, session_id, after_seq, remote_seq)
+        if set_aside:
+            leave_notice(journal.root, session_id)
         Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
         for record in sorted(records, key=lambda value: value.high_water):
             request = record.request
@@ -560,6 +605,14 @@ class Checkpoints:
                         "UPDATE turns SET ended=1 WHERE turn_id=?", (request.turn_id,)
                     )
         return journal
+
+    def set_aside(self, name: str) -> None:
+        """Keep an unreadable checkpoint's bytes under a name no restore looks at."""
+        with tempfile.TemporaryFile() as content:
+            self.store.download(name, content)
+            content.seek(0)
+            self.store.upload(name + ".unreadable", content)
+        self.store.delete(name)
 
     def names(self, session_id: str) -> list[tuple[int, str]]:
         prefix = f"sessions/{sandbox_id(identifier(session_id))}/"
@@ -707,68 +760,74 @@ class Checkpoints:
             archive = stage / "checkpoint.tar.zst"
             with archive.open("wb") as target:
                 self.store.download(name, target)
-            expected = {"manifest.json", "turns.sqlite3", "journal.sqlite3", "work.tar"}
-            seen: set[str] = set()
-            size = 0
-            with (
-                archive.open("rb") as source,
-                zstandard.ZstdDecompressor().stream_reader(source) as decoded,
-                tarfile.open(
-                    fileobj=cast(BinaryIO, LimitedReader(decoded, MAX_ARCHIVE_BYTES)), mode="r|"
-                ) as tar,
-            ):
-                for member in tar:
-                    size += member.size
-                    if (
-                        member.name not in expected
-                        or member.name in seen
-                        or not member.isfile()
-                        or member.size < 0
-                        or size > MAX_ARCHIVE_BYTES
-                        or (member.name == "manifest.json" and member.size > MAX_MANIFEST_BYTES)
-                    ):
-                        raise ValueError("invalid checkpoint archive")
-                    seen.add(member.name)
-                    content = tar.extractfile(member)
-                    if content is None:
-                        raise ValueError("missing checkpoint file")
-                    with (stage / member.name).open("xb") as output:
-                        shutil.copyfileobj(content, output, length=1024 * 1024)
-            if seen != expected:
-                raise ValueError("incomplete checkpoint archive")
-            manifest = json.loads((stage / "manifest.json").read_bytes())
-            if manifest.get("session_id") != session_id or manifest.get("seq") != seq:
-                raise ValueError("checkpoint session or sequence mismatch")
-            for filename in expected - {"manifest.json"}:
-                with (stage / filename).open("rb") as source:
-                    digest = hashlib.file_digest(source, "sha256").hexdigest()
-                if manifest.get("sha256", {}).get(filename) != digest:
-                    raise ValueError("checkpoint digest mismatch")
-            with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
-                sessions = {
-                    row[0]
-                    for row in db.execute(
-                        "SELECT session_id FROM turns UNION SELECT session_id FROM session_binding "
-                        "UNION SELECT session_id FROM sandboxes"
-                    )
-                }
-                if sessions != {session_id} or db.execute("PRAGMA integrity_check").fetchone() != (
-                    "ok",
+            with content_of(name):
+                expected = {"manifest.json", "turns.sqlite3", "journal.sqlite3", "work.tar"}
+                seen: set[str] = set()
+                size = 0
+                with (
+                    archive.open("rb") as source,
+                    zstandard.ZstdDecompressor().stream_reader(source) as decoded,
+                    tarfile.open(
+                        fileobj=cast(BinaryIO, LimitedReader(decoded, MAX_ARCHIVE_BYTES)), mode="r|"
+                    ) as tar,
                 ):
-                    raise ValueError("checkpoint contains invalid session state")
+                    for member in tar:
+                        size += member.size
+                        if (
+                            member.name not in expected
+                            or member.name in seen
+                            or not member.isfile()
+                            or member.size < 0
+                            or size > MAX_ARCHIVE_BYTES
+                            or (member.name == "manifest.json" and member.size > MAX_MANIFEST_BYTES)
+                        ):
+                            raise ValueError("invalid checkpoint archive")
+                        seen.add(member.name)
+                        content = tar.extractfile(member)
+                        if content is None:
+                            raise ValueError("missing checkpoint file")
+                        with (stage / member.name).open("xb") as output:
+                            shutil.copyfileobj(content, output, length=1024 * 1024)
+                if seen != expected:
+                    raise ValueError("incomplete checkpoint archive")
+                manifest = json.loads((stage / "manifest.json").read_bytes())
+                if manifest.get("session_id") != session_id or manifest.get("seq") != seq:
+                    raise ValueError("checkpoint session or sequence mismatch")
+                for filename in expected - {"manifest.json"}:
+                    with (stage / filename).open("rb") as source:
+                        digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    if manifest.get("sha256", {}).get(filename) != digest:
+                        raise ValueError("checkpoint digest mismatch")
+                with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
+                    sessions = {
+                        row[0]
+                        for row in db.execute(
+                            "SELECT session_id FROM turns UNION "
+                            "SELECT session_id FROM session_binding UNION "
+                            "SELECT session_id FROM sandboxes"
+                        )
+                    }
+                    if sessions != {session_id} or db.execute(
+                        "PRAGMA integrity_check"
+                    ).fetchone() != ("ok",):
+                        raise ValueError("checkpoint contains invalid session state")
+                with closing(sqlite3.connect(stage / "journal.sqlite3")) as db:
+                    if (
+                        db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+                        or db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+                        != seq
+                    ):
+                        raise ValueError("checkpoint journal is inconsistent")
+                with (stage / "work.tar").open("rb") as source:
+                    restore_work(source, stage / "work")
+            with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
+                # Whole, but maybe from a newer harness: refused, never set aside.
                 latest = db.execute(
                     "SELECT request FROM turns ORDER BY rowid DESC LIMIT 1"
                 ).fetchone()
                 TurnRequest.model_validate_json(latest[0])
             with closing(sqlite3.connect(stage / "journal.sqlite3")) as db:
-                if (
-                    db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
-                    or db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0] != seq
-                ):
-                    raise ValueError("checkpoint journal is inconsistent")
                 Journal.record_cursor_db(db, after_seq, remote_seq)
-            with (stage / "work.tar").open("rb") as source:
-                restore_work(source, stage / "work")
             # A marker makes publication restartable if the process dies between renames.
             with pending.open("w") as marker:
                 marker.write(session_id)
@@ -803,11 +862,7 @@ class Checkpoints:
             ):
                 # The local notice is not archived. Recreate it from the durable
                 # omission report before publishing a completed restore.
-                notice = restored.root / "checkpoint.notice"
-                with notice.open("w") as output:
-                    output.write(session_id)
-                    output.flush()
-                    os.fsync(output.fileno())
+                leave_notice(restored.root, session_id)
             pending.unlink()
             sync_directory(journal.root)
             self.restored_seq = seq
