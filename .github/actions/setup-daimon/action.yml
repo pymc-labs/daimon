@@ -30,12 +30,20 @@ runs:
         SYNC_ARGS: ${{ inputs.sync-args }}
       run: uv sync $SYNC_ARGS
 
+    # The service's data dies with the job, so nothing is gained by waiting for the
+    # runner's disk. On a slow disk that wait runs into the tests' own time limits.
     - name: Create daimon_test database
       if: inputs.database == 'true'
       shell: bash
       env:
         PGPASSWORD: daimon
-      run: psql -h localhost -U daimon -d daimon -v ON_ERROR_STOP=1 -c "CREATE DATABASE daimon_test;"
+      run: >-
+        psql -h localhost -U daimon -d daimon -v ON_ERROR_STOP=1
+        -c "ALTER SYSTEM SET fsync = off"
+        -c "ALTER SYSTEM SET synchronous_commit = off"
+        -c "ALTER SYSTEM SET full_page_writes = off"
+        -c "SELECT pg_reload_conf()"
+        -c "CREATE DATABASE daimon_test"
 
     - name: alembic upgrade (test DB)
       if: inputs.database == 'true'
