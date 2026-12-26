@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
+from daimon.core import delivery
 from daimon.core import routine_delivery as routine_delivery_module
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
@@ -1211,3 +1213,33 @@ async def test_a_dm_result_rechecks_the_owners_standing_in_mode_on(
         membership_resolver=CachedMembershipResolver(fetch),  # type: ignore[arg-type]
     )
     assert ("cleared" if isinstance(result, TenantAccessPolicy) else result) == expected
+
+
+async def test_a_stopped_poller_waits_for_its_run_cards_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling alone leaves a query open on a connection that shutdown closes next."""
+    started, ended = asyncio.Event(), asyncio.Event()
+
+    async def run_cards() -> int:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)  # as a cancelled query takes a moment to let go
+            ended.set()
+        return 0
+
+    async def idle(*_args: object, **_kwargs: object) -> int:
+        await started.wait()
+        return 0
+
+    monkeypatch.setattr("daimon.core.delivery.poll_once", idle)
+    await delivery.run_poller(
+        MagicMock(),
+        platform="discord",
+        post=delivery.JobPoster(MagicMock(), run_cards=run_cards),
+        should_stop=started.is_set,
+        interval_s=0,
+    )
+    assert ended.is_set()

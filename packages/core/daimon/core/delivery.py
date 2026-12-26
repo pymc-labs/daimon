@@ -552,6 +552,8 @@ async def run_poller(
     finally:
         if cards is not None:
             cards.cancel()
+            # Its query must let go of the connection before shutdown closes the engine.
+            await asyncio.gather(cards, return_exceptions=True)
 
 
 async def _follow(
