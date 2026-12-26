@@ -22,7 +22,7 @@ import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.mux_compat import model_provider
-from daimon.core.pricing import provider_price_on
+from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_price_on
 from daimon.core.stores.github_asks import RunCost, Step
 from daimon.core.usage_recording import record_auxiliary_usage
 from mux.drivers.gemini import EnvironmentTransport, Transport
@@ -223,7 +223,9 @@ class NeonWorker:
                     if not error.retryable:
                         raise
                     log.warning(
-                        "github_reviews.poll_failed", run_id=run_id, error=type(error).__name__
+                        "github_reviews.poll_failed",
+                        run_id=run_id,
+                        causes=backend_refusal_causes(error),
                     )
                     run = {"status": "in_progress"}  # unknown; a stop must still get through
                 if run.get("status") not in _GOING:
@@ -337,9 +339,10 @@ def _spent(usage: Mapping[str, JsonValue]) -> Decimal:
     price = provider_price_on(MODEL, datetime.now(UTC).date())
     assert price is not None, "the model has a price"
     fresh, cached, output = _tokens(usage)
-    return (fresh * price.input + cached * price.cache_read + output * price.output) / Decimal(
-        1_000_000
-    )
+    # Google reports the run's total, not each request, so no request is known to be long.
+    cost = provider_cost_of_bucket(UsageTokens(fresh, output, 0, cached), price, long_prompt=False)
+    assert cost is not None, "only a long request can have no price"
+    return cost
 
 
 def _last_text(run: Mapping[str, JsonValue]) -> str:
