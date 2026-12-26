@@ -802,11 +802,19 @@ async def test_resync_preview_names_the_agent_and_each_source_and_changes_nothin
     assert repos.versions == [] and "github_resync" not in await _audited(world)
 
 
-async def test_resync_preview_says_which_source_cannot_be_read(world: World) -> None:
-    repos = await _repo_sources(world, grant_two=False)
+@pytest.mark.parametrize("granted", [False, True], ids=["no-access", "github-fails"])
+async def test_resync_preview_says_once_which_source_cannot_be_read(
+    world: World, granted: bool
+) -> None:
+    repos = await _repo_sources(world, grant_two=granted)
+    if granted:
+        del repos.tarballs[repos.two]
     with _github_serves(repos):
         out = await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
-    assert f"Cannot read {repos.two}" in out.structured_content["plan"], "a missing grant is said"
+    plan = out.structured_content["plan"]
+    assert f"Cannot read {repos.two}. " in plan, plan
+    assert plan.count("Cannot read") == 1, "its skills are not named as unreadable too"
+    assert ".." not in plan, plan
 
 
 async def test_resync_syncs_only_the_sources_the_card_could_read(world: World) -> None:
@@ -1001,3 +1009,10 @@ def test_every_tool_that_changes_skills_asks_first_or_is_on_the_short_list() -> 
             f"{gap} is carded now: drop it from the gaps"
         )
     assert not set(_NO_CARD) & carded - set(CARDED_TOOLS), "a carded tool is not also exempt"
+
+
+def test_a_file_edit_says_both_totals_before_any_file_name() -> None:
+    from daimon.adapters.mcp.tools._skill_change import files_text
+
+    text = files_text({"SKILL.md": "new", "a.py": "new", "b.py": None})
+    assert text == "Writes 2 files, keeps 1 file as before. Written: SKILL.md, a.py. Kept: b.py."

@@ -83,6 +83,7 @@ def files_text(files: dict[str, str | None]) -> str:
     def count(names: list[str]) -> str:
         return f"{len(names)} file{'' if len(names) == 1 else 's'}"
 
-    return f"Writes {count(written)}: {', '.join(written) or 'none'}." + (
-        f" Keeps {count(kept)} as they are: {', '.join(kept)}." if kept else ""
+    totals = f"Writes {count(written)}" + (f", keeps {count(kept)} as before" if kept else "")
+    return f"{totals}. Written: {', '.join(written) or 'none'}." + (
+        f" Kept: {', '.join(kept)}." if kept else ""
     )

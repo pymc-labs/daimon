@@ -310,7 +310,7 @@ def _plans_text(agent_name: str, plans: list[SourcePlan], unreadable: list[Synce
         lines.append(
             f"{where}: {changes if plan.adds or plan.replaces or plan.removes else 'no change.'}"
         )
-    lines.extend(f"Cannot read {each.name}: {each.detail or each.action}." for each in unreadable)
+    lines.extend(f"Cannot read {each.name}. {each.detail}" for each in unreadable)
     if not plans and not unreadable:
         lines.append("It has no repository skill sources.")
     return " ".join(lines)

@@ -871,9 +871,12 @@ async def resync(
                 if seen:
                     read[(seen[0].repo_url, seen[0].branch, seen[0].path)] = seen[0]
                 else:
-                    unreadable.extend(r for r in outcome if r.action in ("skipped", "failed"))
+                    # A source that failed also lists its attached skills as unchanged.
+                    unreadable.extend(r for r in outcome if r.name == source.repo)
             if not await approve(agent_name, list(read.values()), unreadable):
                 return ResyncResults(results=[])
+        if preview:
+            return ResyncResults(results=[])  # no lock is held, so nothing may be written
         results.extend(unreadable)
         for source in sources:
             if approve is not None and (source.url, source.branch, source.path) not in read:
