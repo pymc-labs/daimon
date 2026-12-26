@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Final, Literal, TypedDict, Unpack
 
 from daimon.core._models import (
+    Tenant,
     Workflow,
     WorkflowAttempt,
     WorkflowGrant,
@@ -603,6 +604,7 @@ async def ready_steps(
             WorkflowStep.status == "ready",
             WorkflowStep.ready_at <= now,
             WorkflowRun.status.in_(("running", "waiting")),
+            WorkflowStep.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
             WorkflowStep.lane.is_(None) | room,
         )
         .order_by(WorkflowStep.ready_at)
@@ -650,6 +652,8 @@ async def claim_step(
     run = await get_run(session, run_id, lock=True, skip_locked=True)
     if run is None or run.status not in ("running", "waiting"):
         return None
+    if await session.scalar(select(Tenant.archived_at).where(Tenant.id == run.tenant_id)):
+        return None  # an archived workspace runs nothing; the step waits for it to return
     step = (
         await session.execute(
             select(WorkflowStep)
@@ -1045,6 +1049,7 @@ async def due_waits(
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == kind,
+            WorkflowWait.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
             (WorkflowWait.remind_at <= now) | (WorkflowWait.expires_at <= now),
         )
         .order_by(WorkflowWait.opened_at)
@@ -1060,6 +1065,7 @@ async def due_poll_waits(session: AsyncSession, *, now: datetime, limit: int) ->
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == "poll",
+            WorkflowWait.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
             WorkflowWait.next_check_at <= now,
             (WorkflowWait.expires_at.is_(None)) | (WorkflowWait.expires_at > now),
         )

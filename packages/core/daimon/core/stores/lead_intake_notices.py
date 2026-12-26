@@ -19,6 +19,7 @@ from daimon.core._models import (
     LeadMailboxScanRecord,
     PlatformPrincipal,
     Routine,
+    Tenant,
     Workflow,
 )
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
@@ -174,7 +175,15 @@ async def clear_episode(
 
 async def configured_tenants(sessions: async_sessionmaker[AsyncSession]) -> list[UUID]:
     async with sessions() as session:
-        return list(await session.scalars(select(LeadIntakeConfig.tenant_id)))
+        return list(
+            await session.scalars(
+                select(LeadIntakeConfig.tenant_id).where(
+                    LeadIntakeConfig.tenant_id.in_(
+                        select(Tenant.id).where(Tenant.archived_at.is_(None))
+                    )
+                )
+            )
+        )
 
 
 async def deliveries(
