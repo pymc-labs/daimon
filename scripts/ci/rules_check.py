@@ -4,15 +4,17 @@ The rules (AGENTS.md, CONTRIBUTING.md) come from the base commit, so a change is
 rules it weakens. The model gets each changed file in full and may search and read committed files
 of the repositories it is given; it runs nothing and reaches nothing else. It covers what a script
 cannot see: a rule kept in letter and broken in spirit, and code smell. A finding is kept only when
-the rule and the added line it quotes are really there. Advice: it never fails the pull request.
+the rule and the changed line it quotes are really there. Advice: it never fails the pull request,
+and when it could not check a push its comment says so.
 A public repository's workflow must never pass a private one with --also: the comment is public,
 and the text of a pull request can steer the model. stdlib only.
-Run on a merge commit: OPENROUTER_API_KEY=... python3 scripts/ci/rules_check.py --dry-run
+On a merge commit: OPENROUTER_API_KEY=... python3 scripts/ci/rules_check.py --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
@@ -32,17 +35,22 @@ MODEL = "~deepseek/deepseek-flash-latest"
 ROOT_RULES = ("AGENTS.md", "CONTRIBUTING.md")
 MARK = "<!-- daimon-rules-check -->"
 AUTHOR = "github-actions[bot]"
-#: The most a request may carry, about 200,000 tokens, and the most it may be charged.
+#: The most the changed files may take, about 200,000 tokens, and the most a host may charge.
 MAX_CHARS = 700_000
-MAX_USD_PER_MILLION = {"prompt": 0.3, "completion": 1.2}
+MAX_USD_PER_MILLION = {"prompt": 0.15, "completion": 0.6}
 MAX_OUTPUT_TOKENS = 40_000
 EFFORT = "high"
 MAX_FINDINGS = 8
-#: One run ends at whichever comes first; the model is then asked for its answer.
+#: No request is sent that could take a run past this. Looking things up ends earlier, at whichever
+#: limit comes first, so that there is room left for the answer.
 MAX_RUN_USD = 0.25
 MAX_ROUNDS = 25
-MAX_RUN_S = 900
+MAX_LOOK_S = 900
+ANSWER_S = 300
+MAX_CALLS = 20
+MAX_LOOKED_CHARS = 400_000
 MAX_RESULT_CHARS = 16_000
+MAX_HITS = 200
 #: Only hosts that keep nothing of what they are sent.
 PROVIDER = {
     "zdr": True,
@@ -75,6 +83,7 @@ LOOK_FOR = """\
 - A rule changed on one path (Discord, Slack, Teams, web, MCP, scheduler, CLI) and left on another,
   or a second copy of a rule.
 - A test that waits out real time.
+- A test or a check that is removed while nothing covers it now.
 - A fix that covers a symptom and leaves its cause: a special case, a retry, a sleep, a swallowed
   error or a flag around the fault. Say what the cause is. A retry of a vendor's passing fault, or
   a guard where bad input really enters, is a real fix."""
@@ -110,7 +119,8 @@ FINDING = {
     "rule": "a sentence copied exactly from RULES or from the list you were told to look for, or "
     f"one of: {', '.join(SMELLS)}",
     "file": "the path",
-    "quote": "one added line (marked +), copied exactly without its number and mark",
+    "quote": "one added or removed line (+ or -), copied exactly without its number and mark",
+    "line": "that line's number; for a removed line, the number of the next line",
     "problem": "what is wrong here and what can go wrong, in one or two short sentences",
     "fix": "what to do instead, in one short sentence",
 }
@@ -120,11 +130,14 @@ MAX_REMINDERS = 3
 
 @dataclass
 class Source:
-    """One changed file: its text as the model reads it and its added lines by number."""
+    """One changed file: its text as the model reads it, and its added and removed lines.
+
+    A removed line has the number of the line that is now in its place; in a deleted file, 0.
+    """
 
     path: str
     text: str
-    added: dict[int, str]
+    changed: list[tuple[int, str]]
 
 
 @dataclass(frozen=True)
@@ -159,8 +172,11 @@ class Repo:
         if done.returncode > 1:
             return "the search failed: " + done.stderr.decode(errors="replace")[:300]
         # Each hit starts with the commit; the model needs the path.
-        hits = done.stdout.decode(errors="replace").replace(f"{self.rev}:", "")
-        return "\n".join(line[:300] for line in hits.splitlines()) or "no match"
+        hits = done.stdout.decode(errors="replace").splitlines()
+        told = [hit.removeprefix(f"{self.rev}:")[:300] for hit in hits[:MAX_HITS]]
+        if len(hits) > MAX_HITS:
+            told.append(f"(the first {MAX_HITS} of {len(hits)} lines; ask for less)")
+        return "\n".join(told) or "no match"
 
     def read(self, path: str, start: int, end: int) -> str:
         done = self._git("show", f"{self.rev}:{path}")
@@ -174,7 +190,7 @@ class Repo:
 
     def _git(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         try:
-            return subprocess.run(["git", "-C", self.root, *args], capture_output=True, timeout=30)
+            return subprocess.run(["git", "-C", self.root, *args], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(args, 2, b"", b"it took too long")
         except ValueError:  # a NUL byte in an argument
@@ -194,39 +210,54 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def read_source(base: str, head: str, path: str, context: int) -> Source:
-    """The new file, numbered, with its added (+) and removed (-) lines marked in place."""
-    diff = git("diff", "--no-renames", f"--unified={context}", base, head, "--", path)
+def read_source(base: str, head: str, paths: list[str], context: int) -> Source:
+    """The new file, numbered, with its added (+) and removed (-) lines marked in place.
+
+    `paths` ends with the file's path; a renamed file has its old path before it.
+    """
+    # Literal: a file may be named like a pattern.
+    show = ("--literal-pathspecs", "diff", "-M", f"--unified={context}", base, head, "--")
     lines: list[str] = []
-    added: dict[int, str] = {}
-    at = 0
-    for line in diff.split("\n"):
+    changed: list[tuple[int, str]] = []
+    at = -1
+    for line in git(*show, *paths).split("\n"):
         if hunk := re.match(r"@@ -\S+ \+(\d+)", line):
             at = int(hunk[1])
             if lines or at > 1:
                 lines.append("...")
-        elif at and line[:1] in {" ", "+"}:
+        elif line.startswith("diff --git "):
+            at = -1
+        elif at >= 0 and line[:1] in {" ", "+"}:
             lines.append(f"{at} {line}")
             if line[0] == "+":
-                added[at] = line[1:]
+                changed.append((at, line[1:]))
             at += 1
-        elif at and line[:1] == "-":
+        elif at >= 0 and line[:1] == "-":
             lines.append(f"- {line}")
-    return Source(path, "\n".join(lines), added)
+            changed.append((at, line[1:]))
+    return Source(paths[-1], "\n".join(lines), changed)
+
+
+def list_changed(base: str, head: str) -> list[list[str]]:
+    """The path of each changed file; for a renamed one the old path, then the new."""
+    words = iter(
+        git("diff", "-M", "--name-status", "--diff-filter=AMDR", "-z", base, head).split("\0")
+    )
+    found = [[next(words) for _ in range(1 + (kind[0] == "R"))] for kind in words if kind]
+    return [paths for paths in found if not _SKIP.search(paths[-1])]
 
 
 def read_change(base: str, head: str, limit: int = MAX_CHARS) -> tuple[list[Source], list[str]]:
     """The changed files, each whole while there is room, and the paths left out."""
-    names = git("diff", "--no-renames", "--name-only", "--diff-filter=AM", "-z", base, head)
-    paths = [path for path in names.split("\0") if path and not _SKIP.search(path)]
-    sources = [read_source(base, head, path, 1_000_000) for path in paths]
-    sources = [source for source in sources if source.added]
+    named = {paths[-1]: paths for paths in list_changed(base, head)}
+    sources = [read_source(base, head, paths, 1_000_000) for paths in named.values()]
+    sources = [source for source in sources if source.changed]
     # Too large: the longest files keep only the lines around each change, then go entirely.
     for context in (30, 3):
         for source in sorted(sources, key=lambda item: -len(item.text)):
             if sum(len(item.text) for item in sources) <= limit:
                 break
-            source.text = read_source(base, head, source.path, context).text
+            source.text = read_source(base, head, named[source.path], context).text
     unread: list[str] = []
     while sources and sum(len(item.text) for item in sources) > limit:
         largest = max(sources, key=lambda item: len(item.text))
@@ -326,19 +357,28 @@ def use_tool(call: dict[str, Any], repos: list[Repo]) -> str:
     return told[:MAX_RESULT_CHARS] + cut
 
 
-def ask(body: dict[str, Any], key: str) -> dict[str, Any]:
+def ask(body: dict[str, Any], key: str, left_s: float) -> dict[str, Any]:
     request = urllib.request.Request(
         "https://openrouter.ai/api/v1/chat/completions",
         data=json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    why = ""
+    ends = time.monotonic() + left_s
+    why = "the model's gateway did not answer in time"
     for wait_s in (0, 10, 30):
+        if time.monotonic() + wait_s >= ends:
+            break
         time.sleep(wait_s)
         try:
-            with urllib.request.urlopen(request, timeout=600) as response:
-                answer = json.load(response)
-            if answer.get("choices"):
+            with urllib.request.urlopen(request, timeout=ends - time.monotonic()) as response:
+                parts: list[bytes] = []
+                # The gateway sends blanks while the model thinks, so a socket timeout never comes.
+                while part := response.read1(65_536):
+                    parts.append(part)
+                    if time.monotonic() >= ends:
+                        raise TimeoutError
+            answer = json.loads(b"".join(parts))
+            if isinstance(answer["choices"][0], dict):
                 return answer
             why = "the model's gateway sent no answer"
         except urllib.error.HTTPError as error:
@@ -347,8 +387,10 @@ def ask(body: dict[str, Any], key: str) -> dict[str, Any]:
                 raise NoAnswer("this month's money for the check is used up") from error
             if error.code not in {408, 429, 500, 502, 503, 504, 524}:
                 break
-        except (OSError, ValueError, AttributeError) as error:
+        except (OSError, http.client.HTTPException) as error:
             why = f"the model's gateway did not answer ({type(error).__name__})"
+        except (ValueError, LookupError, TypeError):
+            why = "the model's gateway sent no answer"
     raise NoAnswer(why)
 
 
@@ -359,10 +401,19 @@ def read_report(calls: list[dict[str, Any]]) -> list[dict[str, str]] | None:
             if call["function"]["name"] != "report":
                 continue
             found = json.loads(call["function"]["arguments"])["findings"]
+            if not isinstance(found, list):
+                continue
             return [{name: str(value) for name, value in row.items()} for row in found]
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
     return None
+
+
+def most_usd(messages: list[dict[str, Any]]) -> float:
+    """The most one request can cost, at the dearest host and few characters to a token."""
+    tokens = len(json.dumps(messages, ensure_ascii=False)) / 2.5
+    dearest = MAX_USD_PER_MILLION
+    return (tokens * dearest["prompt"] + MAX_OUTPUT_TOKENS * dearest["completion"]) / 1_000_000
 
 
 def converse(
@@ -370,60 +421,81 @@ def converse(
     repos: list[Repo],
     key: str,
     *,
-    send: Callable[[dict[str, Any], str], dict[str, Any]] = ask,
+    send: Callable[[dict[str, Any], str, float], dict[str, Any]] = ask,
     max_usd: float = MAX_RUN_USD,
     max_rounds: int = MAX_ROUNDS,
-    max_s: float = MAX_RUN_S,
+    max_s: float = MAX_LOOK_S,
 ) -> tuple[list[dict[str, str]], Counter[str], str]:
     """Let the model look things up until it reports, or a limit is reached and it must."""
     spent: Counter[str] = Counter()
     ends = time.monotonic() + max_s
-    effort = EFFORT
-    reminders = 0
-    while reminders <= MAX_REMINDERS:
-        body = {
-            "model": MODEL,
-            "messages": messages,
-            "tools": build_tools(repos),
-            "provider": PROVIDER,
-            "reasoning": {"effort": effort},
-            "max_tokens": MAX_OUTPUT_TOKENS,
-            "usage": {"include": True},
-        }
-        answer = send(body, key)
-        usage = answer.get("usage") or {}
-        spent.update(
-            rounds=1,
-            input=usage.get("prompt_tokens") or 0,
-            cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
-            output=usage.get("completion_tokens") or 0,
-            microusd=round((usage.get("cost") or 0) * 1_000_000),
+    effort, model = EFFORT, ""
+    usd, looked, reminders = 0.0, 0, 0
+    try:
+        while reminders <= MAX_REMINDERS:
+            most, left_s = most_usd(messages), ends + ANSWER_S - time.monotonic()
+            if usd + most > max_usd or left_s <= 0:
+                raise NoAnswer("it reached the limit for one run")
+            body = {
+                "model": MODEL,
+                "messages": messages,
+                "tools": build_tools(repos),
+                "provider": PROVIDER,
+                "reasoning": {"effort": effort},
+                "max_tokens": MAX_OUTPUT_TOKENS,
+                "usage": {"include": True},
+            }
+            answer = send(body, key, left_s)
+            model = str(answer.get("model"))
+            usage = answer.get("usage") or {}
+            cost = usage.get("cost")
+            usd += cost if isinstance(cost, int | float) else most
+            spent.update(
+                rounds=1,
+                input=usage.get("prompt_tokens") or 0,
+                cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+                output=usage.get("completion_tokens") or 0,
+            )
+            spent["microusd"] = round(usd * 1_000_000)
+            choice = answer["choices"][0]
+            message = choice.get("message") or {}
+            calls = message.get("tool_calls") or []
+            if (rows := read_report(calls)) is not None:
+                return rows, spent, model
+            if choice.get("finish_reason") == "length":
+                # It thought until it ran out of room. Once more from here, with less thinking.
+                effort = "low"
+                reminders += 1
+                continue
+            # The model's own reasoning goes back with its calls, as the gateway asks.
+            kept = ("role", "content", "tool_calls", "reasoning_details")
+            if calls or message.get("content"):
+                messages.append({name: message[name] for name in kept if message.get(name)})
+            over = (
+                usd + 2 * most_usd(messages) > max_usd
+                or spent["rounds"] >= max_rounds
+                or looked >= MAX_LOOKED_CHARS
+                or time.monotonic() >= ends
+            )
+            for at, call in enumerate(calls):
+                if over or looked >= MAX_LOOKED_CHARS or time.monotonic() >= ends:
+                    told = REPORT_NOW
+                elif at >= MAX_CALLS:
+                    told = f"not run: at most {MAX_CALLS} lookups at once"
+                else:
+                    told = use_tool(call, repos)
+                    looked += len(told)
+                messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": told})
+            if not calls:
+                messages.append({"role": "user", "content": REPORT_NOW})
+            reminders += over or not calls
+        raise NoAnswer("the model gave no usable report")
+    finally:
+        print(
+            f"{spent['rounds']} rounds, {spent['input']} tokens in ({spent['cached']} cached), "
+            f"{spent['output']} out, {looked} characters looked up, "
+            f"{model or 'no model'}, ${usd:.4f}"
         )
-        choice = answer["choices"][0]
-        message = choice.get("message") or {}
-        calls = message.get("tool_calls") or []
-        if (rows := read_report(calls)) is not None:
-            return rows, spent, str(answer.get("model"))
-        if choice.get("finish_reason") == "length":
-            # It thought until it ran out of room. Once more from here, with less thinking.
-            effort = "low"
-            reminders += 1
-            continue
-        over = (
-            spent["microusd"] >= max_usd * 1_000_000 * 0.8
-            or spent["rounds"] >= max_rounds
-            or time.monotonic() >= ends
-        )
-        # The model's own reasoning goes back with its calls, as the gateway asks.
-        kept = ("role", "content", "tool_calls", "reasoning_details")
-        messages.append({name: message[name] for name in kept if message.get(name)})
-        for call in calls:
-            told = REPORT_NOW if over else use_tool(call, repos)
-            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": told})
-        if not calls:
-            messages.append({"role": "user", "content": REPORT_NOW})
-        reminders += over or not calls
-    raise NoAnswer("the model gave no usable report")
 
 
 def keep_real(rows: list[dict[str, str]], rules: str, sources: list[Source]) -> Result:
@@ -438,8 +510,10 @@ def keep_real(rows: list[dict[str, str]], rules: str, sources: list[Source]) -> 
         rule = next((name for name in SMELLS if rule.startswith(f"{name}:")), rule)
         source = by_path.get(row.get("file", ""))
         real = rule in SMELLS or (len(rule) >= 20 and rule in known)
-        lines = source.added.items() if source else ()
-        line = next((n for n, text in lines if len(quote) >= 4 and quote in flat(text)), None)
+        lines = source.changed if source else []
+        at = [n for n, text in lines if len(quote) >= 4 and quote in flat(text)]
+        near = int(said) if (said := row.get("line", "")).isdecimal() else 0
+        line = min(at, key=lambda n: abs(n - near), default=None)
         if not real or source is None or line is None or (source.path, line) in seen:
             result.dropped.append(f"{'line' if real else 'rule'}: {json.dumps(row)}")
             continue
@@ -450,33 +524,50 @@ def keep_real(rows: list[dict[str, str]], rules: str, sources: list[Source]) -> 
 
 
 def plain(text: str, limit: int = 500) -> str:
-    """Model text as inert Markdown: no links, HTML, mentions or issue references."""
+    """Model text as inert Markdown: no links, HTML, mentions, references, headings or lists."""
     text = text if len(text) <= limit else text[:limit].rstrip() + "…"
-    text = re.sub(r"([\\\[\]<>*_|~])", r"\\\1", text)
-    return re.sub(r"(?<=[@#])(?=\w)|(?<=:)(?=//)|(?<=\bwww)(?=\.)", "\u200b", text)
+    # Text between two backticks is already inert, and an escape would show in it.
+    parts = re.split(r"(`[^`]+`)", re.sub("`{2,}", "`", flat(text)))
+    for at in range(0, len(parts), 2):
+        part = re.sub(r"([\\\[\]<>*_|~`&])", r"\\\1", parts[at])
+        parts[at] = re.sub(
+            r"(?<=[@#])(?=\w)|(?<=:)(?=//)|(?<=\bwww)(?=\.)|(?<=\bgh)(?=-\d)",
+            "\u200b",
+            part,
+            flags=re.IGNORECASE,
+        )
+    return re.sub(r"^(\d*)([#+\-=.)])", r"\1\\\2", "".join(parts))
+
+
+def show_path(path: str, line: int = 0) -> str:
+    """A path as code; whoever wrote the pull request chose the name."""
+    safe = re.sub(r"[^\w./@+ -]", "?", path)
+    return f"`{safe}:{line}`" if line else f"`{safe}`"
 
 
 def render(result: Result, repo: str, sha: str) -> str:
     parts = [MARK, "### Rules check", "Advice from one automatic read. It can be wrong."]
     for item in result.findings[:MAX_FINDINGS]:
-        link = f"https://github.com/{repo}/blob/{sha}/{item.file}#L{item.line}"
+        where = f"{show_path(item.file)} (deleted)"
+        if item.line:
+            link = f"https://github.com/{repo}/blob/{sha}/{urllib.parse.quote(item.file)}"
+            where = f"[{show_path(item.file, item.line)}]({link}#L{item.line})"
         name = item.rule.capitalize() if item.rule in SMELLS else item.rule
         parts.append(
-            f"**[`{item.file}:{item.line}`]({link})**\n> {plain(name)}\n\n"
-            f"{plain(item.problem)}\n\nInstead: {plain(item.fix)}"
+            f"**{where}**\n> {plain(name)}\n\n{plain(item.problem)}\n\nInstead: {plain(item.fix)}"
         )
     if more := len(result.findings) - MAX_FINDINGS:
         parts += [f"{more} more in the run's log."] if more > 0 else []
     if result.unread:
-        parts.append(f"Too large to read: {', '.join(f'`{path}`' for path in result.unread[:20])}")
+        parts.append(f"Too large to read: {', '.join(map(show_path, result.unread[:20]))}")
     return "\n\n".join(parts)
 
 
 class GitHub:
     def __init__(self, repo: str, number: int, token: str, api: str) -> None:
-        self.root, self.number, self.token = f"{api}/repos/{repo}/issues", number, token
+        self.root, self.number, self.token = f"{api}/repos/{repo}", number, token
 
-    def call(self, method: str, path: str, body: str | None = None) -> list[dict[str, Any]]:
+    def call(self, method: str, path: str, body: str | None = None) -> Any:  # noqa: ANN401
         request = urllib.request.Request(
             self.root + path,
             method=method,
@@ -488,17 +579,17 @@ class GitHub:
             },
         )
         with urllib.request.urlopen(request, timeout=30) as response:
-            answer = json.loads(response.read() or b"null")
-        return answer if isinstance(answer, list) else []
+            return json.loads(response.read() or b"null")
 
-    def has_label(self, name: str) -> bool:
-        return any(row["name"] == name for row in self.call("GET", f"/{self.number}/labels"))
+    def pull(self) -> dict[str, Any]:
+        return self.call("GET", f"/pulls/{self.number}")
 
     def own_comment(self) -> int | None:
         for page in range(1, 31):
-            rows = self.call("GET", f"/{self.number}/comments?per_page=100&page={page}")
+            rows = self.call("GET", f"/issues/{self.number}/comments?per_page=100&page={page}")
             for row in rows:
-                if row["user"]["login"] == AUTHOR and row["body"].startswith(MARK):
+                author = (row.get("user") or {}).get("login")
+                if author == AUTHOR and (row.get("body") or "").startswith(MARK):
                     return row["id"]
             if len(rows) < 100:
                 break
@@ -508,10 +599,10 @@ class GitHub:
         """Leave one comment with this text, or none."""
         ours = self.own_comment()
         if ours is not None:
-            path = f"/comments/{ours}"
+            path = f"/issues/comments/{ours}"
             self.call("DELETE", path) if body is None else self.call("PATCH", path, body)
         elif body is not None:
-            self.call("POST", f"/{self.number}/comments", body)
+            self.call("POST", f"/issues/{self.number}/comments", body)
 
 
 def check(
@@ -521,13 +612,12 @@ def check(
     key: str,
     *,
     hotfix: bool = False,
-    rules_at: str = "",
 ) -> Result:
     """`repos[0]` is the checkout the change is in, at the change."""
     sources, unread = read_change(base, repos[0].rev)
     if not sources:
         return Result(unread=unread)
-    rules = read_rules(rules_at or base, [source.path for source in sources])
+    rules = read_rules(base, [source.path for source in sources])
     messages = build_messages(rules, sources, description, repos, hotfix)
     rows, spent, model = converse(messages, repos, key)
     result = keep_real(rows, rules, sources)
@@ -548,41 +638,48 @@ def main() -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="print the comment, post nothing")
     args = parser.parse_args()
-    event_path = os.environ.get("GITHUB_EVENT_PATH")
-    event = json.loads(Path(event_path).read_text()) if event_path else {}
-    pull = event.get("pull_request") or {}
     if not (key := os.environ.get("OPENROUTER_API_KEY")):
         print("::notice title=Rules check::Not checked: no model key is set for this repository.")
         return 0
     repo = os.environ.get("GITHUB_REPOSITORY", "pymc-labs/daimon")
     others = [other.partition("=") for other in args.also]
     repos = [Repo(repo, ".", args.head), *(Repo(name, at, "HEAD") for name, _, at in others)]
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    event = json.loads(Path(event_path).read_text()) if event_path else {}
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    github = GitHub(repo, pull["number"], os.environ["GITHUB_TOKEN"], api) if pull else None
-    # Asked for now: `gh pr create --label` adds the label after the event that starts this run.
-    hotfix = github is not None and github.has_label("hotfix")
-    try:
-        result = check(args.base, repos, pull.get("body") or "", key, hotfix=hotfix)
-    except NoAnswer as error:
-        # Advice that did not arrive must not hold up a pull request, but it must show.
-        print(f"::warning title=Rules check::Not checked: {error}.")
-        return 0
-    spent = result.spent
-    print(
-        f"{len(result.findings)} findings, {len(result.dropped)} dropped, "
-        f"{spent['rounds']} rounds, {spent['input']} tokens in ({spent['cached']} cached), "
-        f"{spent['output']} out, {result.model}, ${spent['microusd'] / 1_000_000:.4f}"
+    github = (
+        GitHub(repo, event["pull_request"]["number"], os.environ["GITHUB_TOKEN"], api)
+        if "pull_request" in event
+        else None
     )
-    for item in result.findings:
-        print(f"{item.file}:{item.line}: {item.problem} [{item.rule}]")
-    for item in result.dropped:
-        print(f"dropped, no such {item}")
-    sha = os.environ.get("GITHUB_SHA") or git("rev-parse", args.head).strip()
-    body = render(result, repo, sha) if result.findings else None
+    failures = (OSError, http.client.HTTPException, subprocess.SubprocessError, ValueError)
+    try:
+        # Asked for now: `gh pr create --label` adds the label after the event that starts this
+        # run, and a second run of the job must see the description as it is.
+        pull = github.pull() if github else {}
+        hotfix = any(label["name"] == "hotfix" for label in pull.get("labels") or [])
+        result = check(args.base, repos, pull.get("body") or "", key, hotfix=hotfix)
+        for item in result.findings:
+            print(f"{item.file}:{item.line}: {item.problem} [{item.rule}]")
+        for item in result.dropped:
+            print(f"dropped, no such {item}")
+        for path in result.unread:
+            print(f"too large to read: {path}")
+        sha = os.environ.get("GITHUB_SHA") or git("rev-parse", args.head).strip()
+        body = render(result, repo, sha) if result.findings or result.unread else None
+    except (NoAnswer, *failures) as error:
+        # Advice that did not arrive must not hold up a pull request, but it must show, and it must
+        # replace what the comment said about an earlier push.
+        why = str(error) if isinstance(error, NoAnswer) else f"it failed ({type(error).__name__})"
+        print(f"::warning title=Rules check::Not checked: {why}.")
+        body = f"{MARK}\n\n### Rules check\n\nThe newest push was not checked: {why}."
     if args.dry_run or github is None:
         print(body or "No comment.")
-    else:
+        return 0
+    try:
         github.replace(body)
+    except failures as error:
+        print(f"::warning title=Rules check::The comment failed ({type(error).__name__}).")
     return 0
 
 

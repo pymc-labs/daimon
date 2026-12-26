@@ -37,9 +37,10 @@ def main() -> NoReturn:
             base_url="https://openrouter.ai/api/v1", headers=headers, timeout=120
         ) as http:
             listed = http.get("/endpoints/zdr").raise_for_status().json()["data"]
-            hosts = {row["provider_name"] for row in listed if row["model_id"] == check.MODEL}
             answer = http.post("/chat/completions", json={**body, "provider": check.PROVIDER})
             told = answer.raise_for_status().json()
+            # The answer names the checkpoint that the "latest" name stands for.
+            hosts = {row["provider_name"] for row in listed if row["model_id"] == told["model"]}
             # A field it did not read would change nothing, so give it one it must refuse.
             nobody = {**check.PROVIDER, "only": ["no-such-host"]}
             refused = http.post("/chat/completions", json={**body, "provider": nobody})

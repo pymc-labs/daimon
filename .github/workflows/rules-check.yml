@@ -24,7 +24,7 @@ jobs:
     name: Rules check (advice)
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: write
@@ -35,7 +35,14 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: check the change against the written rules
+        continue-on-error: true
         env:
           OPENROUTER_API_KEY: ${{ secrets.RULES_CHECK_OPENROUTER_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/rules_check.py
+        # The script comes from the base too, so a change is not judged by a check it edits.
+        run: |
+          if git show HEAD^1:scripts/ci/rules_check.py > "$RUNNER_TEMP/rules_check.py"; then
+            python3 -I "$RUNNER_TEMP/rules_check.py"
+          else
+            echo "::notice title=Rules check::Not checked: the base branch has no check yet."
+          fi
