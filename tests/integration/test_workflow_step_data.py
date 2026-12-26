@@ -28,7 +28,8 @@ from daimon.core.caller_proof import (
     REFUSE_STEP_WRITE,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
-from daimon.core.connections import standing
+from daimon.core.connections import moved, standing
+from daimon.core.connections.decide import NOT_IN_WRITES_TO
 from daimon.core.connections.declared import declared_policy
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -38,6 +39,7 @@ from daimon.core.sessions import create_session
 from daimon.core.stores import (
     agent_tool_rules,
     connection_moves,
+    connections,
     workflow_publish_requests,
     workflow_runs,
     workflows,
@@ -46,6 +48,9 @@ from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
+from daimon.core.tool_safety import ResolvedAgentToolRule
+from daimon.core.turn.approvals import RoomWriteHost
+from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.preflight import Refusal
@@ -72,6 +77,7 @@ from .test_signed_read import (
     AGENT,
     ASKER,
     GENERAL,
+    MESSAGE,
     TEAM,
     THREAD,
     World,
@@ -175,13 +181,16 @@ def _step(**fields: Any) -> dict[str, Any]:
 
 
 async def _name_it(world: World, agent: str, name: str) -> None:
-    """The agent had the server attached by this name, which it goes on using."""
+    """The agent had the server attached by this name, which it goes on using. As the move to
+    connections notes it, each change asks first."""
+    asks = {tool: ResolvedAgentToolRule(rule="ask") for tool in ("move_item", "other_item")}
+    safety = moved.Safety(rules=asks).model_dump(mode="json")
     async with world.sessions.begin() as db:
         await connection_moves.save(
             db,
             connection_moves.MoveRow(
                 tenant_id=world.room.tenant_id, agent_id=agent, name=name, agent_name="reader",
-                url=world.connected.url, entry=None, safety={}, connection_id=world.connected.id,
+                url=world.connected.url, entry=None, safety=safety, connection_id=world.connected.id,
                 own_connection_id=None, moved_at=datetime.now(UTC),
             ),
         )  # fmt: skip
@@ -370,9 +379,58 @@ async def test_live_step_reads_and_makes_only_its_scoped_write(world: World, at:
 
     assert got["read"] == got["scoped"] == _OK, f"a read and the scoped write answer: {got}"
     assert got["value"] == got["extra"] == _NO_WRITE, f"arguments outside the scope: {got}"
-    assert not got["unscoped tool"][0] and not got["person"][0], f"tools with no scope: {got}"
+    assert got["unscoped tool"] == (False, NOT_IN_WRITES_TO), f"a tool with no scope: {got}"
+    assert not got["person"][0], f"a change that needs a person: {got}"
     assert flow.sent == [("read", _RUN), ("move_item", _RUN)], "both are signed as the run"
     assert not world.wire.failures, "the data server accepts both signatures"
+
+
+async def test_a_scoped_change_runs_at_ask_first_and_a_chat_still_shows_its_card(
+    world: World,
+) -> None:
+    card = {
+        "question": "Move it?", "button": "Move", "done": "Moved", "private": False,
+        "fields": [["board", "Board"], ["title", "Title"]],
+    }  # fmt: skip
+    flow = await _flow(world, declared={"cards": {"move_item": card}}, writes_to=[_SCOPE])
+    async with world.sessions() as db:
+        tools = await connections.list_tools(
+            db, tenant_id=world.room.tenant_id, connection_id=world.connected.id
+        )
+    assert {tool.name: tool.level for tool in tools}["move_item"] == "ask"
+    got: list[tuple[bool, str]] = []
+
+    async def scoped() -> None:
+        got.append(await flow.call("move_item", _ARGS))
+
+    _script(world, scoped, tool="move_item", **_ARGS)
+    await flow.start()
+    assert got == [_OK], "the step changes it and asks nobody"
+
+    shown: list[str] = []
+
+    async def press(issued: Any, *_: Any) -> ToolConfirmationResult:
+        shown.append(issued.row.tool)
+        return ToolConfirmationResult(allow=False, deny_message="Cancelled")
+
+    chat = await world.bind()
+    sent = {"connection": "tools", "tool": "move_item", "arguments": _ARGS}
+    world.while_running = None
+    world.transport.state.stream_scripts[chat.ma_session_id] = [
+        session_turn_sse(
+            make_mcp_tool_use(
+                event_id="change", name="make_change", mcp_server_name="daimon-mcp", input=sent
+            ),
+            make_status_idle(
+                event_id="pause", stop_reason=make_requires_action(event_ids=["change"])
+            ),
+            make_agent_message(event_id="answer", text="Done."),
+            make_status_idle(event_id="end", stop_reason=make_end_turn()),
+        )
+    ]
+    await world._turn(chat, MESSAGE, room_write=RoomWriteHost(world.discord.reader, press))
+    assert shown == ["move_item"], "the same change asks in a chat"
+    assert len(flow.sent) == 1, "and is not sent without the press"
 
 
 @pytest.mark.parametrize("case", ["no scope", "allow", "allow this tool", "test run"])
@@ -578,7 +636,7 @@ async def _grant_removed(flow: Flow) -> None:
     ("change", "says"),
     [
         (_a_space_guest_reads_room, REFUSE_STEP_GUESTS),
-        (_scoped_writes_off, "nobody is here to say yes"),
+        (_scoped_writes_off, NOT_IN_WRITES_TO),
         (_grant_removed, REFUSE_STEP_WRITE),
     ],
 )

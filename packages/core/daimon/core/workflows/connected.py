@@ -186,7 +186,8 @@ def behind_of(
         )
         verdict = await safety_of(sm, policy, turn, reach, inner, reads=tool.reads)
         rule: Rule = "alone" if runs_alone(policy, turn, reach, tool) else "allow"
-        alone = decide_call(reach, tool, "run", app=False, rule=rule, attended=False)
+        step = turn.where == "step"
+        alone = decide_call(reach, tool, "run", app=False, rule=rule, attended=False, step=step)
         if verdict.outcome != "allow" or alone.verdict == "run":
             return Behind(inner, tool.reads, verdict, reach.connection.kept_to_spaces)
         asks = verdict.model_copy(update={"outcome": "deny", "reason": "agent_rule_ask"})

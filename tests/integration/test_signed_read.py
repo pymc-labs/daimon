@@ -772,7 +772,7 @@ class World:
         else:
             assert content == relay.PROJECTED
 
-    async def _turn(self, prepared, message_id):
+    async def _turn(self, prepared, message_id, **options):
         admission = prepared.admission
 
         async def card(prompt):
@@ -818,6 +818,7 @@ class World:
                 confirm_write=card,
                 attended=True,
                 **mention,
+                **options,
             )
 
     async def bind(self, admission=None, *, deps=None, thread_id=THREAD, **options):
