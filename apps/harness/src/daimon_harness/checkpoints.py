@@ -249,6 +249,35 @@ def inventory_key(event: Event) -> tuple[str, ...]:
     raise ValueError("invalid write-ahead inventory")
 
 
+def inventory_events(journal: Journal, session_id: str, turn_id: str) -> list[Event]:
+    """The turn's inventory, withheld events included."""
+    rows = journal.connection(session_id).execute(
+        "SELECT body FROM events WHERE turn_id=? AND type IN "
+        "('model_request_started', 'usage', 'error', 'turn_ended') ORDER BY seq",
+        (turn_id,),
+    )
+    events = [Event.model_validate_json(row[0]) for row in rows]
+    return [e for e in events if e.type != "error" or e.data.get("kind") == "usage_unavailable"]
+
+
+def drop_superseded_usage(journal: Journal, record: WriteAhead) -> None:
+    """Drop a withheld (so never served) local usage when the remote record already has that
+    request's cost under another sequence: it was asked for twice around a lost sandbox."""
+    db = journal.connection(record.request.session_id)
+    turn_id = record.request.turn_id
+    withheld = db.execute("SELECT seq FROM pending_inventory WHERE turn_id=?", (turn_id,))
+    if (row := withheld.fetchone()) is None:
+        return
+    remote = {event.seq for event in record.inventory}
+    held = {inventory_key(event) for event in record.inventory if event.type == "usage"}
+    with db:
+        for event in inventory_events(journal, record.request.session_id, turn_id):
+            if event.type != "usage" or event.seq < row[0] or event.seq in remote:
+                continue
+            if held & {inventory_key(event), ("usage", str(event.data["request_id"]))}:
+                db.execute("DELETE FROM events WHERE seq=?", (event.seq,))
+
+
 def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
     """Union immutable inventory; a billed outcome always dominates unknown."""
     if remote.request != local.request or remote.digest != local.digest:
@@ -391,15 +420,6 @@ class Checkpoints:
                 "tool_policy": {},
             }
         )
-        inventory = [
-            event
-            for event in journal.events(request.session_id, include_pending=True)
-            if event.turn_id == request.turn_id
-            and (
-                event.type in {"model_request_started", "usage", "turn_ended"}
-                or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-            )
-        ]
         recovered = journal.db.execute(
             "SELECT digest FROM recovery_digests WHERE turn_id=?", (request.turn_id,)
         ).fetchone()
@@ -408,7 +428,7 @@ class Checkpoints:
                 request=minimal,
                 digest=recovered[0] if recovered else hashlib.sha256(body.encode()).hexdigest(),
                 high_water=journal.latest_seq(request.session_id),
-                inventory=inventory,
+                inventory=inventory_events(journal, request.session_id, request.turn_id),
             )
             .model_dump_json()
             .encode()
@@ -509,14 +529,10 @@ class Checkpoints:
             if existing is None:
                 journal.remember_recovery(request, record.digest)
             Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
+            drop_superseded_usage(journal, record)
             known = {
                 inventory_key(event)
-                for event in journal.events(session_id, include_pending=True)
-                if event.turn_id == request.turn_id
-                and (
-                    event.type in {"model_request_started", "usage", "turn_ended"}
-                    or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-                )
+                for event in inventory_events(journal, session_id, request.turn_id)
             }
             for event in record.inventory:
                 if (

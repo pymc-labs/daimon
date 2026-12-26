@@ -442,11 +442,15 @@ class Journal:
     ) -> Event:
         self.require_converged()
         db = self.connection(request.session_id)
-        if db.execute(
-            "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
-            (request.turn_id,),
-        ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
-            raise ConflictError("turn already ended; events refused")
+
+        def refuse_after_end() -> None:
+            if db.execute(
+                "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
+                (request.turn_id,),
+            ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
+                raise ConflictError("turn already ended; events refused")
+
+        refuse_after_end()
         try:
             self.reserve_append(request.session_id)
         except Exception:
@@ -463,6 +467,7 @@ class Journal:
                         ),
                     )
             raise
+        refuse_after_end()  # the reservation can have appended this very usage, held back before
         remote_attempted = pending_committed = False
         try:
             with db:

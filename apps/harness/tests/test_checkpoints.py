@@ -17,10 +17,11 @@ import httpx
 import pytest
 from daimon_harness.checkpoint_archive import restore_work
 from daimon_harness.checkpoints import Checkpoints, FileCheckpointStore, configured_checkpoints
-from daimon_harness.journal import BLOCK
+from daimon_harness.journal import BLOCK, Journal
 from daimon_harness.runtime import TurnContext
 from daimon_harness.service import create_app
 from mux.drivers.selfhosted.transport import DirectTransport, sandbox_id
+from mux.drivers.selfhosted.wire import TurnRequest
 from pydantic import JsonValue
 
 from .conftest import FakeModelAdapter, turn
@@ -1760,6 +1761,84 @@ async def test_a_conversation_goes_on_after_an_estimate_is_settled(
             estimate,
             settled,
         ]
+
+
+CUT = {"kind": "usage_unavailable", "request_id": "r1", "message": "cut", "retryable": False}
+COST = {
+    "request_id": "r1",
+    "model": "m",
+    "input_tokens": 4,
+    "cached_input_tokens": 0,
+    "output_tokens": 2,
+    "reasoning_tokens": 0,
+}
+
+
+@pytest.mark.parametrize("second", ["measured", "estimate"])
+@pytest.mark.parametrize("first", ["measured", "estimate"])
+async def test_a_late_cost_reported_twice_around_a_lost_sandbox_is_kept_once(
+    tmp_path, first, second
+):
+    """The second report, refused by the remote record and never served, gives way to it."""
+    blobs, kept, home = MemoryBlobs(), tmp_path / "kept", tmp_path / "home"
+    request = TurnRequest.model_validate(turn())
+    estimate = {**COST, "estimated": True, "generation_id": "gen-1"}
+    reports = {"measured": COST, "estimate": estimate}
+
+    checkpoints = Checkpoints(blobs)
+
+    def commit(each):
+        record = checkpoints.write_ahead(journal, each)
+        checkpoints.upload_write_ahead("session-1", each.turn_id, record)
+
+    def refuse(_each):
+        raise ValueError("write-ahead changed an immutable event")
+
+    journal = Journal(home)
+    journal.claim(request)
+    journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})
+    journal.append(request, "error", CUT)
+    journal.append(request, "turn_ended", {"outcome": "interrupted"})
+    journal.close()
+    shutil.copytree(home, kept)
+    journal = Journal(home)
+    journal.commit_inventory = commit
+    journal.append(request, "usage", reports[first])
+    seq = journal.latest_seq("session-1")
+    journal.close()
+    shutil.rmtree(home)
+    kept.rename(home)
+    journal = Journal(home)
+    journal.commit_inventory = refuse
+    journal.record_cursor("session-1", seq)
+    with pytest.raises(ValueError, match="immutable"):
+        journal.append(request, "usage", reports[second])
+    journal.close()
+
+    async with harness(home, blobs) as (supervisor, client):
+        accepted = await client.post("/v0/turns", json=turn(turn_id="next", key="next"))
+        assert accepted.status_code == 202
+        await supervisor.tasks["next"]
+        events = await supervisor.io(supervisor.journal.events, "session-1")
+        kinds = [first, second] if (first, second) == ("estimate", "measured") else [first]
+        found = [e.data for e in events if e.turn_id == "turn-1" and e.type == "usage"]
+        assert found == [reports[kind] for kind in kinds]
+
+
+def test_a_start_never_reads_the_whole_conversation_for_a_turn_with_a_late_cost(
+    tmp_path, monkeypatch
+):
+    """Nearly every turn has one when a provider leaves costs out."""
+    checkpoints, journal = Checkpoints(MemoryBlobs()), Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    journal.claim(request)
+    journal.append(request, "error", CUT)
+    journal.append(request, "turn_ended", {"outcome": "completed"})
+    journal.append(request, "usage", COST)
+    record = checkpoints.write_ahead(journal, request)
+    checkpoints.upload_write_ahead("session-1", request.turn_id, record)
+    monkeypatch.setattr(Journal, "events", None)
+    assert checkpoints.restore(journal, "session-1") is journal
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])

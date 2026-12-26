@@ -176,7 +176,8 @@ def test_a_settled_cost_held_back_by_a_failed_reservation_is_kept(tmp_path: Path
         with pytest.raises(HarnessError, match="reservation"):
             journal.append(request, "usage", record)
         journal.reserve = None
-        journal.flush_inventory(request.session_id)
+        with pytest.raises(ConflictError, match="already ended"):  # the held one goes first
+            journal.append(request, "usage", record)
         found = [e.data for e in journal.events(request.session_id) if e.type == "usage"]
         assert found == [estimate, record]
     finally:
