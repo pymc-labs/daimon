@@ -345,7 +345,21 @@ class ReviewRunner:
         except asyncio.CancelledError:
             if self.closing:
                 async with self.sm.begin() as db:
-                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                    current = await store.get(db, ask.id)
+                    if current is not None and current.run_id is None and ask.id in self._spending:
+                        await store.charge_reserve(
+                            db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                        )
+                        await store.finish(
+                            db,
+                            ask.id,
+                            state="failed",
+                            now=self.clock(),
+                            note="provider create may have started before shutdown",
+                            owner=self.owner,
+                        )
+                    else:
+                        await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
             else:
                 await self._broke(ask, None)
             raise

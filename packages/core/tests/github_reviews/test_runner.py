@@ -1364,6 +1364,32 @@ async def test_an_uncertain_create_charges_the_reserved_limit(world: World) -> N
     assert Decimal("-5") in debits
 
 
+async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:
+    ask_id = await world.ask()
+    creating = asyncio.Event()
+
+    class Creating(Model):
+        async def run(self, order: Order) -> Answer:
+            self.orders.append(order)
+            await order.holds("environment", None)
+            order.creating()
+            creating.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    runner = world.runner(Creating([]))
+    await runner.sweep()
+    await asyncio.wait_for(creating.wait(), 1)
+    await runner.close()
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.cost_estimated) == ("failed", Decimal(5), True)
+    assert row.cleanup_pending and row.environment_id == "environment"
+    assert row.reserved_usd == 0
+    after = Model([review_text()])
+    await world.drain(world.runner(after))
+    assert not after.orders, "another paid run cannot start for the same ask"
+
+
 @pytest.mark.parametrize(
     ("outcome", "words"),
     [("over_budget", "limit of $5"), ("timed_out", "90 minutes"), ("failed", "model run failed")],

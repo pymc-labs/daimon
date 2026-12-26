@@ -344,3 +344,29 @@ async def test_shutdown_before_create_deletes_its_sandbox(
         )
     assert google.requests == []
     assert google.deleted_environments == ["environment-1"]
+
+
+async def test_shutdown_after_create_waits_for_the_run_id_to_be_saved(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    holding = asyncio.Event()
+    release = asyncio.Event()
+    saved: list[str] = []
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            holding.set()
+            await release.wait()
+            saved.append(run_id)
+
+    work = asyncio.create_task(
+        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+    )
+    await asyncio.wait_for(holding.wait(), 1)
+    work.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert saved == ["run-1"], "the run id survives shutdown after create answered"

@@ -235,7 +235,16 @@ class NeonWorker:
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
         try:
-            await order.holds(environment, run_id)
+            saved = asyncio.create_task(order.holds(environment, run_id))
+            cancelled = False
+            while not saved.done():
+                try:
+                    await asyncio.shield(saved)
+                except asyncio.CancelledError:
+                    cancelled = True
+            saved.result()
+            if cancelled:
+                raise asyncio.CancelledError
             await order.started()
             while True:
                 with suppress(TimeoutError):
