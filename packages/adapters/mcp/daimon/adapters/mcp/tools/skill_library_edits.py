@@ -3,7 +3,7 @@ version and restore an older one. Admin-only, like the web app's skill pages."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -43,6 +43,8 @@ class LibrarySkillVersion:
     """For a preview: what saving would do, to show the person."""
     content_hash: str | None = None
     """For a preview: pass it, with the same arguments, once the person agrees."""
+    note: str | None = None
+    """For a preview a person cannot approve here: why, and where they do it instead."""
 
 
 async def _shown(runtime: McpRuntime, auth: AuthIdentity, ref: SkillRef) -> LibrarySkillVersion:
@@ -147,16 +149,18 @@ def register_skill_library_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None
         same arguments, that ``content_hash``, ``plan`` as ``preview`` and your
         ``origin_context_id``. They approve it on a card."""
         auth = await _auth(ctx)
-        await is_confirmed_write(
+        blocked = await is_confirmed_write(
             runtime,
             auth,
             tool="save_library_skill_files",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
+            where="Skills",
         )
-        return await _save_impl(
+        saved = await _save_impl(
             runtime, auth, skill_id, files, expected_version, content_hash, preview
         )
+        return replace(saved, note=blocked) if blocked else saved
 
     @mcp.tool(tags={"admin"})
     async def restore_library_skill_version(  # pyright: ignore[reportUnusedFunction]

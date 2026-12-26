@@ -16,10 +16,10 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentConfigDoc, SkillDoc
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, tenant_scoped_display_title
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
-from daimon.core.skill_listing import library_rows, reads_catalog
-from daimon.core.skills.add import add_agent_skill
+from daimon.core.skill_listing import reads_catalog
+from daimon.core.skills.add import SkillAddResult, add_agent_skill
 from daimon.core.skills.ingest import (
     SkillBundle,
     SkillIngestError,
@@ -222,6 +222,8 @@ class SaveTarget(BaseModel):
     """True when the agent already has that skill; False when the save adds it."""
     base_version: str | None
     """The concrete version kept files come from; None when no file is kept."""
+    kept_from: str | None = None
+    """The name of the skill kept files come from; None when no file is kept."""
     head_version: str | None = None
     """The newest published version when the plan was read; None for a new skill."""
 
@@ -240,7 +242,7 @@ async def save_target(
     Refused unless the actor may edit the agent, as `save_skill_files` refuses. The skill is
     the one SKILL.md names; a `skill_id` that is another skill is refused, never written to.
     """
-    from daimon.core.skill_library import own_skills  # it imports this module
+    from daimon.core.skill_library import library_skill  # it imports this module
 
     agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
     keeps_files = any(body is None for body in files.values())
@@ -248,38 +250,62 @@ async def save_target(
         deps, actor=actor, agent=agent, skill_id=skill_id, version=version, files=files
     )
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
-    title = tenant_scoped_display_title(
-        tenant_id=actor.tenant_id, name=bundle.preview.name, agent_name=name
-    )
-    rows, _truncated = await library_rows(
-        deps.client, deps.session_factory, tenant_id=actor.tenant_id
-    )
-    held = {row.id: bare for row, bare in own_skills(actor, rows) if row.display_title == title}
-    if skill_id is not None and skill_id not in held:
-        if not any(row.id == skill_id for row in rows):
-            raise AgentEditError("No such skill.", kind="not_found")
-        raise AgentEditError(
-            f'SKILL.md names "{bundle.preview.name}", which is not the skill you chose. '
-            "Change the name in SKILL.md back, or choose that skill.",
-            kind="invalid",
-        )
+    # The write's own rules, run without writing: they pick the skill and refuse what it refuses.
+    planned = await _add(deps, actor, agent, name, bundle, dry=True)
     base: str | None = None
-    head: str | None = None
-    existing = skill_id or next(iter(held), None)
-    if existing is not None:
-        head = await concrete_version(deps, actor=actor, skill_id=existing, version="latest")
-    if skill_id is not None and keeps_files:
-        pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
-        base = await concrete_version(
-            deps, actor=actor, skill_id=skill_id, version=version or pinned
-        )
+    kept_from: str | None = None
+    if skill_id is not None:
+        _row, kept_from = await library_skill(deps, actor, skill_id)  # no such skill: refused
+        if keeps_files:
+            pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
+            base = await concrete_version(
+                deps, actor=actor, skill_id=skill_id, version=version or pinned
+            )
+    head = (
+        await concrete_version(deps, actor=actor, skill_id=planned.skill_id, version="latest")
+        if planned.action != "created"
+        else None
+    )
     return SaveTarget(
         agent_name=name,
         skill_name=f"{name}/{bundle.preview.name}",
-        replaces=bool(held),
+        replaces=planned.action != "created",
         base_version=base,
+        kept_from=kept_from if keeps_files else None,
         head_version=head,
     )
+
+
+async def _add(
+    deps: AgentEditDeps,
+    actor: AgentActor,
+    agent: BetaManagedAgentsAgent,
+    name: str,
+    bundle: SkillBundle,
+    *,
+    dry: bool,
+) -> SkillAddResult:
+    """Add the bundle as the agent's own skill, not pinned, or with `dry` only check it."""
+
+    async def recheck(fresh: BetaManagedAgentsAgent) -> None:
+        await agent_editing.check_may_edit(deps, actor=actor, agent=fresh)
+
+    try:
+        return await add_agent_skill(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            agent=agent,
+            agent_name=name,
+            bundle=bundle,
+            origin="web",
+            added_by_account_id=actor.account_id,
+            recheck=recheck,
+            attach=False,
+            dry=dry,
+        )
+    except SkillIngestError as exc:
+        raise _refused(exc) from exc
 
 
 async def _edited_bundle(
@@ -356,25 +382,7 @@ async def save_skill_files(
         deps, actor=actor, agent=agent, skill_id=skill_id, version=version, files=files
     )
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
-
-    async def recheck(fresh: BetaManagedAgentsAgent) -> None:
-        await agent_editing.check_may_edit(deps, actor=actor, agent=fresh)
-
-    try:
-        added = await add_agent_skill(
-            deps.client,
-            deps.session_factory,
-            tenant_id=actor.tenant_id,
-            agent=agent,
-            agent_name=name,
-            bundle=bundle,
-            origin="web",
-            added_by_account_id=actor.account_id,
-            recheck=recheck,
-            attach=False,
-        )
-    except SkillIngestError as exc:
-        raise _refused(exc) from exc
+    added = await _add(deps, actor, agent, name, bundle, dry=False)
     return SkillDoc(
         type="custom",
         skill_id=added.skill_id,

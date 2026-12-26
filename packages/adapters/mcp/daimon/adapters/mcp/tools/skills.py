@@ -289,12 +289,10 @@ async def _sync_impl(
     origin_context_id: str | None = None,
     content_hash: str | None = None,
     shown: str | None = None,
-    *,
-    preview: bool = False,
 ) -> SkillSyncResult:
-    """Import the repository's skills. With `preview`, only say what that would do; with
-    `content_hash`, import exactly what that plan showed (a changed repository imports
-    nothing). The tool entry always passes one of the two."""
+    """Say what importing the repository's skills would do; with `content_hash`, import exactly
+    what that plan showed (a changed repository imports nothing)."""
+    preview = content_hash is None
     _require_admin(auth, action=DelegatedAction.SKILLS)
     agent_id: uuid.UUID | None = None
     if agent_name is not None:
@@ -614,14 +612,15 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         arguments, the preview's ``content_hash`` and its ``plan`` as ``preview``. The person
         approves it on a card. A repository that changed since the preview imports nothing."""
         auth = await _auth(ctx)
-        await is_confirmed_write(
+        blocked = await is_confirmed_write(
             runtime,
             auth,
             tool="sync_skills",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
+            where=agent_name or "Skills",
         )
-        return await _sync_impl(
+        synced = await _sync_impl(
             runtime,
             auth,
             url,
@@ -632,8 +631,10 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id,
             content_hash=content_hash,
             shown=preview,
-            preview=content_hash is None,
         )
+        if blocked:
+            return synced.model_copy(update={"summary": f"Nothing is changed. {blocked}"})
+        return synced
 
     @mcp.tool
     async def list_skills(  # pyright: ignore[reportUnusedFunction]

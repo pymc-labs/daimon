@@ -31,16 +31,23 @@ async def is_confirmed_write(
     tool: str,
     content_hash: str | None,
     origin_context_id: str | None,
-) -> None:
-    """For a write, require the card; for a preview, only that cards are on.
+    where: str,
+) -> str | None:
+    """For a write, require the card. For a preview, None when a person can approve it on a
+    card here, else why not and where to do it instead (`where` names the place to open).
 
     A preview is refused at once when cards are off, since the write could not follow.
     """
     if content_hash is None:
         if not runtime.settings.tool_safety.enabled:
             raise ToolError(CARDS_OFF)
-        return
+        from daimon.adapters.mcp.tools.skill_uploads import no_card_step  # it imports skills
+
+        return await no_card_step(
+            runtime, auth, tool_name=tool, origin_context_id=origin_context_id, where=where
+        )
     await require_card(runtime, auth, tool_name=tool, origin_context_id=origin_context_id)
+    return None
 
 
 def refuse_if_changed(

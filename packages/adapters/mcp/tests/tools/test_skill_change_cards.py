@@ -436,7 +436,16 @@ async def _versions(world: World, *, latest: str = "3") -> AsyncIterator[list[st
             bundle.writestr("journal/run.py", "print('hi')")
         return httpx.Response(200, content=archive.getvalue())
 
+    def create(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        written.append(request.url.path)
+        return httpx.Response(
+            200,
+            json=_skill_row(world.auth.tenant_id, "sk_made", "helper/billing")
+            | {"latest_version": "1"},
+        )
+
     world.router.routes[:0] = [
+        ("POST", re.compile(r"/v1/skills$"), create),
         ("GET", re.compile(r"/v1/skills/([^/]+)/versions"), listed),
         ("POST", re.compile(r"/v1/skills/([^/]+)/versions"), publish),
         ("GET", re.compile(r"/v1/skills/([^/]+)/versions/[^/]+/content"), content),
@@ -456,6 +465,89 @@ async def test_library_save_preview_names_the_skill_and_writes_nothing(world: Wo
     assert not out.is_error and written == []
     plan = out.structured_content["plan"]
     assert '"notes"' in plan and "sk_n" not in plan, "the card names the skill, never its id"
+
+
+async def test_library_save_by_a_non_admin_is_refused_at_the_preview_and_at_the_write(
+    world: World,
+) -> None:
+    async with world.factory.begin() as db:
+        await set_role(db, world.auth.account_id, Role.USER)
+    other = replace(world.auth, role=Role.USER, is_admin=False, is_platform_admin=False)
+    arguments: dict[str, Any] = {"skill_id": "sk_n", "files": _NOTES, "expected_version": "1"}
+    async with _versions(world) as written:
+        preview = await world.call(other, "save_library_skill_files", **arguments)
+        with world.pressed() as pressed:
+            write = await world.call(
+                replace(pressed, role=Role.USER, is_admin=False, is_platform_admin=False),
+                "save_library_skill_files",
+                **arguments | {"content_hash": "h" * 32, "preview": "x"},
+            )
+    assert preview.is_error and write.is_error and written == []
+
+
+async def test_agent_skill_save_can_rename_with_kept_files_and_the_card_names_where_they_come_from(
+    world: World,
+) -> None:
+    renamed = {"SKILL.md": "---\nname: billing\ndescription: d\n---\nbody", "run.py": None}
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": "sk_h", "files": renamed}
+    tenant = world.auth.tenant_id
+    async with _versions(world, latest="3") as written:
+        world.router.routes.insert(
+            0,
+            (
+                "GET",
+                re.compile(r"/v1/skills$"),
+                lambda _r, _m: list_response(
+                    [
+                        _skill_row(tenant, "sk_h", "helper/journal"),
+                        *([_skill_row(tenant, "sk_made", "helper/billing")] if written else []),
+                    ]
+                ),
+            ),
+        )
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+        plan = shown["plan"]
+        assert plan.startswith('Adds a new skill "helper/billing"'), plan
+        assert 'Kept files come from skill "helper/journal", version 3' in plan
+        with world.pressed() as pressed:
+            out = await world.call(
+                pressed,
+                "save_agent_skill_files",
+                **arguments | {"content_hash": shown["content_hash"], "preview": plan},
+            )
+    assert not out.is_error, out.content
+    assert len(written) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("sync_skills", {"url": _URL}),
+        ("save_agent_skill_files", {"agent_id": _AGENT, "skill_id": None, "files": _JOURNAL}),
+        ("resync_agent_skills", {"agent_id": _AGENT}),
+        (
+            "save_library_skill_files",
+            {"skill_id": "sk_n", "files": _NOTES, "expected_version": "1"},
+        ),
+    ],
+)
+async def test_with_approval_cards_off_a_skill_change_does_nothing_from_chat(
+    world: World, tool: str, arguments: dict[str, Any]
+) -> None:
+    settings = world.runtime.settings
+    off = settings.model_copy(
+        update={"tool_safety": settings.tool_safety.model_copy(update={"enabled": False})}
+    )
+    object.__setattr__(world.runtime, "settings", off)
+    async with _versions(world) as written:
+        preview = await world.call(world.auth, tool, **arguments)
+        with world.pressed() as pressed:
+            write = await world.call(
+                pressed, tool, **arguments | {"content_hash": "h" * 32, "preview": "x"}
+            )
+    assert preview.is_error and write.is_error and written == []
 
 
 async def test_library_save_needs_a_card_and_writes_only_what_was_shown(world: World) -> None:
@@ -570,6 +662,66 @@ async def test_agent_skill_save_without_skill_id_still_binds_the_skill_it_replac
     assert written == []
 
 
+async def test_agent_skill_save_picks_the_skill_as_the_write_does_under_the_old_built_in_name(
+    world: World,
+) -> None:
+    tenant = world.auth.tenant_id
+    built_in = ma_agent(
+        id="ag_d",
+        tenant_id=str(tenant),
+        name="default",
+        metadata={MA_METADATA_KEY_ACCOUNT: str(world.auth.account_id)},
+    )
+    world.router.add_agent(built_in)
+    world.router.routes.insert(
+        0,
+        (
+            "GET",
+            re.compile(r"/v1/skills$"),
+            lambda _r, _m: list_response([_skill_row(tenant, "sk_old", "daimon/notes")]),
+        ),
+    )
+    arguments: dict[str, Any] = {"agent_id": "ag_d", "skill_id": None, "files": _NOTES}
+    async with _versions(world, latest="3") as written:
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+        assert shown["plan"].startswith('Replaces the skill "default/notes"'), shown["plan"]
+        confirm = arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]}
+        async with _versions(world, latest="4"):  # a save landed after the card
+            with world.pressed() as pressed:
+                out = await world.call(pressed, "save_agent_skill_files", **confirm)
+    assert out.is_error and "changed since it was shown" in out.content[0].text
+    assert written == []
+
+
+async def test_agent_skill_save_preview_refuses_what_the_write_would_refuse(
+    world: World,
+) -> None:
+    from daimon.core.stores.user_skills import upsert_user_skill
+
+    async with world.factory.begin() as db:  # `journal` of this agent comes from a repository
+        await upsert_user_skill(
+            db,
+            tenant_id=world.auth.tenant_id,
+            principal_id=derive_agent_uuid(tenant_id=world.auth.tenant_id, ma_agent_id=_AGENT),
+            agent_name="helper",
+            name="journal",
+            source_repo_url="https://github.com/acme/skills",
+            source_repo_branch="main",
+            source_path="",
+            content_hash="old",
+            anthropic_id="sk_h",
+            anthropic_latest_version="1",
+        )
+    async with _versions(world) as written:
+        out = await world.call(
+            world.auth, "save_agent_skill_files", agent_id=_AGENT, skill_id=None, files=_JOURNAL
+        )
+    assert out.is_error and "comes from the skill repo" in out.content[0].text
+    assert written == []
+
+
 async def test_agent_skill_save_names_the_skill_the_files_really_write(world: World) -> None:
     other = {"SKILL.md": "---\nname: billing\ndescription: d\n---\nbody"}
     async with _versions(world) as written:
@@ -591,7 +743,7 @@ async def test_agent_skill_save_names_the_skill_the_files_really_write(world: Wo
         )
     assert added.structured_content["plan"].startswith('Adds a new skill "helper/billing"')
     assert replaced.structured_content["plan"].startswith('Replaces the skill "helper/journal"')
-    assert wrong_one.is_error and 'names "billing"' in wrong_one.content[0].text
+    assert wrong_one.structured_content["plan"].startswith('Adds a new skill "helper/billing"')
     assert unknown.is_error and "No such skill" in unknown.content[0].text
     assert written == [], "none of these wrote anything"
 
@@ -817,6 +969,49 @@ async def test_resync_preview_says_once_which_source_cannot_be_read(
     assert ".." not in plan, plan
 
 
+@pytest.mark.parametrize("confirming", [False, True], ids=["preview", "refused-card"])
+async def test_an_unreadable_source_never_lets_a_preview_or_a_refused_card_change_the_agent(
+    world: World, confirming: bool
+) -> None:
+    from daimon.core.stores.user_skills import upsert_user_skill
+
+    repos = await _repo_sources(world)
+    async with world.factory.begin() as db:  # a skill of repo two that someone detached
+        await upsert_user_skill(
+            db,
+            tenant_id=world.auth.tenant_id,
+            principal_id=derive_agent_uuid(tenant_id=world.auth.tenant_id, ma_agent_id=_AGENT),
+            agent_name="helper",
+            name="three",
+            source_repo_url=f"https://github.com/{repos.two}",
+            source_repo_branch="main",
+            source_path="",
+            content_hash="old",
+            anthropic_id="sk_d",
+            anthropic_latest_version="1",
+        )
+    del repos.tarballs[repos.two]  # GitHub fails for repo two
+    writes: list[str] = []
+    original = next(
+        fn
+        for method, rx, fn in world.router.routes
+        if method == "POST" and rx.search(f"/v1/agents/{_AGENT}")
+    )
+
+    def watched(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        writes.append(request.url.path)
+        return original(request, match)
+
+    world.router.routes.insert(0, ("POST", re.compile(rf"/v1/agents/{_AGENT}$"), watched))
+    arguments: dict[str, Any] = {"agent_id": _AGENT}
+    if confirming:  # a card pressed for text that is not the plan
+        arguments |= {"content_hash": "h" * 32, "preview": "not the plan"}
+    with _github_serves(repos), world.pressed() as pressed:
+        await world.call(pressed if confirming else world.auth, "resync_agent_skills", **arguments)
+    assert writes == [], "the agent is not pinned, attached or re-consented"
+    assert repos.versions == []
+
+
 async def test_resync_syncs_only_the_sources_the_card_could_read(world: World) -> None:
     repos = await _repo_sources(world, grant_two=False)
     with _github_serves(repos):
@@ -938,6 +1133,55 @@ async def test_resync_changes_nothing_when_any_source_moved_after_the_card(world
     assert "github_resync" not in await _audited(world)
 
 
+def _direct(world: World) -> AuthIdentity:
+    """A person on a direct connection (Claude Code, say): signed in, but in no chat."""
+    return replace(world.auth, platform=None, chat_agent_id=None, chat_session_id=None)
+
+
+async def test_a_direct_connection_is_told_where_to_make_each_change_instead(
+    world: World, tmp_path: Path
+) -> None:
+    direct = _direct(world)
+    repos = await _repo_sources(world)
+    repo = _Repo(tmp_path)
+    async with _versions(world) as written:
+        saved = await world.call(
+            direct,
+            "save_agent_skill_files",
+            agent_id=_AGENT,
+            skill_id=None,
+            files=_JOURNAL,
+            origin_context_id=None,
+        )
+        library = await world.call(
+            direct,
+            "save_library_skill_files",
+            skill_id="sk_n",
+            files=_NOTES,
+            expected_version="1",
+            origin_context_id=None,
+        )
+        with _github_serves(repos):
+            resync = await world.call(
+                direct, "resync_agent_skills", agent_id=_AGENT, origin_context_id=None
+            )
+        async with _github(repo, world) as created:
+            sync = await world.call(direct, "sync_skills", url=_URL, origin_context_id=None)
+            confirm = await world.call(
+                direct, "sync_skills", **_confirm(sync.structured_content), origin_context_id=None
+            )
+    notes = [
+        saved.structured_content["note"],
+        library.structured_content["note"],
+        resync.structured_content["note"],
+        sync.structured_content["summary"],
+    ]
+    for note in notes:
+        assert "a direct connection, for example" in note, "the same words add_skill says"
+        assert "open" in note and "make the change there" in note, "and where to do it instead"
+    assert confirm.is_error and created == [] and written == [], "it still cannot be written"
+
+
 # --- the contract ----------------------------------------------------------------------
 
 #: Skill tools that are not on a card, each with the reason it needs none. A tool that
@@ -971,6 +1215,28 @@ _OPEN_GAPS = {
 }
 
 
+#: Tools without "skill" in their name that take skills, each with the decision.
+_TAKES_SKILLS = {
+    "update_agent": "attaches skills already in the library by name; no new text",
+    "change_connection": "names library skills a connection may use; no new text",
+    "review_connection": "names library skills a connection may use; no new text",
+    "decide_connection_request": "names library skills a connection may use; no new text",
+}
+
+#: Register functions that need more than a runtime to run here, so their tools are not read.
+#: Each registers tools that take no skill (chat turns, company data, hub, evals, uploads of
+#: other files, repo memory); a new entry must be looked at by a person before it is listed.
+_NOT_READ = {
+    "agent_chat.register_agent_chat_tools",
+    "agent_company_data.register_agent_company_data_tools",
+    "artifacts.register_hub_artifact_tools",
+    "evals.register_eval_tools",
+    "hub.register_hub_tools",
+    "media.register_upload_tool",
+    "repo_memory.register_repo_memory_tools",
+}
+
+
 def test_every_tool_that_changes_skills_asks_first_or_is_on_the_short_list() -> None:
     import asyncio
     import importlib
@@ -982,6 +1248,7 @@ def test_every_tool_that_changes_skills_asks_first_or_is_on_the_short_list() -> 
     from daimon.core.tool_safety import CARDED_TOOLS, CONFIRMED_DAIMON_TOOLS
 
     mcp = FastMCP(name="all")
+    not_read: set[str] = set()
     for module_info in pkgutil.iter_modules(tools.__path__):
         module = importlib.import_module(f"{tools.__name__}.{module_info.name}")
         for name, function in inspect.getmembers(module, inspect.isfunction):
@@ -992,12 +1259,21 @@ def test_every_tool_that_changes_skills_asks_first_or_is_on_the_short_list() -> 
             try:
                 function(mcp, MagicMock())
             except (AttributeError, TypeError, ValueError):
-                continue  # this register wants more than a runtime; none registers a skill tool
-    registered = {tool.name for tool in asyncio.run(mcp.list_tools())}
-    named = {name for name in registered if "skill" in name}
+                not_read.add(f"{module_info.name}.{name}")
+    assert not_read == _NOT_READ, (
+        f"a register function that is not read, or no longer skipped: {not_read ^ _NOT_READ}"
+    )
+    listed = asyncio.run(mcp.list_tools())
+    registered = {tool.name for tool in listed}
+    takes = {
+        tool.name
+        for tool in listed
+        if "skill" in tool.name
+        or any("skill" in each for each in (tool.parameters or {}).get("properties", {}))
+    }
     carded = set(CONFIRMED_DAIMON_TOOLS) | set(CARDED_TOOLS)
-    unplaced = named - carded - set(_NO_CARD)
-    assert not unplaced, f"a skill tool that neither asks first nor says why not: {unplaced}"
+    decided = carded | set(_NO_CARD) | set(_TAKES_SKILLS) | set(_OPEN_GAPS)
+    assert not takes - decided, f"a tool that takes skills with no decision: {takes - decided}"
     assert {
         "sync_skills",
         "save_agent_skill_files",

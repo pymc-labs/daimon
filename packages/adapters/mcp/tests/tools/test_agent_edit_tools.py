@@ -86,23 +86,6 @@ async def test_set_owners_when_admin_then_refs_reach_core(runtime, monkeypatch):
     assert out.changed is True
 
 
-async def test_library_save_when_core_refuses_then_tool_error(runtime, monkeypatch):
-    async def target(*_a: Any, **_k: Any):
-        return "Notes", "1"
-
-    async def refuse(*_a: Any, **_k: Any):
-        raise AgentEditError("Only an admin can edit the library.", kind="forbidden")
-
-    monkeypatch.setattr(library.skill_library_files, "library_save_target", target)
-    monkeypatch.setattr(library.skill_library_files, "save_library_files", refuse)
-    auth = make_auth(admin=False)
-    shown = await library._save_impl(runtime, auth, "notes", {"a.md": "x"}, "1")
-    with pytest.raises(ToolError, match="admin"):
-        await library._save_impl(
-            runtime, auth, "notes", {"a.md": "x"}, "1", shown.content_hash, shown.plan
-        )
-
-
 async def test_library_restore_when_admin_then_name_version_and_link(runtime, monkeypatch):
     async def fake_restore(_deps, **kw: Any):
         assert kw["version"] == "3"

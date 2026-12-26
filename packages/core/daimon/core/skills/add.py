@@ -264,8 +264,12 @@ async def add_agent_skill(
     added_by_account_id: uuid.UUID | None,
     recheck: AgentRecheck,
     attach: bool = True,
+    dry: bool = False,
 ) -> SkillAddResult:
     """Upload `bundle` as `agent`'s own skill and attach it. Re-adding updates it.
+
+    With ``dry`` every refusal runs, and the result says whether this adds or updates a skill
+    and which one; nothing is written.
 
     With ``attach=False`` the upload and its ledger row are written but the agent is left
     alone: the caller pins the returned version itself.
@@ -277,10 +281,11 @@ async def add_agent_skill(
     upload recorded; adding the same skill again attaches it without
     uploading twice.
     """
-    async with sessionmaker.begin() as session:
-        await end_for_change(
-            session, tenant_id=tenant_id, agent_id=agent.id, by=added_by_account_id
-        )
+    if not dry:
+        async with sessionmaker.begin() as session:
+            await end_for_change(
+                session, tenant_id=tenant_id, agent_id=agent.id, by=added_by_account_id
+            )
     if is_selfhosted_agent(agent.id):
         stored = await _add_selfhosted(
             sessionmaker,
@@ -290,6 +295,7 @@ async def add_agent_skill(
             account_id=added_by_account_id,
             recheck=recheck,
             attach=attach,
+            dry=dry,
         )
         return SkillAddResult(
             name=stored.name,
@@ -313,6 +319,7 @@ async def add_agent_skill(
         agent=agent,
         agent_name=agent_name,
         bundle=bundle,
+        dry=dry,
     )
     _log.info(
         "skill_upload.added",
@@ -340,6 +347,7 @@ async def _add_selfhosted(
     account_id: uuid.UUID | None,
     recheck: AgentRecheck,
     attach: bool,
+    dry: bool = False,
 ) -> AddedSkill:
     """A self-hosted agent's skill goes to Daimon's own catalog; no provider is called."""
 
@@ -354,6 +362,7 @@ async def _add_selfhosted(
         bundle=bundle,
         recheck=gate,
         attach=attach,
+        dry=dry,
     )
 
 

@@ -647,12 +647,15 @@ async def add_catalog_skill(
     *,
     recheck: AgentGate,
     attach: bool = True,
+    dry: bool = False,
 ) -> AddedSkill:
     """Add one checked bundle to a catalog agent through `host`; one rule for every provider."""
     row = await host.read(catalog_id)
     await recheck(row.agent)
     adder = _NeutralSkillAddHost(host, catalog_id, row.agent.spec.name, recheck, attach=attach)
-    return await add_skill(adder, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle)
+    return await add_skill(
+        adder, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle, dry=dry
+    )
 
 
 class _NeutralSkillAddHost:

@@ -3,7 +3,7 @@ owners and save a skill's files. Each calls what the web app's route calls."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Literal
 
@@ -89,6 +89,8 @@ class AgentSkillsResynced:
     """For a preview: what each source would add, replace and remove, in plain words."""
     content_hash: str | None = None
     """For a preview: pass it, with the same arguments, once the person agrees."""
+    note: str | None = None
+    """For a preview a person cannot approve here: why, and where they do it instead."""
 
 
 def _web_edit_deps(runtime: McpRuntime) -> AgentEditDeps:
@@ -225,7 +227,11 @@ async def _save_skill_impl(
         )
     except AgentEditError as err:
         raise ToolError(str(err)) from err
-    base = f" Kept files come from version {target.base_version}." if target.base_version else ""
+    base = (
+        f' Kept files come from skill "{target.kept_from}", version {target.base_version}.'
+        if target.base_version
+        else ""
+    )
     what = "Replaces the" if target.replaces else "Adds a new"
     text = (
         f'{what} skill "{target.skill_name}" of agent "{target.agent_name}". '
@@ -426,16 +432,18 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``content_hash``, ``plan`` as ``preview`` and your ``origin_context_id``. They approve it
         on a card."""
         auth = await _auth(ctx)
-        await is_confirmed_write(
+        blocked = await is_confirmed_write(
             runtime,
             auth,
             tool="save_agent_skill_files",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
+            where="the agent",
         )
-        return await _save_skill_impl(
+        saved = await _save_skill_impl(
             runtime, auth, agent_id, skill_id, version, files, content_hash, preview
         )
+        return replace(saved, note=blocked) if blocked else saved
 
     @mcp.tool
     async def resync_agent_skills(  # pyright: ignore[reportUnusedFunction]
@@ -454,14 +462,16 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``origin_context_id``. They approve it on a card. A repo that changed since the preview
         is not synced."""
         auth = await _auth(ctx)
-        await is_confirmed_write(
+        blocked = await is_confirmed_write(
             runtime,
             auth,
             tool="resync_agent_skills",
             content_hash=content_hash,
             origin_context_id=origin_context_id,
+            where="the agent",
         )
-        return await _resync_impl(runtime, auth, agent_id, content_hash, preview)
+        resynced = await _resync_impl(runtime, auth, agent_id, content_hash, preview)
+        return replace(resynced, note=blocked) if blocked else resynced
 
 
 __all__ = ["register_agent_edit_tools"]

@@ -749,7 +749,9 @@ async def sync_agent_skills(
             held_names = {row.name for row in held}
             for repo in repos:
                 if repo.url not in successfully_fetched:
-                    continue
+                    # A source nobody read cannot be approved; nothing may change for it.
+                    report.declined = True
+                    return report
                 mine = sorted(
                     (item for item in pending.values() if item.repo_url == repo.url),
                     key=lambda item: item.name,
