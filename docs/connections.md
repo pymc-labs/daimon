@@ -67,7 +67,7 @@ The person who added a connection, or an admin, shares it with named people, a S
 
 Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them; a later joiner needs their own share.
 
-A member's share waits until an admin approves it, by asking an agent for the open connection requests. The member hears the decision by private message.
+A member's share waits until an admin approves it. An admin asks an agent for the open connection requests, or [is messaged](connection-messages.md) when picked. The member hears the decision by private message.
 
 <!-- knowledge: web -->
 In the web app, admins also decide requests on the Connections tab.
@@ -137,7 +137,7 @@ Where people from outside read, or where Daimon cannot check who reads, a connec
 In the web app, an admin uses **People from outside** in the connection's panel, once everyone here has it.
 <!-- /knowledge -->
 
-A routine, a watch or a workflow has nobody there to ask. It asks its owner once, privately, for each connection of theirs it needs. That yes lasts until the owner stops it, in chat or on the task's page, and a change to the task asks again. A watch on a connection is made only in its owner's own message, a workflow gets its yes when published, and a timer you set keeps your answer. If they lose the connection, the task stops using it and they are told once. If they leave, it stops, and nobody is told.
+A routine, a watch or a workflow has nobody there to ask. It asks its owner once, privately, for each connection of theirs it needs. That yes lasts until the owner stops it, in chat or on the task's page, and a change asks again. A watch on a connection is made only in its owner's own message, a workflow gets its yes when published, and a timer you set keeps your answer. If they lose the connection, the task stops using it and they are told once. If they leave, it stops, and [picked admins](connection-messages.md) are told.
 
 <!-- knowledge: web -->
 A routine's or a workflow's page lists what it uses, with **Stop**. The owner's own change on the web keeps the yes.

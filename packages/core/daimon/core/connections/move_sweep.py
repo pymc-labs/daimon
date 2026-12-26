@@ -454,7 +454,7 @@ async def _planned(
         )
     # Spaces say who reaches a data server, and nobody could use one that wants a sign-in nobody
     # ever made.
-    in_spaces = {kept.name for kept, _ in declared.reads_of(deps.settings.mcp_identity)}
+    in_spaces = {kept.name for kept, *_ in declared.kinds_of(deps.settings.mcp_identity)}
     loses_nothing = server.declared in in_spaces or (
         look.sign_in == "person" and saved.sign_in != "person"
     )

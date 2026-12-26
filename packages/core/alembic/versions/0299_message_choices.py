@@ -20,6 +20,7 @@ _KINDS = "'share', 'review', 'ownerless', 'answers', 'routines'"
 
 
 def upgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.create_table(
         "message_choices",
         sa.Column("account_id", sa.UUID(), nullable=False),
