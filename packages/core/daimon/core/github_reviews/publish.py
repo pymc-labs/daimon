@@ -63,7 +63,7 @@ class ReviewRequest:
             if left:
                 names += f" ({left} changed files left out)"
             text += prefix + names
-        comments = []
+        comments: list[dict[str, object]] = []
         for comment in self.comments:
             body = comment["body"]
             if not isinstance(body, str):
