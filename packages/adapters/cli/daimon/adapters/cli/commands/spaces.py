@@ -584,7 +584,7 @@ class _Plan:
     drift: list[str]
     agent_notices: list[str]
     stale: str | None
-    """Why preparing the workspace must be checked again, when it must."""
+    """Why the workspace must be prepared again before Spaces can go On, when it must."""
     rooms: dict[str, tuple[str, ...]]
     """Each named Space's pinned rooms."""
     names: _Names
@@ -1202,8 +1202,8 @@ async def spaces_check(
         ]
     if plan.agent_notices:
         lines += [*plan.agent_notices, ""]
-    if plan.stale:
-        lines += [f"Preparing this workspace for Spaces must be checked again: {plan.stale}.", ""]
+    if plan.stale and not plan.on:
+        lines += [f"Prepare this workspace again before you turn Spaces On: {plan.stale}.", ""]
     lines += [
         "What apply would change:",
         *(_capped(plan.changes, full) or ["- Nothing: the Spaces are as stored."]),
