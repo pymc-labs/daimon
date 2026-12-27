@@ -454,3 +454,8 @@ async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_
     }, "people from the web app and from chat are both named"
     assert sorted(name for _, name in admin.spaces) == ["north", "south"]
     assert [name for _, name in member.spaces] == ["north"], "a member sees only their Spaces"
+    assert admin.everyone and member.everyone, "the team may share with everyone"
+    guest = await _guest(s, w, "no internal role")
+    seen = await audience_options(s, Actor(guest, admin=False), query="", limit=50, now=NOW)
+    assert (seen.everyone, seen.spaces) == (False, ()), "a guest names people only"
+    assert seen.people == member.people

@@ -20,7 +20,7 @@ Daimon asks the server how people sign in, then posts one card with the server's
 
 | Button | What happens |
 | --- | --- |
-| **For everyone here** | It is connected and everyone in the team can use it at once. In a public thread of one Space the button names the Space and shares with its people. |
+| **For everyone here** | It is connected and everyone in the team can use it at once. Only the team sees this button. In a public thread of one Space the button names the Space and shares with its people. |
 | **Only for me** | It is connected for that person alone. |
 | **Cancel** | Nothing is connected. |
 
@@ -65,7 +65,7 @@ Until a connection is shared, only the person who added it can use it.
 
 The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, use the person's full name or work email. A share applies at once, and nobody is messaged about it. Each person is asked once, [the first time they use it](#use-connections-through-an-agent).
 
-Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them; a later joiner needs their own share.
+Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. Only an admin or someone on the team shares with everyone or a Space; a guest shares with named people. A share to a named person still reaches them; a later joiner needs their own share.
 
 Taking a share back applies at once.
 
@@ -101,13 +101,13 @@ An agent uses the connections of the person it works for, and no tool with No ac
 
 The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
-A person says yes once to each connection somebody else added, the first time an agent or a coding tool uses it for them. The card names the connection, who shared it and its server. Before the yes an agent knows only its name. The yes counts everywhere: for every agent, in every room, in coding tools and in routines, watches and workflows. It lasts until the person stops it, by telling an agent. The next use then asks again.
+A person says yes once to each connection somebody else added, the first time an agent or a coding tool uses it for them. The card names the connection, who shared it and its server. Before the yes an agent knows only its name, an admin's too. The yes counts everywhere: for every agent, in every room, in coding tools and in routines, watches and workflows. It lasts until the person stops it, by telling an agent. The next use then asks again.
 
 <!-- knowledge: web -->
 In the web app, press **Stop** in the connection's panel.
 <!-- /knowledge -->
 
-Nobody is asked for a connection they added or signed in to with their own account. An admin can also approve one for everyone, by telling an agent.
+Nobody is asked for a connection they added or signed in to with their own account. An admin can also approve one for everyone, by telling an agent. Where each person signs in themselves, the sign-in is the yes: a card asks them to sign in, and the press shows them their link, for them alone.
 
 Who reads the room also counts:
 

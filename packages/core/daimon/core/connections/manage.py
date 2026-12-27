@@ -20,6 +20,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.access import (
     agent_share_refusal,
     list_shares,
+    on_the_team_in,
     set_space_entry,
     shares_of,
 )
@@ -78,6 +79,7 @@ log = structlog.get_logger(__name__)
 ConnectionStatus = Literal["ready", "needs_key", "paused", "withdrawn"]
 
 SPACES_ONLY: Final = "This connection can only be shared with a Space."
+ONLY_THE_TEAM: Final = "Only the team can share with everyone. Ask an admin."
 ADMIN_PAUSED: Final = "An admin paused this connection. Ask an admin to turn it on again."
 _BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
 
@@ -195,14 +197,22 @@ async def add(
     return Done(f"{conn.name} is added.", connection=conn)
 
 
+async def may_share_widely(session: AsyncSession, actor: Actor) -> bool:
+    """Whether the person may share with everyone here or a Space, which are the team's: an
+    admin, or anyone on the team. A guest shares with named people only."""
+    return actor.admin or await on_the_team_in(session, actor.person)
+
+
 async def _audience_problem(
     session: AsyncSession,
-    tenant_id: uuid.UUID,
+    actor: Actor,
     audience: Audience,
     person_id: uuid.UUID | None,
     space_id: uuid.UUID | None,
 ) -> str | None:
-    """A share names someone of this workspace: an account of it, or one of its named Spaces."""
+    """A share names someone of this workspace: an account of it, or one of its named Spaces.
+    Everyone and a Space are the team's: a guest shares with named people only."""
+    tenant_id = actor.person.tenant_id
     problem = "Choose who to share with."
     if (audience == "person") != (person_id is not None) or (audience == "space") != (
         space_id is not None
@@ -219,6 +229,8 @@ async def _audience_problem(
         named = (await space_ids(session, tenant_id=tenant_id)).named
         if space_id not in named.values():
             return problem
+    if audience != "person" and not await may_share_widely(session, actor):
+        return ONLY_THE_TEAM
     return None
 
 
@@ -254,9 +266,7 @@ async def share_in(
     space_id: uuid.UUID | None = None,
 ) -> Outcome:
     """`share` in the caller's transaction."""
-    problem = await _audience_problem(
-        session, actor.person.tenant_id, audience, person_id, space_id
-    )
+    problem = await _audience_problem(session, actor, audience, person_id, space_id)
     if problem is not None:
         return Refused(problem)
     me = actor.person.account_id
@@ -509,9 +519,9 @@ async def share_agent(
     """Share a Daimon agent so a person can use it from their coding tool, at once.
     The caller has checked the actor may edit the agent."""
     async with deps.sessions() as session:
-        problem = await _audience_problem(
-            session, actor.person.tenant_id, audience, person_id, space_id
-        ) or await agent_share_refusal(session, actor.person.tenant_id, agent)
+        problem = await agent_share_refusal(
+            session, actor.person.tenant_id, agent
+        ) or await _audience_problem(session, actor, audience, person_id, space_id)
     if problem is not None:
         return Refused(problem)
     me = actor.person.account_id

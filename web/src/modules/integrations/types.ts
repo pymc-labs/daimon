@@ -103,8 +103,8 @@ export type AskedButton = { label: string; choice: string | null }
 export type Asked = { headline: string; facts: string[]; buttons: AskedButton[]; needs: "key" | "sign_in" | null; chat: string | null }
 
 export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
-/** `GET /audience?q=`: who a share can name. */
-export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
+/** `GET /audience?q=`: who a share can name. `everyone` is false for a guest, who may name people only. */
+export type AudienceOptions = { people: Ref[]; spaces: Ref[]; everyone: boolean }
 
 export type ConnectionCall = { id: string; at: string; person: Ref | null; agent: { id: string; name: string; avatar: string | null } | null; tool: string; outcome: "ran" | "refused"; reason: string | null }
 

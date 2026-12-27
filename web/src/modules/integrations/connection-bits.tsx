@@ -29,7 +29,7 @@ export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [], 
     })
   }
   const options: PickItem[] = [
-    ...(!spacesOnly && "everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
+    ...(!spacesOnly && found.data?.everyone !== false && "everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
     ...(found.data?.spaces ?? []).map((x) => ({ id: `space:${x.id}`, label: x.name, icon: ICON.space })),
     ...(spacesOnly ? [] : found.data?.people ?? []).filter((x) => !leaveOut.includes(x.id)).map((x) => ({ id: `person:${x.id}`, label: x.name, icon: ICON.person })),
   ]

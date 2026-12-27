@@ -23,7 +23,7 @@ const open: Connection = {
   signed_in: true, outside: false, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, stop: false, outside: false, admin: false }, note: null,
 }
 
-const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
+const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [], everyone: true }
 
 function show(capabilities: Capability[], data: Connections = list, at = "/integrations/connections", one: Connection = open, calls: ConnectionCall[] = [], asked?: object) {
   Element.prototype.scrollIntoView = () => {}
@@ -334,6 +334,17 @@ describe("Connections", () => {
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
     expect(screen.queryByRole("option", { name: /Ada/ })).not.toBeInTheDocument()
+  })
+
+  it("offers a guest people alone, never everyone", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    people.everyone = false
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
+    expect(await screen.findByText("Bo")).toBeInTheDocument()
+    expect(screen.queryByText("Everyone")).not.toBeInTheDocument()
+    people.everyone = true
   })
 
   it("offers only Spaces for a connection that is shared with Spaces alone", async () => {
