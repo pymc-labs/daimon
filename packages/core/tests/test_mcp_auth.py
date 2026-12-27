@@ -1074,7 +1074,10 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
     assert not admitted(signed({**claims, start_kind: "true"}))
     assert not admitted(signed({**claims, start_kind: 1}))
     assert not admitted(signed({**claims, start_kind: False, "other_claim": True}))
-    assert not admitted(signed({k: v for k, v in claims.items() if k != "execution_id"}))
+    assert not admitted(signed({**claims, start_kind: None}))
+    assert not admitted(signed({**claims, start_kind: 0}))
+    without_execution = {k: v for k, v in claims.items() if k != "execution_id"}
+    assert not admitted(signed({**without_execution, start_kind: True}))
 
     other = await mint(surface="provider_turn")
     other_row = await get_mcp_token(db_session, jti=uuid.UUID(other["jti"]))
