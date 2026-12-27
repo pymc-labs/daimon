@@ -56,13 +56,17 @@ def test_settled_script_verdict(selected_state, extra_state, changes_state, bad_
     needs = {name: {"result": "skipped"} for name in SETTLED}
     needs["changes"] = {
         "result": changes_state,
-        "outputs": {
-            "jobs": json.dumps(
-                ["pytest-db-settled", "pytest-light-settled"]
-                if extra_state == "success"
-                else ["pytest-db-settled"]
-            )
-        },
+        "outputs": (
+            {
+                "jobs": json.dumps(
+                    ["pytest-db-settled", "pytest-light-settled"]
+                    if extra_state == "success"
+                    else ["pytest-db-settled"]
+                )
+            }
+            if changes_state == "success"
+            else {}
+        ),
     }
     needs["pytest-db-settled"]["result"] = selected_state
     needs["pytest-light-settled"]["result"] = extra_state
@@ -80,6 +84,8 @@ def test_settled_script_verdict(selected_state, extra_state, changes_state, bad_
 
 def test_settled_job_is_advisory_and_waits_for_clean_work():
     jobs = _jobs()
+    # A single-string dependency must be compared as a job name, not a substring.
+    jobs["synthetic-dependency"] = {"needs": "before-settled-tests-after"}
     settled = jobs["settled-tests"]
     assert set(settled["needs"]) == SETTLED | {"changes"}
     assert "always()" in settled["if"]
@@ -89,7 +95,8 @@ def test_settled_job_is_advisory_and_waits_for_clean_work():
     assert settled["steps"][0]["if"] == "always()"
     for name, job in jobs.items():
         if name != "settled-tests":
-            assert "settled-tests" not in job.get("needs", [])
+            needs = job.get("needs", [])
+            assert "settled-tests" not in ([needs] if isinstance(needs, str) else needs)
     for name in ("tests-ran", "deploy-gcp"):
         assert {"pytest-db-settled", "pytest-light-settled"} <= set(jobs[name]["needs"])
 
