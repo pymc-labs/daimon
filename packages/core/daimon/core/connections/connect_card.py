@@ -42,7 +42,8 @@ class Shown(BaseModel):
     """What one card says. `connects` is False for a card that only asks for a new shared key.
     `needs` is what the person enters or does, None when a press is enough. `readers` says who can
     read the answers where they ask. `space_id` and `space` are what "everyone" is in a room of one
-    Space; `team` is False for a guest, who may share with nobody wider than named people.
+    Space; `team` is False for a guest, who may share with nobody wider than named people, and
+    `admin` keeps for the press that an admin asked.
     `choice` is what they pressed, kept while they enter a key or
     sign in. `pressed` and `pressed_at` are a press that is being answered (`connect.hold`)."""
 
@@ -56,6 +57,7 @@ class Shown(BaseModel):
     space_id: uuid.UUID | None = None
     space: str = ""
     team: bool = True
+    admin: bool = False
     choice: Literal["everyone", "me"] | None = None
     pressed: Choice | None = None
     pressed_at: datetime | None = None

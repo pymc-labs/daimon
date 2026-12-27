@@ -257,6 +257,8 @@ async def test_a_guest_is_not_offered_to_share_with_everyone(scene: Scene) -> No
         row = await scene.card(scene.who(who))
         card = card_for_request(row, state="requested")
         assert [button.label for button in card.buttons] == buttons
+    step = await scene.press(scene.who("admin"), row, choice="everyone")
+    assert step.kind == "done" and await scene.shares() == ["everyone"], "offered, so it holds"
 
 
 async def test_in_a_private_chat_nobody_else_reads(scene: Scene) -> None:
