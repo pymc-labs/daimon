@@ -10,7 +10,7 @@ from daimon.core import settings_panel as panel
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
 from daimon.core.config import ArtifactPagesSettings, GithubReviewsSettings
-from daimon.core.features import service
+from daimon.core.features import deployment, service
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.service import FeatureActor, read_features
 from daimon.core.features.snapshot import FeaturePlace
@@ -96,38 +96,52 @@ async def test_every_feature_opens_with_a_control_for_an_admin(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:
     actor = _actor(await _tenant(db_session), True)
+    settings = _settings().model_copy(
+        update={
+            "github_reviews": GithubReviewsSettings(workspace_id=actor.tenant_id, owners=("owner",))
+        }
+    )
     for spec in FEATURES.values():
         if not spec.on_platform("discord"):
             continue
-        settings = _settings()
-        if spec.key == "github_reviews":
-            settings = settings.model_copy(
-                update={
-                    "github_reviews": GithubReviewsSettings(
-                        workspace_id=actor.tenant_id, owners=("owner",)
-                    )
-                }
-            )
         op = panel.open_op(spec.category, spec.key)
         screen = await panel.show(
             db_session_factory, settings, actor, _place(actor, "T1"), op, agents=_agents
         )
         assert screen is not None and screen.back is not None, spec.key
-        if spec.key == "github_reviews":
-            assert screen.selects, "the paying workspace offers an admin control"
         assert len(screen.selects) <= 4, spec.key
         for select in screen.selects:
             assert 0 < len(select.options) <= panel.SELECT_LIMIT, spec.key
 
 
 async def test_a_feature_outside_its_workspaces_opens_as_an_unknown_key(
-    db_session: AsyncSession, db_session_factory: Sessions
+    db_session: AsyncSession, db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     actor = _actor(await _tenant(db_session), True)
     pages = ArtifactPagesSettings(workspaces=(uuid.uuid4(),))
-    settings = _settings().model_copy(update={"artifact_pages": pages})
-    op = panel.open_op("capabilities", "artifacts")
-    assert await panel.show(db_session_factory, settings, actor, _place(actor), op) is None
+    reviews = GithubReviewsSettings(workspace_id=uuid.uuid4(), owners=("owner",))
+    settings = _settings().model_copy(update={"artifact_pages": pages, "github_reviews": reviews})
+    for key in ("artifacts", "github_reviews"):
+        op = panel.open_op("capabilities", key)
+        assert await panel.show(db_session_factory, settings, actor, _place(actor), op) is None
+    review_op = panel.open_op("capabilities", "github_reviews")
+    paying = _settings().model_copy(
+        update={
+            "github_reviews": GithubReviewsSettings(workspace_id=actor.tenant_id, owners=("owner",))
+        }
+    )
+    screen = await panel.show(db_session_factory, paying, actor, _place(actor), review_op)
+    assert screen is not None and screen.selects
+    monkeypatch.setenv("DAIMON_GITHUB_REVIEWS__WORKSPACE_ID", str(reviews.workspace_id))
+    monkeypatch.setenv("DAIMON_GITHUB_REVIEWS__OWNERS", "owner")
+    deployment._env_github_reviews.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert (
+            await panel.show(db_session_factory, None, actor, _place(actor), review_op)  # pyright: ignore[reportArgumentType]
+            is None
+        )
+    finally:
+        deployment._env_github_reviews.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_member_is_told_who_can_help_when_nothing_is_theirs(
