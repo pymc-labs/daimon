@@ -11,10 +11,12 @@
   `DAIMON_PROGRESS_PLANS__MODE` → `DAIMON_FEATURES__PROGRESS_PLANS`,
   `DAIMON_THREAD_PARTICIPATION__MODE` →
   `DAIMON_FEATURES__PARTICIPATION`, and `DAIMON_MCP_CONTEXT__ENABLED` →
-  `DAIMON_FEATURES__MCP_BRIEFING`. Use `on` or `off` with the new names; the
-  two mode settings also accept `disabled`, and the new names keep Off locked
-  so workspaces, channels and threads cannot turn it back on; keep these seven
-  old names because code still reads them directly:
+  `DAIMON_FEATURES__MCP_BRIEFING`. Use `on` or `off` with the new names; plain
+  `off` can be turned back on at a lower level, as an old `false` could. An old
+  `disabled` on the two mode settings also locked Off: write `off:locked` (or
+  `disabled`) to keep that, so workspaces, agents, channels and threads cannot
+  turn it back on; keep these seven old names because code still reads them
+  directly:
   `DAIMON_WATCHES__ENABLED`, `DAIMON_LONG_JOBS__MAX_USD`,
   `DAIMON_LONG_JOBS__MAX_DEADLINE_MINUTES`,
   `DAIMON_OUTBOUND__MAX_THREADS`, `DAIMON_OUTBOUND__MAX_PLACES`,
