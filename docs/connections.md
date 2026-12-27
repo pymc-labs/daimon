@@ -99,7 +99,7 @@ Removing it also deletes its shares, levels, key and people's sign-ins.
 
 An agent uses the connections of the person it works for, and no tool with No access. No agent keeps its address or key.
 
-The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
+The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer and a watch work for their owner, and a workflow for [whoever published it](workflows.md#who-a-workflow-runs-as). A person from outside has nobody's connections.
 
 A person says yes once to each connection somebody else added, the first time an agent or a coding tool uses it for them. The card names the connection, who shared it and its server. Before the yes an agent knows only its name, an admin's too. The yes counts everywhere: for every agent, in every room, in coding tools and in routines, watches and workflows. It lasts until the person stops it, by telling an agent. The next use then asks again.
 

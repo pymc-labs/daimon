@@ -94,6 +94,25 @@ A Wait step can also `poll`: it calls a read tool every `every` until `until` ho
 its `timeout` route runs. A poll wait's result is untrusted input. While `workflow_polls` is
 Off, nothing polls and no poll run starts.
 
+## Publishing
+
+Publishing a changed step makes the workflow run as you. So does a trigger added, removed or
+of another kind. Publishing only a schedule's times and `with` values, or the inputs'
+defaults, keeps the earlier publisher and their approvals. An editor can so change the data a
+workflow works on, but not what it does with the publisher's access.
+
+Publishing approves, under your name, writes without asking, built-in tools, code with
+network access, an unsigned webhook, a budget over the default, and outside input that
+reaches a write. An approval carries over to your later versions while its step stays the same.
+
+An agent key asks instead of publishing. The workflow's owner, the person it works for or
+an admin decides in the inbox or on a card. Until then the live version keeps running. An
+approved change runs as whoever approved it. Admins get these requests by private message
+once an admin [picks](messages.md) them.
+
+A run keeps its version until it ends, even after a newer one is published. It stops at its
+next step once the workflow is paused, archived or deleted, or its publisher leaves.
+
 ## Schedules and durations
 
 A schedule with `every_weeks` and an `anchor` date fires on its cron every
@@ -144,7 +163,7 @@ writes_to:
 
 A write goes out only when every argument fits. `created_by` allows only ids this run
 made. A write that fits goes out even when outside input steers the step. A scope
-needs `workflow_scoped_writes` and an admin's approval of its grant.
+needs `workflow_scoped_writes`. Publishing approves the scope.
 
 ## Company data in a step
 
@@ -156,8 +175,8 @@ tools approved, which gives it a shell, so what it reads can reach whatever that
 
 The agent must be allowed to use connections, and the
 [room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
-the person the run is for and for whoever published the version. In a test run they hold for
-whoever last edited the draft.
+whoever published the step, whoever started the run. In a test run they hold for the tester
+and for whoever last edited the draft.
 
 A step's output shows what it read. Everyone who can open the workflow can see it, and
 publish warns when the workflow is shared.
@@ -185,8 +204,9 @@ can send the change again.
 
 A spec's `untrusted_waiver: <reason>` lets every step write after reading outside
 input, with nobody approving each write. Each write still needs its own grant, and the
-run records each write sent under the waiver. The waiver needs an admin's approval, and
-again whenever its reason or a step it lets write changes.
+run records each write sent under the waiver. Publishing approves the waiver, and again
+whenever its reason or a step it lets write changes. Without one, publishing approves each
+such step on its own.
 
 ## Code step data
 
@@ -196,7 +216,7 @@ by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
 
 ## Read a chat window
 
-An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
+An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run acts as.
 No chat sees this tool; [a routine's run](routines.md#read-a-whole-period) does. It returns
 permitted messages in up to 20 `channels`, and their public threads unless `threads: false`,
 from `since` up to but not including `until`, oldest first.
@@ -219,7 +239,6 @@ can rerun or fork a sealed run.
 A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
 call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
 Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
-A seal needs an admin's approval.
 A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
 Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
 write and `{revision, documents}` from `artifact_db_query`, and it is outside input.
