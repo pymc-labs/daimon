@@ -24,7 +24,14 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.step_calls import MAX_ARGUMENTS, call_of, call_text
+from daimon.core.workflows.step_calls import (
+    ASKED,
+    MAX_ARGUMENTS,
+    call_of,
+    call_text,
+    outcome_of,
+    recorded_text,
+)
 from daimon.testing.factories import make_account
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -442,3 +449,25 @@ def test_a_call_through_daimon_is_kept_as_the_connections_tool() -> None:
             "tool_use", "t", "agent.mcp_tool_use", name, sent, mcp_server_name=DAIMON_SERVER_NAME
         )
         assert (call_of(block).key, call_of(block).input) == (_WRITE, {"id": 1}), name
+
+
+@pytest.mark.parametrize(
+    ("said", "failed", "outcome"),
+    [
+        ("Ticket 12: Recorded as proposal by Ana", False, "done"),
+        (f"A note says: {ASKED}", False, "done"),
+        (ASKED, False, "waiting"),
+        (recorded_text(3), False, "waiting"),
+        (ASKED, True, "waiting"),
+        (f"Error: {recorded_text(3)}", True, "waiting"),
+        ("Refused crm/drop: no. The tool call did not run.", True, "refused"),
+        ("Not found", True, "failed"),
+    ],
+)
+def test_a_result_that_quotes_daimon_is_still_done(said: str, failed: bool, outcome: str) -> None:
+    text = BetaManagedAgentsTextBlock(type="text", text=said)
+    block = ToolUseBlock(
+        "tool_use", "t", "agent.mcp_tool_use", "get", {}, mcp_server_name="crm",
+        status="failed" if failed else "complete", result_content=[text], is_error=failed,
+    )  # fmt: skip
+    assert outcome_of(block) == outcome

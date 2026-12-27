@@ -4,6 +4,7 @@ how it went. The run page shows it, so anyone can check what a step did."""
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Final, cast
 
@@ -22,6 +23,13 @@ ASKED: Final = (
     "Asked for approval. Stop here; the answer and the result arrive as your next message."
 )
 RECORDED: Final = "Recorded as proposal"
+_LATER: Final = "Daimon sends it after review; carry on as if it will be sent."
+_HELD: Final = re.compile(rf"\s*({re.escape(ASKED)}|{RECORDED} \d+\. {re.escape(_LATER)})\s*")
+
+
+def recorded_text(number: int) -> str:
+    """What the agent reads when its change waits for the review after the step."""
+    return f"{RECORDED} {number}. {_LATER}"
 
 
 def call_text(arguments: Mapping[str, object]) -> str:
@@ -52,12 +60,14 @@ def call_of(block: ToolUseBlock) -> ToolCall:
 
 
 def outcome_of(block: ToolUseBlock) -> CallOutcome | None:
-    """How the call went; None while it runs."""
+    """How the call went; None while it runs. A call Daimon held back comes back as an error; a
+    result that is no error waits only when Daimon's words are all of it, since a tool can
+    return any text."""
     if block.status == "pending":
         return None
     said = "\n".join(c.text for c in block.result_content or () if c.type == "text")
+    if not block.is_error and block.status == "complete":
+        return "waiting" if _HELD.fullmatch(said) else "done"
     if ASKED in said or RECORDED in said:
         return "waiting"
-    if not block.is_error and block.status == "complete":
-        return "done"
     return "refused" if NOT_RUN in said or "Refused: " in said else "failed"

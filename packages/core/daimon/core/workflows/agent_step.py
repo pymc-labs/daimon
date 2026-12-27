@@ -139,10 +139,10 @@ from daimon.core.workflows.spec import AgentNode, OtherTools, WriteScope, parse_
 from daimon.core.workflows.step_calls import (
     ASKED,
     NOT_RUN,
-    RECORDED,
     call_of,
     call_text,
     outcome_of,
+    recorded_text,
 )
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
 from daimon.core.workflows.taint import SkillPin, named_tools
@@ -779,11 +779,7 @@ def proposer(
         if added is None:
             return _deny(f"Refused {call.key}: this step has proposed all it may.")
         if not asks_now(node):
-            return ToolConfirmationResult(
-                allow=False,
-                deny_message=f"{RECORDED} {added[0]}. Daimon sends it after review; "
-                "carry on as if it will be sent.",
-            )
+            return ToolConfirmationResult(allow=False, deny_message=recorded_text(added[0]))
         if added[1].status != "proposed":
             return _deny(f"Refused {call.key}: a person already answered this exact call.")
         return ToolConfirmationResult(allow=False, deny_message=ASKED)
