@@ -2,7 +2,7 @@
 
 Teams sends the bot only the @mentions in those channels, and the
 resource-specific consent that delivers every standard channel post cannot
-subscribe there. With `DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED` on,
+subscribe there. With `DAIMON_FEATURES__PRIVATE_CHANNEL_MESSAGES=on`,
 `ChannelSubscriptions` subscribes to each such channel the bot is seen in
 (`notice`), under the tenant-consented `ChannelMessage.Read.All`. One task
 (`run`) keeps the subscriptions alive: it sleeps until the next renewal is

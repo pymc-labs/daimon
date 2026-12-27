@@ -219,7 +219,7 @@ To make followed threads, replies to the bot and typed `@Daimon` work there:
    consent, as in the channel files steps. It is tenant-wide, but Daimon
    subscribes only to channels it joins or sees a message in.
 2. Set `DAIMON_TEAMS__PUBLIC_URL` and
-   [`DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED=true`](configuration.md#daimon_private_channel_messages__enabled).
+   `DAIMON_FEATURES__PRIVATE_CHANNEL_MESSAGES=on`.
 3. Add `/api/graph/notifications` and `/api/graph/lifecycle` to the proxy's
    path list.
 4. Restart the service. Add the bot to each channel, or @mention it once where
