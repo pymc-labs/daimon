@@ -27,6 +27,7 @@ from daimon.core.stores.audience_facts import StoredRoom, mark_unknown, publish_
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .audience_fakes import thread
 
@@ -279,27 +280,37 @@ async def test_a_public_thread_takes_its_parents_facts_and_a_contained_parent_ge
 async def test_a_failure_is_logged_at_the_boundary_and_never_raised(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    logged = MagicMock()
-    monkeypatch.setattr(away_reaction.log, "exception", logged)
     message = _message(_user(ALICE))
     # The feature read itself fails safe to the default, so break the read after it.
     monkeypatch.setattr(away_reaction, "place_feature", AsyncMock(side_effect=OSError("boom")))
 
-    await _cog(MagicMock()).on_message(message)
+    with capture_logs() as logs:
+        await _cog(MagicMock()).on_message(message)
 
-    logged.assert_called_once_with("away_reaction.failed", err_type="OSError")
+    [logged] = [event for event in logs if event["event"] == "away_reaction.failed"]
+    assert logged == {
+        "event": "away_reaction.failed",
+        "err_type": "OSError",
+        "exc_info": True,
+        "log_level": "error",
+    }
     message.add_reaction.assert_not_awaited()
 
 
 async def test_a_reaction_the_platform_refuses_is_logged_and_not_raised(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     await _world(db_session_factory, away={ALICE: AwayKind.AWAY})
-    logged = MagicMock()
-    monkeypatch.setattr(away_reaction.log, "exception", logged)
     message = _message(_user(ALICE))
     message.add_reaction = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "no"))
 
-    await _cog(db_session_factory).on_message(message)
+    with capture_logs() as logs:
+        await _cog(db_session_factory).on_message(message)
 
-    logged.assert_called_once_with("away_reaction.failed", err_type="Forbidden")
+    [logged] = [event for event in logs if event["event"] == "away_reaction.failed"]
+    assert logged == {
+        "event": "away_reaction.failed",
+        "err_type": "Forbidden",
+        "exc_info": True,
+        "log_level": "error",
+    }

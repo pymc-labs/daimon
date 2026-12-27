@@ -17,7 +17,6 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
 from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
-from daimon.core import selfhosted_models
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -302,17 +301,17 @@ def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
     assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
 
 
-def test_init_names_its_team_when_it_logs_the_models_it_skips(cli_db, harness, monkeypatch):
+def test_init_names_its_team_when_it_logs_the_models_it_skips(cli_db, harness):
     (tenant,) = _seed_tenants(cli_db, 1)
     harness.models.append(_entry("nobody/unpriced", input="-1"))
-    logged: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        selfhosted_models.log, "info", lambda event, **fields: logged.append({event: fields})
-    )
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
     assert result.exit_code == 0, result.output
-    [skipped] = [each for each in logged if "selfhosted.catalog_items_skipped" in each]
-    assert skipped["selfhosted.catalog_items_skipped"]["tenant_id"] == str(tenant)
+    [skipped] = [
+        line
+        for line in _plain(result.stderr).splitlines()
+        if "selfhosted.catalog_items_skipped" in line
+    ]
+    assert "[info" in skipped and f"tenant_id={tenant}" in skipped
 
 
 def test_init_says_that_the_harness_certificate_does_not_verify(cli_db, monkeypatch):

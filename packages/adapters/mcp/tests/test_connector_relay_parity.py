@@ -2394,7 +2394,11 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
             relay=relay,
             request_id=1,
         )
-    errors = [log for log in logs if log["event"] == "connector_relay.hosted_failure"]
+    errors = [
+        log
+        for log in logs
+        if log["event"] == "connector_relay.hosted_failure" and log["log_level"] == "error"
+    ]
     if case.startswith("unsupported"):
         assert response.status_code == 200
         assert response.json() == {

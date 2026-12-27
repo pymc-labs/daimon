@@ -33,6 +33,7 @@ from daimon.testing.builders import file_meta
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from slack_sdk.web.async_client import AsyncWebClient
+from structlog.testing import capture_logs
 from yarl import URL
 
 NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
@@ -372,15 +373,8 @@ async def test_delivery_posts_storage_notice_and_deletes_nothing_on_storage_limi
 
 async def test_delivery_posts_abort_notice_once_per_thread_and_logs_once_per_workspace(
     fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each affected thread gets one notice while the workspace error logs once."""
-    import daimon.adapters.slack.output_delivery as delivery_module
-
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        delivery_module.log, "warning", lambda event, **kwargs: warnings.append(event)
-    )
     mock = fake_slack_web_client.mock
     mock.post(_GET_URL, payload={"ok": False, "error": "missing_scope"}, repeat=True)
 
@@ -418,16 +412,17 @@ async def test_delivery_posts_abort_notice_once_per_thread_and_logs_once_per_wor
         pass
 
     notice_keys = NoticeKeys()
-    for channel_id, thread_ts in (("C1", "1.2"), ("C1", "2.3"), ("C2", "2.3"), ("C1", "1.2")):
-        await deliver_session_outputs(
-            _runtime(anthropic_client, "sesn_1"),
-            fake_slack_web_client.client,
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            notice_keys=notice_keys,
-            team_id="T_ONCE",
-            sleep=sleep,
-        )
+    with capture_logs() as logs:
+        for channel_id, thread_ts in (("C1", "1.2"), ("C1", "2.3"), ("C2", "2.3"), ("C1", "1.2")):
+            await deliver_session_outputs(
+                _runtime(anthropic_client, "sesn_1"),
+                fake_slack_web_client.client,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                notice_keys=notice_keys,
+                team_id="T_ONCE",
+                sleep=sleep,
+            )
 
     notices = _post_message_calls(mock)
     assert [
@@ -437,7 +432,11 @@ async def test_delivery_posts_abort_notice_once_per_thread_and_logs_once_per_wor
         ("C1", "2.3"),
         ("C2", "2.3"),
     ]
-    assert warnings == ["slack.output_delivery.unavailable"]
+    assert [
+        event["event"]
+        for event in logs
+        if event["event"] == "slack.output_delivery.unavailable" and event["log_level"] == "warning"
+    ] == ["slack.output_delivery.unavailable"]
 
 
 async def test_delivery_continues_after_bytes_post_failure_on_one_file(

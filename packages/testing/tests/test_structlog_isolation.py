@@ -2,9 +2,96 @@
 
 from __future__ import annotations
 
+import ast
+import re
+from pathlib import Path
+
 import structlog
 from daimon.core.logging_setup import configure_log_level
 from daimon.testing.pytest_plugin import restoring_structlog_config
+
+_ROOT = Path(__file__).resolve().parents[3]
+_LOG_NAMES = {"log", "_log", "logger", "_logger"}
+_LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "warn", "fatal"}
+_PATCHED_LOGGER_PATTERN = re.compile(
+    r"(?:setattr|patch(?:\.object)?)\s*\(.{0,160}?"
+    r"(?:\.(?:_?log|_?logger)\b|\b(?:_?log|_?logger)\s*,)",
+    re.S,
+)
+
+
+def _dotted(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted(node.value)
+        return f"{parent}.{node.attr}" if parent else None
+    return None
+
+
+def _patch_target(call: ast.Call) -> tuple[ast.expr | None, ast.expr | None]:
+    """Return the target and attribute for setattr or patch.object spellings."""
+    arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+    target = call.args[0] if call.args else arguments.get("target")
+    attribute = call.args[1] if len(call.args) > 1 else arguments.get("name")
+    if attribute is None:
+        attribute = arguments.get("attribute")
+    return target, attribute
+
+
+def _patched_logger_method(call: ast.Call) -> str | None:
+    function = _dotted(call.func)
+    if function is None:
+        return None
+    if function.endswith((".setattr", ".patch.object")) or function in {
+        "setattr",
+        "patch.object",
+    }:
+        target, attribute = _patch_target(call)
+        if isinstance(target, ast.Constant) and isinstance(target.value, str):
+            parts = target.value.split(".")
+            if len(parts) >= 2 and parts[-2] in _LOG_NAMES and parts[-1] in _LOG_METHODS:
+                return target.value
+            if (
+                parts[-1] in _LOG_NAMES
+                and isinstance(attribute, ast.Constant)
+                and attribute.value in _LOG_METHODS
+            ):
+                return f"{target.value}.{attribute.value}"
+        name = _dotted(target) if target is not None else None
+        if (
+            name is not None
+            and name.split(".")[-1] in _LOG_NAMES
+            and isinstance(attribute, ast.Constant)
+            and attribute.value in _LOG_METHODS
+        ):
+            return f"{name}.{attribute.value}"
+    if function == "patch" or function.endswith(".patch"):
+        target = (
+            call.args[0]
+            if call.args
+            else next((keyword.value for keyword in call.keywords if keyword.arg == "target"), None)
+        )
+        if isinstance(target, ast.Constant) and isinstance(target.value, str):
+            parts = target.value.split(".")
+            if len(parts) >= 2 and parts[-2] in _LOG_NAMES and parts[-1] in _LOG_METHODS:
+                return target.value
+    return None
+
+
+def test_tests_do_not_patch_lazy_logger_methods() -> None:
+    """Restoring a method on a lazy logger leaves an old bound method on that proxy."""
+    sites: list[str] = []
+    for path in sorted((_ROOT / "packages").rglob("test_*.py")):
+        source = path.read_text()
+        if not _PATCHED_LOGGER_PATTERN.search(source):
+            continue
+        for node in ast.walk(ast.parse(source, filename=str(path))):
+            if isinstance(node, ast.Call) and (target := _patched_logger_method(node)):
+                sites.append(f"{path.relative_to(_ROOT)}:{node.lineno} ({target})")
+    assert not sites, "Patch the module logger or capture logs, not its methods:\n" + "\n".join(
+        sorted(sites)
+    )
 
 
 def _captures_debug() -> bool:
