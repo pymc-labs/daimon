@@ -2,7 +2,7 @@
 
 Rows from before keep only the tool's name.
 
-downgrade: safe
+downgrade: destructive
 schema: expand
 """
 
