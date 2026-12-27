@@ -7,6 +7,7 @@ import pytest
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.selfhosted_setup import DEPLOYMENT_TOKEN, HARNESS_URL, deployment_setup
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.selfhosted_resources import (
@@ -43,6 +44,9 @@ async def test_admits_without_anthropic_key_or_calls(
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     # A keyed install looks a name no record holds up at Anthropic; this one has no key.
     monkeypatch.setattr("daimon.core.turn.admission.anthropic_configured", lambda _client: False)
+    # Nobody set this team up: the deployment's settings alone serve it.
+    monkeypatch.setenv(HARNESS_URL, "https://harness.example")
+    monkeypatch.setenv(DEPLOYMENT_TOKEN, "deployment-token")
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_tenant_config(
@@ -53,7 +57,6 @@ async def test_admits_without_anthropic_key_or_calls(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
-            enabled_backends=("anthropic", LOOP.provider),
             channel_rules={"channel": ChannelRule(readers="inside")} if sealed else {},
         ),
     )
@@ -89,6 +92,8 @@ async def test_admits_without_anthropic_key_or_calls(
     )
     assert result.agent.id == agent.ref.id and result.environment.id == env.ref.id
     assert result.agent.model.id == "gpt-6-luna"
+    setup = deployment_setup(tenant.id)
+    assert setup is not None and result.selfhosted_harness_id == setup.agent_id
     assert result.backend_revision == revision
     assert result.source_sealed == sealed
     assert result.memory_read_only == sealed
@@ -102,7 +107,6 @@ async def test_admits_without_anthropic_key_or_calls(
             db,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(
-                enabled_backends=("anthropic", LOOP.provider),
                 agent_rules={"daimon": AgentRule(runs_in=("other",))},
             ),
         )
@@ -286,11 +290,6 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
     await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
-    await set_access_policy(
-        db_session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", LOOP.provider)),
-    )
     await db_session.commit()
     authorized = scope(str(tenant.id), str(account.id))
     await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")

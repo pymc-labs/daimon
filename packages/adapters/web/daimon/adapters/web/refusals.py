@@ -62,13 +62,6 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 "Switch back to Claude." if admin else ask,
                 way_back,
             )
-        case "provider_not_allowed":
-            return _refusal(
-                f"{named} isn't turned on here.",
-                _NO_ANSWER,
-                "Switch back to Claude, or turn it on." if admin else ask,
-                way_back,
-            )
         case "provider_not_configured" if err.provider == LOOP.provider:
             return _shared(err)
         case "provider_not_configured":

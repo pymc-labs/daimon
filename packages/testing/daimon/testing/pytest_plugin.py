@@ -246,6 +246,27 @@ def db_preflight(db_schema: str) -> DatabasePreflight:
 
 
 @pytest.fixture
+def provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment holds a key for every provider, so each one is on in every team.
+
+    A call no fake answers never leaves the machine."""
+    import httpx
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+
+    send = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def local_only(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.host not in ("127.0.0.1", "localhost"):
+            raise httpx.ConnectError(f"a test reached for {request.url.host}")
+        return await send(self, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", local_only)
+
+    for name in DEFAULT_KEY_ENV.values():
+        monkeypatch.setenv(name, "test-key")
+
+
+@pytest.fixture
 def plain_cards(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The plain card, reactions and in-place answer: the older mode the chat defaults left.
 

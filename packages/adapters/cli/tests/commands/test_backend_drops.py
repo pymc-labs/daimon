@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ..harness import build_cli_runtime
 
-pytestmark = pytest.mark.no_cli_local_seed
+pytestmark = [pytest.mark.no_cli_local_seed, pytest.mark.usefixtures("provider_keys")]
 
 
 @pytest.fixture
@@ -91,11 +91,8 @@ async def operator(db_preflight, db_nullpool_engine, db_clean, request):
             ),
         )
         service = make_backend_service(sessions, settings.turn, capture_source=NO_CAPTURE)
-        actor = BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
-        policy = await service.tenant_policy(tenant.id)
-        await service.set_tenant_allowlist(
-            tenant.id, ("anthropic", "openai", "gemini"), policy.revision, actor
-        )
+        BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
+        await service.tenant_policy(tenant.id)
         yield rt, tenant, agent, environment, requests
 
 

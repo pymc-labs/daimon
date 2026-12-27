@@ -325,10 +325,10 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
             " provider.",
         ),
         (
-            "provider_not_allowed",
+            "provider_not_configured",
             "gemini",
-            "Gemini isn't turned on for this server.",
-            'Ask an admin to turn it on, or to say "switch churn-explorer to Anthropic".',
+            "Gemini isn't set up on this Daimon install yet.",
+            "Ask whoever runs Daimon to add the Gemini key.",
         ),
         (
             "agent_backend",

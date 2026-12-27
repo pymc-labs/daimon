@@ -846,7 +846,7 @@ async def test_a_bind_made_with_the_places_toolset_proves_the_card(
 
 
 @pytest.mark.parametrize("moves_asked", [False, True])
-@pytest.mark.parametrize("tool", ["request_channel_pin", "request_provider_allowlist", "add_skill"])
+@pytest.mark.parametrize("tool", ["request_channel_pin", "request_selfhosted_models", "add_skill"])
 async def test_a_bind_from_either_era_of_provider_moves_still_proves_every_other_card(
     monkeypatch, moves_asked, tool
 ):

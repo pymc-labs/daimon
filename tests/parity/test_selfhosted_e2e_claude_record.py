@@ -287,7 +287,6 @@ async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies
                 db,
                 tenant_id=e2e.tenant_id,
                 policy=TenantAccessPolicy(
-                    enabled_backends=("anthropic", "selfhosted"),
                     channel_rules={CHANNEL: ChannelRule(readers="inside")},
                 ),
             )
