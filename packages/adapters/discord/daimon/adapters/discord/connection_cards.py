@@ -84,7 +84,7 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         if deps is None or presser is None:
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
-        pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
+        pressed = await chat_cards.press(deps, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection.card_press_failed", custom_id=custom_id)

@@ -75,7 +75,7 @@ from daimon.testing.connection_server import (
 )
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_tenant
-from daimon.testing.first_use_contract import FIRST_USE, Pressed
+from daimon.testing.first_use_contract import FIRST_USE, Press, Pressed
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.workflows import make_settings
@@ -409,7 +409,7 @@ class _Chat:
         result = await asyncio.wait_for(waiting, 5)
         return Pressed(_drawn(view), tuple(told), _drawn(after), result)
 
-    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+    async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         dm, scene = AsyncMock(), self.scene
         open_dm = AsyncMock(return_value=dm)
         assert await card_sender(scene.runtime.sessionmaker, open_dm)(
@@ -418,7 +418,11 @@ class _Chat:
         open_dm.assert_awaited_once_with(_GUILD_ID, MEMBER)
         view = dm.send.await_args.kwargs["view"]
         told, after = list[str](), view
-        for who, label in presses:
+        for press in presses:
+            if callable(press):
+                await press()
+                continue
+            who, label = press
             click = scene.interaction(ADMIN if who == "admin" else MEMBER, private=901)
             guild = SimpleNamespace(owner_id=1, get_member=_member)
             click.client.get_guild = {_GUILD_ID: guild}.get

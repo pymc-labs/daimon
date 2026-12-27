@@ -725,7 +725,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool()
     async def show_connection(ctx: Context, connection: Handle) -> ConnectionDetail:  # pyright: ignore[reportUnusedFunction]
         """Show one connection: its settings, its tools with what each may do, its skills and
-        knowledge, and, to whoever manages it, who it is shared with."""
+        knowledge, and, to whoever manages it, who it is shared with. An agent sees these only
+        for what the person has said yes to."""
         return await show_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()
@@ -811,9 +812,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         space: SpaceName = None,
     ) -> str:
         """Share a connection with people, everyone or a Space. Whoever added it and
-        admins can. The person confirms on a card, and the others have it at once: each of them
-        is asked once, when an agent or their coding tool first uses it for them. Daimon tells
-        nobody."""
+        admins can, but everyone or a Space only the team. The person confirms on a card, and
+        the others have it at once: each of them is asked once, when an agent or their coding
+        tool first uses it for them. Daimon tells nobody."""
         return await share_connection_impl(
             runtime,
             await _auth(ctx),

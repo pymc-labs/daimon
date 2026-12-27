@@ -252,7 +252,7 @@ async def press_run_card(runtime: SlackRuntime, payload: dict[str, Any]) -> None
             await say(chat_cards.UNAVAILABLE)
             return
         presser = await _presser(client, tenant_id=tenant_id, team_id=team_id, user=user_id)
-        pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
+        pressed = await chat_cards.press(deps, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection.card_press_failed", custom_id=custom_id)

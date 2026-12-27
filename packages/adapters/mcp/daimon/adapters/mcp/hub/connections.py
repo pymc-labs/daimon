@@ -259,7 +259,7 @@ class ConnectionsHub:
         found = await (await self.look(ctx)).find(connection)
         person, reach = found.caller, found.reach
         assert isinstance(person, Person), "a login is a person"
-        if not stop and reach.needs_yes and reach.connection.sign_in == "person":
+        if not stop and approval.needs_sign_in(reach):
             return await how_to_sign_in(self._deps, person, reach)
         decide, upstream = approval.stop if stop else approval.approve, self._deps.upstream
         done = await decide(upstream.sessions, person, reach.connection.id, now=upstream.clock())

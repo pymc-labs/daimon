@@ -85,7 +85,7 @@ from daimon.testing.connection_server import (
     ready_turns,
 )
 from daimon.testing.factories import make_tenant
-from daimon.testing.first_use_contract import FIRST_USE, Pressed, shared_by_admin
+from daimon.testing.first_use_contract import FIRST_USE, Press, Pressed, shared_by_admin
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.workflows import make_settings
@@ -268,6 +268,11 @@ async def scene(
             for user in (ADMIN, OWNER, MEMBER)
         }
         await set_role(session, accounts[ADMIN], Role.ADMIN)
+        for user in (OWNER, MEMBER):
+            await upsert_member(
+                session, tenant_id=tenant.id, platform_user_id=user, is_admin=False,
+                is_guest=False, now=datetime.now(UTC),
+            )  # fmt: skip
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
         await agent_owners.set_owner(
             session,
@@ -390,12 +395,16 @@ class _Chat:
         return Told("" if link else scene.private()[before:].strip(), link)
 
     async def _pressed(
-        self, handle: Callable[[dict[str, Any]], Awaitable[None]], *presses: tuple[Who, str]
+        self, handle: Callable[[dict[str, Any]], Awaitable[None]], *presses: Press
     ) -> Pressed:
         """The message posted last, pressed as it was posted."""
         scene = self.scene
         posted, told = scene.posted()[-1], list[str]()
-        for who, label in presses:
+        for press in presses:
+            if callable(press):
+                await press()
+                continue
+            who, label = press
             before = len(scene.private())
             [action] = [b for b in _buttons(_blocks(posted)) if b["text"]["text"] == label]
             user = ADMIN if who == "admin" else MEMBER
@@ -415,7 +424,7 @@ class _Chat:
         pressed = await self._pressed(cards.handle_click, *presses)
         return replace(pressed, result=await asyncio.wait_for(waiting, 5))
 
-    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+    async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         scene = self.scene
         assert await card_sender(scene.runtime)(scene.tenant_id, MEMBER, card)
         assert scene.posted()[-1]["channel"] == MEMBER, "to the person themselves"

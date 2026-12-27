@@ -15,7 +15,7 @@ from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import HubSettings, Settings
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
-from daimon.core.connections.approval import approve, stop
+from daimon.core.connections.approval import SIGN_IN_FIRST, approve, stop
 from daimon.core.connections.model import Done, Person, Reach, Refused, needs_yes
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
@@ -33,7 +33,12 @@ from daimon.core.place_decision import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.spaces import WORKSPACE
-from daimon.core.stores import agent_owners, connection_consents, connector_tokens
+from daimon.core.stores import (
+    agent_owners,
+    connection_approvals,
+    connection_consents,
+    connector_tokens,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -298,8 +303,12 @@ class World:
             )  # fmt: skip
 
     async def allow(self, *keys: str) -> None:
-        """The asker's yes to each connection of `keys`, or to each they have."""
+        """The asker's yes to each connection of `keys`, or to each they have. Where they sign in
+        themselves (`mail`, `calendar`), the sign-in is the yes."""
         for key in keys or self.ids:
+            if key in ("mail", "calendar"):
+                await _sign_in(self, datetime.now(UTC), key)
+                continue
             done = await approve(
                 self.sessions, self.person, self.ids[key], now=datetime.now(UTC)
             )  # fmt: skip
@@ -445,6 +454,41 @@ async def test_who_signed_in_and_anyone_an_admin_lets_in_are_never_asked(world: 
         )
     use = await world.ready()
     assert (_keys(use), _waiting(use)) == (["all", "mail", "mine"], ["named"])
+
+
+async def test_where_each_signs_in_a_yes_waits_for_the_sign_in(world: World) -> None:
+    mail, now = world.ids["mail"], datetime.now(UTC)
+    refused = await approve(world.sessions, world.person, mail, now=now)
+    assert refused == Refused(SIGN_IN_FIRST.format(name="mail"))
+    assert "mail" in _waiting(await world.ready()), "and nothing was recorded"
+    await _sign_in(world, now)
+    assert isinstance(await approve(world.sessions, world.person, mail, now=now), Done)
+
+
+async def test_a_stop_that_is_refused_keeps_the_yes(world: World) -> None:
+    await world.allow("all")
+    async with world.sessions.begin() as session:
+        await connection_approvals.approve(
+            session, tenant_id=world.tenant.id, account_id=world.asker.id,
+            connection_id=world.ids["mail"],
+        )  # fmt: skip
+        await store.set_preapproved(
+            session, tenant_id=world.tenant.id, connection_id=world.ids["all"], preapproved=True
+        )
+    await _sign_in(world, datetime.now(UTC))
+    now = datetime.now(UTC)
+    for key in ("all", "mail"):
+        assert isinstance(
+            await stop(world.sessions, world.person, world.ids[key], now=now), Refused
+        )
+    async with world.sessions.begin() as session:
+        await store.set_preapproved(
+            session, tenant_id=world.tenant.id, connection_id=world.ids["all"], preapproved=False
+        )
+        await connector_tokens.delete_connector_tokens_for_agent(
+            session, agent_id=world.ids["mail"]
+        )
+    assert _keys(await world.ready()) == ["all", "mail", "mine"], "nothing was taken back"
 
 
 async def test_a_yes_is_one_person_s(world: World) -> None:
@@ -639,11 +683,11 @@ async def test_a_private_chat_ends_with_what_waits_or_the_offer_of_one(world: Wo
     assert (await world.ready(world.turn(ROOM))).closing == rule.BY_NAME
 
 
-async def _sign_in(world: World, at: datetime) -> None:
+async def _sign_in(world: World, at: datetime, key: str = "mail") -> None:
     async with world.sessions.begin() as s:
         await connector_tokens.upsert_connector_token(
-            s, tenant_id=world.tenant.id, account_id=world.asker.id, agent_id=world.ids["mail"],
-            server_url="https://mail.example.com/mcp", access_token_encrypted=b"t",
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, agent_id=world.ids[key],
+            server_url=f"https://{key}.example.com/mcp", access_token_encrypted=b"t",
             refresh_token_encrypted=None, token_endpoint="https://auth.example.com/token",
             client_id="client", client_secret_encrypted=None, token_endpoint_auth_method="none",
             scope=None, resource=None, expires_at=None, refresh_owner="daimon", now=at,

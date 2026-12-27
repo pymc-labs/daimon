@@ -1,9 +1,9 @@
 {
   "description": [
     "Share a connection with people, everyone or a Space. Whoever added it and",
-    "admins can. The person confirms on a card, and the others have it at once: each of them",
-    "is asked once, when an agent or their coding tool first uses it for them. Daimon tells",
-    "nobody."
+    "admins can, but everyone or a Space only the team. The person confirms on a card, and",
+    "the others have it at once: each of them is asked once, when an agent or their coding",
+    "tool first uses it for them. Daimon tells nobody."
   ],
   "parameters": {
     "additionalProperties": false,
