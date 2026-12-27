@@ -21,6 +21,7 @@ from daimon_door import (
     ObserverCaller,
     Off,
     Own,
+    OwnerRead,
     Person,
     PersonalCaller,
     Placed,
@@ -184,7 +185,7 @@ OPERATIONS = {
     # What the contract lets each caller be authorized for (section 3, "The caller").
     "live": ("read", "card_write", "operator", "rule", "admin", "file_grant"),
     "personal": ("read", "card_write", "file_grant"),
-    "unattended": ("read", "routine"),
+    "unattended": ("read", "owner_read", "routine"),
     "observer": ("read",),
     "agent": ("read",),
 }
@@ -198,6 +199,8 @@ def _operation(draw: st.DrawFn, caller: str) -> Drawn:
     proof = draw(st.sampled_from(OPERATIONS[caller]))
     if proof == "read":
         return {"kind": "read"}, Read()
+    if proof == "owner_read":
+        return {"kind": "owner_read"}, OwnerRead()
     op = draw(DIGESTS)
     if proof == "card_write":
         card = draw(WORDS)
@@ -217,7 +220,7 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
     the contract lets it have, and names a person exactly where the contract says."""
     kind = draw(st.sampled_from(sorted(OPERATIONS)))
     operation_wire, operation = draw(_operation(kind))
-    read = operation_wire["kind"] == "read"
+    read = operation_wire["kind"] in ("read", "owner_read")
     outcomes, kinds = OUTCOMES, KINDS
     if kind == "agent":
         outcomes = ("off", "unreadable", "unplaced")
@@ -225,6 +228,8 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
         kinds = ("private",)
     elif not read and kind == "unattended":
         outcomes = ("placed",)
+    if operation_wire["kind"] == "owner_read":
+        outcomes, kinds = ("placed",), ("private",)
     if operation_wire["kind"] == "file_grant" or (kind == "personal" and not read):
         outcomes, kinds = ("placed",), ("private",)
     if readable:
@@ -239,6 +244,8 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
         caller = (LiveCaller if kind == "live" else PersonalCaller)(person)
     elif kind in ENTRIES:
         entries = ("turn", "run") if kind == "observer" and private_read else ENTRIES[kind]
+        if operation_wire["kind"] == "owner_read":
+            entries = ("routine",)
         entry = draw(st.sampled_from(entries))
         person_wire, person = draw(_person()) if private_read else (None, None)
         caller_wire |= {"entry": entry, "person": person_wire}

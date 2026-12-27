@@ -1360,7 +1360,7 @@ def test_a_signed_document_reaches_the_tool_as_the_value_it_means(drawn: Drawn) 
     signed arguments; a file permission runs an edit of that file until it ends."""
     document_wire, meant = drawn
     operation = document_wire["operation"]
-    reads, edits = operation["kind"] == "read", operation["kind"] == "file_grant"
+    reads, edits = operation["kind"] in ("read", "owner_read"), operation["kind"] == "file_grant"
     tool = "records_search" if reads else "records_edit" if edits else "records_add"
     approved = {"file": operation["file"], "n": 1} if edits else {"n": 1}
     signed_arguments = json.dumps(approved, separators=(",", ":"))

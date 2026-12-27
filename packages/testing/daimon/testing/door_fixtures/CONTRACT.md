@@ -169,6 +169,7 @@ Caller    = {"kind": "live", "person": Person}
 Person    = {"account": <canonical lowercase UUID>, "email": Email | null,
              "email_how": "imported" | null, "github_id": GitHubId | null}
 Operation = {"kind": "read"}
+          | {"kind": "owner_read"}
           | {"kind": "card_write", "id": Identifier, "op": Digest}
           | {"kind": "gate_off", "by": "operator" | "rule" | "admin" | "routine", "op": Digest}
           | {"kind": "file_grant", "id": Identifier, "op": Digest, "file": FileId, "until": Time}
@@ -261,12 +262,12 @@ records have both).
 |---|---|---|---|---|---|
 | `live` | A verified person asking now, in a chat, direct message or the web app, who can answer a card. | `turn`, derived; attended | required | `read`, `card_write`, `gate_off` by `operator`, `rule` or `admin`, `file_grant` | any; a `file_grant` only in a `private` place |
 | `personal` | The person's own client, with their own key or sign-in. A credential held to a room is an `observer` instead. | `handle`, derived | required | `read`, `card_write`, `file_grant` | `off`, `unplaced`, `unreadable`, or a `private` place; a write only in a `private` place |
-| `unattended` | A run that may act with nobody there: a `routine` (an acting watch starts one), a timer, scheduled wake or continuation (`turn`), a workflow action, agent step or approved proposal (`run`). | sent | see below | `read`, `gate_off` by `routine` | any; a `gate_off` only in a `placed` place |
+| `unattended` | A run that may act with nobody there: a `routine` (an acting watch starts one), a timer, scheduled wake or continuation (`turn`), a workflow action, agent step or approved proposal (`run`). | sent | see below | `read`, `owner_read`, `gate_off` by `routine` | any; `owner_read` only with a person in their `private` place, a `gate_off` only in a `placed` place |
 | `observer` | A caller that only reads: a reporting watch (`turn`), a verified credential held to a room (`handle`), a workflow poll or test (`run`). | sent | see below; `handle` names nobody | `read` | `handle` is never private; other entries may use any place |
 | `agent` | An origin Daimon cannot verify. Which agent it is changes nothing. | `unknown`, derived | none: the caller has no `person` key | `read` | `off`, `unplaced` or `unreadable`; never placed |
 
 Only `live` is attended. An `unattended` caller, or an `observer` with `turn` or `run` entry,
-names a person exactly on a `read` in that person's own `private` place. Otherwise `person` is
+names a person exactly on a `read` or `owner_read` in that person's own `private` place. Otherwise `person` is
 null. An `observer/handle` names nobody and cannot be placed private: its place is its effective
 room, in a Space or outside every Space. An unattended write in a `private` place names nobody;
 its verified sole-reader destination does not grant a personal credential or source.
@@ -284,7 +285,9 @@ domains it serves and the delegation and permissions it uses there.
 authorized to receive it. The first private-service signer sends null. It grants nothing. A
 server already authorized to receive it may use an active, unambiguous account tie.
 
-**The operation.** `read` authorizes a tool the server lists as a read. A write is authorized in
+**The operation.** `read` and `owner_read` authorize a tool the server lists as a read. Only an
+unattended `routine` with a person in their `private` place may carry `owner_read`; the server
+may give that read its owner's scope. Every other tool treats it as `read`. A write is authorized in
 one of three ways, each bound to exactly this call by `op` (section 5):
 
 - `card_write`: the caller was authorized for exactly this write, `id` naming the approval. From
@@ -373,7 +376,8 @@ read with `own` may independently check that person's private access for this co
 It releases only the withholding Boolean. Room runs, unattended writes and unverified agents
 receive no personal authority.
 
-**Private coverage** (`private_coverage`). Every `read` in a `private` place carries one value;
+**Private coverage** (`private_coverage`). Every `read` or `owner_read` in a `private` place
+carries one value;
 other `placed` calls carry null and the other place outcomes omit the field. It grants nothing;
 it says what the server may tell the person
 about their private chat history:
@@ -408,7 +412,7 @@ fails decides the refusal. The server must answer each refusal as the table belo
    server (`other_server`).
 5. The place is not `unreadable` (`place_unreadable`).
 6. The tool is listed as a read or a write (`unknown_tool`).
-7. The operation fits the tool: a `read` runs only a read (on a write: `needs_a_card`), and a
+7. The operation fits the tool: a `read` or `owner_read` runs only a read (on a write: `needs_a_card`), and a
    `card_write` or `gate_off` only a write (`wrong_operation`). A `file_edit` runs only a
    `file_grant` (anything else: `needs_a_card`), and a `file_grant` runs only a `file_edit`
    (`wrong_operation`). A `personal` caller's change runs only when `personal_writes` lists the
@@ -597,6 +601,9 @@ What they show:
   (`agent-closed`). Refused: a routine that names its owner in a room (`room-routine-owner`), a
   personal client's change on a server that lists none (`personal-write`), or with no place
   (`personal-write-unplaced`), an observer's write (`observer-write`).
+- **Owner reads.** A private routine's read (`owner-read`) runs on a read tool. Unknown operations
+  (`unknown-read-operation`) and owner reads by a live caller, a watch, a routine without a
+  person or a routine in a room are refused. An owner read on a write is refused.
 - **Writes.** On a card (`write-card`), without one by the operator, a saved allow or the
   approvals switch (`write-by-operator`, `write-by-rule`, `write-by-admin`), and by a routine, a
   workflow and a continuation (`routine-write`, `workflow-write`, `continuation-write`), each run
@@ -662,7 +669,8 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   - One decision per call, in this order: an explicit denial or disabled tool stops it; a write
     that needs a person needs a live person's fresh card, and every other caller is refused; an
     explicit `ask` needs approval (an unattended run stops, unless a workflow's exact approved
-    proposal satisfies it); an admitted read is `read`; a live person's write under a permission
+    proposal satisfies it); an admitted read is `read`, except a proven private routine's Drive
+    search is `owner_read`; a live person's write under a permission
     is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted unattended write
     is `gate_off` by `routine`. After a card press, check denial and disabled status again before
     execution. The card belongs to the run that asked for it, is consumed once in that run, and

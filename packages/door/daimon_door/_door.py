@@ -30,6 +30,7 @@ from daimon_door._document import (
     Document,
     FileGrantWrite,
     GateOff,
+    OwnerRead,
     PersonalCaller,
     Read,
     Unreadable,
@@ -419,7 +420,7 @@ class Door:
             raise Refused("unknown_tool")
         operation = document.operation
         match operation:
-            case Read():
+            case Read() | OwnerRead():
                 if kind != "read":
                     raise Refused("needs_a_card")
                 return None
