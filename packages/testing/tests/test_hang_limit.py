@@ -1,4 +1,4 @@
-"""The shared hang guard must finish before CI's shortest per-test timeout."""
+"""The shared hang guard stays below every per-test timeout in ci.yml."""
 
 from __future__ import annotations
 
