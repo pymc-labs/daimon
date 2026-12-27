@@ -54,7 +54,7 @@ UNAVAILABLE: Final = "This card is unavailable. Ask for the connection in chat."
 GONE: Final = "This is gone. Nothing changed."
 NOT_YOURS: Final = "Only the person this runs for can answer this."
 ASK_THEM: Final = "Whoever it runs for is gone. Give it an owner in the web app, or stop it."
-SIGN_IN: Final = "Sign in to {name}, then press the card again: {link}"
+SIGN_IN: Final = "Sign in to {name}, and you are done: {link}"
 
 #: Sends a card to one person privately: `(workspace, chat user id, card)`, where it went.
 CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
