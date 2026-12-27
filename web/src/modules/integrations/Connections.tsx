@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Terminal } from "lucide-react"
+import { Bell, Terminal } from "lucide-react"
 import { Fragment } from "react"
 
 import { CopyButton, Mono } from "@/components/common"
@@ -14,8 +14,9 @@ import { rowProps, useListParam, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
 import { useCan } from "@/lib/hooks"
 import { AddConnection } from "./AddConnection"
+import { ConnectionMessages } from "./ConnectionMessages"
 import { ConnectionPanel } from "./ConnectionPanel"
-import { BASE, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
+import { BASE, KEY, sharedWith, SIGN_IN, STATUS, useMessages } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { RequestPanel } from "./RequestPanel"
 import { Requests } from "./Requests"
@@ -26,12 +27,21 @@ import type { ConnectionRow, Connections as Data } from "./types"
 export function Connections() {
   const can = useCan()
   const q = useQuery({ queryKey: KEY, queryFn: () => api.get<Data>(BASE) })
+  const messages = useMessages().data?.available
+  const [, openMessages] = useParam("messages")
+  const aside = (q.data?.hub_address || messages) && (
+    <span className="flex flex-wrap items-center gap-1.5">
+      {messages && <Button variant="outline" size="sm" onClick={() => openMessages("open")}><Bell />Messages</Button>}
+      {q.data?.hub_address && <CodingToolAddress address={q.data.hub_address} />}
+    </span>
+  )
   return (
     <>
       {can("integrations.manage") && q.data && q.data.pending > 0 && <Requests />}
-      <Section title="Connections" aside={q.data?.hub_address && <CodingToolAddress address={q.data.hub_address} />}>
+      <Section title="Connections" aside={aside}>
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>
+      <Drawer param="messages" title="Messages">{() => <ConnectionMessages />}</Drawer>
       <Drawer param="request" title="Connection">{(id) => <RequestPanel key={id} id={id} />}</Drawer>
     </>
   )

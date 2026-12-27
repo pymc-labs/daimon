@@ -65,8 +65,7 @@
               "updated_at": "<time:epoch-24278400s>",
               "version": 1
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }
@@ -133,8 +132,7 @@
               "type": "environment",
               "updated_at": "<time:epoch-9331200s>"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

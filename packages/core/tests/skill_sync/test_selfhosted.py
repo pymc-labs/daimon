@@ -153,9 +153,10 @@ async def test_a_sync_needs_a_person_to_write_the_first_skills_as(
         await sync(db_session_factory, repo_tarball(a="one"), tenant=tenant, account=None)
 
 
+@pytest.mark.parametrize("name", ["a", "my_notes"], ids=["plain", "underscore"])
 @pytest.mark.parametrize("library", [False, True], ids=["person", "library"])
 async def test_a_resync_after_a_convert_updates_the_skills_the_convert_copied(
-    db_session_factory: Factory, library: bool
+    db_session_factory: Factory, library: bool, name: str
 ) -> None:
     """The Claude agent's ledger follows it to the record, naming the copy's owner as writer,
     so another person's resync versions the copied skill instead of refusing its name. A
@@ -168,7 +169,7 @@ async def test_a_resync_after_a_convert_updates_the_skills_the_convert_copied(
             tenant_id=tenant,
             principal_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="agent_ma1"),
             agent_name="helper",
-            name="a",
+            name=name,
             source_repo_url=REPO.url,
             source_repo_branch="main",
             source_path="",
@@ -179,7 +180,7 @@ async def test_a_resync_after_a_convert_updates_the_skills_the_convert_copied(
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant)
     )
-    bundle = bundle_from_files({"SKILL.md": skill_file("a")})
+    bundle = bundle_from_files({"SKILL.md": skill_file(name)}, stored=True)
     if library:
         await catalog.put_library_skill(scope, skill_id="skill_a", bundle=bundle, version="1")
     else:
@@ -188,7 +189,7 @@ async def test_a_resync_after_a_convert_updates_the_skills_the_convert_copied(
             skill_id="skill_a",
             version="1",
             agent_name="helper",
-            display_title="a",
+            display_title=name,
             bundle=bundle,
         )
     pin = SkillRef(id="skill_a", version="1", source="custom")
@@ -200,7 +201,7 @@ async def test_a_resync_after_a_convert_updates_the_skills_the_convert_copied(
 
     report = await sync(
         db_session_factory,
-        repo_tarball(a="changed"),
+        repo_tarball(**{name: "changed"}),
         tenant=tenant,
         account=other.id,
         record_id=agent.ref.id,

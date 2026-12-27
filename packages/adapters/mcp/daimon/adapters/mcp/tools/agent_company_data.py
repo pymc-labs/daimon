@@ -47,6 +47,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools.agent_chat import session_setup
 from daimon.adapters.mcp.tools.connection_use import look
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note
+from daimon.core.connections.agent_use import NOT_YOURS_ALONE, member_owners, only_theirs
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.door_selection import door_declaration
@@ -162,8 +163,9 @@ def register_agent_company_data_tools(
         # transcript; a conversation without it is not private, whoever drives it now.
         stamp = (session.metadata or {}).get(MA_METADATA_KEY_PRIVATE_DM)
         if stamp != private_person_stamp(auth.account_id):
-            note("refused", "new_conversation")
-            raise ToolError(NEW_CONVERSATION)
+            alone = await _theirs_alone(auth, str(session.agent.id))
+            note("refused", "new_conversation" if alone else "connection")
+            raise ToolError(NEW_CONVERSATION if alone else NOT_YOURS_ALONE)
         driver = AgentChatDriver(
             auth.tenant_id,
             auth.account_id,
@@ -173,6 +175,13 @@ def register_agent_company_data_tools(
             datetime.fromtimestamp(access.expires_at, UTC),
         )
         return found.managed_session_id, driver, access.token, session.agent
+
+    async def _theirs_alone(auth: AuthIdentity, agent_id: str) -> bool:
+        """Whether nobody but the person and the admins can change the agent."""
+        changers = await member_owners(
+            runtime.session_factory, tenant_id=auth.tenant_id, agent_id=agent_id
+        )
+        return only_theirs(changers, auth.account_id)
 
     async def _setup(
         ctx: Context, driver: AgentChatDriver, target: PersonalRegistration, agent_id: str
@@ -196,7 +205,7 @@ def register_agent_company_data_tools(
         return digest(session_setup(agent))
 
     async def _target(
-        auth: AuthIdentity, driver: AgentChatDriver, server: str | None
+        auth: AuthIdentity, driver: AgentChatDriver, server: str | None, agent_id: str
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
         try:
@@ -223,6 +232,8 @@ def register_agent_company_data_tools(
                 # Giving the agent the server back must not bring a permission back.
                 await files.agent_gone(driver, target)
             note("refused", "connection")
+            if mine and not await _theirs_alone(auth, agent_id):
+                raise ToolError(NOT_YOURS_ALONE)
             raise ToolError(refusal_answer("connection")[1])
         return targets[0]
 
@@ -232,7 +243,7 @@ def register_agent_company_data_tools(
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
         session_id, driver, token, agent = await _driver(auth)
-        return session_id, driver, token, await _target(auth, driver, server), agent
+        return session_id, driver, token, await _target(auth, driver, server, str(agent.id)), agent
 
     async def _call(
         driver: AgentChatDriver,

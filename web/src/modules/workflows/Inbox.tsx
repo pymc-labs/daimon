@@ -1,4 +1,4 @@
-import { CircleCheck, CircleX, ListChecks, MessageCircleQuestion, Rocket, ShieldCheck, Check } from "lucide-react"
+import { Bell, CircleCheck, CircleX, ListChecks, MessageCircleQuestion, Rocket, ShieldCheck, Check } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
 
@@ -17,6 +17,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { rowProps, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { ConnectionMessages } from "@/modules/integrations/ConnectionMessages"
+import { useMessages } from "@/modules/integrations/connection-words"
 import { useCatalog, useDecide, useInbox, useInboxItem, useNow } from "./api"
 import { GRANT } from "./kinds"
 import { choice, until } from "./run/lib"
@@ -46,10 +48,13 @@ export function InboxPage() {
   const [view, setView] = useParam("view")
   const decided = view === "decided"
   const [, setItem] = useParam("item")
+  const [, openMessages] = useParam("messages")
+  const messages = useMessages().data?.available
   const now = useNow(true, 30_000)
   const rows = (query.data ?? []).filter((i) => !!i.decision === decided)
+  const actions = messages && <Button variant="outline" size="sm" onClick={() => openMessages("open")}><Bell />Messages</Button>
   return (
-    <Page crumbs={[{ label: "Inbox" }]} flush>
+    <Page crumbs={[{ label: "Inbox" }]} actions={actions} flush>
       <FilterBar>
         <ToggleGroup type="single" value={decided ? "decided" : "pending"} onValueChange={(x) => x && setView(x === "pending" ? null : x)} variant="segmented" size="sm">
           <ToggleGroupItem value="pending" className="px-3 text-xs">Pending</ToggleGroupItem>
@@ -93,6 +98,7 @@ export function InboxPage() {
       )}</QueryState>
       <LoadMore list={query} />
       <Drawer param="item" title="Inbox" ids={rows.map((i) => i.id)} wide>{(id) => <ItemSheet id={id} />}</Drawer>
+      <Drawer param="messages" title="Messages">{() => <ConnectionMessages />}</Drawer>
     </Page>
   )
 }

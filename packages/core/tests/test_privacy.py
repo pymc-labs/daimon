@@ -1150,6 +1150,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "connection_requests": "connection_requests",
         "connection_shares": "connection_shares",
         "connection_consents": "connection_consents",
+        "message_choices": "message_choices",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1269,7 +1270,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # A person's accounts elsewhere and the ties held for their chat user ids
         # (`erasure.ERASABLE`); who made a tie for someone else is ON DELETE SET NULL.
         "account_external_ids": "account_id FK cascade; external_ids.delete_for_account",
-        "pending_identity_links": "by chat user id; external_ids.delete_pending_for_platform_user",
+        "pending_identity_links": "by chat user id and by value; external_ids.delete_pending_for_*",
     }
     # Intentional exclusions, each justified inline.
     allowlist: frozenset[str] = frozenset(

@@ -25,7 +25,9 @@ from daimon.core.posted_controls import card_for_request
 from daimon.core.stores import connection_consents as consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import CredentialRequestRow, WebPersonRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
@@ -136,6 +138,33 @@ async def test_the_feature_gates_every_route_and_the_capability(
     assert "connections.use" not in caps_off, "a member lacks the capability with it off"
     assert "connections.use" in caps_on, "a member holds it with the feature on"
     assert allowed.status_code == 200, allowed.text
+
+
+async def test_messages_stay_reachable_where_connections_are_off_for_publish_requests(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Workflows' publish requests follow the message settings, so the settings answer a member
+    or an admin of a workspace that has Connections off, from the workflow Inbox."""
+    async with _two_clients(db_session, db_session_factory, on=False) as (admin, member, owner):
+        path = f"{BASE}/messages"
+        async with db_session_factory.begin() as session:
+            await set_dm_enabled(session, tenant_id=owner.tenant_id, enabled=True)
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id="111",
+                tenant=await get_tenant(session, owner.tenant_id),
+                account=await get_account(session, owner.account_id),
+            )
+        connections = await member.get(BASE)
+        seen = (await member.get(path)).json()
+        refused = await member.put(f"{path}/publish/people/{owner.account_id}", headers=OWN)
+        picked = (await admin.put(f"{path}/publish/people/{owner.account_id}", headers=OWN)).json()
+    assert connections.status_code == 403, "Connections itself stays off"
+    assert seen["available"] and "publish" in [m["kind"] for m in seen["mine"]], seen
+    assert refused.status_code == 403, "a member cannot pick anyone"
+    (row,) = [r for r in picked["who"] if r["kind"] == "publish"]
+    assert [p["id"] for p in row["people"]] == [str(owner.account_id)], row
 
 
 async def test_the_feature_gates_an_admin_too(
@@ -793,3 +822,45 @@ async def test_a_person_sees_and_stops_only_their_own_yes_to_an_agent(
     assert before == {"ag_w", "ag_x"}, "each agent they allowed"
     assert after == ["ag_x"], "the one they stopped is gone"
     assert others == {"ag_w", "ag_x"}, "nobody else's yes ends with it"
+
+
+async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        path = f"{BASE}/messages"
+        async with db_session_factory.begin() as session:
+            await set_dm_enabled(session, tenant_id=owner.tenant_id, enabled=False)
+        hidden = (await member.get(path)).json()
+        async with db_session_factory.begin() as session:
+            await set_dm_enabled(session, tenant_id=owner.tenant_id, enabled=True)
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id="111",
+                tenant=await get_tenant(session, owner.tenant_id),
+                account=await get_account(session, owner.account_id),
+            )
+        seen = (await member.get(path)).json()
+        off = (await member.put(f"{path}/answers", json={"on": False}, headers=OWN)).json()
+        refused = await member.put(f"{path}/share/people/{owner.account_id}", headers=OWN)
+        found = (await admin.get(f"{path}/share/admins?q=")).json()
+        picked = (await admin.put(f"{path}/share/people/{owner.account_id}", headers=OWN)).json()
+        gone = (await admin.delete(f"{path}/share/people/{owner.account_id}", headers=OWN)).json()
+    assert hidden == {"available": False, "mine": [], "who": None}, "no private messages here"
+    assert seen["who"] is None, "only an admin sees who gets what"
+    assert {m["kind"]: (m["on"], m["shown"]) for m in seen["mine"]} == {
+        "share": (False, False),
+        "review": (False, False),
+        "ownerless": (False, False),
+        "publish": (False, False),
+        "answers": (True, True),
+        "routines": (True, True),
+    }
+    assert [m["on"] for m in off["mine"] if m["kind"] == "answers"] == [False]
+    assert refused.status_code == 403, "a member cannot pick anyone"
+    assert [a["id"] for a in found] == [str(owner.account_id)]
+    assert [p["name"] for p in picked["who"][0]["people"]] == ["Other"] or picked["who"][0][
+        "people"
+    ]
+    assert gone["who"][0]["people"] == []

@@ -175,8 +175,11 @@ for its own retention period.
 Deletion removes your stored name, your private conversations with the
 routing records behind them, the records admins can read for a monitored
 agent, the failure records tied to your account, your skill records and your
-personal agent memory. It clears your account and platform-user identifiers
-from security logs and your link to promo redemptions. You can read your
+personal agent memory. It removes your links to a company email, a GitHub
+account and other accounts. In the same workspace, it also removes the same
+link where it waits for a chat ID that has no Daimon account yet. It clears your
+account and platform-user identifiers from security logs and your link to promo
+redemptions. You can read your
 personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 
 ## What stays after deletion

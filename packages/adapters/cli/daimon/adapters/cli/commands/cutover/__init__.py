@@ -258,7 +258,8 @@ def links_import_command(
     tenant: TenantOption, export: ExportOption, dry_run: DryRunOption = False
 ) -> None:
     """Link each person's accounts elsewhere to their Daimon account, or hold them until
-    they first write; never replace a link that exists. List the rest for a person. Safe to
+    they first write; never replace a link on an account. Remove links an earlier import
+    holds that this export refuses or no longer gives. List the rest for a person. Safe to
     run again."""
     try:
         found = links.load_export(export)

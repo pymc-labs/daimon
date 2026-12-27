@@ -52,10 +52,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=tools /usr/local/bin/codex /usr/local/bin/gemini-api /usr/local/bin/
 COPY --from=tools /licenses/ /usr/local/share/licenses/
-COPY apps/harness/licenses/codex-* /usr/local/share/licenses/codex/
+COPY --chmod=644 apps/harness/licenses/codex-* /usr/local/share/licenses/codex/
 COPY --from=tools /usr/local/bin/agent-exec /opt/eval/bin/agent-exec
 COPY --from=tools /usr/local/bin/exec-bash /usr/local/bin/exec-dash /tmp/
-COPY apps/eval-sandbox/image/agent-shell /opt/eval/bin/agent-shell
+COPY --chmod=755 apps/eval-sandbox/image/agent-shell /opt/eval/bin/agent-shell
 # Only the executor may become the agent; nothing else in the image can gain privileges.
 # Every shell the executor starts, by name, path or login shell, runs as the agent. Its
 # binaries are unreadable to it, so the kernel makes them undumpable: nothing they start

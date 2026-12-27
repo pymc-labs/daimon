@@ -2,7 +2,7 @@
 
 Every decision is `daimon.core.connections.chat_cards`, as the person who pressed, with their
 admin standing read now; this module only reads the press and shows the answer. The cards go
-to admins by private message, so a press names its workspace through the request.
+out by private message, so a press names its workspace through the request.
 """
 
 from __future__ import annotations
