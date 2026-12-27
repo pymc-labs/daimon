@@ -1,8 +1,10 @@
 """Run the asks: check the person, reserve the money, drive a worker, post the result.
 
 One scheduler process runs them, a task per ask, so a long review holds nothing else back.
-Provider runs are reattached after a restart. Finished publication payloads are kept until
-GitHub accepts them or their delivery window ends."""
+Saved background agent runs are reattached after a restart. Plain model calls have no run id,
+so a crash after settlement but before saving the result ends with a failure notice; an
+orderly shutdown may repeat and charge the call. Finished publication payloads are kept
+until GitHub accepts them or their delivery window ends."""
 
 from __future__ import annotations
 

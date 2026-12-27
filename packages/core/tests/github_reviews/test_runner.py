@@ -31,6 +31,7 @@ from daimon.core.config import (
     GithubReviewsSettings,
     Settings,
 )
+from daimon.core.github_reviews import runner as runner_module
 from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.github_reviews.client import RepoFile
 from daimon.core.github_reviews.publish import safe_rendered
@@ -55,6 +56,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 type Sessions = async_sessionmaker[AsyncSession]
+
+
+def test_recovery_docstring_names_the_plain_call_limit() -> None:
+    words = runner_module.__doc__ or ""
+    assert "Saved background agent runs are reattached" in words
+    assert "Plain model calls have no run id" in words
 
 FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
 HOSTILE_NUL = (
