@@ -133,6 +133,8 @@ jobs:
       PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-daimon
 
       - name: ruff
@@ -157,6 +159,12 @@ jobs:
 
       - name: lint test anti-patterns
         run: bash scripts/lint_anti_patterns.sh
+
+      - name: advise on new test sleeps and short wait limits
+        if: github.event_name == 'pull_request'
+        # Remove this guard when --blocking is added after the advisory rollout.
+        continue-on-error: true
+        run: python3 scripts/check_new_sleeps.py --base HEAD^1
 
       - name: artifact style lint self-test
         run: python3 defaults/skills/pymc-artifact-style/lint/test_publish_lint.py

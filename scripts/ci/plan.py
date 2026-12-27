@@ -44,6 +44,7 @@ FILES: dict[str, str] = {
     "scripts/setup-test-db.sh": "repo",
     "scripts/lint_anti_patterns.sh": "repo",
     "scripts/check_test_patches.py": "repo",
+    "scripts/check_new_sleeps.py": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tests_changed.py": "repo",
