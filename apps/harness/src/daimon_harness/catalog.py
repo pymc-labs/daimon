@@ -390,7 +390,7 @@ class Catalog:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     background: asyncio.Task[None] | None = None
     saving: asyncio.Lock = field(default_factory=asyncio.Lock)
-    unhosted: dict[str, Provider] = field(default_factory=dict)
+    unhosted: dict[str, Provider] = field(default_factory=dict[str, Provider])
     """The gateways listed since their hosts were last read, by id."""
     hosting: asyncio.Task[None] | None = None  # `add_hosts`, until `unhosted` is empty
 
