@@ -1,4 +1,3 @@
-import type { Use } from "@/components/Uses"
 
 export type Choice = { id: string; name: string }
 /** Where a routine posts; a thread gets no "#". */
@@ -32,8 +31,6 @@ export type Routine = {
   owner: string | null
   /** The workflow it runs as since an admin moved it; it changes there. */
   workflow: Choice | null
-  /** What it uses; only its owner sees it. */
-  uses: Use[]
 }
 
 /** What the editor may pick from. */
