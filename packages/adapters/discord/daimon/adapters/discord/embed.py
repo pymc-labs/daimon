@@ -7,16 +7,16 @@ with Slack; this module adds the Discord markup. No discord or anthropic
 imports.
 
 The card's text is one block within Discord's 2,000 characters: a bold
-headline, the quoted draft lines, the Plan and Details blocks in small grey lines
-(`card_lines`), and one small `-# ` line for the time and money. A Components V2
-card with no stripe shows it (`card.LiveCardView`). The answer is plain message
-text, so its links keep their previews; it carries that line as its last line
+headline, the quoted draft lines and the Plan and Details blocks in small grey
+lines (`card_lines`). A Components V2 card with no stripe shows it, and beside
+Stop its status, the time and the model in small `-# ` rows (`status_text`,
+`card.LiveCardView`). The answer is plain message text, so its links keep their
+previews; it carries one small line for the time and money as its last line
 (`summary_line`), which is why answers split at `ANSWER_CHUNK_LIMIT`.
 """
 
 from __future__ import annotations
 
-import functools
 import itertools
 import re
 from collections.abc import Callable
@@ -44,8 +44,8 @@ from daimon.core.turn.status_lines import (
     SECTION_LABELS,
     SUMMARY_GAP,
     draft_log,
-    format_duration,
     format_headline,
+    format_status,
     format_summary,
     in_card_order,
 )
@@ -62,8 +62,9 @@ class EmbedData:
     """The card's parts, ready to lay out as message text. No discord.py types.
 
     ``title`` is the headline as plain words; ``headline`` is the same line in
-    Discord markup, as the card shows it. ``footer`` is the small last line,
-    already escaped for markdown.
+    Discord markup, as the card shows it. ``footer`` is the small last line, already
+    escaped for markdown; in progress it is the status, one line for the time and
+    one for the model.
     """
 
     phase: TurnPhase
@@ -197,25 +198,20 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
     def headline(bold: Callable[[str], str]) -> str:
         return format_headline(
             is_working=state.phase is TurnPhase.TOOL_RUNNING,
-            elapsed_seconds=elapsed_seconds,
             bold=bold,
             waiting=state.waiting,
             timed=state.timed,
         )
 
     draft_lines = draft_log(state.earlier_drafts, state.text_preview)
-    model = escape_markdown(_one_line(state.model_label))
-    if state.timed:
-        footer = f"{model}{SUMMARY_GAP}/model to change" if model else None
-    else:
-        elapsed = format_duration(elapsed_seconds) if elapsed_seconds is not None else None
-        footer = SUMMARY_GAP.join(part for part in (elapsed, model) if part) or None
+    status = format_status(elapsed_seconds=elapsed_seconds, model=_one_line(state.model_label))
+    footer = "\n".join(_clip(escape_markdown(line), _FOOTER_MAX_CHARS) for line in status)
     return EmbedData(
         phase=state.phase,
         title=headline(lambda word: word),
         headline=headline(_bold),
         description="\n".join(f"> {escape_markdown(line)}" for line in draft_lines),
-        footer=_clip(footer, _FOOTER_MAX_CHARS) if footer else None,
+        footer=footer or None,
         plan=card_lines(state.plan_lines),
         details=card_lines(state.tool_lines),
     )
@@ -237,6 +233,13 @@ def embed_fields(data: EmbedData) -> list[tuple[str, str]]:
 def summary_line(data: EmbedData) -> str | None:
     """The small last line with the time and money, or None when there is none to show."""
     return f"{_SUBTEXT}{data.footer}" if data.footer else None
+
+
+def status_text(data: EmbedData) -> str | None:
+    """The working card's time and model, a small `-# ` row each, or None when neither is known."""
+    return (
+        "\n".join(f"{_SUBTEXT}{line}" for line in data.footer.split("\n")) if data.footer else None
+    )
 
 
 def with_summary(text: str, summary: str | None) -> str:
@@ -264,11 +267,11 @@ def without_summary_line(text: str) -> str:
 def card_content(data: EmbedData) -> str:
     """The whole card as message text, within `CONTENT_LIMIT`.
 
-    In progress: the bold headline, the quoted draft lines, the Plan and
-    Details blocks, and the small footer line. The headline and the footer
-    never give way; the oldest draft lines do first, then the last lines of
-    the blocks. Finished: the error's bold title and notice, or the body
-    (``Done.``, or nothing), over the summary line.
+    In progress: the bold headline, the quoted draft lines and the Plan and
+    Details blocks, without the status (`status_text`), which the card shows
+    beside Stop. The headline never gives way; the oldest draft lines do first,
+    then the last lines of the blocks. Finished: the error's bold title and
+    notice, or the body (``Done.``, or nothing), over the summary line.
     """
     foot = summary_line(data)
     if data.phase is TurnPhase.ERROR:
@@ -281,7 +284,7 @@ def card_content(data: EmbedData) -> str:
     ]
 
     def render() -> str:
-        return "\n".join([data.headline, *drafts, *blocks, *([foot] if foot else [])])
+        return "\n".join([data.headline, *drafts, *blocks])
 
     while len(render()) > CONTENT_LIMIT and drafts:
         drafts.pop(0)
@@ -291,17 +294,21 @@ def card_content(data: EmbedData) -> str:
 
 
 def _headline_pattern(bold: Callable[[str], str]) -> re.Pattern[str]:
-    """Every headline `format_headline` draws with ``bold``, with or without its time."""
-    shapes: set[str] = set()
-    for waiting, is_working in itertools.product((False, True), repeat=2):
-        draw = functools.partial(format_headline, is_working=is_working, bold=bold, waiting=waiting)
-        shapes.add(re.escape(draw(elapsed_seconds=None)))
-        bare, zero = draw(elapsed_seconds=None, timed=True), draw(elapsed_seconds=0, timed=True)
-        gap = zero[len(bare) : len(zero) - len(format_duration(0))]
-        shapes.add(f"{re.escape(bare)}(?:{re.escape(gap)}(?:{_DURATION}))?")
+    """Every headline `format_headline` draws with ``bold``, and the release before's.
+
+    That release wrote the word without an ellipsis, then the time after the gap.
+    """
+    shapes = {
+        re.escape(format_headline(is_working=is_working, bold=bold, waiting=waiting, timed=timed))
+        for is_working, waiting, timed in itertools.product((False, True), repeat=3)
+    }
+    for word in ("Thinking", "Working", "Waiting for the AI service"):
+        shapes.add(f"{re.escape(bold(word))}(?:{_GAP}(?:{_DURATION}))?")
     return re.compile("|".join(sorted(shapes)))
 
 
+# The status row posted apart from the card: the time, then the model.
+_STATUS = re.compile(rf"{re.escape(_SUBTEXT)}(?:{_DURATION})\n{re.escape(_SUBTEXT)}[^\n]+")
 _HEADLINE = _headline_pattern(_bold)
 _PLAIN_HEADLINE = _headline_pattern(lambda word: word)
 _SECTION_HEADS = frozenset(_bold(label) for label in SECTION_LABELS.values())
@@ -313,14 +320,18 @@ def is_working_headline(text: str, *, markup: bool = True) -> bool:
 
 
 def is_working_content(text: str) -> bool:
-    """Whether ``text`` is an in-progress card (`card_content`), never a finished answer.
+    """Whether ``text`` is an in-progress card (`card_content`) or its status row
+    (`status_text`), never a finished answer.
 
     The first line is a working headline and every other line is one the
     in-progress card draws: a quoted draft, a block's name, a plan or tool
     line in any look (`card_lines`; one in inline code is from a release before it),
-    or the small footer line. A ``-# name`` byline above the headline
-    (`fallback_name_prefix`, when the agent's webhook can't be used) is allowed.
+    or a small `-# ` line (the status, and a release before's footer). A ``-# name``
+    byline above the headline (`fallback_name_prefix`, when the agent's webhook
+    can't be used) is allowed.
     """
+    if _STATUS.fullmatch(text):
+        return True
     lines = text.split("\n")
     if len(lines) > 1 and lines[0].startswith(_SUBTEXT) and is_working_headline(lines[1]):
         lines = lines[1:]

@@ -66,8 +66,10 @@ def test_the_answer_counts_with_or_without_its_small_lines(text: str) -> None:
         f"-# Research\n**Working on it…**{GAP}12s\n> drafting",
         "Thinking…",
         "**Queued — waiting for a free slot…**",
+        "**Thinking…**\n-# 12s\n-# Haiku 5.5",
+        "-# Research\n**Working…**\n> drafting\n-# 1m 5s\n-# Opus 5.5",
     ],
-    ids=["plain-card", "plain-card-name-line", "old-placeholder", "queued"],
+    ids=["plain-card", "plain-card-name-line", "old-placeholder", "queued", "new", "new-named"],
 )
 def test_the_working_card_is_skipped_not_judged(text: str) -> None:
     assert canary.working({"content": text})
@@ -86,10 +88,19 @@ def test_a_card_is_read_from_its_components() -> None:
     assert not canary.answered(text)
 
 
-def test_the_working_card_as_a_card_is_skipped_not_judged() -> None:
-    """The working card is a card: its text and Stop sit in a container, with no content."""
-    stop = {"type": 1, "components": [{"type": 2, "style": 2, "label": "Stop", "custom_id": "x"}]}
+@pytest.mark.parametrize("beside_stop", [False, True], ids=["action-row", "section-accessory"])
+def test_the_working_card_as_a_card_is_skipped_not_judged(beside_stop: bool) -> None:
+    """The working card is a card: its text and Stop sit in a container, with no content.
+
+    The release before had Stop in an action row; now it sits beside the time and model.
+    """
+    button = {"type": 2, "style": 2, "label": "Stop", "custom_id": "x"}
+    stop = {"type": 1, "components": [button]}
     text = {"type": 10, "content": f"**Working on it…**{GAP}12s\n> drafting\n-# Haiku 5.5"}
+    if beside_stop:
+        text = {"type": 10, "content": "**Working…**\n> drafting"}
+        status = {"type": 10, "content": "-# 12s\n-# Haiku 5.5"}
+        stop = {"type": 9, "components": [status], "accessory": button}
     card = {
         "content": "",
         "flags": 1 << 15,

@@ -120,6 +120,10 @@ def _component_labels(components: list[dict[str, Any]]) -> tuple[str, ...]:
         if isinstance(label, str):
             labels.append(label)
         labels.extend(_component_labels(component.get("components", [])))
+        if accessory := component.get(
+            "accessory"
+        ):  # a section's button, like the working card's Stop
+            labels.extend(_component_labels([accessory]))
     return tuple(labels)
 
 
