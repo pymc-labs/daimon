@@ -15,7 +15,8 @@ run-name: Promote ${{ inputs.sha }}
 # deploy and every test passed (ci.yml, "Mark tested staging images promotable").
 # The production deploy copies exactly those images into its own registry.
 # `rebuild` builds from source at the SHA instead, as promotes did before; docker
-# builds are not reproducible, so that path ships bytes that never soaked.
+# builds are not reproducible, so that path ships bytes that never soaked. It also
+# takes a commit whose tests failed: the reviewer has to look.
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +25,7 @@ on:
         required: true
         type: string
       rebuild:
-        description: "Build from source instead of promoting staging's soaked images"
+        description: "Build from source instead of promoting staging's soaked images (does not check the tests)"
         type: boolean
         default: false
 

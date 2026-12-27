@@ -1161,9 +1161,9 @@ jobs:
         run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
   # A push to main deploys STAGING at once: it does not wait for the tests, so a merge
-  # that breaks staging is fixed forward. Production deploys only through promote.yml
-  # (workflow_dispatch behind the production reviewer gate), and needs the tests green
-  # (mark-promotable below).
+  # that breaks staging is reverted or fixed forward. Production deploys only through
+  # promote.yml (workflow_dispatch behind the production reviewer gate), and needs the
+  # tests green (mark-promotable below).
   deploy-staging:
     name: Deploy to GCP (staging)
     # vars.GCP_WIF_PROVIDER doubles as the deploy switch: repository variables

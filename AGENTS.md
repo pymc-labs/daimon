@@ -28,8 +28,8 @@ latest main before changing anything.
 
 Merge freely: staging takes each merge within about a minute, before main's tests
 finish. In a burst, a commit that main has moved past is skipped. If main turns
-red, fix forward. Production is `promote.yml`, and it takes only a commit whose
-tests passed.
+red or staging breaks, revert or fix forward. Production is `promote.yml`, and it
+takes only a commit whose tests passed, unless told to rebuild it from source.
 
 ## Make it dumb simple
 

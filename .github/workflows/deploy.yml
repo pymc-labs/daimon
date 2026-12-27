@@ -454,9 +454,8 @@ jobs:
       - name: Wait for the notebook VM
         wait: notebook_vm
 
-      # Only after every gate, so a reboot starts a release that passed. Also for a stopped
-      # workers VM: this is what its next boot should start. The services are already live:
-      # if only this fails, run the job again rather than rolling back.
+      # Only after every gate, so a reboot starts a release that passed. The services are
+      # already live: if only this fails, run the job again rather than rolling back.
       - parallel:
           - name: Record the workers VM's image and commit
             if: steps.fresh.outputs.superseded != 'true'
