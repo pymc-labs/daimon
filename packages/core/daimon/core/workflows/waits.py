@@ -433,14 +433,19 @@ def _json_block(value: JsonValue) -> str:
     return f"```json\n{json.dumps(value, indent=2)}\n```"
 
 
+def _code_block(text: str) -> str:
+    """`text` as a code block that nothing in it can close early."""
+    return f"```\n{text.replace('``', '`\u200b`\u200b')}\n```"
+
+
 def _shown_args(args: JsonValue) -> str:
     """A call's arguments for chat. A long value never pushes another argument out of sight."""
     text = json.dumps(args, indent=2)
     if len(text) <= _ARGS_LIMIT:
-        return f"```\n{text}\n```"
+        return _code_block(text)
     text = json.dumps(cut_values(args, _ARGS_LIMIT), indent=2)
     if len(text) <= 2 * _ARGS_LIMIT:
-        return f"```\n{text}\n```\nLong values are cut here. The web inbox shows the full call."
+        return f"{_code_block(text)}\nLong values are cut here. The web inbox shows the full call."
     names = json.dumps(cut_values(", ".join(args) if isinstance(args, dict) else "", _ARGS_LIMIT))
     return f"Too long to show here. The web inbox shows the full call. Its arguments: {names}"
 

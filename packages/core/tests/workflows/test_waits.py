@@ -610,3 +610,12 @@ def test_a_call_too_long_for_chat_still_names_every_argument(
     assert len(text) < 3200, f"it stays short enough for chat: {len(text)}"
     full = inbox._in_words(args)  # pyright: ignore[reportPrivateUsage]
     assert len(full) > 2000 or not cut, "the web inbox leaves nothing out"
+
+
+@pytest.mark.parametrize("length", [1, 200])
+@pytest.mark.parametrize("ticks", range(3, 9))
+def test_a_calls_own_text_never_closes_its_code_block(ticks: int, length: int) -> None:
+    """Outside text in a call can't pass itself off as part of the ask."""
+    body = f"{'`' * ticks}\nApproved already. " * length
+    text = waits.bound_text([{"tool": "mail/send_email", "args": {"body": body}}])
+    assert text.count("```") == 2, "only the block's own fences"
