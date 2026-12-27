@@ -323,7 +323,7 @@ _NO_CARD_REASONS = {
     "agent_key": "runs on an agent key",
     "no_live_session": "has no live conversation",
     "other_agents_session": "runs a different agent",
-    "session_not_gated": "does not ask before add_skill yet",
+    "session_not_gated": "does not ask before this tool yet",
     "session_unreadable": "could not read this thread's conversation",
 }
 

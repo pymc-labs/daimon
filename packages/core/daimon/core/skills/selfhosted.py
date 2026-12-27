@@ -214,9 +214,17 @@ class SelfHostedSkillHost:
         return UploadedSkill(skill_id, str(max(await self._versions(skill_id), default=0) + 1))
 
     async def add(
-        self, catalog_id: str, bundle: SkillBundle, *, recheck: AgentGate, attach: bool = True
+        self,
+        catalog_id: str,
+        bundle: SkillBundle,
+        *,
+        recheck: AgentGate,
+        attach: bool = True,
+        dry: bool = False,
     ) -> AddedSkill:
-        return await add_catalog_skill(self, catalog_id, bundle, recheck=recheck, attach=attach)
+        return await add_catalog_skill(
+            self, catalog_id, bundle, recheck=recheck, attach=attach, dry=dry
+        )
 
 
 async def add_selfhosted_skill(
@@ -228,6 +236,7 @@ async def add_selfhosted_skill(
     bundle: SkillBundle,
     recheck: AgentGate,
     attach: bool = True,
+    dry: bool = False,
 ) -> AddedSkill:
     """Add `bundle` to a self-hosted agent as `account_id`'s upload."""
     if account_id is None:
@@ -237,7 +246,7 @@ async def add_selfhosted_skill(
         scope=resource_scope(tenant_id=str(tenant_id), account_id=str(account_id)),
         operation_key=f"skill-add:{uuid.uuid4()}",
     )
-    return await host.add(agent_id, bundle, recheck=recheck, attach=attach)
+    return await host.add(agent_id, bundle, recheck=recheck, attach=attach, dry=dry)
 
 
 async def resolve_version(
