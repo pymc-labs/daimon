@@ -452,6 +452,33 @@ async def test_a_list_that_lands_while_hosts_are_read_gets_its_hosts_too(tmp_pat
     await catalog.close()
 
 
+async def test_a_host_read_that_breaks_never_stops_the_next_one(tmp_path: Path) -> None:
+    broken = True
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/models":
+            return httpx.Response(200, json={"data": [HOSTED]})
+        if broken:
+            raise RuntimeError("synthetic: anything a host read may raise")
+        if path == "/endpoints/zdr":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": {"endpoints": [endpoint("plain")]}})
+
+    clock = Clock()
+    catalog = make_catalog(tmp_path, upstream, clock)
+    for expected in (None, ["plain"]):
+        await catalog.get()
+        if catalog.background is not None:
+            await catalog.background
+        assert catalog.hosting is not None
+        await catalog.hosting
+        (model,) = (await catalog.get()).models
+        assert (model.hosts and [h.slug for h in model.hosts]) == expected
+        broken, clock.now = False, clock.now + timedelta(hours=2)
+    await catalog.close()
+
+
 async def test_listed_models_need_no_network(tmp_path: Path) -> None:
     file = tmp_path / "p.toml"
     file.write_text(

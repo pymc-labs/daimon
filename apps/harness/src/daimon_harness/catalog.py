@@ -447,7 +447,13 @@ class Catalog:
         while self.unhosted:
             _, provider = self.unhosted.popitem()
             snapshot = self.snapshots[provider.id]
-            hosts = await self.read_hosts(provider, snapshot)
+            try:
+                hosts = await self.read_hosts(provider, snapshot)
+            except Exception as exc:  # an answer of another shape: its models stay listed
+                logger.warning(
+                    "models.hosts_failed provider=%s error=%s", provider.id, type(exc).__name__
+                )
+                continue
             if self.snapshots[provider.id] is snapshot:
                 self.snapshots[provider.id] = snapshot.model_copy(update={"hosts": hosts})
                 await self.persist()
@@ -529,10 +535,10 @@ class Catalog:
     async def persist(self) -> None:
         """Save, one at a time: a refresh and a host read both write the one file."""
         async with self.saving:
-            await asyncio.to_thread(self.save)
+            await asyncio.to_thread(self.save, dict(self.snapshots))
 
-    def save(self) -> None:
-        data = CacheFile(providers=self.snapshots).model_dump_json()
+    def save(self, snapshots: dict[str, CachedProvider]) -> None:
+        data = CacheFile(providers=snapshots).model_dump_json()
         temporary = self.cache_path.with_suffix(".tmp")
         temporary.write_text(data, "utf-8")
         temporary.replace(self.cache_path)
