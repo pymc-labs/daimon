@@ -16,15 +16,17 @@ import httpx
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-from daimon.adapters.discord.connection_cards import retire_lapsed_sign_ins
+from daimon.adapters.discord.connection_cards import ConnectionCardControl, retire_lapsed_sign_ins
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
+from daimon.adapters.discord.workflow_cards import card_sender
 from daimon.core.config import McpIdentitySettings
+from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.chat_cards import follower
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -43,7 +45,6 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import PostedCard, card_for_request
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
-from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.credential_requests import (
@@ -74,6 +75,7 @@ from daimon.testing.connection_server import (
 )
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_tenant
+from daimon.testing.first_use_contract import FIRST_USE, Pressed
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.workflows import make_settings
@@ -130,9 +132,7 @@ class Scene:
         user = MagicMock(spec=discord.Member if private is None else discord.User)
         user.id = user_id
         if private is None:
-            user.guild_permissions = SimpleNamespace(
-                administrator=user_id == ADMIN, manage_guild=False
-            )
+            user.guild_permissions = _member(user_id).guild_permissions
         interaction = MagicMock()
         interaction.client.runtime = self.runtime
         interaction.guild_id, interaction.guild.owner_id = _GUILD_ID, 1
@@ -239,30 +239,6 @@ class Scene:
             now = await peek_credential_request(session, token=row.token)
         assert now is not None
         return now.used_at is not None
-
-    async def admin_cards(self) -> list[tuple[str, PostedCard]]:
-        """One round of the cards to admins: those sent by private message."""
-        sent: list[tuple[str, PostedCard]] = []
-
-        async def send(_tenant: uuid.UUID, user: str, card: PostedCard) -> object:
-            sent.append((user, card))
-            return object()
-
-        async def nothing(*_: object) -> None:
-            return None
-
-        async def no_round() -> int:
-            return 0
-
-        await follower(
-            lambda: self.runtime.connections,
-            self.runtime.settings,
-            platform="discord",
-            send=send,
-            links=nothing,
-            workflow_round=no_round,
-        )()
-        return sent
 
 
 @pytest.fixture
@@ -385,11 +361,7 @@ class _Chat:
         return self.drawn or build_card_view(card_for_request(row, state="requested"))
 
     async def card(self, row: CredentialRequestRow) -> Card:
-        items = list(self._view(row).walk_children())
-        return Card(
-            "\n".join(i.content for i in items if isinstance(i, discord.ui.TextDisplay)),
-            tuple(str(i.label) for i in items if isinstance(i, discord.ui.Button)),
-        )
+        return _drawn(self._view(row))
 
     async def lapse(self) -> None:
         client = self.scene.interaction(MEMBER).client
@@ -403,8 +375,7 @@ class _Chat:
     ) -> Told:
         user = ADMIN if who == "admin" else MEMBER
         # The card as posted: an old copy of it on somebody's screen may be pressed too.
-        posted = build_card_view(card_for_request(row, state="requested")).walk_children()
-        [pressed] = [i for i in posted if isinstance(i, discord.ui.Button) and i.label == label]
+        pressed = _button(build_card_view(card_for_request(row, state="requested")), label)
         choice = CUSTOM_ID_PATTERN.fullmatch(str(pressed.custom_id))
         assert choice is not None, pressed.custom_id
         interactions = [await self.scene.press(user, row, choice["choice"])]
@@ -420,9 +391,75 @@ class _Chat:
         link = next((line for line in lines if line.startswith(_ROOT)), None)
         return Told("\n".join(line for line in lines if line != link), link)
 
+    async def ask(self, prompt: ConfirmationPrompt, *presses: tuple[Who, str]) -> Pressed:
+        channel, posted = MagicMock(), AsyncMock(return_value=MagicMock(edit=AsyncMock()))
+        channel.send = posted
+        waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
+        while not posted.await_count:
+            await asyncio.sleep(0)
+        view = posted.await_args.kwargs["view"]
+        told, after = list[str](), view
+        for who, label in presses:
+            click = self.scene.interaction(ADMIN if who == "admin" else MEMBER)
+            click.response.edit_message = AsyncMock()
+            await _button(view, label).callback(click)
+            told.append(_private(click))
+            if edited := click.response.edit_message.await_args:
+                after = edited.kwargs["view"]
+        result = await asyncio.wait_for(waiting, 5)
+        return Pressed(_drawn(view), tuple(told), _drawn(after), result)
+
+    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+        dm, scene = AsyncMock(), self.scene
+        open_dm = AsyncMock(return_value=dm)
+        assert await card_sender(scene.runtime.sessionmaker, open_dm)(
+            scene.tenant_id, str(MEMBER), card
+        )
+        open_dm.assert_awaited_once_with(_GUILD_ID, MEMBER)
+        view = dm.send.await_args.kwargs["view"]
+        told, after = list[str](), view
+        for who, label in presses:
+            click = scene.interaction(ADMIN if who == "admin" else MEMBER, private=901)
+            guild = SimpleNamespace(owner_id=1, get_member=_member)
+            click.client.get_guild = {_GUILD_ID: guild}.get
+            click.edit_original_response = AsyncMock()
+            pressed = ConnectionCardControl(_button(view, label))
+            await pressed.callback(click)
+            told.append(_private(click))
+            if edited := click.edit_original_response.await_args:
+                after = edited.kwargs["view"]
+        return Pressed(_drawn(view), tuple(told), _drawn(after))
+
+
+def _member(user_id: int) -> SimpleNamespace:
+    allowed = SimpleNamespace(administrator=user_id == ADMIN, manage_guild=False)
+    return SimpleNamespace(id=user_id, guild_permissions=allowed)
+
+
+def _button(view: discord.ui.LayoutView, label: str) -> discord.ui.Button[Any]:
+    [button] = [
+        i for i in view.walk_children() if isinstance(i, discord.ui.Button) and i.label == label
+    ]
+    return button
+
+
+def _drawn(view: discord.ui.LayoutView) -> Card:
+    items = list(view.walk_children())
+    return Card(
+        "\n".join(i.content for i in items if isinstance(i, discord.ui.TextDisplay)),
+        tuple(str(i.label) for i in items if isinstance(i, discord.ui.Button)),
+    )
+
 
 @pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
 async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
+    await rule(_Chat(scene))
+
+
+@pytest.mark.parametrize("rule", FIRST_USE, ids=lambda rule: rule.__name__)
+async def test_a_person_is_asked_once_before_a_shared_connection_is_used(
+    scene: Scene, rule: Any
+) -> None:
     await rule(_Chat(scene))
 
 
@@ -499,7 +536,7 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
         )  # fmt: skip
         await store.add_share(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
-            state="approved", requested_by=scene.accounts[ADMIN],
+            requested_by=scene.accounts[ADMIN],
         )  # fmt: skip
     person = Person(scene.tenant_id, scene.accounts[MEMBER], "discord", str(MEMBER))
     card = await connect.sign_in_card(scene.deps, Actor(person, admin=False), conn, here=Here())
@@ -510,6 +547,3 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     await finish_sign_in(scene.deps, link)
     async with scene.runtime.sessionmaker() as session:
         assert await ready_turns(session) == [(scene.accounts[MEMBER], "333", _WORK)]
-        waiting = await queue.list_open(session, tenant_id=scene.tenant_id)
-    assert [request.kind for request in waiting] == ["tools"], "everyone has it"
-    assert await scene.admin_cards() == [], "it waits, and messages nobody"

@@ -7,8 +7,10 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
@@ -28,9 +30,9 @@ from daimon.adapters.slack.direct_messages import handle_direct_message
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings, SlackSettings
-from daimon.core.connections import connect, inbox, requests
+from daimon.core.confirmation import ConfirmationPrompt
+from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.chat_cards import follower, request_cards
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -46,11 +48,11 @@ from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.posted_controls import card_for_request
+from daimon.core.posted_controls import PostedCard, card_for_request
+from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.posted_controls.slack_blocks import build_card_blocks
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_owners, message_choices
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import agent_owners
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.credential_requests import (
@@ -83,6 +85,7 @@ from daimon.testing.connection_server import (
     ready_turns,
 )
 from daimon.testing.factories import make_tenant
+from daimon.testing.first_use_contract import FIRST_USE, Pressed, shared_by_admin
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.workflows import make_settings
@@ -242,43 +245,6 @@ class Scene:
         async with self.runtime.sessionmaker() as session:
             return await ready_turns(session)
 
-    async def admin_cards(self) -> list[dict[str, Any]]:
-        """One round of the cards to admins: each message the round posted."""
-        before = len(self.posted())
-
-        async def no_round() -> int:
-            return 0
-
-        async def nowhere(*_: object) -> None:
-            return None
-
-        await follower(
-            lambda: self.runtime.connections,
-            self.runtime.settings,
-            platform="slack",
-            send=card_sender(self.runtime),
-            links=nowhere,
-            workflow_round=no_round,
-        )()
-        return self.posted()[before:]
-
-    async def decide(self, user: str, request_id: uuid.UUID, action: str = "approve") -> None:
-        """A press on the card about a request."""
-        await press_run_card(
-            self.runtime,
-            {
-                "team": {"id": _TEAM},
-                "user": {"id": user},
-                "channel": {"id": "D_ADMIN"},
-                "container": {"message_ts": "1700000009.000900"},
-                "actions": [{"action_id": f"cnr:{request_id}:{action}"}],
-            },
-        )
-
-    async def open_requests(self) -> list[Any]:
-        async with self.runtime.sessionmaker() as session:
-            return await queue.list_open(session, tenant_id=self.tenant_id)
-
 
 @pytest.fixture
 async def scene(
@@ -398,16 +364,7 @@ class _Chat:
 
     async def card(self, row: CredentialRequestRow) -> Card:
         updates = _chat_updates(self.scene.slack)
-        blocks = updates[-1]["blocks"] if updates else self._posted(row)
-        return Card(
-            "\n".join(
-                part["text"]
-                for block in blocks
-                for part in (block.get("text"), *block.get("elements", []))
-                if part and part["type"] == "mrkdwn"
-            ),
-            tuple(button["text"]["text"] for button in _buttons(blocks)),
-        )
+        return _drawn(updates[-1] if updates else {"blocks": self._posted(row)})
 
     async def lapse(self) -> None:
         await retire_lapsed_sign_ins(self.scene.runtime)
@@ -432,6 +389,52 @@ class _Chat:
         link = next((n for n in self_links(scene) if n not in links), None)
         return Told("" if link else scene.private()[before:].strip(), link)
 
+    async def _pressed(
+        self, handle: Callable[[dict[str, Any]], Awaitable[None]], *presses: tuple[Who, str]
+    ) -> Pressed:
+        """The message posted last, pressed as it was posted."""
+        scene = self.scene
+        posted, told = scene.posted()[-1], list[str]()
+        for who, label in presses:
+            before = len(scene.private())
+            [action] = [b for b in _buttons(_blocks(posted)) if b["text"]["text"] == label]
+            user = ADMIN if who == "admin" else MEMBER
+            await handle(scene.click(user, action, channel=posted["channel"]))
+            told.append(scene.private()[before:].strip())
+        await drain_card_edits(1)
+        return Pressed(_drawn(posted), tuple(told), _drawn(_chat_updates(scene.slack)[-1]))
+
+    async def ask(self, prompt: ConfirmationPrompt, *presses: tuple[Who, str]) -> Pressed:
+        cards, before = self.scene.runtime.confirmations, len(self.scene.posted())
+        hook = cards.hook(
+            self.scene.slack.client, team_id=_TEAM, channel=_CHANNEL, thread_ts=_THREAD
+        )
+        waiting = asyncio.create_task(hook(prompt))
+        while len(self.scene.posted()) == before:
+            await asyncio.sleep(0.01)
+        pressed = await self._pressed(cards.handle_click, *presses)
+        return replace(pressed, result=await asyncio.wait_for(waiting, 5))
+
+    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+        scene = self.scene
+        assert await card_sender(scene.runtime)(scene.tenant_id, MEMBER, card)
+        assert scene.posted()[-1]["channel"] == MEMBER, "to the person themselves"
+        return await self._pressed(partial(press_run_card, scene.runtime), *presses)
+
+
+def _blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
+    inside = [b for part in message.get("attachments") or [] for b in part["blocks"]]
+    return [*(message.get("blocks") or []), *inside]
+
+
+def _drawn(message: dict[str, Any]) -> Card:
+    blocks = _blocks(message)
+    parts = [part for b in blocks for part in (b.get("text"), *b.get("elements", []))]
+    words = [part["text"] for part in parts if part and part["type"] == "mrkdwn"]
+    return Card(
+        "\n".join([shown_text(message), *words]), tuple(b["text"]["text"] for b in _buttons(blocks))
+    )
+
 
 def _buttons(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows = (block["elements"] for block in blocks if block["type"] == "actions")
@@ -440,6 +443,13 @@ def _buttons(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
 async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
+    await rule(_Chat(scene))
+
+
+@pytest.mark.parametrize("rule", FIRST_USE, ids=lambda rule: rule.__name__)
+async def test_a_person_is_asked_once_before_a_shared_connection_is_used(
+    scene: Scene, rule: Any
+) -> None:
     await rule(_Chat(scene))
 
 
@@ -489,7 +499,7 @@ async def test_a_private_chat_does_what_a_channel_does_and_goes_on(scene: Scene,
 
 _YES = ToolCall(
     tool_use_id="tu_1", server_name=DAIMON_MCP_SERVER_NAME, tool_name="use_my_connections",
-    input={"connection": "Example", "origin_context_id": str(uuid.uuid4())},
+    input={"connection": "Tracker", "origin_context_id": str(uuid.uuid4())},
 )  # fmt: skip
 _WRITE = ToolCall(
     tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "A bug"}
@@ -498,15 +508,15 @@ _WRITE = ToolCall(
 
 @pytest.mark.parametrize(
     ("call", "title"),
-    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
+    [(_YES, "Use Tracker?"), (_WRITE, "issues")],
     ids=["the first yes", "a tool that asks first"],
 )
 @pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
 async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
     scene: Scene, call: ToolCall, title: str, answer: int, result: str
 ) -> None:
-    await scene.press(MEMBER, await scene.card(MEMBER))
     chat = await _Private.of(scene)
+    await shared_by_admin(chat)
     chat.rooms.calls.append(call)
     asking = asyncio.create_task(
         handle_direct_message(
@@ -522,7 +532,7 @@ async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
             team_id=_TEAM,
         )  # fmt: skip
     )
-    while not (cards := [p for p in scene.posted() if "Approve" in repr(p)]):
+    while not (cards := [p for p in scene.posted() if p.get("attachments")]):
         assert not asking.done(), f"the card came before the answer: {scene.posted()}"
         await asyncio.sleep(0.01)
     [card] = cards
@@ -555,6 +565,7 @@ async def test_the_key_form_is_the_connect_form_of_this_card(scene: Scene) -> No
     expected = build_credential_modal(
         kind="connect", token=f"{row.token}:me", channel_id=_CHANNEL, message_ts=_CARD_TS,
         target=row.target, agent_name="helper",
+        note="Only you use this key, until Example is shared.",
     )  # fmt: skip
     assert view == expected and view["callback_id"] == "credential_request__connect"
 
@@ -603,7 +614,7 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
         )  # fmt: skip
         await store.add_share(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
-            state="approved", requested_by=scene.accounts[ADMIN],
+            requested_by=scene.accounts[ADMIN],
         )  # fmt: skip
     person = Person(scene.tenant_id, scene.accounts[MEMBER], "slack", MEMBER, _TEAM)
     card = await connect.sign_in_card(scene.deps, Actor(person, admin=False), conn, here=Here())
@@ -613,8 +624,6 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     link = next(link for link in self_links(scene) if link.startswith(_ROOT))
     await finish_sign_in(scene.deps, link)
     assert await scene.goes_on() == [(scene.accounts[MEMBER], _THREAD, _WORK)]
-    assert [request.kind for request in await scene.open_requests()] == ["tools"]
-    assert await scene.admin_cards() == [], "it waits, and messages nobody"
 
 
 async def test_a_sign_in_link_slack_would_not_take_is_told_to_the_presser(scene: Scene) -> None:
@@ -645,43 +654,3 @@ async def test_a_card_that_ran_out_is_marked_and_never_opens_the_form(scene: Sce
         )
     await scene.press(OWNER, row)
     assert not scene.forms() and scene.private() and scene.card_now()
-
-
-async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None:
-    row = await scene.card(MEMBER)
-    await scene.press(MEMBER, row)
-    conn = await scene.connection()
-    assert conn is not None
-    member = Person(scene.tenant_id, scene.accounts[MEMBER], "slack", MEMBER, _TEAM)
-    await requests.share(
-        scene.deps.changes, Actor(member, admin=False), conn.id, audience="everyone"
-    )
-    [request] = await scene.open_requests()
-    assert await scene.admin_cards() == [], "it waits, and messages nobody"
-    entry = await inbox.asked(scene.runtime.sessionmaker, scene.tenant_id, request.id)
-    assert entry is not None
-    [card] = request_cards(entry, asker=None, who=None, owner=None, web=None)
-    scene.clear()
-    await card_sender(scene.runtime)(scene.tenant_id, ADMIN, card)
-    [sent] = scene.posted()
-    scene.clear()
-    assert sent["channel"] == ADMIN and f"cnr:{request.id}:" in str(sent)
-    await scene.decide(MEMBER, request.id)
-    assert "Only an admin" in scene.private() and not scene.card_now()
-    scene.clear()
-    await scene.decide(ADMIN, scene.tenant_id, "stop-share")
-    assert "You won't get these any more" in scene.private() and not scene.card_now()
-    assert len(await scene.open_requests()) == 1, "the card still decides"
-    scene.clear()
-    await scene.decide(ADMIN, scene.tenant_id, "stop-publish")
-    assert "You won't get these any more" in scene.private()
-    async with scene.runtime.sessionmaker() as session:
-        account = scene.accounts[ADMIN]
-        assert await message_choices.is_off(session, account_id=account, kind="publish")
-    scene.clear()
-    await scene.decide(ADMIN, request.id, "decline")
-    assert scene.card_now()
-    scene.clear()
-    await scene.decide(ADMIN, request.id)
-    assert "already decided" in scene.private() and not scene.card_now()
-    assert await scene.open_requests() == []
