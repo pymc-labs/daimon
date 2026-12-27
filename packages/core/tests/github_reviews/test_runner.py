@@ -1653,6 +1653,40 @@ async def test_deleted_status_comment_does_not_hide_saved_answer_or_notice(
     assert f"<!-- daimon-ask:{ask_id} -->" in world.github.comments[100]
 
 
+@pytest.mark.parametrize(
+    ("reason", "posted"),
+    [("too_large", "too large"), ("moving", "changed while I read it")],
+)
+async def test_deleted_status_keeps_specific_pre_run_notice(
+    world: World, reason: str, posted: str
+) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        assert await store.note(db, ask_id, status_comment_id=100)
+    moved = 0
+
+    def github(request: httpx.Request) -> httpx.Response:
+        nonlocal moved
+        if (
+            request.method == "GET"
+            and request.url.path.endswith("/pulls/12")
+            and "diff" in request.headers.get("accept", "")
+        ):
+            if reason == "too_large":
+                return httpx.Response(406)
+            moved += 1
+            world.github.head = f"{moved:040x}"
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        world.http = http
+        await world.drain(world.runner(Model([])))
+    row = await world.row(ask_id)
+    assert row.state == "failed"
+    assert posted in world.github.comments[100]
+    assert f"<!-- daimon-ask:{ask_id} -->" in world.github.comments[100]
+
+
 async def test_github_failing_before_the_model_starts_costs_nothing(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([review_text()]))

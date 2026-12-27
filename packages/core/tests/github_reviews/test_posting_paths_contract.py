@@ -161,14 +161,6 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
             "_working",
             "text",
         ): "Fixed words use ask.kind, GitHub's commit id, and the operator's app name.",
-        (
-            "_work",
-            "f'No {what}: this repository or change is too large for me.'",
-        ): "Fixed words use only review or answer from ask.kind.",
-        (
-            "_work",
-            "f'No {what}: the pull request changed while I read it. Ask again when it settles.'",
-        ): "Fixed words use only review or answer from ask.kind.",
     }
     _require_known(sends, allowed_sends, "GitHub text sends")
     _require_known(say, allowed_say, "trusted status callers")

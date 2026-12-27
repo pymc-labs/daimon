@@ -707,14 +707,24 @@ class ReviewRunner:
         try:
             material = await self._gather(client, pr, trusted)
         except RepoTooLarge:
-            await self._say(ask, f"No {what}: this repository or change is too large for me.")
-            return await self._finish(ask, "failed", note="too large")
-        except _MovingHead:
-            await self._say(
-                ask,
-                f"No {what}: the pull request changed while I read it. Ask again when it settles.",
+            async with self.sm.begin() as db:
+                await store.note(db, ask.id, owner=self.owner, note="too large")
+            return await self._save_and_deliver(
+                ask, kind="notice",
+                payload={"body": f"No {what}: this repository or change is too large for me."},
+                result_state="failed",
             )
-            return await self._finish(ask, "failed", note="head kept moving")
+        except _MovingHead:
+            async with self.sm.begin() as db:
+                await store.note(db, ask.id, owner=self.owner, note="head kept moving")
+            return await self._save_and_deliver(
+                ask, kind="notice",
+                payload={
+                    "body": f"No {what}: the pull request changed while I read it. "
+                    "Ask again when it settles."
+                },
+                result_state="failed",
+            )
         async with self.sm.begin() as db:
             await store.note(
                 db,
