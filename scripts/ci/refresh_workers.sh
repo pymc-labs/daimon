@@ -80,8 +80,22 @@ if [ "$COMPOSE_FILE" = compose.workers.yml ]; then
       exit 1
     fi
   done
+  move
+else
+  move
+  # This file has no health checks, so `up` does not see a service that crashes. The slowest
+  # one loads for four minutes. Web exits 0 where it is not configured.
+  for probe in slack:8083/ web:8780/healthz; do
+    service=${probe%%:*}
+    get="import urllib.request; urllib.request.urlopen('http://localhost:${probe#*:}', timeout=5)"
+    for try in $(seq 90); do
+      docker compose exec -T "$service" python -c "$get" 2>/dev/null && break
+      [ "$(docker compose ps -a --format '{{.State}} {{.ExitCode}}' "$service")" != "exited 0" ] || break
+      [ "$try" != 90 ] || { echo "$service does not answer" >&2; exit 1; }
+      sleep 5
+    done
+  done
 fi
-move
 # Each release leaves about 1 GB behind, and a full disk breaks the next SSH sign-in.
 docker image prune -af >/dev/null || true
 echo "workers: $result"

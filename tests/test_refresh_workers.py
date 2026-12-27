@@ -47,6 +47,8 @@ if tool == "gcloud":
             shutil.copy(source.parent / name, args[-1])
 elif tool == "curl":
     sys.exit(7 if args[-1] in state["silent_urls"] else 0)
+elif tool == "sleep":
+    pass
 elif args[0] == "pull":
     sys.exit(1 if args[-1] in state["missing_images"] else 0)
 elif args[:2] == ["image", "inspect"]:
@@ -62,6 +64,10 @@ elif args[0] == "ps":
             print(urls if "--format" in args else f"workers-{c['number']}")
 elif args[0] == "logs":
     print(f"log of {args[-1]}")
+elif args[:2] == ["compose", "exec"]:
+    sys.exit(state["silent_services"].get(args[3]) is not None)
+elif args[:2] == ["compose", "ps"]:
+    print(state["silent_services"][args[-1]])
 elif args[:2] == ["compose", "config"]:
     print(image, pathlib.Path(file).read_text(), pathlib.Path("daimon.env").read_text())
 elif args[:2] == ["compose", "up"]:
@@ -96,7 +102,7 @@ class Machine:
         self.etc, self.bin, self.bucket = root / "etc", root / "bin", root / "bucket"
         for directory in (self.etc, self.bin, self.bucket):
             directory.mkdir()
-        for tool in ("docker", "gcloud", "curl"):
+        for tool in ("docker", "gcloud", "curl", "sleep"):
             (self.bin / tool).write_text(TOOL)
             (self.bin / tool).chmod(0o755)
         (self.bucket / OLD_FILE).write_text("one container per service")
@@ -108,6 +114,7 @@ class Machine:
             broken_images=[],
             missing_images=[],
             silent_urls=[],
+            silent_services={},
         )
 
     def set_secrets(self, value: str) -> None:
@@ -205,6 +212,26 @@ def test_without_the_new_compose_file_in_the_bucket_the_old_layout_is_used(
     assert status == 0, err
     assert f"::warning::{NEW_FILE} is not in the assets bucket" in out
     assert machine.containers() == [("discord", 1, "new"), ("slack", 1, "new")]
+
+
+@pytest.mark.parametrize(
+    ("service", "container", "answers"),
+    [
+        ("slack", "restarting 1", False),
+        ("web", "running 0", False),
+        ("web", "exited 0", True),  # not configured
+    ],
+)
+def test_in_the_old_layout_slack_and_web_are_asked_as_well(
+    running: Machine, service: str, container: str, answers: bool
+) -> None:
+    running.write_state(labels={}, silent_services={service: container})
+
+    status, out, err = running.deploy("new")
+
+    assert status == (0 if answers else 1), err
+    assert (f"{service} does not answer" in err) is not answers
+    assert ("workers: handed over" in out) is answers
 
 
 async def test_the_new_release_waits_beside_the_old_one_until_go(running: Machine) -> None:
