@@ -1233,10 +1233,11 @@ async def _maker(
         before is None
         or not same_steps(before, spec)
         or not await may_run(session, workflow, live.maker_account_id)
-        or await views.unreviewed(
-            session, workflow, live, await _budget(env, workflow.id), env.settings.tool_safety
-        )
     ):
+        return own
+    policy = await declared_policy(session, env.settings, workflow.tenant_id)
+    budget = await _budget(env, workflow.id)
+    if await views.unreviewed(session, workflow, live, budget, policy):
         return own
     return _Maker(live.maker_account_id, live)
 

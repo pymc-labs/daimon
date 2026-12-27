@@ -368,3 +368,32 @@ async def test_a_version_keeps_the_data_tools_it_was_published_with(
     assert version is not None, "it published"
     kept = (version.agent_tools or {})["reader"]
     assert "records/get_item" in kept, "its runs are held to what this publish saw"
+
+
+async def test_who_published_is_kept_by_what_the_server_declares(
+    db_session: AsyncSession,
+) -> None:
+    """An editor moves the schedule. The waiver covers the step because its tool is a read,
+    though it is named like a write."""
+    daily = {"id": "daily", "kind": "schedule", "cron": "0 9 * * *"}
+    step = _agent(tools=["records/fetch_and_store"])
+    world, env = await _world(db_session, step, triggers=[daily], untrusted_waiver="Our own items")
+    await service.publish(env, world.workflow_id, "")
+    tenant = await get_tenant(db_session, world.tenant_id)
+    assert tenant is not None, "the workflow's workspace exists"
+    other = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, tenant=tenant, account=other, platform="discord", external_id="U-editor"
+    )
+    await db_session.commit()
+    editor = replace(env, who=Who(world.tenant_id, other.id, admin=True))
+    draft = await service.get_draft(editor, world.workflow_id)
+    spec = draft.spec | {"triggers": [daily | {"cron": "0 7 * * *"}]}
+    await service.save_draft(editor, world.workflow_id, base_revision=draft.revision, spec=spec)
+    number = (await service.publish(editor, world.workflow_id, "")).live_version
+    assert number is not None, "it published"
+    version = await workflows.get_version(
+        db_session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=number
+    )
+    assert version is not None and version.published_by_account_id == other.id
+    assert version.maker_account_id == world.owner, "it still runs as who published the step"
