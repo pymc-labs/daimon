@@ -26,7 +26,9 @@ async def test_expired_hang_limit_names_the_wait() -> None:
 
     with stopped_clock() as clock:
         task = asyncio.create_task(blocked())
-        await clock.advance(HANG_LIMIT_S)
+        await clock.advance(HANG_LIMIT_S - 1)
+        assert not task.done()
+        await clock.advance(1)
         with pytest.raises(
             AssertionError, match="Timed out after 60 seconds waiting for a stopped event"
         ):
