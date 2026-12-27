@@ -298,7 +298,7 @@ async def test_archive_drops_rows_keyed_by_its_id(
         assert other is not None and other.revoked_at is None, "another agent's key stays"
 
 
-async def test_archive_ends_the_yeses_people_gave_the_agent(
+async def test_archive_ends_the_channels_kept_open_for_the_agent(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -321,9 +321,8 @@ async def test_archive_ends_the_yeses_people_gave_the_agent(
     )
 
     async with db_session_factory() as s:
-        now = datetime.now(UTC)
-        left = [bool(await connection_consents.held(s, key, now=now)) for key in keys]
-    assert left == [False, True], "a yes for another agent stays"
+        left = [bool(await connection_consents.held(s, key)) for key in keys]
+    assert left == [False, True], "another agent's stays"
 
 
 async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outside_it(

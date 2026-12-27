@@ -241,8 +241,8 @@ async def prepare_authorization(
 
     A client in `clients` that lists the MCP server and is configured for the
     authorization server's host is used as is, with its endpoint overrides,
-    scope, `offline_access` and its choice about `resource`; any other server
-    gets a dynamically registered client exactly as before.
+    scope and its choice about `resource`; any other server gets a dynamically
+    registered client. Either asks for `offline_access` when the server offers it.
 
     A link opened twice reuses the client the first open registered, so the
     code the provider issues is always exchanged as the client that asked for
@@ -255,7 +255,7 @@ async def prepare_authorization(
     resource_scopes = discovery.resource.scopes_supported if discovery.resource else None
     resource = discovery.resource.resource if discovery.resource else None
     if preregistered is None:
-        scope = " ".join(resource_scopes) if resource_scopes else None
+        scope = requested_scope(resource_scopes, metadata.scopes_supported)
         client = await register_client(
             http, metadata, redirect_uri=flow.redirect_uri, client_name=CLIENT_NAME, scope=scope
         )

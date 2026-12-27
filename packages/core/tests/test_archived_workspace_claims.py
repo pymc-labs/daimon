@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 from daimon.core._models import LeadIntakeConfig, WorkflowRun, WorkflowWait
-from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores import lead_intake_notices, workflow_runs, workflow_waits
@@ -36,25 +35,6 @@ _AGENT: dict[str, Any] = {
     "a": {"kind": "agent", "instructions": "Do it", "next": "f"},
     "f": {"kind": "finish", "output": "${{ steps.a.output }}"},
 }
-
-
-async def _connection_request(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
-    tenant = await make_tenant(session)
-    connection = await _docs_connection(session, tenant.id)
-    await requests.open_request(
-        session, tenant_id=tenant.id, kind="tools", connection_id=connection.id,
-        payload={"tools": ["find"]}, requested_by=None,  # type: ignore[arg-type]
-    )  # fmt: skip
-    await session.commit()
-
-    async def claim(s: AsyncSession) -> set[uuid.UUID]:
-        # The claim marks its rows, so a fresh `now` past the lapse reads them again.
-        rows = await requests.claim_uncarded(
-            s, platform="discord", now=NOW + timedelta(minutes=1) * _Later.next()
-        )
-        return {r.tenant_id for r in rows}
-
-    return tenant.id, claim
 
 
 async def _run_ask(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
@@ -134,7 +114,6 @@ async def _docs_connection(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
 
 
 CASES: dict[str, Setup] = {
-    "connection request card": _connection_request,
     "connection run ask": _run_ask,
     "publish request card": _publish_request,
     "lead intake notices": _lead_intake,
@@ -239,7 +218,6 @@ _FILTERED = {
     "stores/channel_budgets.py": ["list_alert_budgets"],
     "channel_budget_notice.py": ["claim_budget_alert_post"],
     "stores/workflow_publish_requests.py": ["_on", "claim_uncarded", "claim_untold"],
-    "stores/connection_requests.py": ["_on", "claim_uncarded", "claim_untold"],
     "stores/connection_run_asks.py": ["claim_uncarded"],
     "stores/lead_intake_notices.py": ["configured_tenants"],
     "stores/workflow_triggers.py": [
@@ -291,10 +269,6 @@ _EXEMPT: dict[tuple[str, str], str] = {
         "unlisted",
     ): "asks a connected tool server for its tools; no chat post",
     ("stores/connection_moves.py", "unopened"): "opens tool servers; no chat post",
-    (
-        "stores/connection_run_asks.py",
-        "fail_allowed",
-    ): "marks asks failed; the claim that cards them is filtered",
     ("stores/mux_state.py", "link_legacy_thread_sessions"): "a one-time link of old rows",
     (
         "stores/thread_sessions.py",

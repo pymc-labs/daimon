@@ -99,7 +99,6 @@ from daimon.core.skills.pipeline import run_skill_sync
 from daimon.core.skills.sync import summarize_failed_imports
 from daimon.core.slack_files import fetch_slack_file
 from daimon.core.stores import credential_requests as credential_requests_store
-from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow, RepoAccessProof
 from mux.errors import ScopeViolation
 from slack_sdk.errors import SlackApiError
@@ -699,7 +698,6 @@ async def _attach_skills_to_requested_agent(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     outcomes: list[ResourceOutcome],
-    by: uuid.UUID,
 ) -> SkillAttachOutcome:
     """Attach the just-imported skills to the agent this request named.
 
@@ -760,8 +758,6 @@ async def _attach_skills_to_requested_agent(
             records=runtime.sessionmaker,
         )
 
-    async with runtime.sessionmaker.begin() as session:
-        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=by)
     try:
         await update_agent_with_version_retry(
             runtime.anthropic,
@@ -1078,7 +1074,6 @@ async def run_skill_repo_credential_submission(
             tenant_id=consumed.tenant_id,
             agent_id=consumed.agent_id,
             outcomes=imported,
-            by=consumed.account_id,
         )
         log.info(
             "credential_request.skill_repo.attach",

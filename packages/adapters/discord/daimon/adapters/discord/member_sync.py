@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import structlog
 from daimon.adapters.discord._guild_identity import tenant_of as tenant_of
 from daimon.adapters.discord.checks import is_member_guild_admin
-from daimon.core.connections import requests as connection_requests
+from daimon.core.connections import manage
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.file_grants import end_for_member, end_for_tenant
@@ -90,7 +90,7 @@ class MemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
-                await connection_requests.forget_left(
+                await manage.forget_left(
                     session,
                     tenant_id=tenant_id,
                     platform="discord",
@@ -113,7 +113,7 @@ class MemberSync:
                 workspace_name=guild.name,
                 now=self._clock(),
             )
-            await connection_requests.forget_absent(
+            await manage.forget_absent(
                 session, tenant_id=tenant_id, platform="discord", present=members.keys()
             )
         log.info("discord.members.reloaded", guild_id=str(guild.id), members=len(members))
@@ -165,7 +165,7 @@ class MemberSync:
             await members_store.delete_member(
                 session, tenant_id=tenant_id, platform_user_id=str(user_id), now=self._clock()
             )
-            await connection_requests.forget_left(
+            await manage.forget_left(
                 session, tenant_id=tenant_id, platform="discord", user_ids=[str(user_id)]
             )
 

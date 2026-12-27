@@ -109,7 +109,7 @@ def connection_messages_router(runtime: WebRuntime) -> APIRouter:
     async def switch(kind: messages.Kind, body: Switch, caller: User) -> Settings:  # pyright: ignore[reportUnusedFunction]
         actor = await asker_of(runtime, caller)
         async with runtime.sessionmaker.begin() as db:
-            done = await messages.turn(db, actor, kind, on=body.on)
+            done = await messages.turn(db, runtime.settings, actor, kind, on=body.on)
         return await settle(actor, f"messages_{'on' if body.on else 'off'}", done)
 
     @router.get("/{kind}/admins")

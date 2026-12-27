@@ -83,8 +83,10 @@ async def run_request_expiry_poller(
     post: PostExpiry,
     should_stop: Callable[[], bool],
     retire_form: RetireForm | None = None,
+    retire_sign_ins: Callable[[], Awaitable[object]] | None = None,
     interval_s: float = 60.0,
 ) -> None:
+    """`retire_sign_ins` draws the connection cards whose sign-in link ran out unused."""
     while not should_stop():
         try:
             await poll_expired_requests_once(sessionmaker, platform=platform, post=post)
@@ -95,4 +97,9 @@ async def run_request_expiry_poller(
                 await retire_expired_forms_once(sessionmaker, platform=platform, retire=retire_form)
             except Exception:
                 _log.exception("credential_request.expiry_poll_failed", platform=platform)
+        if retire_sign_ins is not None:
+            try:
+                await retire_sign_ins()
+            except Exception:
+                _log.exception("connection.sign_in_expiry_poll_failed", platform=platform)
         await asyncio.sleep(interval_s)

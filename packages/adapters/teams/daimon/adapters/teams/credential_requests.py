@@ -50,7 +50,7 @@ from daimon.core.agent_pins import (
 from daimon.core.agent_reach import load_target_facts
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.connections import connect
-from daimon.core.connections.connect_card import CONNECT_KINDS, Choice
+from daimon.core.connections.connect_card import CONNECT_KINDS, Choice, key_note
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_env_import_rejected
@@ -259,7 +259,7 @@ def credential_form(
     body.append(_secret_input(row.kind))
     facts = teams_wording(card_for_request(row, state="requested")).facts
     if row.kind == "connect":
-        facts = (f"Everyone who uses {row.target} through Daimon uses this key.",)
+        facts = (key_note(row, choice),)
     if row.kind == "skill_repo":
         facts = ("Skill repo only — the working repo does not change.", *facts)
     if row.kind in _REPO_KINDS:
@@ -859,7 +859,6 @@ class TeamsCredentialRequests:
                 tenant_id=consumed.tenant_id,
                 agent_id=consumed.agent_id,
                 outcomes=imported,
-                by=consumed.account_id,
             )
             log.info(
                 "teams.credential.skill_repo_imported",

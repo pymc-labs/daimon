@@ -1,7 +1,7 @@
 {
   "description": [
-    "Share an agent so people can use it from their coding tool. The person confirms on a",
-    "card. Then an admin's share applies at once; anyone else's waits for an admin."
+    "Share an agent so people can use it from their coding tool. Whoever may",
+    "change the agent can. The person confirms on a card, and it applies at once."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -197,7 +197,7 @@ async def test_a_start_lets_in_company_data_and_outlives_a_provider_that_is_down
     )
     async with app.router.lifespan_context(app), committing_sessionmaker() as session:
         (conn,) = await list_connections(session, tenant_id=tenant.id)
-    assert (conn.approve_until is None) is provider_down, "else the scheduler lets it in"
+    assert conn.preapproved, "an operator's own server asks nobody first"
 
 
 def test_factory_accepts_valid_settings() -> None:

@@ -9,6 +9,7 @@ protocol version and the server's capabilities. Synthetic: every name and text.
 
 from __future__ import annotations
 
+import gzip
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -16,13 +17,14 @@ from typing import Final, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from daimon.core._models import CredentialRequest, TaskContinuation
-from daimon.core.connections import connect
+from daimon.core._models import ConnectionRunAsk, CredentialRequest, TaskContinuation
+from daimon.core.connections import connect, sign_in
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Step
 from daimon.core.stores import mcp_oauth_flows as flows
+from daimon.core.stores.connection_run_asks import RunAskRow
 from daimon.core.stores.credential_requests import peek_credential_request
-from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.domain import CredentialRequestRow, McpOAuthFlowRow
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +68,18 @@ class ConnectionServer:
     """What the server tells of using it when it opens, as the public one does."""
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Like a real server, it compresses a body that has one when the caller accepts gzip."""
+        answer = self._answer(request)
+        if "gzip" not in request.headers.get("accept-encoding", "") or not answer.content:
+            return answer
+        headers = {k: v for k, v in answer.headers.items() if k.lower() != "content-length"}
+        return httpx.Response(
+            answer.status_code,
+            headers={**headers, "content-encoding": "gzip"},
+            content=gzip.compress(answer.content),
+        )
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         if isinstance(self.answer, Exception):
             raise self.answer
         if self.answer is not None:
@@ -128,8 +142,8 @@ async def public_address(_host: str, _port: int) -> str:
     return "93.184.216.34"
 
 
-async def finish_sign_in(deps: CallDeps, link: str) -> Step:
-    """The person signs in behind the link a press gave them, and comes back."""
+async def _authorized(deps: CallDeps, link: str) -> McpOAuthFlowRow:
+    """The server's authorization endpoint is known to the flow behind the link."""
     state = parse_qs(urlsplit(link).query)["state"][0]
     async with deps.upstream.sessions.begin() as session:
         flow = await flows.save_flow_client(
@@ -143,20 +157,50 @@ async def finish_sign_in(deps: CallDeps, link: str) -> Step:
             resource=None,
             scope=None,
         )
-        assert flow is not None
+    assert flow is not None
+    return flow
+
+
+def _token_server() -> httpx.AsyncClient:
+    wire = httpx.MockTransport(lambda _r: httpx.Response(200, json={"access_token": "at"}))
+    return httpx.AsyncClient(transport=wire)
+
+
+async def finish_sign_in(deps: CallDeps, link: str) -> Step:
+    """The person signs in behind the link a card press gave them, and comes back."""
+    flow = await _authorized(deps, link)
+    async with deps.upstream.sessions() as session:
         row = await peek_credential_request(session, token=flow.request_token)
     assert row is not None
-    wire = httpx.MockTransport(lambda _r: httpx.Response(200, json={"access_token": "at"}))
-    async with httpx.AsyncClient(transport=wire) as http:
-        return await connect.signed_in(
-            deps, http, flow=flow, row=row, code="c", configured_client=False
-        )
+    async with _token_server() as http:
+        return await connect.signed_in(deps, http, flow=flow, row=row, code="c")
+
+
+async def finish_own_sign_in(deps: CallDeps, link: str) -> None:
+    """The person signs in behind a link `sign_in.start_sign_in` gave them, and comes back."""
+    flow = await _authorized(deps, link)
+    assert deps.upstream.fernet is not None
+    async with _token_server() as http:
+        await sign_in.complete(
+            http, flow=flow, code="c", fernet=deps.upstream.fernet,
+            now=deps.upstream.clock(), session_factory=deps.upstream.sessions,
+        )  # fmt: skip
 
 
 async def request_cards(session: AsyncSession) -> list[CredentialRequestRow]:
     """Every card a person was asked with, oldest first."""
     rows = await session.scalars(select(CredentialRequest).order_by(CredentialRequest.created_at))
     return [CredentialRequestRow.model_validate(row) for row in rows]
+
+
+async def run_asks(session: AsyncSession, *, kind: str, place_id: str) -> list[RunAskRow]:
+    """What a routine, watch or workflow was refused, and where each ask stands, oldest first."""
+    rows = await session.scalars(
+        select(ConnectionRunAsk)
+        .where(ConnectionRunAsk.kind == kind, ConnectionRunAsk.place_id == place_id)
+        .order_by(ConnectionRunAsk.created_at)
+    )
+    return [RunAskRow.model_validate(row) for row in rows]
 
 
 async def ready_turns(session: AsyncSession) -> list[tuple[uuid.UUID, str | None, str | None]]:
@@ -173,9 +217,11 @@ __all__ = [
     "URL",
     "ConnectionServer",
     "Wants",
+    "finish_own_sign_in",
     "finish_sign_in",
     "public_address",
     "ready_turns",
     "request_cards",
+    "run_asks",
     "tool",
 ]

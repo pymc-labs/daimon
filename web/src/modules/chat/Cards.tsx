@@ -32,8 +32,10 @@ function Settled({ icon, label, children, tone }: { icon: LucideIcon; label: str
 const frame = "rounded-xl border bg-background p-4"
 
 function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind: "approval" }> }) {
+  // A card with its own words for yes and no is not an approval of one call.
+  const [yes, no] = card.buttons ?? [card.always_allowed ? "Approve once" : "Approve", "Deny"]
   if (card.state !== "pending") {
-    const [label, icon] = card.state === "denied" ? ["Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : ["Approved once", ShieldCheck] as const
+    const [label, icon] = card.state === "denied" ? [card.footer ?? card.buttons?.[1] ?? "Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : [card.buttons ? "Approved" : "Approved once", ShieldCheck] as const
     return <Settled icon={icon} label={label} tone={card.state === "denied" ? "no" : "ok"}>{card.title.replace(/\?$/, "")}</Settled>
   }
   return (
@@ -65,9 +67,9 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
             </details>
           )}
           <div className="mt-3 flex flex-wrap gap-2">
-            <Button size="sm" disabled={busy} onClick={() => onAnswer({ answer: "approve" })}>{card.always_allowed ? "Approve once" : "Approve"}</Button>
+            <Button size="sm" disabled={busy} onClick={() => onAnswer({ answer: "approve" })}>{yes}</Button>
             {card.always_allowed && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAnswer({ answer: "always" })}>Always allow</Button>}
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAnswer({ answer: "deny" })}>Deny</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAnswer({ answer: "deny" })}>{no}</Button>
           </div>
         </div>
       </div>

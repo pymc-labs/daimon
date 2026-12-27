@@ -450,9 +450,9 @@ class McpOAuthSettings(BaseModel):
             "scope (space-separated; replaces the scopes the MCP server publishes) and "
             "send_resource (default true; false leaves the RFC 8707 resource parameter out "
             "of sign-in and refresh). A sign-in uses an entry only when its MCP server is "
-            "listed and its authorization server is on that host; it then also asks for "
-            "offline_access when the authorization server offers it. Every other sign-in "
-            "registers a client dynamically. Default: [] (always register)."
+            "listed and its authorization server is on that host. Every other sign-in "
+            "registers a client dynamically. Either asks for offline_access when the "
+            "authorization server offers it. Default: [] (always register)."
         ),
     )
 

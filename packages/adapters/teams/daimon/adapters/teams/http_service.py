@@ -482,7 +482,6 @@ def create_teams_http_service(
             runtime.settings,
             platform="teams",
             send=send_card,
-            links=workflow_cards.web_at(runtime),
             workflow_round=chat_cards.follower(
                 runtime.sessionmaker,
                 runtime.settings,

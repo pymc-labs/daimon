@@ -77,23 +77,41 @@ async def test_a_list_holds_what_the_reader_reaches_and_shares_only_for_who_mana
     assert all(e.status == "ready" for e in adder) and wiki.key == "wiki"
 
 
-async def test_a_reader_who_only_reaches_a_connection_sees_it_ready_unless_paused(
+async def test_a_list_says_what_the_reader_still_has_to_say_yes_to(scene: Scene) -> None:
+    await scene.build()
+    await scene.share_with_everyone(yes=False)
+    reader = Actor(scene.colleague, admin=False)
+
+    async def shown(actor: Actor) -> list[tuple[str, bool]]:
+        found = await listing(scene.sessions, actor, now=NOW)
+        return [(entry.status, entry.needs_yes) for entry in found]
+
+    assert await shown(Actor(scene.adder, admin=False)) == [("ready", False)], "never the adder"
+    assert await shown(reader) == [("ready", True)]
+    await scene.say_yes()
+    assert await shown(reader) == [("ready", False)]
+    await scene.pause()
+    assert await shown(reader) == [("paused", False)]
+
+
+async def test_before_the_yes_a_connection_shows_its_name_and_nothing_it_can_do(
     scene: Scene,
 ) -> None:
     await scene.build()
-    await scene.share_with_everyone()
-    await scene.approve("search", "full")  # "delete" still waits
+    await scene.share_with_everyone(yes=False)
     reader = Actor(scene.colleague, admin=False)
+    await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)
+    scene.server.methods.clear()
 
-    (adder,) = await listing(scene.sessions, Actor(scene.adder, admin=False), now=NOW)
-    (member,) = await listing(scene.sessions, reader, now=NOW)
-    async with scene.sessions.begin() as session:
-        await store.set_paused(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
-        )
-    (paused,) = await listing(scene.sessions, reader, now=NOW)
+    before = await detail(scene.deps, reader, scene.conn.id)
+    assert before is not None and before.entry.needs_yes and not before.can_stop
+    assert (before.tools, before.skills, before.knowledge) == ((), (), ())
+    assert scene.server.methods == [], "its server hears nothing of them"
 
-    assert (adder.status, member.status, paused.status) == ("review", "ready", "paused")
+    await scene.say_yes()
+    after = await detail(scene.deps, reader, scene.conn.id)
+    assert after is not None and after.can_stop and not after.entry.needs_yes
+    assert [t.name for t in after.tools] == ["delete", "search"]
 
 
 async def test_a_connection_that_needs_a_key_says_so_to_everyone_who_reaches_it(
@@ -111,18 +129,18 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "full")
+    await scene.set_level("delete", "none")
 
     owner = await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)
     member = await detail(scene.deps, Actor(scene.colleague, admin=False), scene.conn.id)
 
     assert owner is not None and member is not None
-    assert [(t.name, t.level) for t in owner.tools] == [("delete", None), ("search", "full")]
+    assert [(t.name, t.level) for t in owner.tools] == [("delete", "none"), ("search", "full")]
     assert [s.uri for s in owner.skills] == [SKILL_URI]
     assert owner.knowledge == member.knowledge == (("FAQ", "docs://faq"),)
-    assert (owner.can_edit, owner.can_review) == (True, False)
+    assert (owner.can_edit, owner.can_set_tools) == (True, False)
     assert [t.name for t in member.tools] == ["search"], "only what they may use now"
-    assert member.skills == ()
+    assert member.skills == owner.skills
     assert (member.can_edit, member.can_resume, member.entry.shares) == (False, False, ())
     assert scene.server.methods.count("tools/list") == 1, "the listing was asked once"
 
@@ -138,7 +156,7 @@ async def test_a_connection_the_reader_does_not_reach_is_hidden_or_shown_without
     admin = await detail(scene.deps, Actor(scene.adder, admin=True), wiki.id)
 
     assert outsider is None and missing is None
-    assert admin is not None and admin.can_edit and admin.can_review
+    assert admin is not None and admin.can_edit and admin.can_set_tools
     assert scene.server.methods == [], "an admin who does not reach it does not ask the server"
 
 
@@ -151,7 +169,11 @@ async def test_a_missing_sign_in_is_noted_and_a_pause_is_shown(
     signed_out = await detail(scene.deps, actor, scene.conn.id)
     async with scene.sessions.begin() as session:
         await store.set_paused(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
+            session,
+            tenant_id=scene.conn.tenant_id,
+            connection_id=scene.conn.id,
+            paused=True,
+            by=actor.person.account_id,
         )
     paused = await detail(scene.deps, actor, scene.conn.id)
 
@@ -160,26 +182,3 @@ async def test_a_missing_sign_in_is_noted_and_a_pause_is_shown(
     assert signed_out.note == "Sign in to Docs first." and not signed_out.can_resume
     assert paused.note is not None and "paused" in paused.note, "the refusal is told in words"
     assert paused.can_resume and paused.entry.status == "paused"
-
-
-async def test_an_admin_sees_the_tools_of_a_connection_nobody_added_before_anyone_has_it(
-    scene: Scene,
-) -> None:
-    """Nobody tries it out, so the server is asked as the admin who opens it: its tools show, and
-    wait for an admin."""
-    await scene.build()
-    async with scene.sessions.begin() as session:
-        nobodys = await store.create_connection(
-            session, tenant_id=scene.conn.tenant_id, key="pack", name="Pack",
-            url="https://pack.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
-        )  # fmt: skip
-
-    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
-    assert member is None and scene.server.methods == [], "a member neither sees nor asks it"
-    admin = await detail(scene.deps, Actor(scene.adder, admin=True), nobodys.id)
-
-    assert admin is not None and admin.entry.status == "review"
-    assert [(t.name, t.level) for t in admin.tools] == [("delete", None), ("search", None)]
-    assert "tools/call" not in scene.server.methods
-    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
-    assert member is None, "looking opened nothing"

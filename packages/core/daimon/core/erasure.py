@@ -32,8 +32,8 @@ from daimon.core.stores import (
     artifact_pages,
     away,
     company_data_changes,
+    connection_approvals,
     connection_consents,
-    connection_requests,
     connections,
     credential_requests,
     direct_messages,
@@ -764,14 +764,14 @@ ERASABLE: tuple[Erasable, ...] = (
         ),
         tables=prompt_backups.TABLES,
     ),
-    # A person's open requests go and the decided ones lose their chat user id; a share made
-    # to the person goes. The workspace's connections stay: only who added them is cleared.
+    # A person's yeses and the shares made to them go. The workspace's connections stay: only who
+    # added them is cleared.
     replace(
         by_account(
-            "connection_requests",
-            (connection_requests.count_for_account, connection_requests.erase_for_account),
+            "connection_approvals",
+            (connection_approvals.count_for_account, connection_approvals.delete_for_account),
         ),
-        tables=connection_requests.TABLES,
+        tables=connection_approvals.TABLES,
     ),
     replace(
         by_account(
