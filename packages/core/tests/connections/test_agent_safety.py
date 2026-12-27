@@ -451,6 +451,7 @@ async def test_a_card_in_front_of_people_from_outside_only_opens_or_closes_there
     """A turn held to its channel has this one card of those that manage connections, and it says
     nothing of who has the connection. Whoever is no admin learns nothing of a name."""
     world = await _on_discord(committing_sessionmaker, monkeypatch, permissions)
+    await world.set("audience_hold", "on")
     async with world.sessions.begin() as s:
         for name in ("Tracker", "Tracker"):
             await store.create_connection(

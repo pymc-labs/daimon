@@ -50,7 +50,7 @@ from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.stores import connection_approvals, connection_consents
+from daimon.core.stores import connection_approvals, connection_consents, connection_openings
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -78,6 +78,10 @@ ConnectionStatus = Literal["ready", "needs_key", "paused", "withdrawn"]
 
 SPACES_ONLY: Final = "This connection can only be shared with a Space."
 ONLY_THE_TEAM: Final = "Only the team can share with everyone. Ask an admin."
+ONLY_ADMIN_WIDENS: Final = (
+    "This connection is open in channels where people from outside read, so only an admin can "
+    "share it with everyone. Ask an admin."
+)
 ADMIN_PAUSED: Final = "An admin paused this connection. Ask an admin to turn it on again."
 _BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
 
@@ -232,6 +236,19 @@ async def _audience_problem(
     return None
 
 
+async def widening_refusal(
+    session: AsyncSession, actor: Actor, conn: ConnectionRow, audience: Audience
+) -> Refused | None:
+    """Sharing with everyone makes what is open in a channel work for the people from outside who
+    read there: only an admin does that."""
+    if audience != "everyone" or actor.admin:
+        return None
+    opened = await connection_openings.list_channels(
+        session, tenant_id=conn.tenant_id, connection_id=conn.id
+    )
+    return Refused(ONLY_ADMIN_WIDENS) if opened else None
+
+
 async def share(
     deps: Deps,
     actor: Actor,
@@ -277,6 +294,8 @@ async def share_in(
         return Refused(f"The person who added {conn.name} already reaches it.")
     if conn.withdrawn:
         return Refused(f"{conn.name} is not set up any more. Ask whoever runs Daimon.")
+    if (widening := await widening_refusal(session, actor, conn, audience)) is not None:
+        return widening
     if conn.kept_to_spaces:
         if space_id is None:
             return Refused(SPACES_ONLY)

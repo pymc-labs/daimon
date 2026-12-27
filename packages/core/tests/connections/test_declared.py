@@ -54,7 +54,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..stores.test_discord_raw_facts import FACTS
 from ..test_door_selection import REVISE
 from .conftest import World
-from .support import NOW
+from .support import NOW, rooms_on
 from .test_agent_use import DM, ROOM
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -436,6 +436,7 @@ async def test_a_data_server_is_shared_with_a_space_and_nobody_else(place: Place
         place.deps, place.admin, conn.id, audience="person", person_id=place.outsider.account_id
     )
     assert named == only
+    await rooms_on(place.deps.sessions, place.tenant_id)
     opened = await openings.set_outside(
         place.deps, place.admin, conn.id, channel=Channel("discord", "100"), outside=True
     )

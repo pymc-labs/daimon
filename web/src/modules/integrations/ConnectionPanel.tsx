@@ -183,7 +183,12 @@ function Preapproved({ c }: { c: Connection }) {
 function Shares({ c }: { c: Connection }) {
   const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), () => toast("Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+  return (
+    <>
+      <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+      {!c.spaces_only && c.outside?.open_in.length ? <p className="mt-2 text-xs text-muted-foreground">Sharing with everyone lets people from outside use it where it is open.</p> : null}
+    </>
+  )
 }
 
 function SignInRow({ c }: { c: Connection }) {

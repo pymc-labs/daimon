@@ -249,6 +249,8 @@ async def _opening(on: _Reading, conn: ConnectionRow, outside: bool) -> str | Re
     if isinstance(channel, Refused):
         return channel
     async with on.sessions() as session:
+        if (no := await openings.setting_refusal(session, on.tenant_id, on.platform)) is not None:
+            return no
         shares = await shares_of(session, conn)
         if outside and (refusal := openings.refusal(conn, shares)) is not None:
             return refusal
@@ -272,6 +274,12 @@ async def _share(on: _Reading, sent: _Share) -> ConnectionCard | Refused:
         return conn
     if conn.kept_to_spaces and (sent.people or sent.everyone):
         return Refused(manage.SPACES_ONLY)
+    async with on.sessions() as session:
+        audience = "everyone" if sent.everyone else "person"
+        if (
+            widening := await manage.widening_refusal(session, on.actor, conn, audience)
+        ) is not None:
+            return widening
     who = await on.audience(sent)
     if isinstance(who, Refused):
         return who

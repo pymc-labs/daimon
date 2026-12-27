@@ -865,6 +865,7 @@ async def test_an_admin_opens_a_connection_in_the_channel_they_ask_in(scene: Sce
     """Its card says where and who can use it then, also of one that only some have. A member's
     press is refused, whatever they name."""
     conn = await scene.connection()
+    await scene.turns.feature("audience_hold", "on")
     opened, closed = [{"connection": "Tracker", "outside": on} for on in (True, False)]
     await scene.turns.turn(dm=False)
     in_here = "in this channel and its threads while people from outside read there."

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 import pytest
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.connections import manage, openings
-from daimon.core.connections.model import ADMIN_ONLY, GONE, Done, Refused
+from daimon.core.connections.model import ADMIN_ONLY, GONE, Actor, Done, Person, Refused
 from daimon.core.connections.openings import Openings, set_outside, set_outside_from_web
 from daimon.core.stores import connection_openings
 from daimon.core.stores import connections as store
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import Audience, ConnectionRow, SignIn
 from daimon.core.stores.platform_names import (
@@ -18,13 +21,18 @@ from daimon.core.stores.platform_names import (
     upsert_channel_names,
 )
 from daimon.core.stores.security_audit import list_events
-from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_account, make_tenant
 
 from .conftest import World
-from .support import named_space
+from .support import NOW, named_space, rooms_on
 
 HERE = Channel("discord", "100")
+
+
+@pytest.fixture(autouse=True)
+async def _rooms_known(world: World) -> None:
+    await rooms_on(world.deps.sessions, world.tenant_id)
 
 
 async def _docs(world: World, *, sign_in: SignIn = "none") -> ConnectionRow:
@@ -125,8 +133,11 @@ async def test_the_web_app_offers_the_channels_people_from_outside_read(world: W
             names={"100": ChannelSighting("acme"), "200": ChannelSighting("team")},
             **ids,
         )
-        for channel_id in ("100", "300"):
-            await mark_channel_shared(session, channel_id=channel_id, source="platform", **ids)
+        read = {"100": True, "200": False, "300": True}
+        await publish_facts(
+            session, tenant_id=tenant.id, now=NOW, fresh_until=NOW + timedelta(minutes=3),
+            rooms={ch: StoredRoom(RoomFacts(contained=out, narrow=False)) for ch, out in read.items()},
+        )  # fmt: skip
     found = await openings.openings(world.deps.sessions, conn)
     assert found == Openings({}, {"100": "acme"}), "neither the team's own nor one with no name"
 
@@ -148,3 +159,55 @@ async def test_the_web_app_offers_the_channels_people_from_outside_read(world: W
     found = await openings.openings(world.deps.sessions, conn)
     assert (set(found.open_in), found.choices) == ({"100"}, {}), "it is gone and still listed"
     assert isinstance(await change("100", False), Done) and await _open(world, conn) == []
+
+
+async def test_discord_opens_nothing_until_rooms_with_outside_people_is_on(world: World) -> None:
+    """Discord says which channels people from outside read only with that setting on. Closing
+    waits for it too; Slack and Teams need nothing."""
+    conn = await _docs(world)
+    on = await set_outside(world.deps, world.admin, conn.id, channel=HERE, outside=True)
+    assert isinstance(on, Done)
+    for value in ("off", "shadow"):
+        await rooms_on(world.deps.sessions, world.tenant_id, value)
+        for outside in (True, False):
+            by_admin = await set_outside(
+                world.deps, world.admin, conn.id, channel=HERE, outside=outside
+            )
+            assert by_admin == Refused(openings.NEEDS_ROOMS_SETTING), (value, outside)
+        by_web = await set_outside_from_web(
+            world.deps, world.admin, conn.id, channel_id="100", outside=False
+        )
+        assert by_web == Refused(openings.NEEDS_ROOMS_SETTING)
+        assert await _open(world, conn) == ["100"], "nothing changed"
+
+    async with world.deps.sessions.begin() as session:
+        slack = await make_tenant(session, platform="slack")
+        asker = Actor(
+            Person(slack.id, (await make_account(session, tenant=slack)).id, "slack", "U1"),
+            admin=True,
+        )
+        there = await store.create_connection(
+            session, tenant_id=slack.id, key="docs", name="Docs",
+            url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
+        )  # fmt: skip
+    where = Channel("slack", "C1")
+    done = await set_outside(world.deps, asker, there.id, channel=where, outside=True)
+    assert isinstance(done, Done), "the setting is Discord's"
+
+
+async def test_only_an_admin_shares_with_everyone_what_is_open_in_a_channel(world: World) -> None:
+    """Everyone's share makes it work for people from outside where it is open."""
+    conn = await _docs(world)
+    for who in (world.member, world.admin):
+        done = await manage.share(world.deps, who, conn.id, audience="person",
+                                  person_id=world.other_member.person.account_id)  # fmt: skip
+        assert isinstance(done, Done), "a person is shared with as before"
+    await set_outside(world.deps, world.admin, conn.id, channel=HERE, outside=True)
+    refused = await manage.share(world.deps, world.member, conn.id, audience="everyone")
+    assert refused == Refused(manage.ONLY_ADMIN_WIDENS) and "Ask an admin" in refused.text
+    done = await manage.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(done, Done)
+
+    other = await _docs(world)
+    done = await manage.share(world.deps, world.member, other.id, audience="everyone")
+    assert isinstance(done, Done), "what is open nowhere is shared as before"

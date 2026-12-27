@@ -309,6 +309,7 @@ describe("Connections", () => {
     show(manage, list, "/integrations/connections?connection=docs", { ...open, can: rights, outside })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("#client-one")).toBeInTheDocument()
+    expect(within(panel).getByText("Sharing with everyone lets people from outside use it where it is open.")).toBeInTheDocument()
     await userEvent.click(within(panel).getByRole("button", { name: "Add channel" }))
     await userEvent.click(await screen.findByRole("option", { name: "#client-two" }))
     expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/outside", { channel_id: "C2", outside: true })
@@ -318,6 +319,7 @@ describe("Connections", () => {
     show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: rights, outside: null })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
     expect(screen.queryByText("People from outside")).not.toBeInTheDocument()
+    expect(screen.queryByText(/Sharing with everyone lets people from outside/)).not.toBeInTheDocument()
   })
 
   it("shows what a Space has in one list, its own connections and the ones everyone has", async () => {

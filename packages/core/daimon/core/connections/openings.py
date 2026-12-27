@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from daimon.core.admin_authority import resolve_authority
-from daimon.core.channel_audience import named_channels_with_outsiders
+from daimon.core.channel_audience import audience_mode, named_channels_with_outsiders
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
 from daimon.core.connections.access import Sessions, shares_of
@@ -28,6 +28,7 @@ from daimon.core.connections.model import (
     Refused,
     own_account,
 )
+from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores import connection_openings
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_openings import Channel
@@ -45,6 +46,10 @@ ONLY_THIS_HERE: Final = (
 NOT_FOR_OUTSIDE: Final = (
     "This connection can't work where people from outside read, because of who has it. An admin "
     "can change that in the web app."
+)
+NEEDS_ROOMS_SETTING: Final = (
+    "Turn on Rooms with outside people in the web app first. Until then Daimon can't tell which "
+    "Discord channels people from outside read."
 )
 NOT_KNOWN: Final = "People from outside don't read that channel. Choose another one."
 _AUDIT: Final = "connection_outside"
@@ -118,6 +123,19 @@ async def effect(
     return f"It works {at} {who}"
 
 
+async def setting_refusal(
+    session: AsyncSession, tenant_id: uuid.UUID, platform: str
+) -> Refused | None:
+    """Why nothing can be opened or closed yet: Discord says which rooms people from outside read
+    only with Rooms with outside people on. Slack and Teams say it themselves."""
+    if (
+        platform == "discord"
+        and await audience_mode(session, FeaturePlace(tenant_id, platform)) != "on"
+    ):
+        return Refused(NEEDS_ROOMS_SETTING)
+    return None
+
+
 async def set_outside(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, *, channel: Channel, outside: bool
 ) -> Outcome:
@@ -133,6 +151,8 @@ async def set_outside(
             no, reason = Refused(ADMIN_ONLY), "not_admin"
         elif conn is None:
             return Refused(GONE)
+        elif (no := await setting_refusal(session, person.tenant_id, person.platform)) is not None:
+            reason = "setting_off"
         else:
             no, reason = refusal(conn, shares) if outside else None, "not_for_outside"
         if no is None and outside:
@@ -200,6 +220,7 @@ async def set_outside_from_web(
 
 
 __all__ = [
+    "NEEDS_ROOMS_SETTING",
     "NOT_FOR_OUTSIDE",
     "NOT_KNOWN",
     "NO_CHANNEL",
@@ -212,4 +233,5 @@ __all__ = [
     "refusal",
     "set_outside",
     "set_outside_from_web",
+    "setting_refusal",
 ]

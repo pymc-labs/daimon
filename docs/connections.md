@@ -131,6 +131,10 @@ Nobody there is told of a connection that is not opened in that channel. So a cl
 
 An admin opens or closes a connection by asking an agent in the channel. It counts for the channel and its threads.
 
+On Discord, turn on [Rooms with outside people](outside-people.md) first: without it Daimon cannot tell which channels people from outside read, and nothing can be opened or closed. Slack and Teams need no setting, and guest accounts in an ordinary Slack or Teams channel do not make it a channel people from outside read.
+
+Where a connection is open in a channel, only an admin shares it with everyone, because people from outside can then use it there. Anyone who may share it can still share it with named people.
+
 <!-- knowledge: web -->
 In the web app, an admin uses **People from outside** in the connection's panel. It lists the channels where the connection is open, and offers the channels people from outside read.
 <!-- /knowledge -->
