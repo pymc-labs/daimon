@@ -57,7 +57,7 @@ from daimon.core.model_switch import (
 )
 from daimon.core.models_catalog import ModelChoice, option_value
 from daimon.core.panel_operator_tokens import PANEL_SCOPES, PANEL_TTL_DAYS, operator_token_line
-from daimon.core.platform_words import words_for
+from daimon.core.platform_words import inside_meaning, words_for
 from daimon.core.roster import Page, Roster, RosterAgent
 from daimon.core.routing_facts import build_routing_request, precedence_line
 from daimon.core.scope import AnsweringPlace
@@ -335,8 +335,8 @@ PERMISSIONS_LABEL: Final = "Permissions"
 RULE_COPY_LABEL: Final = "Keep it to a copy"
 RULE_RELEASE_LABEL: Final = "Release its agents"
 PERMISSIONS_NOTE: Final = (
-    "*Who can read it*: anyone; only this channel, so only conversations here can "
-    "read it; or only its own agents, so also only agents kept here run and show "
+    f"*Who can read it*: anyone; only this channel ({inside_meaning('slack')}); "
+    "or only its own agents, so also only agents kept here run and show "
     "here, and nowhere else. Its default agent becomes one; "
     f"*{RULE_COPY_LABEL}* makes one from the agent answering now. *Who can post*: anyone; "
     "only its own agents; or nobody, daimon included."

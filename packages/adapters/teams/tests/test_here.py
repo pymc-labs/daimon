@@ -79,7 +79,7 @@ async def test_here_typed_in_a_channel_describes_that_channel(
     in_channel, in_chat = await _cards_in_chat(db_session_factory, teams_api_fake, activities)
 
     assert "daimon answers" in in_channel, "the card names the answering agent"
-    assert "Reading: Conversations here only" in in_channel, (
+    assert "Reading: Daimon repeats this channel only inside it" in in_channel, (
         "typed in a channel: that channel's reader rule"
     )
     assert "Reading: Any conversation" in in_chat, "typed in the chat: the chat's own rule"
