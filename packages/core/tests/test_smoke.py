@@ -57,6 +57,7 @@ from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.testing.coordination import wait_parked
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import (
@@ -825,10 +826,10 @@ async def test_run_smoke_check_raises_timeout_error_when_turn_exceeds_timeout(
                 on_stage=lambda msg: None,
             )
         )
-        await clock.finish(stream_started.wait())
+        await clock.finish(wait_parked(stream_started, check, "smoke turn stream"))
         await clock.advance(61)
         with pytest.raises(SmokeCheckError, match="timed out"):
-            await check
+            await clock.finish(check)
     turn_io_used.assert_ran()
 
 
