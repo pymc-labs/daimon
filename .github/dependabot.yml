@@ -158,6 +158,8 @@ updates:
     commit-message: {prefix: chore}
     ignore:
       # The PDF worker and API need matching versions; move these two packages together.
+      # This also holds their security update PRs: a one-sided bump breaks the viewer
+      # with CI green. Their alerts still show in the Security tab.
       - dependency-name: react-pdf
       - dependency-name: pdfjs-dist
       - dependency-name: "@types/node"
