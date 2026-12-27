@@ -1455,12 +1455,13 @@ _TAKES_SKILLS = {
 }
 
 #: Register functions that need more than a runtime to run here, so their tools are not read.
-#: Each registers tools that take no skill (chat turns, company data, hub, uploads of
+#: Each registers tools that take no skill (chat turns, company data, hub, evals, uploads of
 #: other files, repo memory); a new entry must be looked at by a person before it is listed.
 _NOT_READ = {
     "agent_chat.register_agent_chat_tools",
     "agent_company_data.register_agent_company_data_tools",
     "artifacts.register_hub_artifact_tools",
+    "evals.register_eval_tools",
     "hub.register_hub_tools",
     "media.register_upload_tool",
     "repo_memory.register_repo_memory_tools",
