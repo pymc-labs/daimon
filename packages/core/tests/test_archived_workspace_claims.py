@@ -299,7 +299,7 @@ _EXEMPT: dict[tuple[str, str], str] = {
     (
         "stores/thread_sessions.py",
         "list_orphaned_turns",
-    ): "edits the card of a turn a stopped process left (recovery)",
+    ): "recovery edits an existing card; Slack checks workspace liveness before any overflow post",
     ("stores/turn_outcomes.py", "session_ids_for_platform"): "a read for cleaning up sessions",
     (
         "stores/tenant_retirement.py",
@@ -453,6 +453,56 @@ def test_every_claim_behind_a_post_names_the_archived_filter() -> None:
         if not _filters_archived(_functions(path).get(name, ""), name)
     ]
     assert missing == [], f"these claims must skip archived workspaces: {missing}"
+
+
+def test_orphan_recovery_exemption_guards_slack_overflow_posts() -> None:
+    source = (
+        Path(__file__).parents[2] / "adapters/slack/daimon/adapters/slack/boot_sweep.py"
+    ).read_text()
+    functions = {
+        node.name: ast.get_source_segment(source, node) or ""
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef)
+    }
+    delivery = functions["_put_answer_on_card"]
+    assert source.count("chat_postMessage") == delivery.count("chat_postMessage") == 1
+    assert "if not await _may_post_recovered_overflow(runtime, row):" in delivery
+    assert delivery.index(
+        "if not await _may_post_recovered_overflow(runtime, row):"
+    ) < delivery.index("client.chat_postMessage")
+    assert (
+        "AllowedWorkspaces.of(runtime.settings).refuses_row"
+        in functions["_may_post_recovered_overflow"]
+    )
+
+
+def test_other_orphan_recovery_paths_only_edit_existing_cards() -> None:
+    adapters = Path(__file__).parents[2] / "adapters"
+    discord_source = (adapters / "discord/daimon/adapters/discord/bot.py").read_text()
+    bot = next(
+        node
+        for node in ast.parse(discord_source).body
+        if isinstance(node, ast.ClassDef) and node.name == "DaimonBot"
+    )
+    recovery = next(
+        node
+        for node in bot.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_retire_orphaned_turns_once"
+    )
+    discord_recovery = ast.get_source_segment(discord_source, recovery) or ""
+    assert "edit_recovered_card(" in discord_recovery
+    assert "transport.edit(" in discord_recovery
+    assert ".send(" not in discord_recovery
+
+    teams_source = (adapters / "teams/daimon/adapters/teams/boot_sweep.py").read_text()
+    teams_functions = {
+        node.name: ast.get_source_segment(teams_source, node) or ""
+        for node in ast.parse(teams_source).body
+        if isinstance(node, ast.AsyncFunctionDef)
+    }
+    edit = teams_functions["_interrupt_card"]
+    assert teams_source.count("sender.send(") == edit.count("sender.send(") == 1
+    assert edit.index("notice.id = message_id") < edit.index("sender.send(")
 
 
 def test_a_query_that_reads_across_workspaces_is_filtered_or_exempt_with_a_reason() -> None:

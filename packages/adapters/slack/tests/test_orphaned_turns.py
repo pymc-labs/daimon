@@ -29,16 +29,19 @@ from cryptography.fernet import Fernet
 from daimon.adapters.slack.blockkit import ERROR_COLOR
 from daimon.adapters.slack.boot_sweep import retire_orphaned_turns, stop_orphan_sessions
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
+from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
     mark_turn_active,
 )
 from daimon.testing.builders import new_thread_session
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.core.tests.test_session_compat import receiver_snapshot as receiver_snapshot
@@ -648,6 +651,44 @@ async def test_a_finished_answer_takes_the_place_of_a_working_card(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
+@pytest.mark.parametrize("state", ["archived", "retired", "unlisted"])
+async def test_an_archived_workspace_gets_no_new_post_from_a_recovered_answer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    state: str,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    team_id = "T_ARCHIVED_ANSWER"
+    await _seed_orphan(db_session_factory, fernet_key, team_id=team_id, message_id="2222.3")
+    await set_provision_status(
+        db_session_factory,
+        tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+        archive=True,
+    )
+    if state == "retired":
+        async with db_session_factory.begin() as session:
+            await session.execute(
+                text("UPDATE tenants SET retired_at = archived_at WHERE id = :id"),
+                {"id": derive_tenant_uuid(platform="slack", workspace_id=team_id)},
+            )
+    _with_card(fake_slack_web_client.mock, "2222.3", working=True)
+    provider, _ = _answered_session("sesn_test", answer="Recovered answer " * 2000)
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+    if state == "unlisted":
+        runtime.settings.allowed_workspaces = AllowedWorkspacesSettings(slack=("T0ABC",))
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    assert not fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
+    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert len(updates) == 1
+    assert "could not be fully delivered" in updates[0].kwargs["json"]["text"]
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
 async def test_a_working_card_without_a_finished_answer_says_it_was_cut_off(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1123,7 +1164,14 @@ async def test_an_answer_with_nothing_to_show_sends_nothing_and_does_not_raise(
 
     budget = _Sweep(asyncio.get_running_loop().time() + 5, asyncio.sleep)
     shown = await _put_answer_on_card(
-        fake_slack_web_client.client, "C_TEST", "1.1", "1.2", "", budget
+        None,  # pyright: ignore[reportArgumentType]  # empty text returns before liveness lookup
+        None,  # pyright: ignore[reportArgumentType]
+        fake_slack_web_client.client,
+        "C_TEST",
+        "1.1",
+        "1.2",
+        "",
+        budget,
     )
 
     assert shown is False

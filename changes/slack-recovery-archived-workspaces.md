@@ -1,0 +1,1 @@
+- **Slack recovery respects archived workspaces.** After a restart, a recovered answer that needs more than the existing card can hold does not add messages to an archived workspace. The card explains when the full answer cannot be delivered.

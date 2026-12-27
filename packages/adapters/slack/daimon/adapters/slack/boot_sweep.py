@@ -77,7 +77,11 @@ from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.scope import DeploymentDefault
 from daimon.core.slack_mrkdwn import notification_text
 from daimon.core.stores.domain import ThreadSessionRow, TurnCardIntentRow
-from daimon.core.stores.tenants import list_tenants_by_platform, set_provision_status
+from daimon.core.stores.tenants import (
+    get_tenant_liveness,
+    list_tenants_by_platform,
+    set_provision_status,
+)
 from daimon.core.stores.thread_sessions import (
     clear_active_turn_if_message_id,
     list_orphaned_turns,
@@ -95,6 +99,7 @@ from daimon.core.turn.orphan_card import (
     decide_orphan_card,
     read_orphan_turn,
 )
+from daimon.core.workspace_admission import AllowedWorkspaces
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
@@ -726,6 +731,10 @@ async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessi
 
 
 _NOT_ASKED = OrphanTurn(finished=False, known=False)
+_INCOMPLETE_RECOVERY = (
+    "The answer could not be fully delivered because this workspace is unavailable. "
+    "Ask an admin or an owner."
+)
 
 
 class _Sweep:
@@ -819,7 +828,14 @@ async def _retire_orphan_row(
                 decision.action == "deliver"
                 and decision.text
                 and not await _put_answer_on_card(
-                    client, channel_id, row.thread_id, message_id, decision.text, sweep
+                    runtime,
+                    row,
+                    client,
+                    channel_id,
+                    row.thread_id,
+                    message_id,
+                    decision.text,
+                    sweep,
                 )
             ):
                 decision = OrphanCardDecision("cut_off")
@@ -861,6 +877,8 @@ async def _retire_orphan_row(
 
 
 async def _put_answer_on_card(
+    runtime: SlackRuntime,
+    row: ThreadSessionRow,
     client: AsyncWebClient,
     channel: str,
     thread_ts: str,
@@ -877,6 +895,10 @@ async def _put_answer_on_card(
     if not text.strip() or not deliveries:
         return False
     first, block = deliveries[0]
+    if len(deliveries) > 1 and not await _may_post_recovered_overflow(runtime, row):
+        first = _INCOMPLETE_RECOVERY
+        block = {"type": "markdown", "text": first}
+        deliveries = [(first, block)]
     await _retrying(
         sweep,
         partial(  # pyright: ignore[reportUnknownVariableType]
@@ -888,6 +910,18 @@ async def _put_answer_on_card(
         ),
     )
     for chunk, overflow in deliveries[1:]:
+        if not await _may_post_recovered_overflow(runtime, row):
+            await _retrying(
+                sweep,
+                partial(  # pyright: ignore[reportUnknownVariableType]
+                    client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                    channel=channel,
+                    ts=card_ts,
+                    blocks=[{"type": "markdown", "text": _INCOMPLETE_RECOVERY}],
+                    text=_INCOMPLETE_RECOVERY,
+                ),
+            )
+            break
         try:
             await _retrying(
                 sweep,
@@ -905,3 +939,17 @@ async def _put_answer_on_card(
                 raise
             break
     return True
+
+
+async def _may_post_recovered_overflow(runtime: SlackRuntime, row: ThreadSessionRow) -> bool:
+    """Use the same workspace admission rule as background delivery before a new post."""
+    try:
+        tenant = await get_tenant_liveness(runtime.sessionmaker, row.tenant_id)
+    except SQLAlchemyError:
+        log.warning("slack.turn.orphan_tenant_unreadable", tenant_id=str(row.tenant_id))
+        return False
+    if tenant is None or tenant.archived_at is not None or tenant.retired_at is not None:
+        return False
+    return not AllowedWorkspaces.of(runtime.settings).refuses_row(
+        "slack", tenant.external_id, tenant
+    )
