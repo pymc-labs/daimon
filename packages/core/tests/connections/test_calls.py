@@ -58,11 +58,12 @@ from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.stores import connection_approvals, connection_run_asks, connector_tokens
+from daimon.core.stores import connection_approvals, connector_tokens
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
+from daimon.testing.connection_server import run_asks
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
@@ -561,7 +562,7 @@ async def test_a_run_without_its_owner_s_yes_leaves_one_note_and_their_yes_opens
 
     async def notes(task: str = "r-1") -> list[tuple[str, str, object]]:
         async with scene.sessions() as session:
-            found = await connection_run_asks.list_for_task(session, kind="routine", place_id=task)
+            found = await run_asks(session, kind="routine", place_id=task)
         return [(row.state, row.agent_id, row.connection_id) for row in found]
 
     waits = Refused(f"{WAITING.format(names='docs')} {THEY_ARE_ASKED}")

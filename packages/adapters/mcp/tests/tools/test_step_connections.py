@@ -14,12 +14,12 @@ from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.purge import purge_account
 from daimon.core.stores import connection_approvals
-from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.workflows.agent_step import LISTED_ONLY
+from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.workflows import make_world
@@ -149,7 +149,7 @@ async def test_a_step_whose_owner_was_erased_messages_nobody(
         )  # fmt: skip
     assert sent == []
     async with sm() as session:
-        asks = await run_asks.list_for_task(session, kind="workflow", place_id=str(workflow))
+        asks = await run_asks(session, kind="workflow", place_id=str(workflow))
     assert [ask.state for ask in asks] == ["failed"], "the page still shows it"
 
 
@@ -167,7 +167,7 @@ async def test_a_step_reaches_a_connection_only_with_its_owner_s_one_yes(
     assert held.server.calls == [], "without the yes nothing was reached"
 
     async with scene.sessions.begin() as session:
-        (ask,) = await run_asks.list_for_task(session, kind="workflow", place_id=str(workflow))
+        (ask,) = await run_asks(session, kind="workflow", place_id=str(workflow))
         assert (ask.state, ask.account_id) == ("pending", owner), "its owner is asked"
         await connection_approvals.approve(session, **ids, account_id=owner)
     await scene.call("use_tool", SEARCH, identity=step)

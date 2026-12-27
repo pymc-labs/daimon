@@ -50,7 +50,13 @@ from daimon.testing.connection_server import KEY as SERVER_KEY
 from daimon.testing.connection_server import ConnectionServer, public_address, ready_turns
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_platform_principal
-from daimon.testing.first_use_contract import FIRST_USE, Pressed, a_routine_asks_its_owner
+from daimon.testing.first_use_contract import (
+    FIRST_USE,
+    Press,
+    Pressed,
+    a_routine_asks_its_owner,
+    a_routine_asks_its_owner_to_sign_in,
+)
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -598,7 +604,7 @@ class _Chat:
         result = await asyncio.wait_for(waiting, 5)
         return Pressed(_drawn(posted), tuple(told), _drawn(await shown()), result)
 
-    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+    async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         raise AssertionError("web chat sends no private messages")
 
 
@@ -645,10 +651,13 @@ async def test_the_card_does_what_it_does_in_every_chat(
         await rule(chat)
 
 
+ROUTINE_CARDS = (a_routine_asks_its_owner, a_routine_asks_its_owner_to_sign_in)
+
+
 @pytest.mark.parametrize(
     "rule",
     # A routine asks its owner by private message in their chat app, never in web chat.
-    [rule for rule in FIRST_USE if rule is not a_routine_asks_its_owner],
+    [rule for rule in FIRST_USE if rule not in ROUTINE_CARDS],
     ids=lambda rule: rule.__name__,
 )
 async def test_a_person_is_asked_once_before_a_shared_connection_is_used(

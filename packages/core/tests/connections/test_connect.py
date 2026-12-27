@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 import httpx
 import pytest
 from daimon.core._models import CredentialRequest, TaskContinuation
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import approval, calls, connect, keys, manage
 from daimon.core.connections.calls import CallDeps
@@ -26,6 +27,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls.cards import ALREADY_USED_MESSAGE, card_for_request, card_text
 from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import (
     create_credential_request,
     peek_credential_request,
@@ -238,6 +240,23 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
     if wants != "person":
         got = await scene.use(scene.world.other_member, "find_bug")
         assert isinstance(got, Refused), "anyone else is asked first, or does not have it"
+
+
+async def test_a_guest_is_not_offered_to_share_with_everyone(scene: Scene) -> None:
+    """The team's own people, an admin and a workspace with no internal roles notice nothing (the
+    test above)."""
+    async with scene.deps.upstream.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=scene.world.tenant_id,
+            policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
+        )  # fmt: skip
+    for who, buttons in (
+        ("member", ["Only for me", "Cancel"]),
+        ("admin", ["For everyone here", "Only for me", "Cancel"]),
+    ):
+        row = await scene.card(scene.who(who))
+        card = card_for_request(row, state="requested")
+        assert [button.label for button in card.buttons] == buttons
 
 
 async def test_in_a_private_chat_nobody_else_reads(scene: Scene) -> None:

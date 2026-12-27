@@ -20,7 +20,7 @@ from typing import Final
 import structlog
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
-from daimon.core.connections import approval, messages
+from daimon.core.connections import approval, messages, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Reach, Refused, shown_host
@@ -54,6 +54,7 @@ UNAVAILABLE: Final = "This card is unavailable. Ask for the connection in chat."
 GONE: Final = "This is gone. Nothing changed."
 NOT_YOURS: Final = "Only the person this runs for can answer this."
 ASK_THEM: Final = "Whoever it runs for is gone. Give it an owner in the web app, or stop it."
+SIGN_IN: Final = "Sign in to {name}, and you are done: {link}"
 
 #: Sends a card to one person privately: `(workspace, chat user id, card)`, where it went.
 CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
@@ -101,16 +102,22 @@ def shared_facts(reach: Reach) -> tuple[str, ...]:
 
 
 def ask_card(ask: RunAskRow, task: Task, reach: Reach) -> PostedCard:
-    """The card a run's owner gets: what to use, for what, and where its answers go."""
+    """The card a run's owner gets: what to use, for what, and where its answers go. Where they
+    sign in to it themselves and have not, it asks for that: the press shows them their link."""
+    signing = approval.needs_sign_in(reach)
     return _card(
-        f"🔐 Use {reach.connection.name}?",
+        f"🔐 {'Sign in to' if signing else 'Use'} {reach.connection.name}?",
         (
             f"For: {task.name}",
             *((f"Its answers go to {task.where}.",) if task.where else ()),
             *shared_facts(reach),
         ),
         (
-            CardButton(label="Use it", style="primary", custom_id=custom_id(ask.id, "allow")),
+            CardButton(
+                label="Sign in" if signing else "Use it",
+                style="primary",
+                custom_id=custom_id(ask.id, "allow"),
+            ),
             CardButton(label="Not now", style="secondary", custom_id=custom_id(ask.id, "later")),
             stop_button(ask.tenant_id, "routines"),
         ),
@@ -185,18 +192,20 @@ async def enabled(
 
 
 async def press(
-    deps: Deps,
+    deps: CallDeps,
     settings: Settings | None,
     presser: Actor | Presser,
     custom_id: str,
 ) -> PostedCard | Refused:
     """Answer the card as whoever pressed it: the card shown in place of the pressed one, or a
-    refusal, to show only the presser, which leaves it."""
+    refusal, to show only the presser, which leaves it. Where they have yet to sign in, the
+    answer is their own link, for them alone."""
     parsed = parse_custom_id(custom_id)
     if parsed is None:
         return Refused(UNAVAILABLE)
-    sm, (card_id, action) = deps.sessions, parsed
-    person = (await actor_of(sm, presser)).person
+    sm, (card_id, action) = deps.changes.sessions, parsed
+    actor = await actor_of(sm, presser)
+    person = actor.person
     if (kind := messages.STOPS.get(action)) is not None:
         async with sm.begin() as session:
             await messages.stop(session, person.tenant_id, person.account_id, kind)
@@ -219,13 +228,23 @@ async def press(
         return Refused(GONE)
     if (ask.tenant_id, ask.account_id) != (person.tenant_id, person.account_id):
         return Refused(NOT_YOURS)
-    if action == "later" and ask.state != "allowed":
+    now = deps.changes.clock()
+    reaches = await reachable(sm, person, now=now)
+    reach = next((r for r in reaches if r.connection.id == conn.id), None)
+    if action == "later":
+        if reach is not None and not reach.needs_yes:
+            return outcome_card(conn.name, allowed=True)
         async with sm.begin() as session:
             await asks.decline(session, ask.id)
         return outcome_card(conn.name, allowed=False)
-    if action == "later":
-        return outcome_card(conn.name, allowed=True)
-    done = await approval.approve(sm, person, conn.id, now=deps.clock())
+    if reach is not None and approval.needs_sign_in(reach):
+        link = await sign_in.start_sign_in(deps, actor, conn.id)
+        return (
+            link
+            if isinstance(link, Refused)
+            else Refused(SIGN_IN.format(name=conn.name, link=link), notice=True)
+        )
+    done = await approval.approve(sm, person, conn.id, now=now)
     return done if isinstance(done, Refused) else outcome_card(conn.name, allowed=True)
 
 

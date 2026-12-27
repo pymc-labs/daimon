@@ -175,7 +175,7 @@ class TeamsConnectionCards:
             if tenant_id != clicker.tenant_id:
                 return Refused(chat_cards.UNAVAILABLE)
             presser = self._presser(clicker.tenant_id, clicker.user_id, clicker.is_platform_admin)
-            return await chat_cards.press(deps.changes, self._runtime.settings, presser, custom_id)
+            return await chat_cards.press(deps, self._runtime.settings, presser, custom_id)
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("connection.run_card_press_failed", custom_id=custom_id)

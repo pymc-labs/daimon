@@ -85,7 +85,7 @@ async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozen
     return await _spaces_now(sessions, person, now) or frozenset()
 
 
-async def on_the_team(sessions: Sessions, person: Person) -> bool:
+async def on_the_team_in(session: AsyncSession, person: Person) -> bool:
     """Whether "everyone here" includes the person: they are on the team, not a guest.
 
     Not an account from another organisation (`foreign_home_id`, recorded once Slack or Teams
@@ -94,44 +94,49 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
     one now (`person_standing`); a standing nobody can read counts as no. On Slack and Teams
     the member list must say the person is not a guest (Slack's single-channel guests
     included): not listed, or not recorded, counts as no."""
-    async with sessions() as session:
-        tenant_id, account_id = person.tenant_id, person.account_id
-        if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
-            return False
-        visitor = await web_people.get_person_for_account(
-            session, tenant_id=tenant_id, account_id=account_id
-        )
-        if visitor is not None and visitor.kind == "visitor":
-            return False
-        tenant = await get_tenant(session, tenant_id)
-        if tenant is None:
-            return False
-        if tenant.platform in ("slack", "teams"):
-            users = await platform_external_ids(
-                session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[account_id]
-            )
-            user_id = users.get(account_id)
-            guest = (
-                None
-                if user_id is None
-                else await workspace_members.member_is_guest(
-                    session, tenant_id=tenant_id, user_id=user_id
-                )
-            )
-            return guest is False
-        if tenant.platform != "discord":
-            return True
-        policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
-        if not policy.internal_role_ids:
-            return True
+    tenant_id, account_id = person.tenant_id, person.account_id
+    if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
+        return False
+    visitor = await web_people.get_person_for_account(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    if visitor is not None and visitor.kind == "visitor":
+        return False
+    tenant = await get_tenant(session, tenant_id)
+    if tenant is None:
+        return False
+    if tenant.platform in ("slack", "teams"):
         users = await platform_external_ids(
-            session, tenant_id=tenant_id, platform="discord", account_ids=[account_id]
+            session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[account_id]
         )
         user_id = users.get(account_id)
-        return (
-            user_id is not None
-            and await person_standing(session, tenant_id=tenant_id, user_id=user_id) == "internal"
+        guest = (
+            None
+            if user_id is None
+            else await workspace_members.member_is_guest(
+                session, tenant_id=tenant_id, user_id=user_id
+            )
         )
+        return guest is False
+    if tenant.platform != "discord":
+        return True
+    policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
+    if not policy.internal_role_ids:
+        return True
+    users = await platform_external_ids(
+        session, tenant_id=tenant_id, platform="discord", account_ids=[account_id]
+    )
+    user_id = users.get(account_id)
+    return (
+        user_id is not None
+        and await person_standing(session, tenant_id=tenant_id, user_id=user_id) == "internal"
+    )
+
+
+async def on_the_team(sessions: Sessions, person: Person) -> bool:
+    """`on_the_team_in` in a session of its own."""
+    async with sessions() as session:
+        return await on_the_team_in(session, person)
 
 
 async def _reaching(
@@ -351,6 +356,7 @@ __all__ = [
     "agents_shared",
     "list_shares",
     "on_the_team",
+    "on_the_team_in",
     "reachable",
     "reached",
     "set_space_entry",

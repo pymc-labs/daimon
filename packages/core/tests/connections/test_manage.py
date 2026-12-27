@@ -9,6 +9,7 @@ import pytest
 import sqlalchemy as sa
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core._models import Tenant
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import keys, manage, views
 from daimon.core.connections.access import reachable
@@ -20,6 +21,7 @@ from daimon.core.connections.model import (
     NOT_YOURS,
     Actor,
     Done,
+    Outcome,
     Person,
     Refused,
 )
@@ -30,6 +32,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
@@ -213,6 +216,37 @@ async def test_a_space_is_an_audience_only_where_spaces_have_members(
         assert isinstance(shared, Done)
     else:
         assert shared == Refused(NO_SPACE_MEMBERS), "Spaces have no members to share with here"
+
+
+async def test_a_guest_shares_with_named_people_and_never_with_the_team(world: World) -> None:
+    """Everyone and a Space are the team's. A workspace that names no internal roles has no guest,
+    and an admin never is one."""
+    space = await named_space(world.deps.sessions, world.tenant_id, "Research")
+    agent = await _agent(world)
+
+    async def shares(actor: Actor, conn: ConnectionRow) -> list[Outcome]:
+        return [
+            await manage.share(world.deps, actor, conn.id, audience="everyone"),
+            await manage.share(world.deps, actor, conn.id, audience="space", space_id=space),
+            await manage.share_agent(world.deps, actor, agent, audience="everyone"),
+            await manage.share_agent(world.deps, actor, agent, audience="space", space_id=space),
+        ]
+
+    conn = await _add(world, world.member)
+    assert all(isinstance(done, Done) for done in await shares(world.member, conn)), "no guests"
+    async with world.deps.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=world.tenant_id,
+            policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
+        )  # fmt: skip
+    other = await _add(world, world.other_member, "Mail", "https://mail.example.com/mcp")
+    assert await shares(world.other_member, other) == [Refused(manage.ONLY_THE_TEAM)] * 4
+    named = await manage.share(
+        world.deps, world.other_member, other.id,
+        audience="person", person_id=world.member.person.account_id,
+    )  # fmt: skip
+    assert isinstance(named, Done), "named people stay open"
+    assert all(isinstance(done, Done) for done in await shares(world.admin, other)), "an admin"
 
 
 async def test_the_adder_is_not_offered_a_share(world: World) -> None:

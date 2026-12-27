@@ -13,6 +13,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review, skills_knowledge
@@ -26,7 +27,7 @@ from daimon.core.connections.access import (
 from daimon.core.connections.agent_use import PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.declared import within
-from daimon.core.connections.manage import ConnectionStatus, status
+from daimon.core.connections.manage import ConnectionStatus, may_share_widely, status
 from daimon.core.connections.model import (
     Actor,
     Offered,
@@ -53,6 +54,9 @@ from daimon.core.stores.workspace_members import list_synced
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
+
+#: What an agent reads of a connection its person does not reach, where an admin may see it.
+NOT_SHARED: Final = "It is not shared with them, so I can't use it. They can see it in the web app."
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +220,7 @@ async def detail(
     reaches it. Where the reader reaches it the server is asked first, so tools, skills and
     knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
     Whoever does not reach it, or has not said yes to it, has nothing asked for them: who manages
-    it sees its tools as last noted, anyone else none.
+    it sees its tools as last noted, anyone else none. An agent is no manager: it sees none.
     A company data server is asked by the MCP service alone: any other process shows it as last
     noted, with no `note`, as nothing is wrong.
 
@@ -239,7 +243,7 @@ async def detail(
     offered: list[Offered] | NeedsSignIn | Refused = Refused("")
     visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
     knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
-    note = None if reach is None else unasked
+    note = None if unasked is None else (NOT_SHARED if reach is None else unasked)
     if not asked_here(deps.upstream, conn):
         pass
     elif reach is not None and not reach.needs_yes and unasked is None:
@@ -259,7 +263,9 @@ async def detail(
     return Detail(
         entry=_entry(actor, conn, shares, manage, reach),
         signed_in=signed_in,
-        tools=tuple(tools if reach is None or manage else _usable_tools(reach, tools, offered)),
+        tools=()
+        if unasked is not None
+        else tuple(tools if reach is None or manage else _usable_tools(reach, tools, offered)),
         skills=tuple(visible) if isinstance(visible, list) else (),
         knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
         can_edit=manage,
@@ -274,10 +280,12 @@ async def detail(
 
 @dataclass(frozen=True, slots=True)
 class AudienceOptions:
-    """Who a share may name: people as (account, name), and Spaces as (id, name)."""
+    """Who a share may name: people as (account, name), and Spaces as (id, name). `everyone`:
+    whether the reader may share with everyone and Spaces, as only the team may."""
 
     people: tuple[tuple[uuid.UUID, str], ...]
     spaces: tuple[tuple[uuid.UUID, str], ...]
+    everyone: bool = True
 
 
 async def audience_options(
@@ -295,6 +303,7 @@ async def audience_options(
             session, tenant_id=tenant_id, query=needle, members_only=synced, limit=limit
         )
         named = (await space_ids(session, tenant_id=tenant_id)).named
+        everyone = await may_share_widely(session, actor)
     visitors = {p.account_id for p in web if p.kind == "visitor"}
     people = {p.account_id: p.display_name for p in web if p.kind != "visitor"}
     for account, name in chat.items():
@@ -306,8 +315,9 @@ async def audience_options(
         spaces=tuple(
             (id_, name)
             for name, id_ in named.items()
-            if needle.lower() in name.lower() and (belong is None or id_ in belong)
+            if everyone and needle.lower() in name.lower() and (belong is None or id_ in belong)
         ),
+        everyone=everyone,
     )
 
 

@@ -184,6 +184,7 @@ class Call(BaseModel):
 class Options(BaseModel):
     people: list[Ref]
     spaces: list[Ref]
+    everyone: bool
 
 
 class AgentShares(BaseModel):
@@ -554,6 +555,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Options(
             people=[Ref(id=str(id_), name=name) for id_, name in found.people],
             spaces=[Ref(id=str(id_), name=name) for id_, name in found.spaces],
+            everyone=found.everyone,
         )
 
     @router.get(f"{base}/{{connection_id}}")
@@ -698,9 +700,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return AgentShares(shares=[known.share(s) for s in found.shares], refusal=found.refusal)
 
     @router.post("/api/agents/{agent_id}/shares")
-    async def share_agent(  # pyright: ignore[reportUnusedFunction]
-        agent_id: str, body: ShareBody, caller: User, response: Response
-    ) -> Share:
+    async def share_agent(agent_id: str, body: ShareBody, caller: User) -> Share:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         agent = await editable(caller, agent_id)
         done = await settle(

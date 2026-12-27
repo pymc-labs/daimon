@@ -19,11 +19,12 @@ from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine
+from daimon.testing.connection_server import run_asks
 from daimon.testing.shared_connections import moved_row
 from daimon.testing.workflows import make_settings
 from sqlalchemy import select, update
 
-from .conftest import AGENT_ID, NOW, World
+from .conftest import AGENT_ID, NOW, World, calls_of
 
 
 class Chat:
@@ -108,7 +109,7 @@ async def routine(world: World, owner: Actor | None, connection_id: uuid.UUID) -
 
 async def _state(world: World, place: str) -> str:
     async with world.deps.sessions() as session:
-        [ask] = await connection_run_asks.list_for_task(session, kind="routine", place_id=place)
+        [ask] = await run_asks(session, kind="routine", place_id=place)
     return ask.state
 
 
@@ -134,15 +135,15 @@ async def test_the_owner_is_asked_once_and_their_press_is_the_yes(world: World) 
     )
     assert [b.label for b in card.buttons] == ["Use it", "Not now", "Stop these"]
 
-    other = await chat_cards.press(world.deps, None, world.other_member, allow)
+    other = await chat_cards.press(calls_of(world), None, world.other_member, allow)
     assert other == Refused(chat_cards.NOT_YOURS)
     assert not await _yes(world, world.member, conn) and await _state(world, place) == "pending"
 
-    done = await chat_cards.press(world.deps, None, world.member, allow)
+    done = await chat_cards.press(calls_of(world), None, world.member, allow)
     assert not isinstance(done, Refused) and done.headline.startswith("✅")
-    again = await chat_cards.press(world.deps, None, world.member, allow)
+    again = await chat_cards.press(calls_of(world), None, world.member, allow)
     assert again == done, "a second press shows the same"
-    ignored = await chat_cards.press(world.deps, None, world.member, later)
+    ignored = await chat_cards.press(calls_of(world), None, world.member, later)
     assert ignored == done, "and a late Not now does not take it back"
     assert await _yes(world, world.member, conn) and await _state(world, place) == "allowed"
 
@@ -155,14 +156,14 @@ async def test_not_now_asks_no_more_and_the_yes_still_works_after(world: World) 
     place = await routine(world, world.member, conn)
     allow, later, _ = await chat.ids()
 
-    declined = await chat_cards.press(world.deps, None, world.member, later)
+    declined = await chat_cards.press(calls_of(world), None, world.member, later)
     assert not isinstance(declined, Refused) and declined.headline.startswith("🚫")
-    assert await chat_cards.press(world.deps, None, world.member, later) == declined
+    assert await chat_cards.press(calls_of(world), None, world.member, later) == declined
     assert not await _yes(world, world.member, conn) and await _state(world, place) == "declined"
     await routine(world, world.member, conn)
     assert await chat.round() == 0, "nor does another of their tasks ask"
 
-    done = await chat_cards.press(world.deps, None, world.member, allow)
+    done = await chat_cards.press(calls_of(world), None, world.member, allow)
     assert not isinstance(done, Refused) and await _yes(world, world.member, conn)
 
 
@@ -170,12 +171,25 @@ async def test_a_yes_from_an_old_card_counts_again_after_a_stop(world: World) ->
     chat, conn = await chat_of(world), await linear(world)
     await routine(world, world.member, conn)
     allow, _, _ = await chat.ids()
-    await chat_cards.press(world.deps, None, world.member, allow)
+    await chat_cards.press(calls_of(world), None, world.member, allow)
     sm, person = world.deps.sessions, world.member.person
     assert isinstance(await approval.stop(sm, person, conn, now=NOW), Done)
     assert not await _yes(world, world.member, conn)
-    await chat_cards.press(world.deps, None, world.member, allow)
+    await chat_cards.press(calls_of(world), None, world.member, allow)
     assert await _yes(world, world.member, conn), "what the card says is so"
+
+
+async def test_not_now_on_an_answered_card_shows_what_is_so_now(world: World) -> None:
+    chat, conn = await chat_of(world), await linear(world)
+    place = await routine(world, world.member, conn)
+    allow, later, _ = await chat.ids()
+    await chat_cards.press(calls_of(world), None, world.member, allow)
+    sm, person = world.deps.sessions, world.member.person
+    assert isinstance(await approval.stop(sm, person, conn, now=NOW), Done)
+
+    shown = await chat_cards.press(calls_of(world), None, world.member, later)
+    assert not isinstance(shown, Refused) and shown.headline.startswith("🚫"), "the yes is gone"
+    assert await _state(world, place) == "declined"
 
 
 async def test_an_owner_who_does_not_have_the_connection_is_told_nothing_and_cannot_allow_it(
@@ -188,7 +202,7 @@ async def test_an_owner_who_does_not_have_the_connection_is_told_nothing_and_can
         for share in await store.list_shares(session, tenant_id=world.tenant_id):
             await store.drop_share(session, tenant_id=world.tenant_id, share_id=share.id)
 
-    assert await chat_cards.press(world.deps, None, world.member, allow) == Refused(GONE)
+    assert await chat_cards.press(calls_of(world), None, world.member, allow) == Refused(GONE)
     assert not await _yes(world, world.member, conn)
     await routine(world, world.other_member, conn)
     assert await chat.round() == 0, "no text names what they do not have"
@@ -202,7 +216,7 @@ async def test_a_press_for_a_task_that_is_gone_changes_nothing(world: World) -> 
         await connection_run_asks.delete_for_task(session, kind="routine", place_id=place)
 
     for button in (allow, f"cnr:{uuid.uuid4()}:allow"):
-        pressed = await chat_cards.press(world.deps, None, world.member, button)
+        pressed = await chat_cards.press(calls_of(world), None, world.member, button)
         assert pressed == Refused(chat_cards.GONE)
     assert not await _yes(world, world.member, conn)
 
@@ -226,9 +240,9 @@ async def test_a_press_is_who_the_chat_app_says(world: World) -> None:
         return Presser(world.tenant_id, "discord", user, "123", admin=True)
 
     settings = make_settings()
-    admin = await chat_cards.press(world.deps, settings, pressed("u0"), allow)
+    admin = await chat_cards.press(calls_of(world), settings, pressed("u0"), allow)
     assert admin == Refused(chat_cards.NOT_YOURS), "an admin answers for nobody else"
-    owner = await chat_cards.press(world.deps, settings, pressed("u2"), allow)
+    owner = await chat_cards.press(calls_of(world), settings, pressed("u2"), allow)
     assert isinstance(owner, PostedCard) and await _yes(world, world.member, conn)
 
 

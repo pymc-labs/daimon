@@ -42,7 +42,8 @@ class Shown(BaseModel):
     """What one card says. `connects` is False for a card that only asks for a new shared key.
     `needs` is what the person enters or does, None when a press is enough. `readers` says who can
     read the answers where they ask. `space_id` and `space` are what "everyone" is in a room of one
-    Space. `choice` is what they pressed, kept while they enter a key or
+    Space; `team` is False for a guest, who may share with nobody wider than named people.
+    `choice` is what they pressed, kept while they enter a key or
     sign in. `pressed` and `pressed_at` are a press that is being answered (`connect.hold`)."""
 
     model_config = ConfigDict(frozen=True)
@@ -54,6 +55,7 @@ class Shown(BaseModel):
     readers: str | None = None
     space_id: uuid.UUID | None = None
     space: str = ""
+    team: bool = True
     choice: Literal["everyone", "me"] | None = None
     pressed: Choice | None = None
     pressed_at: datetime | None = None
@@ -77,7 +79,7 @@ def actions(kind: str, shown: Shown | None) -> tuple[CardAction, ...]:
     everyone = f"For {plain(shown.space)}" if shown.space_id else "For everyone here"
     at_once = shown.needs is None
     return (
-        CardAction(everyone, "everyone", at_once),
+        *((CardAction(everyone, "everyone", at_once),) if shown.team else ()),
         CardAction("Only for me", "me", at_once),
         CardAction("Cancel", "cancel", True),
     )

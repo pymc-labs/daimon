@@ -384,6 +384,7 @@ export const connectionsHandlers: HttpHandler[] = [
     const body: AudienceOptions = {
       people: PEOPLE.filter((p) => p.role !== "visitor" && p.name.toLowerCase().includes(needle)).map((p) => ({ id: p.id, name: p.name })),
       spaces: SPACES.filter((s) => s.name.toLowerCase().includes(needle)),
+      everyone: true,
     }
     return HttpResponse.json(body)
   }),

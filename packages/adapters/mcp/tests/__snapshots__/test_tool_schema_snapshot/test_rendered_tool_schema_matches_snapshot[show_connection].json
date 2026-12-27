@@ -1,7 +1,8 @@
 {
   "description": [
     "Show one connection: its settings, its tools with what each may do, its skills and",
-    "knowledge, and, to whoever manages it, who it is shared with."
+    "knowledge, and, to whoever manages it, who it is shared with. An agent sees these only",
+    "for what the person has said yes to."
   ],
   "parameters": {
     "additionalProperties": false,

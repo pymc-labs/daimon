@@ -42,6 +42,7 @@ from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.tool_safety import ToolCall
 from daimon.testing.connect_contract import (
     AGENT,
@@ -64,7 +65,7 @@ from daimon.testing.connection_server import (
     public_address,
     ready_turns,
 )
-from daimon.testing.first_use_contract import FIRST_USE, Pressed
+from daimon.testing.first_use_contract import FIRST_USE, Press, Pressed
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.sim.teams import answered_in_time
 from daimon.testing.workflows import make_settings
@@ -194,12 +195,14 @@ class Scene:
         link = next((t.link for t in told if t.link), None)
         return Told("" if link else "\n".join(t.words for t in told if t.words), link)
 
-    async def _pressed(
-        self, posted: dict[str, Any], chat: str, *presses: tuple[Who, str]
-    ) -> Pressed:
+    async def _pressed(self, posted: dict[str, Any], chat: str, *presses: Press) -> Pressed:
         """The first card posted, pressed as it was posted."""
         told, after = list[str](), posted
-        for who, title in presses:
+        for press in presses:
+            if callable(press):
+                await press()
+                continue
+            who, title = press
             [action] = [a for a in _actions(posted) if a["title"] == title]
             value: dict[str, object] = {"action": action, "trigger": "manual"}
             answer = await self.send("adaptiveCard/action", value, who, chat)
@@ -224,7 +227,7 @@ class Scene:
         pressed = await self._pressed(_card_of(self._posts()[-1].body), THREAD_ID, *presses)
         return replace(pressed, result=await asyncio.wait_for(waiting, 5))
 
-    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+    async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         chats = self.service.turns._direct  # pyright: ignore[reportPrivateUsage]
         assert chats is not None
         send = card_sender(self.deps.upstream.sessions, chats, tenant_id=TENANT)
@@ -379,6 +382,10 @@ async def _scene(
             for user in (ADMIN, MEMBER)
         }
         await set_role(session, accounts[ADMIN], Role.ADMIN)
+        await upsert_member(
+            session, tenant_id=TENANT, platform_user_id=MEMBER, is_admin=False, is_guest=False,
+            now=datetime.now(UTC),
+        )  # fmt: skip
         await set_dm_enabled(session, tenant_id=TENANT, enabled=True)
         await agent_owners.set_owner(
             session,

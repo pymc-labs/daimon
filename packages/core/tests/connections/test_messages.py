@@ -8,15 +8,16 @@ from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections import chat_cards, messages
 from daimon.core.connections.messages import AdminKind, Kind
 from daimon.core.connections.model import ADMIN_ONLY, Actor, Done, Refused
-from daimon.core.stores import connection_run_asks, message_choices
 from daimon.core.stores import connections as store
+from daimon.core.stores import message_choices
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.workspace_members import replace_members
+from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import make_settings
 
-from .conftest import NOW, World
+from .conftest import NOW, World, calls_of
 from .test_chat_cards import Chat, chat_of, linear, routine
 
 SETTINGS = make_settings()
@@ -188,9 +189,9 @@ async def test_stop_these_turns_the_kind_off_for_the_presser_only(world: World) 
     assert await _sent(chat) == ["u0", "u1"]
     stop = chat.sent[0][1].buttons[-1].custom_id or ""
 
-    pressed = await chat_cards.press(world.deps, SETTINGS, world.admin, stop)
+    pressed = await chat_cards.press(calls_of(world), SETTINGS, world.admin, stop)
     assert pressed == Refused(messages.stopped(web=False), notice=True)
-    assert await chat_cards.press(world.deps, SETTINGS, world.admin, stop) == pressed
+    assert await chat_cards.press(calls_of(world), SETTINGS, world.admin, stop) == pressed
     assert pressed.text == ("You won't get these any more. To turn them on again, ask Daimon."), (
         "no web app, so no web app named"
     )
@@ -207,12 +208,12 @@ async def test_your_routines_off_sends_nothing_and_stop_these_turns_it_off(world
     chat, conn = await chat_of(world), await linear(world)
     first = await routine(world, world.member, conn)
     _, _, stop = await chat.ids()
-    assert (await chat_cards.press(world.deps, None, world.member, stop)) == Refused(
+    assert (await chat_cards.press(calls_of(world), None, world.member, stop)) == Refused(
         messages.stopped(web=False), notice=True
     )
 
     await routine(world, world.member, conn)
     assert await chat.round() == 0
     async with world.deps.sessions() as session:
-        [ask] = await connection_run_asks.list_for_task(session, kind="routine", place_id=first)
+        [ask] = await run_asks(session, kind="routine", place_id=first)
     assert ask.state == "pending", "it still lacks the yes"

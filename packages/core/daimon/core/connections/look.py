@@ -134,7 +134,7 @@ async def _signs_people_in(deps: CallDeps, url: str) -> SignIn | Refused:
 
 async def look(deps: CallDeps, url: str) -> Looked | Refused:
     """Ask the server itself: it lists its tools to anyone, or wants a person's sign-in, or else
-    a key. `url` was checked by `requests.new_refusal`."""
+    a key. `url` was checked by `manage.new_refusal`."""
     try:
         return Looked("none", await listing(deps.upstream, url, None))
     except McpCallError as err:

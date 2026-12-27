@@ -177,6 +177,8 @@ async def propose(
         return Refused(missing)
     if found.sign_in == "person" and deps.app_root_url is None:
         return Refused(sign_in.SIGN_IN_NOT_SET_UP)
+    async with deps.upstream.sessions() as session:
+        team = await manage.may_share_widely(session, actor)
     return Proposed(
         wanted,
         url,
@@ -184,6 +186,7 @@ async def propose(
         Shown(
             sign_in=found.sign_in,
             address=url,
+            team=team,
             needs={"key": "key", "person": "sign_in"}.get(found.sign_in),  # pyright: ignore[reportArgumentType]
             readers=here.readers,
             space_id=None if here.space is None else here.space[0],
