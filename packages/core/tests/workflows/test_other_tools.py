@@ -464,6 +464,25 @@ async def test_a_reviewed_change_shows_what_became_of_it(db_session: AsyncSessio
     assert [row[2:] for row in await _record(world, run.id)] == [shown for _, shown in results]
 
 
+async def test_calls_past_the_limit_leave_one_line_saying_so(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workflow_runs, "CALL_LIMIT", 2)
+    world = await make_world(db_session, _nodes(), "a")
+    run = await world.run()
+    step = (await world.claim(run.id, "a")).step
+    async with world.sm.begin() as s:
+        for outcome in (None, "done"):  # each call is saved as it starts and as it ends
+            for n in range(5):
+                await workflow_runs.save_call(
+                    s, tenant_id=world.tenant_id, step_id=step.id, call_id=str(n), tool=_WRITE,
+                    arguments="{}", outcome=outcome, approved=None, now=NOW,
+                )  # fmt: skip
+        rows = await workflow_runs.list_activity(s, step.id)
+    assert [(r.kind, r.outcome) for r in rows] == [("tool", "done")] * 2 + [("note", None)]
+    assert "not kept" in rows[-1].text
+
+
 def test_a_call_through_daimon_is_kept_as_the_connections_tool() -> None:
     inner = {"connection": "crm", "tool": "update_deal", "arguments": {"id": 1}}
     for name, sent in (

@@ -955,19 +955,18 @@ async def save_call(
     )
     if row is None:
         calls = select(func.count()).where(mine, WorkflowStepActivity.call_id.is_not(None))
-        if (await session.scalar(calls) or 0) >= CALL_LIMIT:
+        count = await session.scalar(calls) or 0
+        if count > CALL_LIMIT:
             return
-        row = WorkflowStepActivity(
-            tenant_id=tenant_id,
-            step_id=step_id,
-            kind="tool",
-            text=tool.partition("/")[2],
-            tool=tool,
-            call_id=call_id,
-            arguments=arguments,
-            at=now,
-        )
+        row = WorkflowStepActivity(tenant_id=tenant_id, step_id=step_id, call_id=call_id, at=now)
         session.add(row)
+        if count == CALL_LIMIT:  # counted from now on, so it is said once
+            row.call_id, row.kind = "over_limit", "note"
+            row.text = "Later tool calls of this step are not kept."
+            await session.flush()
+            return
+        row.kind, row.text, row.tool = "tool", tool.partition("/")[2], tool
+        row.arguments = arguments
     if row.outcome is None:
         row.outcome, row.approved_by_account_id, row.approved_how = outcome, by, how
     await session.flush()
