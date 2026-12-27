@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 
+import pytest
 from aioresponses import aioresponses as AioResponsesMock
 from daimon.adapters.slack.blockkit import State, to_blocks
 from daimon.adapters.slack.card_recovery import (
@@ -47,8 +48,12 @@ def _client() -> AsyncWebClient:
     return AsyncWebClient(token="xoxb-test")
 
 
-async def test_finds_card_by_cancel_button_value() -> None:
-    blocks = to_blocks(State(), now=1, cancel_key=_KEY)
+@pytest.mark.parametrize(
+    "model_label", ["", "Opus 5.5"], ids=["actions-block", "section-accessory"]
+)
+async def test_finds_card_by_cancel_button_value(model_label: str) -> None:
+    """Stop is the accessory beside the time and model, or alone in an actions block."""
+    blocks = to_blocks(State(model_label=model_label), now=1, cancel_key=_KEY)
     with AioResponsesMock() as mock:
         mock.get(
             _REPLIES,

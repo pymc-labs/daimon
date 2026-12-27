@@ -686,10 +686,10 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _shown(
         "card_timer",
         "Working card timer",
-        "The card shows Working or Thinking with the time, and the model in its footer.",
+        "The card says Thinking or Working, not Working on it. Beside Stop it always shows "
+        "the time and the model.",
         page="features.md#working-card-timer",
         default="on",
-        platforms=_DISCORD,
     ),
     _shown(
         "answer_bots",

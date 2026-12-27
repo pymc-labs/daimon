@@ -819,12 +819,7 @@ async def test_without_intent_id_cancel_value_still_uses_status_timestamp(
     await lc.on_render(TurnState())
 
     update_blocks = _last_update_blocks(fake_slack_web_client)
-    cancel_button = next(
-        element
-        for block in update_blocks
-        if block.get("type") == "actions"
-        for element in block.get("elements", [])
-    )
+    cancel_button = next(block["accessory"] for block in update_blocks if "accessory" in block)
     assert cancel_button["value"] == lc.status_ts
 
 
@@ -860,10 +855,10 @@ async def test_unchanged_running_state_rerendered_moves_the_elapsed_time(
         updates_before = _update_count(fake_slack_web_client)
         await lc.on_render(running)
         if _update_count(fake_slack_web_client) > updates_before:
-            footers.append(_last_update_blocks(fake_slack_web_client)[-1]["elements"][0]["text"])
+            footers.append(_last_update_blocks(fake_slack_web_client)[-1]["text"]["text"])
 
     assert _post_count(fake_slack_web_client) == 1
-    assert footers == ["12s", "24s"]
+    assert footers == ["12s\nSonnet 4.6", "24s\nSonnet 4.6"]
 
 
 async def test_status_ts_is_none_before_anything_is_posted(fake_slack_web_client: Any) -> None:

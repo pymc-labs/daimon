@@ -64,9 +64,16 @@ def _has_cancel_key(message: dict[str, object], *, cancel_key: str | None) -> bo
         return False
     for raw_block in cast(list[object], blocks):
         block = _as_mapping(raw_block)
-        if block is None or block.get("type") != "actions":
+        if block is None:
             continue
-        elements = block.get("elements")
+        # The working card's Stop is a section's accessory; the release before's rode in actions.
+        kind = block.get("type")
+        if kind == "section":
+            elements: object = [block.get("accessory")]
+        elif kind == "actions":
+            elements = block.get("elements")
+        else:
+            continue
         if not isinstance(elements, list):
             continue
         for raw_element in cast(list[object], elements):

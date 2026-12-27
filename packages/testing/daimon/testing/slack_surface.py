@@ -62,8 +62,11 @@ def _decode(payload: dict[str, Any]) -> dict[str, Any]:
         elif kind in {"section", "header"}:
             cards.extend(text(block.get("text")))
             cards.extend(text(block.get("fields", [])))
-            if block.get("accessory"):
-                opaque = True
+            if accessory := block.get("accessory"):
+                # A button beside the text (the working card's Stop) is a control, as in actions.
+                controls.extend(text(accessory.get("text")))
+                if accessory.get("type") != "button":
+                    opaque = True
         elif kind == "context":
             cards.extend(text(block.get("elements", [])))
         elif kind == "actions":

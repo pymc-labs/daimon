@@ -1,11 +1,13 @@
 """Executable record: Discord, Slack and Teams draw the same in-progress status card.
 
 All three fold the turn state through `daimon.core.turn.status_lines`, so the
-headline, tool lines, draft and elapsed time are the same words and only the markup differs:
+headline, tool lines, draft, elapsed time and model are the same words and only the markup
+differs:
 Teams draws the tool lines as a monospace block and the draft as subtle text,
 since an Adaptive Card TextBlock renders no code fence or quote. Under the
 headline every card reads the latest draft lines, then the plan, then the tool
-lines (`CARD_SECTIONS`). No card has a bar color.
+lines (`CARD_SECTIONS`). Last comes the time, then the model, beside Stop. No card has a
+bar color.
 """
 
 from __future__ import annotations
@@ -55,9 +57,9 @@ _PLAN_CALL = ToolUseBlock(
 )
 
 
-def _discord_lines(turn: TurnState = _TURN) -> list[str]:
+def _discord_lines(turn: TurnState = _TURN, model: str = "") -> list[str]:
     state = discord_embed.update(
-        discord_embed.EmbedState(started_at=100.0),
+        discord_embed.EmbedState(started_at=100.0, model_label=model),
         discord_embed.EmbedEvent(kind="message", label=_DRAFT),
     )
     state = discord_embed.update_activity(state, turn)
@@ -70,7 +72,7 @@ def _discord_lines(turn: TurnState = _TURN) -> list[str]:
             for name, value in discord_embed.embed_fields(data)
             for line in (name, *_as_read(value))
         ),
-        data.footer or "",
+        *(data.footer or "").splitlines(),
     ]
 
 
@@ -80,9 +82,10 @@ def _as_read(text: str) -> list[str]:
     return [re.sub(r"\\(?=[^\w\s])", "", row) for row in rows]
 
 
-def _slack_lines(turn: TurnState = _TURN) -> list[str]:
+def _slack_lines(turn: TurnState = _TURN, model: str = "") -> list[str]:
     state = blockkit.update(
-        blockkit.State(started_at=100.0), blockkit.EmbedEvent(kind="message", label=_DRAFT)
+        blockkit.State(started_at=100.0, model_label=model),
+        blockkit.EmbedEvent(kind="message", label=_DRAFT),
     )
     state = blockkit.update_activity(state, turn)
     blocks = blockkit.to_blocks(state, now=165.0)
@@ -100,19 +103,37 @@ def _slack_lines(turn: TurnState = _TURN) -> list[str]:
     return lines
 
 
-def _teams_lines(turn: TurnState = _TURN) -> list[str]:
-    state = teams_card.on_message(teams_card.CardState(started_at=100.0), _DRAFT)
+def _teams_lines(turn: TurnState = _TURN, model: str = "") -> list[str]:
+    state = teams_card.on_message(teams_card.CardState(started_at=100.0, model_label=model), _DRAFT)
     state = teams_card.on_activity(state, turn)
     activity = teams_card.status_card(state, now=165.0, cancel_key="k")
     body: list[dict[str, Any]] = activity.model_dump(by_alias=True)["attachments"][0]["content"][
         "body"
     ]
-    blocks = [block["text"] for block in body if block["type"] == "TextBlock"]
+    flat = [
+        item
+        for block in body
+        for item in (
+            [i for column in block["columns"] for i in column["items"]]
+            if block["type"] == "ColumnSet"
+            else [block]
+        )
+    ]
+    blocks = [block["text"] for block in flat if block["type"] == "TextBlock"]
     return [line.replace("**", "") for text in blocks for line in text.split("\n\n")]
 
 
 def test_teams_shows_the_same_status_words_as_slack() -> None:
     assert _teams_lines() == _slack_lines(), "the Teams card must say what the Slack card says"
+
+
+def test_every_card_ends_with_the_time_then_the_model_beside_stop() -> None:
+    cards = {
+        "discord": _discord_lines(model="Opus 5.5"),
+        "slack": _slack_lines(model="Opus 5.5"),
+        "teams": _teams_lines(model="Opus 5.5"),
+    }
+    assert all(lines[-2:] == ["1m 5s", "Opus 5.5"] for lines in cards.values()), cards
 
 
 def test_discord_and_slack_show_the_same_status_words() -> None:
