@@ -72,6 +72,7 @@ class Model:
     wait_for_stop: bool = False
     error: Exception | None = None
     hangs: bool = False
+    held: asyncio.Event = field(default_factory=asyncio.Event)
     orders: list[Order] = field(default_factory=list[Order])
     resumed: list[str] = field(default_factory=list[str])
     cleared: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
@@ -87,6 +88,7 @@ class Model:
             raise self.error
         native_id = uuid.uuid4().hex
         await order.holds("environment", native_id)
+        self.held.set()
         outcome = self.outcome
         if self.hangs:
             await asyncio.Event().wait()
@@ -1010,9 +1012,11 @@ async def test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner(world:
     model = Model([], hangs=True)
     runner = world.runner(model)
     await world.started(runner, model)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(model.held.wait(), 5)
     async with world.sm.begin() as db:
+        # A heartbeat may hold the row while take_lost uses skip_locked.
+        # Wait for that write, then keep the row for this deliberate takeover.
+        assert await db.get(GithubAsk, ask_id, with_for_update=True) is not None
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert not lost and (await world.row(ask_id)).state == "queued", "another process took it"
     await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
