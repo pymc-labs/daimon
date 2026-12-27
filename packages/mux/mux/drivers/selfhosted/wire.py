@@ -438,6 +438,16 @@ class HostTool(WireModel):
     input_schema: dict[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
 
 
+class HostRule(WireModel):
+    """Who may run the model behind a gateway: the request goes to these hosts or fails."""
+
+    only: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,100}$")]] = Field(min_length=1)
+    no_retention: bool = False  # only where the gateway says the host keeps no data
+    # What these hosts take, where that is less than the model's listing says.
+    context_window: int | None = Field(default=None, gt=0)
+    max_output_tokens: int | None = Field(default=None, gt=0)
+
+
 class TurnRequest(WireModel):
     session_id: str
     turn_id: str
@@ -461,6 +471,7 @@ class TurnRequest(WireModel):
     web_search: bool = Field(default=False, exclude_if=lambda v: not v)
     workers: Workers | None = Field(default=None, exclude_if=not_set)
     open_events: bool = Field(default=False, exclude_if=lambda v: not v)
+    hosts: HostRule | None = Field(default=None, exclude_if=not_set)
 
     @field_validator("tool_policy")
     @classmethod
@@ -569,6 +580,7 @@ CAPABILITIES = (
     "deny_message",
     "effort",
     "file_parts",
+    "hosts",
     "keys_file",
     "open_events",
     "providers",
@@ -853,6 +865,19 @@ class ModelPrice(ResponseModel):
     as_of: AwareDatetime  # fetch time when discovered, the table's date when listed
 
 
+class ModelHost(ResponseModel):
+    """One company that runs a gateway's model. The multipliers are its dearest rate over the
+    model's listed one, at least one."""
+
+    slug: str
+    name: str
+    no_retention: bool = False  # the gateway says this host keeps no data of this model
+    input_multiplier: Annotated[str, AfterValidator(check_multiplier)] = "1"
+    output_multiplier: Annotated[str, AfterValidator(check_multiplier)] = "1"
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+
+
 class ModelEntry(ResponseModel):
     id: str  # qualified: <provider id>/<upstream model id>
     provider: str
@@ -863,6 +888,8 @@ class ModelEntry(ResponseModel):
     supports: list[str] = []  # tools, effort, web_search, ...; open set
     # None when unknown or dynamic, or unreadable: that model alone is not offered.
     price: Annotated[ModelPrice | None, unknown_as(None)] = None
+    # Who runs it, where the harness can hold a request to chosen hosts; None where it cannot.
+    hosts: Annotated[list[ModelHost] | None, unknown_as(None)] = None
 
 
 class ModelsResponse(ResponseModel):
@@ -880,6 +907,7 @@ class CompleteRequest(WireModel):
     prompt: str
     max_tokens: int = Field(gt=0, le=32768)
     effort: Literal["none", "low", "medium", "high"] = "none"
+    hosts: HostRule | None = Field(default=None, exclude_if=not_set)
 
 
 class CompleteResponse(ResponseModel):
@@ -929,8 +957,11 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
         needed.add("file_parts")
         if any(isinstance(part, FilePart) and part.watch for part in request.input):
             needed.add("video")
-    if not isinstance(request, SteerRequest) and "/" in request.model:
-        needed.add("providers")
+    if not isinstance(request, SteerRequest):
+        if "/" in request.model:
+            needed.add("providers")
+        if request.hosts is not None:
+            needed.add("hosts")
     return frozenset(needed)
 
 

@@ -672,7 +672,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
         "providers",
         "complete",
     }
-    assert capabilities("pi", only_openrouter) == pi
+    assert capabilities("pi", only_openrouter) == pi | {"hosts"}, "it takes chosen hosts"
     assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
     for loop in ("agents_sdk", "codex"):
         assert capabilities(loop, both) == base | {"providers", "complete"}

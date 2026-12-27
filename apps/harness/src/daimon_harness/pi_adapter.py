@@ -561,6 +561,9 @@ class PiModelAdapter:
             raise HarnessError("unknown_model", "The model's provider is not configured") from None
         provider, upstream = resolved.provider, resolved.upstream_id
         entry = await self.model_entry(resolved)
+        if (hosts := request.hosts) is not None:
+            taken = hosts.model_dump(include={"context_window", "max_output_tokens"})
+            entry = entry.model_copy(update={k: v for k, v in taken.items() if v is not None})
         if history and not is_pi_history(history):
             model = ModelRef(PI_API[provider.api], provider.id, upstream)
             history = from_responses_items(history, request.session_id, model, datetime.now(UTC))
@@ -593,6 +596,7 @@ class PiModelAdapter:
                     thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
                     request.model,
                     web_search=request.web_search,
+                    hosts=request.hosts,
                     videos=context.videos if thread_id is None and "video" in entry.input else None,
                     named=context.named,
                     min_output=min(MIN_OUTPUT_TOKENS, output_limit(provider, entry)),

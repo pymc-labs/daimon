@@ -224,7 +224,7 @@ def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> 
     """`provider` as a conversation sees it: the manager's pass-through for its base URL, the
     conversation's pool token for its key, the manager's model list, no headers."""
     listed: list[JsonValue] = [
-        entry.model_dump(mode="json", exclude={"provider", "price"}, exclude_none=True)
+        entry.model_dump(mode="json", exclude={"provider", "price", "hosts"}, exclude_none=True)
         | {
             "id": entry.id.partition("/")[2],
             "price": None
@@ -246,6 +246,7 @@ def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> 
         "defaults": provider.defaults.model_dump(mode="json", exclude_none=True),
         "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         "web_search_price": provider.web_search_price,
+        "host_choice": provider.host_choice,
     }
 
 

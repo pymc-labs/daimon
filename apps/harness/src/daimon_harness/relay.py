@@ -43,6 +43,7 @@ from mux.drivers.selfhosted.wire import (
     MODEL_OVERLOADED,
     MODEL_RATE_LIMITED,
     EventType,
+    HostRule,
 )
 from openai import APIStatusError
 from pydantic import JsonValue
@@ -958,23 +959,32 @@ def with_videos(body: bytes, videos: Mapping[str, Video]) -> bytes:
     return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def check_extras(provider: Provider, web_search: bool) -> None:
-    """Refuse a search the provider has no tool for."""
+def check_extras(provider: Provider, web_search: bool, hosts: HostRule | None = None) -> None:
+    """Refuse a search the provider has no tool for, and hosts it can't be held to."""
     if web_search and provider.web_search_tool is None:
         raise HarnessError("unsupported_field", "Web search is not available for this provider")
+    if hosts is not None and not provider.host_choice:
+        raise HarnessError("unsupported_field", "This provider can't choose who runs the model")
 
 
-def with_extras(provider: Provider, body: bytes, web_search: bool) -> bytes:
-    """The request body with the provider's search tool appended to `tools` (once). Without
-    search the bytes come back as they are."""
-    check_extras(provider, web_search)
-    if not web_search:
+def with_extras(
+    provider: Provider, body: bytes, web_search: bool, hosts: HostRule | None = None
+) -> bytes:
+    """The request body with the provider's search tool appended to `tools` (once), held to
+    `hosts`. With neither the bytes come back as they are."""
+    check_extras(provider, web_search, hosts)
+    if not web_search and hosts is None:
         return body
     plain = json.loads(body)
     if not isinstance(plain, dict):
         raise HarnessError("model_failed", "Model request body is not a JSON object")
     request = cast(dict[str, JsonValue], plain)
-    if provider.web_search_tool is not None:
+    if hosts is not None:
+        rule: dict[str, JsonValue] = {"only": [*hosts.only]}
+        if hosts.no_retention:
+            rule["zdr"] = True
+        request["provider"] = rule
+    if web_search and provider.web_search_tool is not None:
         tools = request.get("tools")
         tools = tools if isinstance(tools, list) else []
         if provider.web_search_tool not in tools:
@@ -995,6 +1005,7 @@ async def forward(
     query: str = "",
     headers: Mapping[str, str] | None = None,
     web_search: bool = False,
+    hosts: HostRule | None = None,
     request_id: str | None = None,
     named: Named | None = None,
 ) -> AsyncIterator[Reply]:
@@ -1003,14 +1014,14 @@ async def forward(
     `auth` is the provider's key headers; `model` is the id events carry. `named` keeps the
     generation id as soon as the answer names it, so a restart can still look it up; with no
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
-    `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
-    search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
-    request that never connected is a zero `usage`, a whole answer whose usage is missing or
-    malformed is its estimate, and one cut before its end is `usage_unavailable`, followed
-    by its usage from `report`. Transport failures raise
+    `web_search` adds the provider's search tool to the body and `hosts` holds it to them (see
+    `with_extras`); a refused one raises before anything is recorded. On exit exactly one usage
+    outcome is emitted: a request that never connected is a zero `usage`, a whole answer whose
+    usage is missing or malformed is its estimate, and one cut before its end is
+    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
-    body = with_extras(provider, body, web_search)
+    body = with_extras(provider, body, web_search, hosts)
     request_id = request_id or str(uuid4())
     sent = input_estimate(body)
     await emit(
@@ -1095,6 +1106,7 @@ class Grant:
     model: str  # the id events carry: as the turn requested it
     emit: Emit
     web_search: bool = False  # the turn's search switch
+    hosts: HostRule | None = None  # the only hosts that may run the turn's model
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
@@ -1121,14 +1133,15 @@ class ModelRelay:
         model: str | None = None,
         *,
         web_search: bool = False,
+        hosts: HostRule | None = None,
         videos: Mapping[str, Video] | None = None,
         named: Named | None = None,
         min_output: int = 0,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
-        A search the provider lacks raises `unsupported_field`."""
-        check_extras(provider, web_search)
+        A search or a host choice the provider lacks raises `unsupported_field`."""
+        check_extras(provider, web_search, hosts)
         capability = secrets.token_urlsafe(32)
         self.grants[capability] = Grant(
             provider,
@@ -1136,6 +1149,7 @@ class ModelRelay:
             model or f"{provider.id}/{upstream_model}",
             emit,
             web_search,
+            hosts,
             {} if videos is None else videos,
             named,
             min_output,
@@ -1251,6 +1265,7 @@ class ModelRelay:
                         if name in request.headers
                     },
                     web_search=grant.web_search,
+                    hosts=grant.hosts,
                     named=grant.named,
                 ) as reply:
                     refusal = [chunk async for chunk in reply.chunks()] if reply.refused else []

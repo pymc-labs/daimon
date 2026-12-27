@@ -202,6 +202,8 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}
+        if any(p.host_choice for p in served_registry(loop, registry).providers.values()):
+            names.add("hosts")
     return frozenset(names)
 
 
@@ -1702,7 +1704,7 @@ def create_app(
             except UnknownModelError:
                 raise refused(request.turn_id, "unknown_model") from None
             try:
-                check_extras(resolved.provider, request.web_search)
+                check_extras(resolved.provider, request.web_search, request.hosts)
             except HarnessError as exc:
                 raise refused(request.turn_id, exc.kind) from None
             if (

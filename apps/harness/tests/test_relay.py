@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import json
@@ -31,7 +32,7 @@ from daimon_harness.relay import (
 from daimon_harness.runtime import Video
 from hypothesis import given
 from hypothesis import strategies as st
-from mux.drivers.selfhosted.wire import UsageData
+from mux.drivers.selfhosted.wire import HostRule, UsageData
 from mux.testing.fake_model_server import FakeModelServer, say
 from mux.testing.fake_model_server import Usage as FakeUsage
 from pydantic import JsonValue
@@ -579,11 +580,13 @@ READ: dict[str, JsonValue] = {"type": "function", "name": "read"}
 
 
 def extras_provider(style: ApiStyle) -> Provider:
-    return replace(provider(style), web_search_tool=SEARCH)
+    return replace(provider(style), web_search_tool=SEARCH, host_choice=True)
 
 
 async def sent_upstream(
-    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | int | None]
+    style: ApiStyle,
+    body: dict[str, JsonValue],
+    options: dict[str, HostRule | str | bool | int | None],
 ) -> dict[str, JsonValue]:
     """The body the fake model server received for `body` posted under a grant with `options`."""
     fake = FakeModelServer()
@@ -642,6 +645,31 @@ async def test_defaults_forward_the_loops_bytes_unchanged(style: ApiStyle) -> No
     assert seen == [json.dumps(json.loads(raw)).encode()]
 
 
+@pytest.mark.parametrize("style", STYLES)
+async def test_a_grant_with_hosts_replaces_what_the_loop_said_about_them(style: ApiStyle) -> None:
+    rule = HostRule(only=["acme", "zeta"])
+    body: dict[str, JsonValue] = {"model": "m", "provider": {"order": ["other"], "only": ["other"]}}
+    got = await sent_upstream(style, body, {"hosts": rule})
+    assert got == {"model": "m", "provider": {"only": ["acme", "zeta"]}}
+    private = rule.model_copy(update={"no_retention": True})
+    got = await sent_upstream(style, body, {"hosts": private, "web_search": True})
+    assert got["provider"] == {"only": ["acme", "zeta"], "zdr": True}
+    assert got["tools"] == [SEARCH]
+
+
+def test_every_model_request_the_harness_sends_names_its_hosts() -> None:
+    """A caller of `forward` that leaves out `hosts` would send a held turn anywhere. The pool
+    manager passes on a body its container's relay already held."""
+    source = Path(relay_module.__file__).parent
+    calls = {
+        (path.name, any(k.arg == "hosts" for k in node.keywords))
+        for path in source.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "forward"
+    }
+    assert calls == {("relay.py", True), ("completions.py", True), ("pool.py", False)}
+
+
 async def test_search_tool_is_not_duplicated() -> None:
     sent: dict[str, JsonValue] = {"model": "m", "tools": [SEARCH]}
     got = await sent_upstream("chat_completions", sent, {"web_search": True})
@@ -659,6 +687,8 @@ async def test_options_the_provider_lacks_are_refused_when_granted() -> None:
         with pytest.raises(HarnessError) as refused:
             relay.grant(bare, "m", emit, web_search=True)
         assert refused.value.kind == "unsupported_field"
+        with pytest.raises(HarnessError):
+            relay.grant(bare, "m", emit, hosts=HostRule(only=["acme"]))
         assert relay.grants == {}
         with pytest.raises(HarnessError):  # forward takes the same option
             with_extras(bare, b"{}", True)

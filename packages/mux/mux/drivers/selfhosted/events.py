@@ -747,6 +747,7 @@ class SelfHostedEvents:
                 web_search=turn.web_search and can.web_search,
                 workers=turn.workers,
                 open_events="open_events" in capabilities,
+                hosts=turn.hosts,
             )
         except ValidationError:  # its message would quote the keys file and the tokens
             raise ProviderError(
