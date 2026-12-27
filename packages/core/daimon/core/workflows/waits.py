@@ -58,7 +58,7 @@ PROPOSALS: Final = "proposals"
 OTHER_TOOLS: Final = "other_tools"
 REVIEWS: Final = (PROPOSALS, OTHER_TOOLS)
 #: The answer that also adds the tools to the step for good.
-ALWAYS: Final = "always"
+ALWAYS: Final = asks.ALWAYS_ALLOW[0]
 OTHER_EXPIRES: Final = timedelta(days=1)
 #: A proposals review has no spec fields of its own: it reminds daily and expires in a week.
 REVIEW_REMIND: Final = timedelta(days=1)
@@ -266,7 +266,7 @@ def _shape(node: ApprovalNode) -> asks.AskShape:
     return node.answer or "approve"
 
 
-_OTHER_ROUTES: Final = {REJECT: "Refuse", ALWAYS: "Always allow", APPROVE: "Allow once"}
+_OTHER_ROUTES: Final = {REJECT: "Refuse", ALWAYS: asks.ALWAYS_ALLOW[1], APPROVE: "Allow once"}
 
 
 def route_words(kind: str, name: str) -> str:

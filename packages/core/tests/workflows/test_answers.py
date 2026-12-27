@@ -8,7 +8,7 @@ from datetime import timedelta
 import pytest
 from daimon.core.stores import tenants, web_identities, workflow_deliveries, workflow_waits
 from daimon.core.stores.accounts import get_account
-from daimon.core.workflows import answers, asks
+from daimon.core.workflows import answers, asks, waits
 from daimon.testing.factories import make_platform_principal, make_web_person
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.workflows import NOW, make_world
@@ -308,3 +308,28 @@ async def test_a_reply_without_an_option_word_goes_to_otherwise(
     assert ran == {"ok", step}, {k: v.status for k, v in steps.items()}
     if step == "revise":
         assert steps["revise"].output == text, "the reply's text goes with it"
+
+
+@pytest.mark.parametrize(
+    ("text", "route", "comment"),
+    [
+        ("Always allow.", waits.ALWAYS, None),
+        ("always", waits.ALWAYS, None),
+        ("Always refuse this", None, None),
+        ("always ask me first", None, None),
+        ("always allow this one, but ask about others", None, None),
+        ("allow", waits.APPROVE, None),
+        ("Allow once", waits.APPROVE, None),
+        ("refuse, because it is wrong", waits.REJECT, "because it is wrong"),
+        ("reject", waits.REJECT, None),
+    ],
+)
+def test_always_allow_is_typed_alone(text: str, route: str | None, comment: str | None) -> None:
+    """A reply that only starts with "always" chooses nothing; the hint says what does."""
+    routes = waits.route_labels(waits.routes_of(None, waits.OTHER_TOOLS), waits.OTHER_TOOLS)
+    ask = {"shape": "approve", "routes": [{"name": n, "label": label} for n, label in routes]}
+    got = answers._from_text(ask, text)  # pyright: ignore[reportPrivateUsage]
+    assert (got and got.route, got and got.comment) == (route, comment)
+    assert asks.reply_words(routes) == (
+        "starting with refuse or allow once, or with only always allow"
+    )
