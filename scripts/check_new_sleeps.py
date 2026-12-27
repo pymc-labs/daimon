@@ -30,6 +30,7 @@ _MESSAGE = (
 _SLEEPS = {"time.sleep", "asyncio.sleep", "anyio.sleep"}
 _LIMITS = {
     "asyncio.wait_for": (1, ("timeout",)),
+    "asyncio.wait": (None, ("timeout",)),
     "asyncio.timeout": (0, ("delay",)),
     "anyio.fail_after": (0, ("delay",)),
     "anyio.move_on_after": (0, ("delay",)),
@@ -51,7 +52,11 @@ class Finding:
 
 def git(root: Path, *args: str) -> str:
     done = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, errors="replace"
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if done.returncode:
         raise RuntimeError(f"git {' '.join(args)}: {done.stderr.strip()}")
@@ -160,6 +165,7 @@ def read(root: Path, rev: str, path: str) -> str:
         ["git", "-C", str(root), "show", f"{rev}:{path}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
     return done.stdout if done.returncode == 0 else ""

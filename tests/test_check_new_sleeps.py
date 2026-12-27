@@ -53,6 +53,7 @@ def check(
         ("    await anyio.sleep(0.1)\n", True),
         ("    async with asyncio.timeout(4): pass\n", True),
         ("    await asyncio.wait_for(work(), 5)\n", True),
+        ("    await asyncio.wait(tasks, timeout=5)\n", True),
         ("    with anyio.fail_after(4): pass\n", True),
         ("    with anyio.move_on_after(0.5): pass\n", True),
         ("    await asyncio.sleep(delay=seconds)\n", True),
