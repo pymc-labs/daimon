@@ -1190,7 +1190,7 @@ jobs:
   # Gives the images that this run deployed and tested the full-SHA tags that promote.yml
   # trusts. Nothing else writes them.
   mark-promotable:
-    needs: [deploy-staging, changes, conventions, tests-ran, lint, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, pytest-notebook-host, pytest-staging-config, mux-standalone, journeys-offline, image-smoke, migration-upgrade]
+    needs: [deploy-staging, changes, conventions, tests-ran, lint, shard-check, web, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, pytest-notebook-host, pytest-staging-config, mux-standalone, door-standalone, journeys-offline, image-smoke, harness-image, harness-pool, eval-sandbox-image, migration-upgrade]
     if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != '' && needs.deploy-staging.outputs.superseded != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

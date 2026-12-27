@@ -143,8 +143,8 @@ def test_only_a_push_to_main_reuses_tests_and_it_skips_them_all() -> None:
     assert changes["outputs"]["reused"] == steps["plan"]["env"]["REUSED"] == run
     assert '--reused "$REUSED"' in steps["plan"]["run"]
 
-    outputs = plan.plan_tests((), plan.ON_MAIN)
-    assert json.loads(outputs["jobs"]) == ["harness-image"]
+    outputs = plan.plan_tests((), ())
+    assert json.loads(outputs["jobs"]) == json.loads(outputs["suites"]) == []
     needs: dict[str, Any] = {name: {"result": "skipped"} for name in _CI["tests-ran"]["needs"]}
     needs["changes"] = {"result": "success", "outputs": outputs}
     assert tests_ran.problems(needs, Counter()) == []

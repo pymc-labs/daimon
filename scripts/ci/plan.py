@@ -253,9 +253,6 @@ SUITES["harness-clock-contract"] = (*SUITES["harness"], "core")
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
 ALWAYS = ("door",)
-#: What main runs even when it reuses a pull request's tests: it fills the harness build cache
-#: that every pull request reads.
-ON_MAIN = ("image-harness",)
 
 Leg = dict[str, str | int]
 
@@ -504,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "migrate":
         plan = _migrate_report(args.base, args.head)
     elif args.reused:
-        plan = plan_tests((), ON_MAIN)
+        plan = plan_tests((), ())
     else:
         paths = changed_paths(args.base, args.head)
         if paths is not None:

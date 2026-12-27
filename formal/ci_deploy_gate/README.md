@@ -5,7 +5,7 @@ went live, acquire the canonical full-SHA tag that `promote.yml` accepts?
 
 | Model action | Workflow boundary |
 | --- | --- |
-| `PassTests` / `FailTests` | The tests resolve: every job `scripts/ci/promotable.py` lists, plus `changes`, `conventions` and `tests-ran`. A failed, cancelled or missing job, or one skipped although `changes` selected it, is a fail. On main, `tests-ran` may stand on a pull request's run of the same tree; the model does not tell the two apart. |
+| `PassTests` / `FailTests` | The tests resolve: every job in the `needs` of `mark-promotable`. A failed or cancelled job, or one skipped although `changes` selected it, is a fail. On main, `tests-ran` may stand on a pull request's run of the same tree; the model does not tell the two apart. |
 | `StartDeploy` | `ci.yml` `deploy-staging` starts at the merge with no `needs`; `deploy.yml` builds the image itself. |
 | `Supersede` | `deploy.yml` finds main past the commit and skips every later step; the job ends green with `superseded=true` and no images. |
 | `FinishDeploy` / `FailDeploy` | `deploy.yml` migrations, hand-over, health, smoke, settle and defaults gates finish or fail. |

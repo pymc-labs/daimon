@@ -524,7 +524,11 @@ def test_staging_deploys_at_the_merge_and_only_tested_images_reach_production() 
         "selective": True,
     }
 
-    assert set(mark["needs"]) == {"deploy-staging", *promotable.ALWAYS, *promotable.SELECTED}
+    # Every job has a say, but for two that run on pull requests only and one whose images the
+    # deploy builds itself.
+    assert set(mark["needs"]) == set(jobs) - {
+        "mark-promotable", "tests-changed", "settled-tests", "docker-build",
+    }  # fmt: skip
     assert mark["if"] == (
         f"always() && {main} && needs.deploy-staging.outputs.superseded != 'true'"
     )
@@ -553,41 +557,36 @@ def test_staging_deploys_at_the_merge_and_only_tested_images_reach_production() 
         ({"lint": "failure"}, ["lint ended failure"]),
         ({"pytest-db": "cancelled"}, ["pytest-db ended cancelled"]),
         ({"pytest-db": "skipped"}, ["pytest-db ended skipped"]),
-        ({"pytest-db": None}, ["pytest-db ended missing"]),
         # Not selected: it may be skipped, but not fail.
         ({"mux-standalone": "skipped"}, []),
         ({"mux-standalone": "failure"}, ["mux-standalone ended failure"]),
-        ({"mux-standalone": None}, ["mux-standalone ended missing"]),
+        # The plan never skips these two.
         ({"tests-ran": "skipped"}, ["tests-ran ended skipped"]),
+        ({"journeys-offline": "skipped"}, ["journeys-offline ended skipped"]),
         ({"conventions": "failure"}, ["conventions ended failure"]),
         ({"deploy-staging": "failure"}, ["deploy-staging ended failure"]),
     ],
 )
 def test_a_commit_is_promotable_only_when_every_selected_test_passed(
-    change: dict[str, str | None], refused: list[str]
+    change: dict[str, str], refused: list[str]
 ) -> None:
-    selected = sorted(set(promotable.SELECTED) - {"mux-standalone", "journeys-offline"})
+    jobs = _workflow("ci.yml")["jobs"]["mark-promotable"]["needs"]
+    selected = sorted(set(plan.JOBS) - {"mux-standalone"})
 
-    def needs(jobs: list[str], images: str = "a@sha256:1") -> dict[str, Any]:
-        found: dict[str, Any] = {
-            name: {"result": "success", "outputs": {}}
-            for name in ("deploy-staging", *promotable.ALWAYS, *promotable.SELECTED)
-        }
-        found["changes"]["outputs"] = {"jobs": json.dumps(jobs)}
+    def needs(selected: list[str], images: str = "a@sha256:1") -> dict[str, Any]:
+        found: dict[str, Any] = {name: {"result": "success", "outputs": {}} for name in jobs}
+        found["changes"]["outputs"] = {"jobs": json.dumps(selected)}
         found["deploy-staging"]["outputs"] = {"images": images}
         return found
 
     given = needs(selected)
     for name, result in change.items():
-        if result is None:
-            del given[name]
-        else:
-            given[name]["result"] = result
+        given[name]["result"] = result
     assert promotable.refusals(given) == refused
 
-    # A main run that reuses its pull request's tests: `tests-ran` and `conventions` still decide.
-    reused = needs(json.loads(plan.plan_tests((), plan.ON_MAIN)["jobs"]))
-    for name in promotable.SELECTED:
+    # A main run that reuses its pull request's tests: the jobs that never skip still decide.
+    reused = needs([])
+    for name in set(jobs) & set(plan.JOBS):
         reused[name]["result"] = "skipped"
     assert promotable.refusals(reused) == []
     reused["tests-ran"]["result"] = "failure"
