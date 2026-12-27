@@ -425,8 +425,6 @@ def _model_label(model: str | None) -> str:
 
     if not model:
         return "model"
-    if "/" in model:
-        return model  # a self-hosted id, `<provider>/<model>`, as the pickers show it
     provider = (
         INLINE_REUSE.provider
         if model.startswith(INLINE_REUSE.provider)
@@ -441,16 +439,13 @@ def provider_name(provider: str | None) -> str:
 
 
 def uses_phrase(provider: str | None, model: str | None) -> str:
-    """What an agent runs on, as a person says it: "Gemini 4 Argon", else the provider.
-
-    A self-hosted model keeps its id, which has no everyday name.
-    """
+    """What an agent runs on, as a person says it: "Gemini 4 Argon", else the provider."""
     from daimon.core.agent_model_names import model_name
     from mux.contracts.ids import ModelRef, Provider
 
     if not model:
         return provider_name(provider)
-    if provider is None or provider == LOOP.provider:
+    if provider is None:
         return f"{provider_name(provider)} ({model})"
     return model_name(ModelRef(provider=cast("Provider", provider), id=model))
 

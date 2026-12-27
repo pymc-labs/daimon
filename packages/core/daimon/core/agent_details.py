@@ -21,7 +21,6 @@ from datetime import datetime
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import definition_servers
-from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_MANAGED,
@@ -48,6 +47,7 @@ from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores import agent_files, scoped_config_read
 from daimon.core.stores.domain import AgentFileRow, Platform
 from daimon.core.stores.github_access import list_live_grant_repositories
+from daimon.core.thread_models import model_label
 from daimon.core.web_links import TenantLinks
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -178,7 +178,7 @@ def build_agent_details(
         name=agent.name,
         purpose=agent.description,
         model_id=model_choice_id(agent.model),
-        model_display_name=MODEL_DISPLAY_NAMES.get(model_choice_id(agent.model), agent.model.id),
+        model_display_name=model_label(model_choice_id(agent.model)),
         daimon_managed=agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true",
         created_by_account_id=created_by_account_id,
         created_by_is_workspace=created_by_account_id == derive_guild_account_uuid(tenant_id),

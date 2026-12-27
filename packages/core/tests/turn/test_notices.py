@@ -591,12 +591,12 @@ def test_a_failed_preparation_shows_the_reference_it_asks_for():
     assert unreferenced.endswith("Try again; if it keeps happening, tell an admin.")
 
 
-def test_a_self_hosted_model_id_is_named_as_the_team_sees_it() -> None:
+def test_a_self_hosted_model_is_named_without_its_path() -> None:
     model = "openrouter/anthropic/claude-3.5-sonnet"
     capped = admission_refusal_text("provider_daily_cap_reached", _NOUNS, provider=model)
     unpriced = admission_refusal_text("provider_price_unavailable", _NOUNS, provider=model)
-    assert capped.startswith(f"Today's {model} budget for this server is used up.")
-    assert unpriced.startswith(f"Daimon can't price {model} right now")
+    assert capped.startswith("Today's Claude 3.5 Sonnet budget for this server is used up.")
+    assert unpriced.startswith("Daimon can't price Claude 3.5 Sonnet right now")
 
 
 def test_self_hosted_ceiling_and_not_set_up_say_what_to_do() -> None:
