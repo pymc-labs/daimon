@@ -230,7 +230,7 @@ async def test_a_detached_command_outlives_its_start_call(
     start = scripts.start_script(task_id, "echo up; sleep 30", timeout_s=60, task_dir=task_dir)
     group = Path(task_dir, task_id.hex + ".group")
     try:
-        async with hang_limit("the compute command to finish"):
+        async with hang_limit("the detached compute command to start"):
             scripts.parse_start(
                 await provider.call(session, TOKEN, "run_bash", {"command": start, "timeout_s": 30})
             )

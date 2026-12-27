@@ -364,7 +364,7 @@ async def test_after_stop_or_cancel_the_same_message_asks_no_more(chat):
     async def stop_then_go_on():
         (buttons,) = await chat.asked()
         await chat.press(buttons["allow"])
-        async with hang_limit("the file edit approval card"):
+        async with hang_limit("the first file edit to start"):
             while not chat.edits():
                 await asyncio.sleep(0.01)
         ((_, buttons),) = chat.shown()
