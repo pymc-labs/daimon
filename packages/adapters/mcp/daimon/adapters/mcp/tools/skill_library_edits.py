@@ -12,6 +12,7 @@ from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._skill_change import (
     Plan,
+    changed_message,
     files_hash,
     files_text,
     is_confirmed_write,
@@ -99,6 +100,8 @@ async def _save_impl(
             audited=audit_to(auth, SAVED_ACTION),
         )
     except AgentEditError as err:
+        if err.kind == "stale":
+            raise ToolError(changed_message("save_library_skill_files")) from err
         raise ToolError(str(err)) from err
     return await _shown(runtime, auth, ref)
 

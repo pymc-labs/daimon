@@ -640,6 +640,46 @@ async def test_library_save_needs_a_card_and_writes_only_what_was_shown(world: W
     assert len(written) == 1
 
 
+async def test_library_save_stale_inside_lock_uses_the_shared_chat_refusal(world: World) -> None:
+    arguments: dict[str, Any] = {"skill_id": "sk_n", "files": _NOTES, "expected_version": "1"}
+    async with _versions(world) as written:
+        shown = (
+            await world.call(world.auth, "save_library_skill_files", **arguments)
+        ).structured_content
+        checked_before_lock = asyncio.Event()
+        latest = "1"
+
+        def listing(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+            response = list_response(
+                [_skill_row(world.auth.tenant_id, "sk_n", "notes") | {"latest_version": latest}]
+            )
+            checked_before_lock.set()
+            return response
+
+        world.router.routes.insert(0, ("GET", re.compile(r"/v1/skills$"), listing))
+        lock = skill_import_lock(world.runtime.session_factory, tenant_id=world.auth.tenant_id)
+        async with lock:
+            with world.pressed() as pressed:
+                task = asyncio.create_task(
+                    world.call(
+                        pressed,
+                        "save_library_skill_files",
+                        **arguments
+                        | {"content_hash": shown["content_hash"], "preview": shown["plan"]},
+                    )
+                )
+            await asyncio.wait_for(checked_before_lock.wait(), 2)
+            assert not task.done() and written == []
+            latest = "2"
+        out = await asyncio.wait_for(task, 2)
+    assert out.is_error and written == []
+    assert (
+        "This changed since it was shown, so nothing was changed. Call "
+        "save_library_skill_files without content_hash to see it again."
+    ) in str(out.content)
+    assert "Reload" not in str(out.content)
+
+
 async def test_agent_skill_save_checks_the_same_rights_before_it_previews(world: World) -> None:
     other = replace(world.auth, role=Role.USER, is_admin=False, is_platform_admin=False)
     async with _versions(world):
