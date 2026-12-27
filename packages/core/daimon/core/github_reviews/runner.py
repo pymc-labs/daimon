@@ -783,6 +783,8 @@ class ReviewRunner:
                 )
             )
         except NotStarted:
+            async with self.sm.begin() as db:
+                await store.clear_create_sent(db, order.ask_id, owner=self.owner)
             self._spending.discard(order.ask_id)
             raise
         async with self.sm.begin() as db:

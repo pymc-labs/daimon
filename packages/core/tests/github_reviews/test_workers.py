@@ -237,6 +237,13 @@ async def test_outsider_text_gets_code_tool_but_no_network_or_files(
         ("upload", ProviderError("overloaded", retryable=True), True),
         ("upload", ProviderError("invalid_request", retryable=False), False),
         ("create", ProviderError("rate_limited", retryable=True), True),
+        (
+            "create",
+            ProviderError(
+                "overloaded", retryable=True, native_error_code="http_503", native_message="busy"
+            ),
+            True,
+        ),
     ],
 )
 async def test_a_run_google_refuses_before_the_model_starts_is_free(
@@ -262,6 +269,27 @@ async def test_a_start_google_may_have_taken_is_not_free(
     with pytest.raises(ProviderError):
         await NeonWorker(google, sm, SETTINGS).run(await order(sm))
     assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
+
+
+@pytest.mark.parametrize(
+    ("error", "uncertain"),
+    [
+        (ProviderError("invalid_request", retryable=False, native_error_code="http_400"), False),
+        (ProviderError("rate_limited", retryable=True, native_error_code="http_429"), False),
+        (
+            ProviderError(
+                "overloaded", retryable=True, native_error_code="http_503", native_message="busy"
+            ),
+            False,
+        ),
+        (ProviderError("overloaded", retryable=True, native_error_code="http_503"), True),
+        (ProviderError("upstream", retryable=True, native_error_code="http_500"), True),
+        (ProviderError("transient_network", retryable=True), True),
+        (ProviderError("transient_network", retryable=True, native_code="connect_failed"), False),
+    ],
+)
+def test_create_refusal_vs_uncertain_outcome(error: ProviderError, uncertain: bool) -> None:
+    assert workers.create_may_have_started(error) is uncertain
 
 
 async def test_create_boundary_is_after_upload_and_before_provider_create(

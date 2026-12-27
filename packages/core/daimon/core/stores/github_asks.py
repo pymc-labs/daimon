@@ -444,6 +444,20 @@ async def mark_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
     return bool(cast(CursorResult[Any], updated).rowcount)
 
 
+async def clear_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> None:
+    """An explicit refusal proved no provider run exists."""
+    await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.run_id.is_(None),
+        )
+        .values(run_context=GithubAsk.run_context.op("-")("create_sent"))
+    )
+
+
 async def record_run(
     session: AsyncSession,
     ask_id: uuid.UUID,

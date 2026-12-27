@@ -1713,6 +1713,22 @@ async def test_an_uncertain_create_charges_the_reserved_limit(world: World) -> N
     ]
 
 
+async def test_an_explicit_create_refusal_is_free(world: World) -> None:
+    ask_id = await world.ask()
+
+    class Refused(Model):
+        async def run(self, order: Order) -> Answer:
+            await order.holds("environment", None)
+            await order.creating()
+            raise NotStarted("Google refused: overloaded", later=False)
+
+    await world.drain(world.runner(Refused([])))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.cost_estimated) == ("failed", Decimal(0), False)
+    assert row.run_context is None and row.reserved_usd == 0
+    assert "No review" in world.github.comments[100]
+
+
 async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:
     ask_id = await world.ask()
     creating = asyncio.Event()

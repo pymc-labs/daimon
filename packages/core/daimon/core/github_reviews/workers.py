@@ -36,8 +36,27 @@ PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
 _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
 _GOING: Final = ("in_progress", "queued")
-_MAY_HAVE_STARTED: Final = ("transient_network", "upstream", "overloaded")
-"""Errors after which Google may still run what it was sent."""
+
+
+def create_may_have_started(error: ProviderError) -> bool:
+    """Whether create's outcome is unknown, rather than an explicit refusal."""
+    if error.native_code == "connect_failed":
+        return False
+    code = error.native_error_code or ""
+    if code.startswith("http_4"):
+        return False
+    if code == "http_503" and error.native_message:
+        return False
+    return error.category not in {
+        "invalid_request",
+        "auth",
+        "permission",
+        "not_found",
+        "rate_limited",
+        "conflict",
+    }
+
+
 USAGE_EVENT_GAP_S: Final = 20.0
 """A saved healthy stream's longest usage gap was 4s; allow 16s more."""
 USAGE_UNREADABLE_S: Final = 120.0
@@ -172,7 +191,7 @@ class NeonWorker:
                 create_started = True
                 made = await transport.create(request)
             except ProviderError as error:
-                if error.category in _MAY_HAVE_STARTED:
+                if create_may_have_started(error):
                     raise
                 raise _unpaid(error) from error
             return await self._follow(transport, order, environment, str(made["id"]), started)
