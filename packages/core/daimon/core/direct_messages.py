@@ -1404,7 +1404,8 @@ async def run_channel_timer(
         # A timer is a standing task, and a person with no internal role has room turns only.
         raise DirectMessageAccessRevoked("client_requester", message="Timers are for the team.")
     channel_id = row.parent_channel_id
-    scope_id = f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"
+    # Its own per timer: one that is offered again finds the session its last try never used.
+    scope_id = f"{CHANNEL_SCOPE_PREFIX}{row.idempotency_key}"
     owner = row.requester_external_user_id
     now = datetime.now(UTC)
     async with deps.sessionmaker() as session:
@@ -1456,7 +1457,7 @@ async def run_channel_timer(
             external_user_id=owner,
             thread_id=scope_id,
             session_account_id=admission.account_id,
-            reuse_existing=False,
+            reuse_existing=True,
             deadline=deadline,
         )
     except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
@@ -1503,7 +1504,9 @@ async def _run_dm_fire(
             raise DirectMessageAccessRevoked(
                 "tenant_unavailable", message="This workspace is not available."
             )
-        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+        # A wake that is offered again finds the session its last try made and never used.
+        wake = watch_row or timer_row
+        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4() if wake is None else wake.idempotency_key}"
         try:
             admission = await admit(
                 deps,
@@ -1590,7 +1593,7 @@ async def _run_dm_fire(
                 external_user_id=owner_user_id,
                 thread_id=scope_id,
                 session_account_id=admission.account_id,
-                reuse_existing=False,
+                reuse_existing=wake is not None,
                 deadline=deadline,
             )
         except DmSourceSealedError as error:

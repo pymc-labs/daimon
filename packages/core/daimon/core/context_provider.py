@@ -20,6 +20,7 @@ from typing import Any, Literal, Protocol
 
 import httpx
 import structlog
+from daimon.core.mcp_rpc import sse_lines
 from httpx import AsyncClient
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
@@ -310,7 +311,7 @@ class McpProvider:
             # metadata/comments; join data lines according to the SSE format.
             messages: list[str] = []
             data: list[str] = []
-            for line in raw.decode("utf-8").splitlines() + [""]:
+            for line in sse_lines(raw.decode("utf-8")) + [""]:
                 if not line:
                     if data:
                         messages.append("\n".join(data))

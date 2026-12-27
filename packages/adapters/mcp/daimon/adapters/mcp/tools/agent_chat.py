@@ -126,7 +126,7 @@ from daimon.adapters.mcp.tools._turn_observation import observed_agent_turn
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core import bundle_handle
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
-from daimon.core.agent_chat_turns import ConversationRefused, conversation_of
+from daimon.core.agent_chat_turns import CANT_ANSWER_HERE, ConversationRefused, conversation_of
 from daimon.core.agent_mcp_credentials import sync_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names as core_agent_pin_names
 from daimon.core.agent_record_ports import claude_cannot_run
@@ -178,7 +178,7 @@ from daimon.core.stores.github_access import list_live_grant_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
@@ -2269,6 +2269,8 @@ def _elsewhere(handle: str) -> bool:
 def _denied_text(denied: AdmissionDenied, nothing: str) -> str:
     if denied.reason == "membership_unavailable":
         return f"{admission_refusal_text(denied.reason, RefusalNouns.for_caller(None))} {nothing}"
+    if denied.detail == SHELL_UNATTENDED:
+        return f"{CANT_ANSWER_HERE} {nothing}"
     if denied.detail is None and denied.cause is not None:
         told = admission_refusal_lines(
             denied.reason,

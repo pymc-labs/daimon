@@ -140,6 +140,33 @@ async def test_the_feature_gates_every_route_and_the_capability(
     assert allowed.status_code == 200, allowed.text
 
 
+async def test_messages_stay_reachable_where_connections_are_off_for_publish_requests(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Workflows' publish requests follow the message settings, so the settings answer a member
+    or an admin of a workspace that has Connections off, from the workflow Inbox."""
+    async with _two_clients(db_session, db_session_factory, on=False) as (admin, member, owner):
+        path = f"{BASE}/messages"
+        async with db_session_factory.begin() as session:
+            await set_dm_enabled(session, tenant_id=owner.tenant_id, enabled=True)
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id="111",
+                tenant=await get_tenant(session, owner.tenant_id),
+                account=await get_account(session, owner.account_id),
+            )
+        connections = await member.get(BASE)
+        seen = (await member.get(path)).json()
+        refused = await member.put(f"{path}/publish/people/{owner.account_id}", headers=OWN)
+        picked = (await admin.put(f"{path}/publish/people/{owner.account_id}", headers=OWN)).json()
+    assert connections.status_code == 403, "Connections itself stays off"
+    assert seen["available"] and "publish" in [m["kind"] for m in seen["mine"]], seen
+    assert refused.status_code == 403, "a member cannot pick anyone"
+    (row,) = [r for r in picked["who"] if r["kind"] == "publish"]
+    assert [p["id"] for p in row["people"]] == [str(owner.account_id)], row
+
+
 async def test_the_feature_gates_an_admin_too(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -826,6 +853,7 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
         "share": (False, False),
         "review": (False, False),
         "ownerless": (False, False),
+        "publish": (False, False),
         "answers": (True, True),
         "routines": (True, True),
     }

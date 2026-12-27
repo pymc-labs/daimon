@@ -55,6 +55,7 @@ from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
@@ -79,6 +80,7 @@ from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -190,9 +192,24 @@ async def create(
         return Refused("Another connection took this name just now. Add it again.")
 
 
-async def add(deps: Deps, actor: Actor, *, name: str, sign_in: SignIn, url: str) -> Outcome:
+async def _added_already(session: AsyncSession, person: Person, url: str) -> ConnectionRow | None:
+    """The person's own connection at this address. Their adds take turns until commit, so of
+    two at the same moment the second finds the first."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"connection_add:{person.tenant_id}:{person.account_id}"},
+    )
+    rows = await store.list_connections(session, tenant_id=person.tenant_id)
+    own = (c for c in rows if c.added_by == person.account_id and c.signed_server is None)
+    return next((c for c in own if same_mcp_url(c.url, url)), None)
+
+
+async def add(
+    deps: Deps, actor: Actor, *, name: str, sign_in: SignIn, url: str, once: bool = False
+) -> Outcome:
     """Add a connection that needs no sign-in, a shared key or a personal sign-in, at a public
-    https address. Anyone may. A signed one is the operator's to declare (`declared`)."""
+    https address. Anyone may. A signed one is the operator's to declare (`declared`). With
+    `once`, one the person has at this address already is the answer."""
     if sign_in == "signed":
         return Refused("Only whoever runs Daimon can add this kind of connection. Ask them.")
     if (missing := keys_missing(deps.fernet, sign_in)) is not None:
@@ -200,7 +217,9 @@ async def add(deps: Deps, actor: Actor, *, name: str, sign_in: SignIn, url: str)
     if (refusal := new_refusal(deps, name, url)) is not None:
         return refusal
     async with deps.sessions.begin() as session:
-        conn = await create(session, deps, actor.person, name=name, url=url, sign_in=sign_in)
+        conn = await _added_already(session, actor.person, url) if once else None
+        if conn is None:
+            conn = await create(session, deps, actor.person, name=name, url=url, sign_in=sign_in)
     if isinstance(conn, Refused):
         return conn
     return Done(f"{conn.name} is added.", connection=conn)

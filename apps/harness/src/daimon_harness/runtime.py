@@ -620,7 +620,7 @@ class TurnContext:
                     "HOME": str(self.work),
                     "TMPDIR": str(self.home / "tmp"),
                     "PYTHONUSERBASE": str(self.work / ".local"),
-                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "PATH": f"{self.work}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}",
                     "LANG": "C.UTF-8",
                 },
             )

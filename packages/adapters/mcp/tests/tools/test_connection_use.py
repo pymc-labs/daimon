@@ -30,7 +30,6 @@ from daimon.adapters.mcp.tools.connection_forms import (
 from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.adapters.mcp.tools.connections import (
-    YOUR_OWN,
     register_connection_chat_tools,
     show_connection_impl,
 )
@@ -1383,7 +1382,7 @@ async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene
     await _ended(scene, origin)
     await scene.turns.turn(attended=False)
     for name, sent in (("list_connections", {}), ("show_connection", show)):
-        assert await _refusal(scene, name, sent) == YOUR_OWN
+        assert await _refusal(scene, name, sent) == rule.YOUR_OWN
 
 
 @pytest.mark.parametrize("isolated", [False, True])
@@ -1549,7 +1548,7 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
     assert await sign_in("Tracker") == await sign_in("nothing") == rule.PRIVATE_ONLY
     await _ended(scene, origin)
     origin = await scene.turns.turn(scene.turns.ben)
-    assert await sign_in("Tracker") == await sign_in("nothing") == YOUR_OWN, "it is Ben's turn"
+    assert await sign_in("Tracker") == await sign_in("nothing") == rule.YOUR_OWN, "it is Ben's turn"
     await _ended(scene, origin)
     origin = await scene.turns.turn()
     assert await sign_in("Tracker") == NO_OWN_SIGN_IN, "hers, in private, is looked at"
