@@ -132,7 +132,7 @@ class Scene:
             )  # fmt: skip
             await store.add_share(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
-                state="approved", requested_by=by,
+                requested_by=by,
             )  # fmt: skip
         return conn.key
 

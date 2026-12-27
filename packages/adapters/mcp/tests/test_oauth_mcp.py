@@ -40,12 +40,11 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import connection_consents
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
-from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import (
     ConnectorTokenRow,
     CredentialRequestRow,
@@ -746,8 +745,8 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
         page = await client.get(f"/oauth/mcp/callback?{answer}&state={state}")
 
     async with db_session_factory() as session:
-        yes = ConsentKey(tenant.id, account.id, agent.id, "discord", "dm:1")
-        allowed = await connection_consents.held(session, yes, now=datetime.now(UTC))
+        ids = {"tenant_id": tenant.id, "account_id": account.id}
+        allowed = await connection_approvals.of_person(session, **ids)
         works = [work for _, _, work in await ready_turns(session)]
         after = await requests_store.peek_credential_request(session, token=row.token)
     assert after is not None and after.outcome == outcome
@@ -755,6 +754,6 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
         assert "Signed in to" in page.text and "go back to your chat" in page.text, page.text
         assert len(allowed) == 1 and works == ["file this bug"]
     else:
-        assert (allowed, works) == ({}, [])
+        assert (allowed, works) == (set(), [])
         said = "cancelled" if outcome == "declined" else "did not complete"
         assert said in page.text, page.text

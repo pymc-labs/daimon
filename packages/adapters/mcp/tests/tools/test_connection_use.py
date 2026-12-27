@@ -29,10 +29,7 @@ from daimon.adapters.mcp.tools.connection_forms import (
 )
 from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
-from daimon.adapters.mcp.tools.connections import (
-    register_connection_chat_tools,
-    show_connection_impl,
-)
+from daimon.adapters.mcp.tools.connections import register_connection_chat_tools
 from daimon.core import host_calls
 from daimon.core.config import (
     AnthropicSettings,
@@ -42,9 +39,9 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.connections import agent_use as rule
-from daimon.core.connections import chat_cards, requests, standing
+from daimon.core.connections import approval, chat_cards, manage
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Deps
+from daimon.core.connections.model import Deps, Done, Person
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -54,15 +51,14 @@ from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
 from daimon.core.routine_approval import revision_now
-from daimon.core.stores import connection_consents, connection_run_asks, mux_state
+from daimon.core.stores import connection_approvals, connection_run_asks, mux_state
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connection_requests import open_request
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
 from daimon.core.stores.lead_intake import routine_execution
-from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
+from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
@@ -77,6 +73,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.factories import make_account
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -99,9 +96,11 @@ PROVIDERS: tuple[Provider, ...] = ("claude", "hosted", "selfhosted")
 CARDED = ["use_my_connections", "make_change"]
 _URL = "https://mcp.example.com/mcp"
 _CARD_MESSAGE = "msg-1"
-ASK_THREAD = "w1"
 USED = CONNECTION_TOOLS | {"use_my_connections"}
 ADMIN = {"is_admin": True, "is_platform_admin": True}
+_WAIT = rule.WAITING.format(names="tracker")
+WAITS, NOT_HERS = f"{_WAIT} {rule.ASK_THEM}", f"{_WAIT} {rule.YOUR_OWN}"
+ROOM_MISSING = f"{rule.UNKNOWN} If it is theirs and waits for their yes: {rule.ASK_THEM}"
 
 
 async def _public(_host: str, _port: int) -> str:
@@ -144,8 +143,8 @@ class _As(Middleware):
 
 @dataclass
 class Scene:
-    """Ana's private chat with Analyst, on a workspace with connections on. She added Tracker,
-    a server with one tool that reads and one that changes."""
+    """Ana's private chat with Analyst, on a workspace with connections on. Kim added Tracker, a
+    server with one tool that reads and one that changes, and shared it with Ana."""
 
     turns: Turns
     server: Server
@@ -218,39 +217,29 @@ class Scene:
     async def change(self, **kwargs: Any) -> str:
         return await self.call("make_change", CHANGE, **kwargs)
 
-    async def allow(
-        self, conversation: str = DM, platform: str = "discord", *, day: bool = False
-    ) -> None:
-        """Ana's yes for Tracker, as a press on the first question keeps it: in her private chat
-        for them all, anywhere else, or with `day`, for that conversation."""
-        tracker, ids = (await self.connection()).id, (self.turns.tenant.id, self.turns.ana.id)
-        key = connection_consents.ConsentKey(*ids, AGENT, platform, conversation)
-        if conversation == DM and not day:
-            key = connection_consents.ConsentKey(*ids, AGENT, "", "", "private")
+    async def allow(self, account: AccountRow | None = None) -> None:
+        """The one yes of Ana, or of `account`, for Tracker, as a press on its card keeps it."""
+        person = Person(self.turns.tenant.id, (account or self.turns.ana).id, "discord", "", "")
+        done = await approval.approve(
+            self.sessions, person, (await self.connection()).id, now=datetime.now(UTC)
+        )
+        assert isinstance(done, Done), done
+
+    async def disallow(self, account: AccountRow | None = None) -> None:
         async with self.sessions.begin() as session:
-            await connection_consents.allow(session, key, tracker)
+            await connection_approvals.delete_for_account(
+                session, account_id=(account or self.turns.ana).id
+            )
 
     async def share(self, person: AccountRow | None = None) -> None:
-        """Share Tracker with everyone, or with one person, its tools checked by an admin."""
-        conn, now, by = await self.connection(), datetime.now(UTC), self.turns.ana.id
-        ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
-        levels: dict[str, store.Level] = {"create_issue": "ask", "list_issues": "full"}
+        """Share Tracker with everyone, or with one person."""
+        conn = await self.connection()
         async with self.sessions.begin() as session:
             await store.add_share(
-                session, **ids, audience="person" if person else "everyone", state="approved",
-                person_id=person.id if person else None, requested_by=by,
+                session, tenant_id=conn.tenant_id, connection_id=conn.id,
+                audience="person" if person else "everyone",
+                person_id=person.id if person else None, requested_by=conn.added_by,
             )  # fmt: skip
-        # A listing records its tools, which an admin then checks.
-        origin = await self.turns.turn()
-        await self.allow()
-        await self.call("what_can_i_use")
-        await _ended(self, origin)
-        async with self.sessions.begin() as session:
-            for name, level in levels.items():
-                checked = await store.set_tool(
-                    session, **ids, name=name, level=level, by=by, now=now
-                )
-                assert checked, f"{name} was listed"
 
     async def connection(self) -> store.ConnectionRow:
         async with self.sessions() as session:
@@ -296,14 +285,16 @@ async def _scene(
     scene.configure(_settings())
     await turns.feature("connections", "on")
     async with committing_sessionmaker.begin() as session:
+        kim = await make_account(session, tenant=turns.tenant)
         await store.create_connection(
             session, tenant_id=turns.tenant.id, key="tracker", name="Tracker", sign_in="none",
-            url="https://tracker.example.com/mcp", signed_server=None, added_by=turns.ana.id,
+            url="https://tracker.example.com/mcp", signed_server=None, added_by=kim.id,
         )  # fmt: skip
         # Older than any card, however far ahead of this machine the database's clock runs.
         await session.execute(
             text("UPDATE connections SET created_at = created_at - interval '1 minute'")
         )
+    await scene.share(turns.ana)
 
     async def post(*_: object, card: object, **__: object) -> str:
         scene.posted.append(card)
@@ -453,48 +444,12 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
     await _session(scene, provider)
     shown = await _approved(scene, provider, "use_my_connections", first)
     async with scene.sessions() as session:
-        yes = await session.execute(
-            text("SELECT kind, place_id, platform FROM connection_consents")
+        yes = await connection_approvals.of_person(
+            session, tenant_id=scene.turns.tenant.id, account_id=scene.turns.ana.id
         )
-        assert yes.all() == [("private", "", "")], "it stands for all her private chats with it"
+    assert yes == {(await scene.connection()).id}, "one yes, for all of hers"
     assert "- Tracker (tracker)" in shown, f"after the yes it lists what she has: {shown}"
     assert "create_issue (changes things, ask first)" in shown, "with what each tool does"
-
-
-@pytest.mark.parametrize("provider", PROVIDERS)
-async def test_a_press_lets_one_routine_use_one_connection_and_nothing_else(
-    scene: Scene, provider: Provider
-) -> None:
-    """Claims 3 and 4: the yes is the routine's, for the connection the card named, kept until
-    she stops it; it opens no conversation, no other routine and no other connection."""
-    origin = await scene.turns.turn()
-    async with scene.sessions.begin() as session:
-        for name in ("Weekly report", "Daily digest"):
-            await create_routine(
-                session, tenant_id=scene.turns.tenant.id, created_by_user_id="u-ana",
-                agent_id=AGENT, agent_name="Analyst", cron_expr="0 9 * * 1", timezone_="UTC",
-                trigger_message="Write it", name=name, destination_kind="channel",
-                destination_id="100", channel_id="100",
-            )  # fmt: skip
-    await _session(scene, provider)
-    conn = await scene.connection()
-    ask = {"origin_context_id": str(origin.id), "connection": "Tracker", "routine": "Weekly report"}
-    done = await _approved(scene, provider, "use_my_connections", ask)
-    assert done == "Weekly report can use your Tracker now."
-    async with scene.sessions() as session:
-        routines = {r.name: str(r.id) for r in await list_routines_for_tenant(
-            session, tenant_id=scene.turns.tenant.id
-        )}  # fmt: skip
-        key = standing.key_of(
-            tenant_id=scene.turns.tenant.id, account_id=scene.turns.ana.id, agent_id=AGENT,
-            kind="routine", place_id=routines["Weekly report"],
-        )  # fmt: skip
-        now = datetime.now(UTC)
-        assert set(await connection_consents.held(session, key, now=now)) == {conn.id}
-        other = replace(key, place_id=routines["Daily digest"])
-        assert await connection_consents.held(session, other, now=now) == {}
-        here = replace(key, kind="conversation", platform="discord", place_id=DM)
-        assert await connection_consents.held(session, here, now=now) == {}, "not this chat"
 
 
 async def _routine(scene: Scene, owner: str, name: str = "Weekly report") -> uuid.UUID:
@@ -524,12 +479,13 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
 async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
     scene: Scene,
 ) -> None:
-    """Claim 3: looking asks nobody, but the list and the search say that something of the owner's
-    waits, by no name where others read; a call that names it asks for that one alone."""
+    """Claim 3: looking asks nobody and names nothing where others read; a call that names it asks
+    for that one alone."""
     conn = await scene.connection()
     origin = await scene.turns.turn()  # Ana lists Tracker once, so its tools are known
     await scene.allow()
     await scene.call("what_can_i_use")
+    await scene.disallow()
     await _ended(scene, origin)
 
     async def asked(run: uuid.UUID) -> list[tuple[str, object]]:
@@ -543,9 +499,9 @@ async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
     async with _routine_run(scene, routine) as run:
         for words in ("weather forecast", "check Tracker", "tracker", "list issues"):
             found = await scene.call("find_tools", {"query": words}, identity=run)
-            assert f"{rule.ONE_WAITS} {rule.THEY_ARE_ASKED}" in found, f"{words}: it can ask"
+            assert rule.BY_NAME in found, f"{words}: it can still name one"
             assert "tracker" not in found.lower(), "a channel reads the answer"
-        assert rule.ONE_WAITS in await scene.call("what_can_i_use", identity=run)
+        assert "racker" not in await scene.call("what_can_i_use", identity=run)
         assert await asked(routine) == [], "looking asks nobody"
         for connection in ("nothing", "tracker"):
             with pytest.raises(ToolError):
@@ -554,20 +510,15 @@ async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
 
 
 async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:
-    """Ana, an admin reachable by private message, shared Tracker with Ben, whose routine holds
-    his yes for it and runs it."""
+    """Tracker is shared with Ben, whose one yes for it lets his routine use it."""
     turns = scene.turns
     async with scene.sessions.begin() as session:
         await set_role(session, turns.ana.id, Role.ADMIN)
         await set_dm_enabled(session, tenant_id=turns.tenant.id, enabled=True)
     await scene.share(turns.ben)
+    await scene.allow(turns.ben)
     conn = await scene.connection()
     routine = await _routine(scene, "u-ben")
-    async with scene.sessions.begin() as session:
-        await standing.allow(
-            session, tenant_id=turns.tenant.id, account_id=turns.ben.id, agent_id=AGENT,
-            kind="routine", place_id=str(routine), connection_ids=[conn.id],
-        )  # fmt: skip
     async with _routine_run(scene, routine) as run:
         assert await scene.call("use_tool", READ, identity=run) == "ran list_issues"
     await _told(scene)  # what setting it up sent is not under test
@@ -581,6 +532,7 @@ async def test_a_routine_changes_what_asks_first_only_where_the_operator_lets_ru
     """Nobody is there to press, so `unattended_writes` decides, and the list the agent reads
     says the same. In a chat the tool still asks."""
     routine, _ = await _owned_by_ben(scene)
+    await scene.share()  # so a channel's run may name it
     scene.configure(_settings(ToolSafetyPolicy(unattended_writes=(listed,) if listed else ())))
     let = listed not in (None, "docs")
 
@@ -609,14 +561,11 @@ async def _told(scene: Scene) -> list[tuple[str, str]]:
         sent.append((user, card.headline))
         return object()
 
-    async def links(*_: object) -> None:
-        return None
-
     runtime = scene.turns.runtime
     assert runtime.connections is not None
-    await chat_cards.follow_connection_requests(
+    await chat_cards.follow(
         runtime.connections.changes, runtime.settings, platform="discord",
-        send=send, links=links, now=datetime.now(UTC),
+        send=send, now=datetime.now(UTC),
     )  # fmt: skip
     return sent
 
@@ -638,9 +587,7 @@ async def _leave_workspace(scene: Scene) -> None:
             workspace_name="w",
             now=datetime.now(UTC),
         )
-        await requests.forget_left(
-            session, tenant_id=tenant, platform="discord", user_ids=["u-ben"]
-        )
+        await manage.forget_left(session, tenant_id=tenant, platform="discord", user_ids=["u-ben"])
 
 
 async def _lose_share(scene: Scene) -> None:
@@ -654,21 +601,24 @@ async def _lose_share(scene: Scene) -> None:
         assert await store.drop_share(session, tenant_id=conn.tenant_id, share_id=share.id)
 
 
+async def _take_back(scene: Scene) -> None:
+    await scene.disallow(scene.turns.ben)
+
+
 @pytest.mark.parametrize(
     ("loss", "told"),
-    [(_leave_workspace, None), (_lose_share, "u-ben")],
-    ids=["left_the_workspace", "share_lost"],
+    [(_leave_workspace, None), (_lose_share, None), (_take_back, "u-ben")],
+    ids=["left_the_workspace", "share_lost", "yes_taken_back"],
 )
-async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_its_owner_alone(
+async def test_a_routine_without_its_owner_s_yes_asks_its_owner_once_and_nobody_else(
     scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str | None
 ) -> None:
-    """Claim 5: when only the share ended, the owner hears once which routine lost which
-    connection; once the owner has left, nobody is messaged. Either way the run cannot use it."""
+    """Claim 5: an owner who took the yes back is asked once; one who has left, or no longer has
+    the connection, hears nothing. Either way the run cannot use it."""
     routine, _ = await _owned_by_ben(scene)
     await loss(scene)
     await _runs_without_its_yes(scene, routine)
-    message = "🔐 Weekly report cannot use Tracker any more"
-    assert await _told(scene) == ([(told, message)] if told else [])
+    assert await _told(scene) == ([(told, "🔐 Use Tracker?")] if told else [])
     await _runs_without_its_yes(scene, routine)
     assert await _told(scene) == [], "nobody is told twice"
 
@@ -717,7 +667,7 @@ async def test_a_call_that_did_not_pause_for_a_person_is_refused(
         await scene.call(name, arguments, identity=identity, harness=harness)
     assert scene.server.called == [], "nothing reached the server"
     if name == "use_my_connections":
-        with pytest.raises(ToolError, match=rule.ASK_FIRST):
+        with pytest.raises(ToolError, match=WAITS):
             await scene.call("use_tool", READ, identity=identity)
 
 
@@ -773,7 +723,7 @@ async def test_a_first_question_without_its_id_never_gives_a_yes(
         await scene.call("use_my_connections", sent)
     with pytest.raises(ToolError, match="tool"):
         await scene.call("make_change", CHANGE | {"tool": None})
-    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+    with pytest.raises(ToolError, match=WAITS):
         await scene.call("use_tool", READ)
 
 
@@ -787,8 +737,8 @@ async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
         "use_my_connections", {"origin_context_id": "x", "connection": "Tracker"}, identity=hosted
     )
     first = cast(Any, scene.posted[0])
-    assert first.headline == "Let Analyst use your Tracker in your private chats?"
-    assert first.facts[0] == "Your yes lasts until you stop it.", "the same words on every provider"
+    assert first.headline == "Use Tracker?"
+    assert "tracker.example.com" in " ".join(first.facts), "the same words on every provider"
     await scene.allow()
     await scene.change(identity=hosted)
     change = cast(Any, scene.posted[1])
@@ -798,39 +748,20 @@ async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
 
 
 async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
-    """Tracker with its tools listed and a colleague's request about Wiki: one call of each
-    tool that manages connections, by name."""
+    """Tracker with its tools listed: one call of each tool that manages connections, by name."""
     origin = await scene.turns.turn()
     await scene.allow()
     await scene.call("what_can_i_use")  # a listing records its tools
-    async with scene.sessions.begin() as session:
-        await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
     await _ended(scene, origin)
-    tenant_id, ben = scene.turns.tenant.id, scene.turns.ben.id
-    async with scene.sessions.begin() as session:
-        wiki = await store.create_connection(
-            session, tenant_id=tenant_id, key="wiki", name="Wiki", sign_in="none",
-            url="https://wiki.example.com/mcp", signed_server=None, added_by=ben,
-        )  # fmt: skip
-        share = await store.add_share(
-            session, tenant_id=tenant_id, connection_id=wiki.id, audience="everyone",
-            state="pending", requested_by=ben,
-        )  # fmt: skip
-        asked = await open_request(
-            session, tenant_id=tenant_id, kind="share", connection_id=wiki.id, share_id=share.id,
-            requested_by=ben, requester_platform="discord", requester_platform_user_id="77",
-            payload={},
-        )  # fmt: skip
     agent = {"agent": "Analyst", "expected_ma_agent_id": AGENT}
     return {
-        "change_connection": {"connection": "Tracker", "skills": "free"},
+        "change_connection": {
+            "connection": "Tracker", "tools": {"list_issues": "ask", "create_issue": "full"},
+            "preapproved": True,
+        },
         "remove_connection": {"connection": "Tracker"},
         "share_connection": {"connection": "Tracker", "people": ["77"], "everyone": True},
-        "review_connection": {
-            "connection": "Tracker", "tools": {"list_issues": "ask", "create_issue": "full"},
-        },
-        "decide_connection_request": {"requests": [str(asked.id)], "approve": True},
-        "pick_message_admins": {"kind": "share", "people": ["77"]},
+        "pick_message_admins": {"kind": "ownerless", "people": ["77"]},
         "share_agent": {"everyone": True} | agent,
     }  # fmt: skip
 
@@ -885,12 +816,13 @@ async def test_no_agent_manages_connections_without_a_press(scene: Scene, how: s
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-async def test_one_press_runs_a_whole_review(scene: Scene, provider: Provider) -> None:
-    sent = (await _managing(scene))["review_connection"]
+async def test_one_press_makes_a_whole_change(scene: Scene, provider: Provider) -> None:
+    sent = (await _managing(scene))["change_connection"]
     await scene.turns.turn()
     await _session(scene, provider)
-    assert await _approved(scene, provider, "review_connection", sent, **ADMIN) == "Saved."
+    await _approved(scene, provider, "change_connection", sent, **ADMIN)
     conn = await scene.connection()
+    assert conn.preapproved
     async with scene.sessions() as session:
         tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     assert {t.name: (t.kind, t.level) for t in tools} == {
@@ -908,7 +840,7 @@ async def test_an_admin_opens_what_everyone_has_to_rooms_people_from_outside_rea
     opened = {"connection": "Tracker", "outside": True}
     told = "It also works in rooms that people from outside read, and anyone there can use it."
     assert told in await _card(scene, "change_connection", opened)
-    with pytest.raises(ToolError, match="Only an admin"):
+    with pytest.raises(ToolError, match="or an admin, can do this"):
         await _approved(scene, "hosted", "change_connection", opened)
     assert not (await scene.connection()).outside
     await _approved(scene, "hosted", "change_connection", opened, **ADMIN)
@@ -919,38 +851,26 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
     calls = await _managing(scene)
     await scene.turns.turn()
     said = {name: (await _card(scene, name, sent)).split("\n") for name, sent in calls.items()}
-    nobody = "Who has it: only the person who added it."
+    has = "Who has it: 1 person."
     assert said == {
         "change_connection": [
             "Change Tracker?",
-            "New skills are used without a review.",
-            nobody,
+            r"Ask first: list\_issues.",
+            r"Full access: create\_issue.",
+            "Nobody is asked before it is used for them.",
+            has,
         ],
         "remove_connection": [
             "Remove Tracker?",
             "It is deleted for everyone, with people's sign-ins to it.",
-            nobody,
+            has,
         ],
         "share_connection": [
             "Share Tracker?",
             "With: the person with the user id 77, everyone here.",
-            r"Tools it approves with full access: list\_issues.",
-            r"Tools it approves that ask first: create\_issue.",
-        ],
-        "review_connection": [
-            "Review Tracker?",
-            r"Tools with full access: create\_issue \(changes things\).",
-            r"Tools that ask first: list\_issues.",
-            nobody,
-        ],
-        "decide_connection_request": [
-            "Approve the request about Wiki?",
-            "Share Wiki with everyone here.",
-            "Asked by: the person with the user id 77.",
-            nobody,
         ],
         "pick_message_admins": [
-            "Change who gets messages about share requests?",
+            "Change who gets messages about tasks with no owner?",
             "They get these by private message: the person with the user id 77.",
         ],
         "share_agent": [
@@ -977,10 +897,10 @@ async def test_a_hosted_card_is_refused_where_the_call_could_not_run(scene: Scen
     """Claims 6 and 10: no card names a connection the agent cannot use here."""
     hosted = scene.identity("hosted")
     await scene.turns.turn()
-    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+    with pytest.raises(ToolError, match=WAITS):
         await scene.change(identity=hosted)
     await scene.allow()
-    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+    with pytest.raises(ToolError, match=rule.UNKNOWN):
         await scene.call("make_change", CHANGE | {"connection": "nothing"}, identity=hosted)
     ask = {"origin_context_id": "x", "connection": "nothing"}
     with pytest.raises(ToolError, match=rule.UNKNOWN):
@@ -995,7 +915,7 @@ async def test_a_hosted_card_is_refused_where_the_call_could_not_run(scene: Scen
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-@pytest.mark.parametrize("lost", ["access", "setting", "yes", "verdict", "turn", "room"])
+@pytest.mark.parametrize("lost", ["access", "setting", "yes", "verdict", "turn"])
 async def test_what_changed_between_the_card_and_the_run_stops_it(
     scene: Scene, provider: Provider, lost: str
 ) -> None:
@@ -1009,8 +929,7 @@ async def test_what_changed_between_the_card_and_the_run_stops_it(
     async def gone() -> None:
         happened.append(lost)
         if lost == "yes":
-            async with scene.sessions.begin() as session:
-                await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
+            await scene.disallow()
         elif lost == "verdict":
             scene.configure(_settings(ToolSafetyPolicy(denied=("tracker",))))
         elif lost == "setting":
@@ -1023,14 +942,12 @@ async def test_what_changed_between_the_card_and_the_run_stops_it(
                 )
         else:
             await _ended(scene, origin)
-            if lost == "room":
-                await scene.turns.turn(dm=False)
 
     with pytest.raises(ToolError) as refused:
         await _approved(scene, provider, "make_change", CHANGE, gone)
     words = {
-        "access": rule.ASK_FIRST, "setting": rule.OFF, "yes": rule.ASK_FIRST, "verdict": "A rule stops this tool here.",
-        "turn": rule.TRY_AGAIN, "room": rule.ASK_FIRST,
+        "access": rule.UNKNOWN, "setting": rule.OFF, "yes": WAITS, "verdict": "A rule stops this tool here.",
+        "turn": rule.TRY_AGAIN,
     }  # fmt: skip
     assert words[lost] in str(refused.value), f"{lost}: {refused.value}"
     assert happened == [lost], "it was approved before that"
@@ -1052,17 +969,14 @@ async def test_a_press_is_for_the_connection_the_card_named(
     the turn was already running."""
     origin = await scene.turns.turn()
     await _session(scene, provider)
-    await scene.allow()
     named: dict[str, Any] = {"connection": "Tracker"}
     sent = {
         "make_change": CHANGE,
         "change_connection": named | {"paused": True},
         "remove_connection": named,
         "share_connection": named | {"everyone": True},
-        "use_my_connections": named
-        | {"routine": "Weekly report", "origin_context_id": str(origin.id)},
+        "use_my_connections": named | {"origin_context_id": str(origin.id)},
     }[name]
-    await _routine(scene, "u-ana")
 
     async def again() -> None:
         await asyncio.sleep(0.05)  # the database keeps its own clock
@@ -1074,7 +988,9 @@ async def test_a_press_is_for_the_connection_the_card_named(
                 session, **ids, key="tracker", name="Tracker", sign_in="none",
                 url="https://tracker.example.com/other", signed_server=None, added_by=old.added_by,
             )  # fmt: skip
-        await scene.allow()  # so the card's age alone decides
+        await scene.share(scene.turns.ana)
+        if name != "use_my_connections":
+            await scene.allow()  # so the card's age alone decides
         await asyncio.sleep(0.05)
 
     await again()
@@ -1084,7 +1000,8 @@ async def test_a_press_is_for_the_connection_the_card_named(
     assert scene.server.called == [], "the server made since is not called"
     assert not (await scene.connection()).paused, "and it is as it was made"
     async with scene.sessions() as session:
-        assert await store.list_shares(session, tenant_id=scene.turns.tenant.id) == []
+        (hers,) = await store.list_shares(session, tenant_id=scene.turns.tenant.id)
+        assert hers.audience == "person", "as it was shared again"
     await _approved(scene, provider, name, sent, **who)
 
 
@@ -1126,11 +1043,13 @@ async def _ended(scene: Scene, origin: TurnOriginRow) -> None:
 # --- Whose connections, and where -----------------------------------------------------
 
 
-async def test_a_yes_is_for_one_person_one_agent_and_one_conversation(scene: Scene) -> None:
-    """Claims 1, 3 and 9: Ana's yes is not Ben's, and counts in this thread alone. In a session
-    people share it does not count at all: there runs what everyone has, for whoever asks."""
+async def test_a_yes_is_one_person_s_for_every_agent_and_conversation_of_theirs(
+    scene: Scene,
+) -> None:
+    """Claims 1, 3 and 9: Ana's yes is not Ben's. In a session people share runs only what
+    everyone has, for whoever asks and said yes."""
     await scene.share(scene.turns.ben)
-    await scene.allow("T1")
+    await scene.allow()
 
     async def runs(asker: AccountRow, *, shared: bool = False, **where: Any) -> str:
         origin = await scene.turns.turn(asker, dm=False, **where)
@@ -1149,50 +1068,41 @@ async def test_a_yes_is_for_one_person_one_agent_and_one_conversation(scene: Sce
             await _ended(scene, origin)
 
     ana, ben = scene.turns.ana, scene.turns.ben
-    assert await runs(ana) == "ran list_issues", "her yes, in this conversation"
-    assert await runs(ben) == rule.ASK_FIRST, "Ben asks in the same thread, with no yes"
-    assert await runs(ana, thread_id="T2") == rule.ASK_FIRST, "nor hers in another thread"
-    assert await runs(ana, responder_ma_agent_id="agent_other") == rule.ASK_FIRST, "or agent"
-    assert await runs(ana, shared=True) == rule.YOUR_OWN, "nor in a session people share"
+    for where in ({}, {"thread_id": "T2"}, {"responder_ma_agent_id": "agent_other"}):
+        assert await runs(ana, **where) == "ran list_issues", f"one yes counts there too: {where}"
+    assert await runs(ben) == ROOM_MISSING, "Ben asks in the same thread, with no yes"
+    assert await runs(ana, shared=True) == rule.YOUR_OWN, "only some have it"
     await scene.share()
+    assert await runs(ben, shared=True) == rule.YOUR_OWN, "nobody is asked in one people share"
+    await scene.allow(ben)
     scene.server.called.clear()
     for asker in (ana, ben):
         assert await runs(asker, shared=True) == "ran list_issues", "everyone has it now"
     assert scene.server.called == ["list_issues"] * 2
 
 
-async def test_she_sees_and_stops_the_agents_she_let_in_a_private_chat_alone(scene: Scene) -> None:
-    """Her yes for all her private chats ends when she says so; Ben's own stays."""
+async def test_she_stops_her_own_yes_with_no_card_and_is_asked_again(scene: Scene) -> None:
+    """It ends when she says so, in her own turn; Ben's own stays."""
     await scene.share(scene.turns.ben)
-    tracker = (await scene.connection()).id
-    origin = await scene.turns.turn()
     await scene.allow()
-    async with scene.sessions.begin() as session:
-        ben = connection_consents.private_key(
-            tenant_id=scene.turns.tenant.id, account_id=scene.turns.ben.id, agent_id=AGENT
-        )
-        await connection_consents.allow(session, ben, tracker)
-
-    async def agents() -> list[str]:
-        shown = await show_connection_impl(scene.turns.runtime, scene.identity(), "tracker")
-        return shown.your_agents
-
-    assert await agents() == ["Analyst"]
+    await scene.allow(scene.turns.ben)
+    task = await scene.turns.turn(platform_message_id=None)
+    stop = {"origin_context_id": "x", "connection": "tracker", "stop": True}
+    assert await _refusal(scene, "use_my_connections", stop) == rule.YOUR_OWN, "not another agent"
+    await _ended(scene, task)
+    await scene.turns.turn()
     assert await scene.call("use_tool", READ) == "ran list_issues", "until she stops it"
-    stop = {"connection": "tracker", "agent": "analyst"}
-    said = await scene.call("unshare_connection", stop)
-    assert said == "Stopped. analyst asks you again before it uses Tracker in a private chat."
-    assert await agents() == []
-    assert await _refusal(scene, "use_tool", READ) == rule.ASK_FIRST
-    assert "has no yes from you" in await _refusal(scene, "unshare_connection", stop)
+    said = await scene.call("use_my_connections", stop, identity=scene.identity("hosted"))
+    assert said == approval.STOPPED.format(name="Tracker") and scene.posted == [], "no card"
+    assert await _refusal(scene, "use_tool", READ) == WAITS
+    assert await _refusal(scene, "use_my_connections", stop) == approval.NOT_ALLOWED.format(
+        name="Tracker"
+    )
     async with scene.sessions() as session:
-        assert await connection_consents.held(session, ben, now=datetime.now(UTC)), "his own"
-
-    await scene.allow()
-    await _ended(scene, origin)
-    await scene.share()
-    await scene.turns.turn(dm=False)
-    assert await agents() == [], "a room does not read whom she let"
+        his = await connection_approvals.of_person(
+            session, tenant_id=scene.turns.tenant.id, account_id=scene.turns.ben.id
+        )
+    assert his == {(await scene.connection()).id}
 
 
 async def test_unsharing_in_a_room_says_nothing_of_a_connection_it_hides(scene: Scene) -> None:
@@ -1200,21 +1110,20 @@ async def test_unsharing_in_a_room_says_nothing_of_a_connection_it_hides(scene: 
     answers = {
         await _refusal(scene, "unshare_connection", {"connection": name} | what)
         for name in ("tracker", "nothing")
-        for what in ({"everyone": True}, {"people": ["77"]}, {"agent": "Analyst"})
+        for what in ({"everyone": True}, {"people": ["77"]})
     }
     assert len(answers) == 1, f"the same for a hidden and a missing one: {answers}"
 
 
 async def test_a_turn_nobody_attends_uses_only_what_needs_no_question(scene: Scene) -> None:
-    """Claim 2: Ana's own needs her yes, what everyone has does not. It changes nothing with tool
-    safety on and no change listed for unattended runs."""
-    await scene.allow()
-    routine = await scene.turns.turn(attended=False)
-    assert "Tracker" not in await scene.call("what_can_i_use"), "Ana's own is not there"
-    await _ended(scene, routine)
-    await scene.share()
+    """Claim 2: it needs her one yes. It changes nothing with tool safety on and no change listed
+    for unattended runs."""
     await scene.turns.turn(attended=False)
-    assert "Tracker" in await scene.call("what_can_i_use"), "shared with everyone, it is"
+    with pytest.raises(ToolError):
+        await scene.call("use_tool", READ)
+    assert scene.server.called == [], "nothing without her yes"
+    await scene.allow()
+    assert "Tracker" in await scene.call("what_can_i_use"), "her one yes counts here too"
     assert await scene.call("use_tool", READ) == "ran list_issues", "it looks things up"
     with pytest.raises(ToolError):
         await scene.change()
@@ -1224,6 +1133,7 @@ async def test_a_turn_nobody_attends_uses_only_what_needs_no_question(scene: Sce
 async def test_people_from_outside_read_only_what_an_admin_allowed_there(scene: Scene) -> None:
     conn = await scene.connection()
     await scene.share()
+    await scene.allow()
     await scene.turns.turn(dm=False, shared_channel=True)
     held = scene.identity(hold=TurnHold(platform="discord", channel_id="C1", client=False))
     assert "racker" not in await scene.call("what_can_i_use", identity=held)
@@ -1246,7 +1156,7 @@ async def test_on_slack_a_person_uses_their_connections_and_a_shared_channel_is_
     """The tools are not hidden from a Slack turn, and the room rules are the core's."""
     scene = slack_scene
     await scene.turns.turn()
-    await scene.allow(platform="slack")
+    await scene.allow()
     assert "Tracker" in await scene.call("what_can_i_use"), "in a private chat, their own"
     assert await scene.call("use_tool", READ) == "ran list_issues"
     await scene.turns.turn(dm=False, shared_channel=True)
@@ -1263,58 +1173,48 @@ async def _refusal(scene: Scene, name: str, sent: dict[str, Any]) -> str:
 
 
 async def test_a_page_s_question_is_not_the_viewer_asking(scene: Scene) -> None:
-    """Claim 1: an ask thread is attended, but its text is the page's. A yes or On is not used."""
-    await scene.turns.feature("agent_connections", "on")
-    await scene.allow(ASK_THREAD, "web")
+    """Claim 1: an ask thread is attended, but its text is the page's. Her yes is not used."""
     await scene.allow()
+    thread = await scene.turns.page_chat("workspace")
     await scene.turns.turn(
-        platform="web", parent_channel_id="web", thread_id=ASK_THREAD,
-        platform_channel_id=ASK_THREAD, human_invocation=human_invocation("page", True),
+        platform="web", parent_channel_id="web", thread_id=thread,
+        platform_channel_id=thread, human_invocation=human_invocation("page", True),
     )  # fmt: skip
     assert "Tracker" not in await scene.call("what_can_i_use")
     assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN
 
 
-async def test_a_handed_over_task_never_asks_though_the_agent_is_on(scene: Scene) -> None:
-    """Claim 9: the turn acts for Ana on another agent's words, so On does not count, and it
-    cannot ask her: only her own turn can."""
-    await scene.turns.feature("agent_connections", "on")
+async def test_a_handed_over_task_uses_her_yes_and_never_asks_for_it(scene: Scene) -> None:
+    """Claim 9: the turn acts for Ana on another agent's words: only her own turn can ask."""
     origin = await scene.turns.turn(platform_message_id=None)
     ask = {"origin_context_id": str(origin.id), "connection": "Tracker"}
-    for name, sent in (("use_tool", READ), ("use_my_connections", ask)):
-        assert await _refusal(scene, name, sent) == rule.YOUR_OWN
+    assert await _refusal(scene, "use_tool", READ) == NOT_HERS
+    assert await _refusal(scene, "use_my_connections", ask) == rule.YOUR_OWN
     await scene.allow()
-    assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN, "nor her private chats' yes"
-    await scene.allow(day=True)
-    assert await scene.call("use_tool", READ) == "ran list_issues", "a yes she gave here counts"
+    assert await scene.call("use_tool", READ) == "ran list_issues", "the yes she gave counts"
 
 
 @pytest.mark.parametrize("own", [True, False], ids=["her_message", "handed_over"])
 async def test_the_turn_after_her_press_is_as_much_hers_as_the_one_that_asked(
     scene: Scene, own: bool
 ) -> None:
-    """Claims 1 and 9: a wake is hers to answer only after a card she pressed here, and On counts
-    only where her own message began the turn that showed it."""
-    await scene.turns.feature("agent_connections", "on")
-    await scene.allow(day=True)
+    """Claims 1 and 9: a wake may ask her only after a card she pressed here, where her own
+    message began the turn that showed it."""
+    await scene.allow()
     asking = await scene.turns.turn(platform_message_id="m-1" if own else None)
     await scene.change(identity=scene.identity("hosted"))
     key = host_calls.wake_key(await _press(scene))
     await _ended(scene, asking)
-    async with scene.sessions.begin() as session:
-        await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
+    await scene.disallow()
     later = {"human_invocation": False, "platform_message_id": None}
     other = await scene.turns.turn(**later)
-    assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN, "any other wake"
+    assert await _refusal(scene, "use_tool", READ) == NOT_HERS, "any other wake"
     await _ended(scene, other)
     now = datetime.now(UTC)
     claim = await claim_wake(scene.sessions, idempotency_key=key, now=now)
     assert claim is not None and await start_wake(scene.sessions, claim, now=now)
     await scene.turns.turn(origin_id=uuid.UUID(claim.owner), **later)
-    if own:
-        assert await scene.call("use_tool", READ) == "ran list_issues"
-    else:
-        assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN
+    assert await _refusal(scene, "use_tool", READ) == (WAITS if own else NOT_HERS)
 
 
 async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) -> None:
@@ -1324,13 +1224,14 @@ async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) ->
         shown = await scene.call(name, sent)
         assert "racker" not in shown and "issue" not in shown.lower(), f"{name} names it: {shown}"
     for connection in ("Tracker", "nothing"):
-        assert (
-            await _refusal(scene, "use_tool", READ | {"connection": connection}) == rule.ASK_FIRST
-        )
+        assert await _refusal(scene, "use_tool", READ | {"connection": connection}) == ROOM_MISSING
         change = CHANGE | {"connection": connection}
-        assert await _refusal(scene, "make_change", change) == rule.ASK_FIRST
+        assert await _refusal(scene, "make_change", change) == ROOM_MISSING
     ask = {"origin_context_id": str(origin.id), "connection": "nothing"}
     assert await _refusal(scene, "use_my_connections", ask) == rule.PRIVATE_ONLY
+    await scene.allow()
+    assert "racker" not in await scene.call("what_can_i_use"), "nor once she said yes"
+    assert await scene.call("use_tool", READ) == "ran list_issues", "but it runs when named"
 
 
 async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scene: Scene) -> None:
@@ -1344,16 +1245,12 @@ async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scen
         )  # fmt: skip
         await store.add_share(
             session, tenant_id=made.tenant_id, connection_id=made.id, audience="everyone",
-            state="approved", requested_by=scene.turns.ana.id,
-        )  # fmt: skip
-        await open_request(
-            session, tenant_id=made.tenant_id, kind="skills", connection_id=made.id,
-            payload={"skills": {}}, requested_by=scene.turns.ben.id,
+            requested_by=scene.turns.ana.id,
         )  # fmt: skip
     origin = await scene.turns.turn(dm=False)
     listed = json.loads(await scene.call("list_connections", identity=admin))
     assert [line["handle"] for line in listed["connections"]] == ["handbook"]
-    assert (listed["open_requests"], listed["note"]) == ([], rule.ROOM_LIST)
+    assert listed["note"] == rule.ROOM_LIST
     shown = await scene.call("show_connection", {"connection": "Handbook"}, identity=admin)
     seen = json.loads(shown)
     assert "handbook.example.com/" not in shown and seen["address"] is None
@@ -1366,7 +1263,6 @@ async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scen
     await scene.turns.turn()
     listed = json.loads(await scene.call("list_connections", identity=admin))
     assert len(listed["connections"]) == 2, "in private, all"
-    assert {ask["kind"] for ask in listed["open_requests"]} == {"skills", "tools"}
 
 
 async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene: Scene) -> None:
@@ -1374,7 +1270,7 @@ async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene
     origin = await scene.turns.turn()
     show = {"connection": "Tracker"}
     before = json.loads(await scene.call("show_connection", show))
-    assert (before["tools"], before["note"]) == ([], rule.ASK_FIRST)
+    assert (before["tools"], before["note"]) == ([], WAITS)
     assert scene.server.listed == 0, "nothing reached the server"
     await scene.allow()
     after = json.loads(await scene.call("show_connection", show))
@@ -1416,8 +1312,8 @@ async def test_an_isolated_agent_asks_as_any_other_does(scene: Scene, provider: 
     origin = await scene.turns.turn()
     boxed = scene.identity(provider, isolated=True)
     asks = {"origin_context_id": str(origin.id), "connection": "Tracker"}
-    assert rule.ASK_FOR_ONE in await scene.call("what_can_i_use", identity=boxed)
-    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+    assert WAITS in await scene.call("what_can_i_use", identity=boxed)
+    with pytest.raises(ToolError, match=WAITS):
         await scene.call("use_tool", READ, identity=boxed)
     if provider != "hosted":  # there an unpressed call posts the card itself
         with pytest.raises(ToolError):
@@ -1508,7 +1404,6 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
         ("Run a tool that reads with use_tool, and any other with make_change.",
          "Run a tool with use_tool, and one that says ask first with make_change."),
         ("This changes something. Call", "This asks the person first. Call"),
-        (rule.UNKNOWN, rule.ASK_FIRST),
         # Only a coding tool has nothing but this note to make it ask.
         ("Ask the user before using this. It may change things outside this app. ", ""),
     )  # fmt: skip
@@ -1562,7 +1457,7 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
     """What an agent keeps, everyone who talks to it reads: never a connection only some have."""
     await scene.turns.turn()
     await scene.allow()
-    runtime, auth, made = scene.turns.runtime, scene.identity(), await scene.connection()
+    runtime, auth = scene.turns.runtime, scene.identity()
 
     async def refusal(agent_id: str = AGENT) -> str:
         with pytest.raises(ToolError) as refused:
@@ -1573,11 +1468,5 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
 
     assert await refusal() == connection_use.NOT_SHARED, "hers alone"
     assert "Ask that agent" in await refusal("agent_other")
-    for audience, person in (("person", scene.turns.ana.id), ("everyone", None)):
-        async with scene.sessions.begin() as session:
-            await store.add_share(
-                session, tenant_id=made.tenant_id, connection_id=made.id, state="approved",
-                audience=audience, person_id=person, requested_by=None,
-            )  # fmt: skip
-        said = await refusal()  # the server has no such skill
-        assert (said == connection_use.NOT_SHARED) is (audience == "person"), (audience, said)
+    await scene.share()
+    assert await refusal() != connection_use.NOT_SHARED, "the server has no such skill"

@@ -7,13 +7,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
-import daimon.adapters.mcp.tools.workflows as _workflows
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.core.connections import chat_cards, standing
+from daimon.core.connections import chat_cards
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.purge import purge_account
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account, set_role
@@ -28,7 +28,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import Server
-from .agent_turns import AGENT, agent_turns
+from .agent_turns import agent_turns
 from .test_connection_use import Scene
 
 TOOLS = [tool("search", reads=True, q="string"), tool("post", reads=False, text="string")]
@@ -95,14 +95,13 @@ async def test_a_step_that_lists_another_server_is_shown_no_connection(
     assert held.server.calls == [], "nothing was reached"
 
 
-@pytest.mark.parametrize(("closed", "says"), [("pause", "is paused"), ("reword", "waiting for")])
 async def test_a_steps_tool_is_refused_while_the_connection_refuses_it(
-    db_session: AsyncSession, closed: str, says: str
+    db_session: AsyncSession,
 ) -> None:
     scene, held, step = await _step(db_session, ["docs/search"])
-    await getattr(held, closed)()
+    await held.pause()
 
-    with pytest.raises(ToolError, match=says):
+    with pytest.raises(ToolError, match="is paused"):
         await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [], "nothing was reached"
 
@@ -129,10 +128,9 @@ async def test_a_step_whose_owner_was_erased_messages_nobody(
         await session.execute(  # shared, it outlives its owner
             text("UPDATE workflows SET visibility = 'shared' WHERE id = :id"), {"id": workflow}
         )
-        await standing.allow(
-            session, tenant_id=turns.tenant.id, account_id=owner, agent_id=AGENT,
-            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
-        )  # fmt: skip
+        await connection_approvals.approve(
+            session, tenant_id=turns.tenant.id, account_id=owner, connection_id=held.conn.id
+        )
     await purge_account(sm=sm, account_id=owner, doors=(), confirmation=None)
 
     with pytest.raises(ToolError):
@@ -144,13 +142,10 @@ async def test_a_step_whose_owner_was_erased_messages_nobody(
         sent.append((user, card.headline))
         return object()
 
-    async def links(*_: object) -> None:
-        return None
-
     for _ in range(2):
-        await chat_cards.follow_connection_requests(
+        await chat_cards.follow(
             held.deps.changes, turns.runtime.settings, platform="discord", send=send,
-            links=links, now=datetime.now(UTC),
+            now=datetime.now(UTC),
         )  # fmt: skip
     assert sent == []
     async with sm() as session:
@@ -158,58 +153,22 @@ async def test_a_step_whose_owner_was_erased_messages_nobody(
     assert [ask.state for ask in asks] == ["failed"], "the page still shows it"
 
 
-async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s_yes(
+async def test_a_step_reaches_a_connection_only_with_its_owner_s_one_yes(
     db_session: AsyncSession,
 ) -> None:
     scene, held, step = await _step(db_session, None)
     async with scene.sessions.begin() as session:
         workflow, owner = await _run_of(session)
-        for share in await store.list_shares(session, tenant_id=held.conn.tenant_id):
-            await store.drop_share(session, tenant_id=held.conn.tenant_id, share_id=share.id)
-        await session.execute(  # their own and no one else's, so a yes is needed
-            text("UPDATE connections SET added_by = :me WHERE id = :id"),
-            {"me": owner, "id": held.conn.id},
-        )
+        ids = {"tenant_id": held.conn.tenant_id, "connection_id": held.conn.id}
+        await store.set_preapproved(session, **ids, preapproved=False)
 
     with pytest.raises(ToolError):
         await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [], "without the yes nothing was reached"
 
     async with scene.sessions.begin() as session:
-        await standing.allow(
-            session, tenant_id=held.conn.tenant_id, account_id=owner, agent_id=AGENT,
-            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
-        )  # fmt: skip
+        (ask,) = await run_asks.list_for_task(session, kind="workflow", place_id=str(workflow))
+        assert (ask.state, ask.account_id) == ("pending", owner), "its owner is asked"
+        await connection_approvals.approve(session, **ids, account_id=owner)
     await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [("search", {"q": "x"})], "with it the step reads"
-
-
-async def test_a_person_takes_back_their_own_yes_of_a_workflow_in_chat(
-    db_session: AsyncSession,
-) -> None:
-    scene, held, step = await _step(db_session, None)
-    async with scene.sessions.begin() as session:
-        workflow, owner = await _run_of(session)
-        await standing.allow(
-            session, tenant_id=held.conn.tenant_id, account_id=owner, agent_id=AGENT,
-            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
-        )  # fmt: skip
-
-    async def uses() -> list[str]:
-        async with scene.sessions() as session:
-            found = await standing.uses(
-                session,
-                tenant_id=held.conn.tenant_id,
-                kind="workflow",
-                place_id=str(workflow),
-                account_id=owner,
-            )
-        return [f"{u.name}: {u.state}" for u in found]
-
-    stop = _workflows._stop_connection_impl  # pyright: ignore[reportPrivateUsage]
-    runtime = scene.turns.runtime
-    assert await uses() == ["Docs: allowed"]
-    await stop(runtime, step, workflow, " docs ")
-    assert await uses() == ["Docs: declined"]
-    with pytest.raises(ToolError, match="does not use a connection called Notes"):
-        await stop(runtime, step, workflow, "Notes")

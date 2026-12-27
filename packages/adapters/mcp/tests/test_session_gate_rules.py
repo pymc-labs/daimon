@@ -481,7 +481,7 @@ _SERVER_SKILL_CARDS = {"add_server_skill", "approve_server_skill_update"}
         (CONNECTION_CARD_TOOLS, "add_skill", True),
         (CONNECTION_CARD_TOOLS, "add_server_skill", True),
         (CONNECTION_CARD_TOOLS, "make_change", False),
-        (CONNECTION_CARD_TOOLS, "review_connection", False),
+        (CONNECTION_CARD_TOOLS, "change_connection", False),
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_skill", True),
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_server_skill", False),
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "approve_server_skill_update", False),
