@@ -1972,6 +1972,37 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
     assert len(world.github.reviews) == 1
 
 
+async def test_stopping_a_missing_provider_run_settles_and_says_stopped(world: World) -> None:
+    world.now = datetime.now(UTC)
+    ask_id = await world.ask()
+    old_owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db, ask_id, owner=old_owner, now=world.now,
+                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db, ask_id, owner=old_owner, environment_id="environment-1", run_id="gone",
+            head_sha=SHA,
+            run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+        )
+        assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+    google = FakeTransport()
+    google.environment_files["environment-1"] = {}
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    world.now += store.LEASE + timedelta(seconds=1)
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.cost_estimated) == ("stopped", Decimal(5), True)
+    assert google.deleted_environments == ["environment-1"]
+    assert "Stopped" in world.github.comments[100]
+
+
 async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()

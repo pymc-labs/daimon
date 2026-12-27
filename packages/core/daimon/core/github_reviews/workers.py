@@ -570,7 +570,10 @@ async def _cancel_run(transport: Transport, run_id: str, *, poll_s: float) -> di
                 observed = await _bounded(transport.get(run_id))
                 if observed.get("status") not in _GOING:
                     return observed
-            except (ProviderError, TimeoutError):
+            except ProviderError as missing:
+                if missing.category == "not_found":
+                    return {"status": "failed"}
+            except TimeoutError:
                 pass
             await asyncio.sleep(min(wait_s, poll_s))
     else:
@@ -579,10 +582,17 @@ async def _cancel_run(transport: Transport, run_id: str, *, poll_s: float) -> di
         try:
             return await _bounded(transport.get(run_id))
         except ProviderError as error:
+            if error.category == "not_found":
+                return {"status": "failed"}
             if not error.retryable:
                 raise
             await asyncio.sleep(poll_s)
-    return await _bounded(transport.get(run_id))
+    try:
+        return await _bounded(transport.get(run_id))
+    except ProviderError as error:
+        if error.category == "not_found":
+            return {"status": "failed"}
+        raise
 
 
 def _unpaid(error: ProviderError) -> NotStarted:
