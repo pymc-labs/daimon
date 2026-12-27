@@ -171,8 +171,102 @@ def test_reindented_existing_wait_is_not_blamed_for_duplicate(repo: Path) -> Non
     commit(repo, {TEST: new})
     result = check(repo, base, blocking=True)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert f"{TEST}:5:" in result.stdout
-    assert f"{TEST}:7:" not in result.stdout
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:7:" in result.stdout
+    assert f"{TEST}:5:" not in result.stdout
+
+
+@pytest.mark.parametrize("before,after,findings", [(1, 2, 1), (2, 4, 2)])
+def test_identical_calls_on_one_line_count_separately(
+    repo: Path, before: int, after: int, findings: int
+) -> None:
+    def body(count: int) -> str:
+        calls = ", ".join("asyncio.sleep(1)" for _ in range(count))
+        return HEADER + f"    await asyncio.gather({calls})\n"
+
+    commit(repo, {TEST: body(before)})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: body(after)})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{findings} finding(s)" in result.stdout
+
+
+@pytest.mark.parametrize("source", ["file", "function"])
+def test_moved_wait_below_untouched_duplicate_is_quiet(repo: Path, source: str) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    old_target = HEADER + "    time.sleep(1)\n"
+    if source == "file":
+        commit(repo, {TEST: old_target, other: HEADER + "    time.sleep(1)\n"})
+    else:
+        commit(repo, {TEST: old_target + "def test_other():\n    time.sleep(1)\n"})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new_target = old_target + "    if True:\n        time.sleep(1)\n"
+    if source == "file":
+        commit(repo, {TEST: new_target, other: None})
+    else:
+        commit(repo, {TEST: new_target + "def test_other():\n    pass\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_added_wait_after_two_untouched_duplicates_blames_changed_line(repo: Path) -> None:
+    old = HEADER + "    time.sleep(1)\n    time.sleep(1)\n    time.sleep(1)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        HEADER
+        + "    time.sleep(1)\n    time.sleep(1)\n    if True:\n        time.sleep(1)\n        time.sleep(1)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:5:" not in result.stdout
+    assert f"{TEST}:6:" not in result.stdout
+
+
+def test_new_work_below_untouched_wait_blames_changed_line(repo: Path) -> None:
+    old = HEADER + "    await asyncio.wait_for(step_one(), 5)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = old + "    if True:\n        await asyncio.wait_for(step_two(), 5)\n"
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:7:" in result.stdout
+    assert f"{TEST}:5:" not in result.stdout
+
+
+def test_non_timing_edits_match_within_each_function(repo: Path) -> None:
+    old = (
+        "import asyncio\n"
+        "async def test_a():\n    await asyncio.wait_for(work(a=1), 5)\n"
+        "async def test_b():\n    await asyncio.wait_for(work(b=1), 5)\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = old.replace("work(a=1)", "work(b=1)").replace(
+        "async def test_b():\n    await asyncio.wait_for(work(b=1)",
+        "async def test_b():\n    await asyncio.wait_for(work(c=1)",
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_new_wait_in_one_function_is_not_paid_by_reindent_in_another(repo: Path) -> None:
+    old = "import time\ndef test_a():\n    pass\n    marker()\ndef test_b():\n    time.sleep(1)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import time\ndef test_a():\n    time.sleep(1)\n    marker()\n"
+        "def test_b():\n    if True:\n        time.sleep(1)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:3:" in result.stdout
 
 
 def test_reindent_without_a_new_wait_is_quiet(repo: Path) -> None:

@@ -1,9 +1,8 @@
-"""Advise on new real sleeps and short wait limits in test code. Stdlib only.
-
-Compare resolved calls in changed test files at two commits. Match a wait by its
-resolved name and delay or limit; changes to other arguments keep the old wait.
-A call may move or be rewrapped without becoming new. On a push, omit --base to skip this advice.
-Pass --blocking when the rule is ready to fail pull requests.
+"""Advise on new test waits: an old wait pays for one new wait only when its exact
+call matches anywhere in the change, or its API and delay or limit match in the
+same file and function.
+Every finding points to an added or edited line, never an untouched line.
+When several identical waits share changed lines, which one is named is not promised.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -52,7 +50,6 @@ class Finding:
     kind: str
     match: str
     scope: tuple[str, ...]
-    indent: int
 
 
 def git(root: Path, *args: str) -> str:
@@ -212,7 +209,6 @@ def scan(path: str, source: str) -> list[Finding]:
                         name,
                         ast.unparse(timing),
                         tuple(self.scope),
-                        len(lines[call.lineno - 1]) - len(lines[call.lineno - 1].lstrip()),
                     )
                 )
 
@@ -268,95 +264,50 @@ def added_line(item: Finding, ranges: list[range]) -> int | None:
 
 
 def added(root: Path, base: str, head: str) -> list[Finding]:
-    paths = [
+    paths = sorted(
         path
         for path in git(
             root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", base, head
         ).splitlines()
         if is_test(path)
-    ]
-    old_by_path = {path: scan(path, read(root, base, path)) for path in paths}
-    new_by_path = {path: scan(path, read(root, head, path)) for path in paths}
-    ranges = added_ranges(root, base, head, paths)
-    old_items = [item for path in paths for item in old_by_path[path]]
-    new_items = [item for path in paths for item in new_by_path[path]]
-
-    def local_key(item: Finding) -> tuple[str, tuple[str, ...], str, str]:
-        return item.path, item.scope, item.match, item.kind
-
-    old_counts = Counter(local_key(item) for item in old_items)
-    new_counts = Counter(local_key(item) for item in new_items)
-    paired_old: set[Finding] = set()
-    paired_new: set[Finding] = set()
-    forced: list[Finding] = []
-    for path in paths:
-        calls = [(item, added_line(item, ranges.get(path, []))) for item in new_by_path[path]]
-        for previous in old_by_path[path]:
-            key = local_key(previous)
-            if new_counts[key] <= old_counts[key] or previous in paired_old:
-                continue
-            moved = next(
-                (
-                    item
-                    for item, line in calls
-                    if line is not None
-                    and item not in paired_new
-                    and local_key(item) == key
-                    and item.indent > previous.indent
-                ),
-                None,
-            )
-            if moved is None:
-                continue
-            duplicate = next(
-                (
-                    item
-                    for item, line in calls
-                    if line is None
-                    and item not in paired_new
-                    and local_key(item) == key
-                    and item.indent == previous.indent
-                    and item.line < moved.line
-                ),
-                None,
-            )
-            if duplicate is not None:
-                # Git may align the new duplicate with the old line, then blame the reindent.
-                paired_old.add(previous)
-                paired_new.update((moved, duplicate))
-                forced.append(duplicate)
-
-    remaining_old = [item for item in old_items if item not in paired_old]
-    remaining_new = [item for item in new_items if item not in paired_new]
-    # Exact calls can move between files or functions. Credit them before the local fallback.
-    remaining_new.sort(
-        key=lambda item: (
-            added_line(item, ranges.get(item.path, [])) is not None,
-            item.path,
-            item.line,
-        )
     )
-    matched_new: set[Finding] = set()
-    for item in remaining_new:
-        match = next(
-            (old for old in remaining_old if (old.exact, old.kind) == (item.exact, item.kind)),
-            None,
-        )
-        if match is not None:
-            remaining_old.remove(match)
-            matched_new.add(item)
-    for item in remaining_new:
-        if item in matched_new:
-            continue
-        match = next((old for old in remaining_old if local_key(old) == local_key(item)), None)
-        if match is not None:
-            remaining_old.remove(match)
-            matched_new.add(item)
-    found = forced + [
+    old = [item for path in paths for item in scan(path, read(root, base, path))]
+    ranges = added_ranges(root, base, head, paths)
+    new = [
+        (item, added_line(item, ranges.get(path, [])))
+        for path in paths
+        for item in scan(path, read(root, head, path))
+    ]
+    used_old = [False] * len(old)
+    matched_new = [False] * len(new)
+    # Within each pass, leave existing lines their old-call credit first.
+    order = sorted(
+        range(len(new)),
+        key=lambda index: (new[index][1] is not None, new[index][0].path, new[index][0].line),
+    )
+    for pass_number in (1, 2, 3):
+        for new_index in order:
+            if matched_new[new_index]:
+                continue
+            item, _ = new[new_index]
+            for old_index, previous in enumerate(old):
+                if used_old[old_index] or previous.kind != item.kind:
+                    continue
+                same_place = previous.path == item.path and previous.scope == item.scope
+                if pass_number == 1:
+                    matches = same_place and previous.exact == item.exact
+                elif pass_number == 2:
+                    matches = same_place and previous.match == item.match
+                else:
+                    matches = previous.exact == item.exact
+                if matches:
+                    used_old[old_index] = True
+                    matched_new[new_index] = True
+                    break
+    found = [
         replace(item, line=line)
-        for item in remaining_new
-        if item not in matched_new
-        if (line := added_line(item, ranges.get(item.path, []))) is not None
+        for index, (item, line) in enumerate(new)
+        if not matched_new[index] and line is not None
     ]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
 
