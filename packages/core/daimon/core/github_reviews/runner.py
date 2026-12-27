@@ -238,12 +238,33 @@ class ReviewRunner:
                     delivering=True,
                 )
             return
+        posting = asyncio.current_task()
+
+        async def keep_delivery() -> None:
+            while True:
+                await asyncio.sleep(min(self.heartbeat_s, store.LEASE.total_seconds() / 3))
+                try:
+                    async with self.sm.begin() as db:
+                        owned = await store.renew_delivery(
+                            db, ask.id, owner=self.owner, now=self.clock()
+                        )
+                except Exception:
+                    owned = False
+                if not owned:
+                    if posting is not None:
+                        posting.cancel()
+                    return
+
+        keeper = asyncio.create_task(keep_delivery())
         try:
             url = await self._post_saved(saved)
         except BaseException:
             async with self.sm.begin() as db:
                 await store.release_delivery(db, ask.id, owner=self.owner)
             raise
+        finally:
+            keeper.cancel()
+            await asyncio.gather(keeper, return_exceptions=True)
         state = saved.delivery_result_state
         if state not in ("done", "failed", "stopped", "over_budget", "timed_out", "refused"):
             raise ValueError("bad saved result state")
@@ -268,6 +289,11 @@ class ReviewRunner:
         if payload is None:
             raise ValueError("missing saved delivery")
         mark = publish.mark(saved.id)
+
+        async def ensure_owned() -> None:
+            async with self.sm() as db:
+                if not await store.owns_delivery(db, saved.id, owner=self.owner, now=self.clock()):
+                    raise _LostLease
 
         def post_step(step: str) -> None:
             logger = log.warning if step in ("c", "d") else log.info
@@ -315,7 +341,10 @@ class ReviewRunner:
             try:
                 post_step(primary_step)
                 return await client.post_review(
-                    saved.pr_number, checked_review(cast(dict[str, object], primary)), mark=mark
+                    saved.pr_number,
+                    checked_review(cast(dict[str, object], primary)),
+                    mark=mark,
+                    before_send=ensure_owned,
                 )
             except LineRefused:
                 try:
@@ -324,6 +353,7 @@ class ReviewRunner:
                         saved.pr_number,
                         checked_review(cast(dict[str, object], fallback)),
                         mark=mark,
+                        before_send=ensure_owned,
                     )
                 except httpx.HTTPStatusError as error:
                     if error.response.status_code != 422:
@@ -334,7 +364,9 @@ class ReviewRunner:
             unanchored = checked_review(cast(dict[str, object], fallback))
             unanchored.pop("commit_id", None)
             post_step(fallback_step)
-            return await client.post_review(saved.pr_number, unanchored, mark=mark)
+            return await client.post_review(
+                saved.pr_number, unanchored, mark=mark, before_send=ensure_owned
+            )
         if saved.delivery_kind == "answer":
             body = payload["body"]
             if not isinstance(body, str):
@@ -342,13 +374,17 @@ class ReviewRunner:
             body = checked_body(body, raw=1, hidden=True)
             post_step(str(payload.get("safety_step", "a")))
             if saved.reply_to is not None:
-                url = await client.reply(saved.pr_number, saved.reply_to, body, mark=mark)
+                url = await client.reply(
+                    saved.pr_number, saved.reply_to, body, mark=mark, before_send=ensure_owned
+                )
                 if saved.status_comment_id is not None:
                     await self._quietly(saved, client.delete_comment(saved.status_comment_id))
                 return url
             if saved.status_comment_id is not None:
-                return await client.edit_comment(saved.status_comment_id, body, retry=False)
-            return await client.answer(saved.pr_number, body, mark=mark)
+                return await client.edit_comment(
+                    saved.status_comment_id, body, retry=False, before_send=ensure_owned
+                )
+            return await client.answer(saved.pr_number, body, mark=mark, before_send=ensure_owned)
         if saved.delivery_kind == "notice":
             body = payload["body"]
             if not isinstance(body, str):
@@ -364,8 +400,10 @@ class ReviewRunner:
             )
             post_step(_safety_step(counts))
             if saved.status_comment_id is not None:
-                return await client.edit_comment(saved.status_comment_id, text, retry=False)
-            return await client.answer(saved.pr_number, text, mark=mark)
+                return await client.edit_comment(
+                    saved.status_comment_id, text, retry=False, before_send=ensure_owned
+                )
+            return await client.answer(saved.pr_number, text, mark=mark, before_send=ensure_owned)
         raise ValueError("bad saved delivery kind")
 
     async def _finish(

@@ -232,6 +232,38 @@ async def release_delivery(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
     return bool(cast(CursorResult[Any], released).rowcount)
 
 
+async def renew_delivery(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> bool:
+    """Keep the delivery lease while GitHub searches or accepts a post."""
+    updated = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "delivering",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.lease_expires_at > now,
+        )
+        .values(lease_expires_at=now + LEASE)
+    )
+    return bool(cast(CursorResult[Any], updated).rowcount)
+
+
+async def owns_delivery(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> bool:
+    return bool(
+        await session.scalar(
+            select(GithubAsk.id).where(
+                GithubAsk.id == ask_id,
+                GithubAsk.state == "delivering",
+                GithubAsk.lease_owner == owner,
+                GithubAsk.lease_expires_at > now,
+            )
+        )
+    )
+
+
 async def save_delivery(
     session: AsyncSession,
     ask_id: uuid.UUID,

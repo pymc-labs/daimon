@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -350,6 +351,72 @@ async def test_saved_text_is_checked_again_after_database_read(world: World, kin
     assert "@victim" not in posted
     if kind == "line":
         assert safe_rendered(world.github.reviews[0]["comments"][0]["body"])
+
+
+async def test_slow_delivery_keeps_its_lease_until_the_post_finishes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store, "LEASE", timedelta(milliseconds=150))
+    ask_id = await world.ask()
+    first = world.runner(Model([]))
+    marker = f"<!-- daimon-ask:{ask_id} -->"
+    review = {"commit_id": SHA, "event": "COMMENT", "body": f"Saved.\n\n{marker}", "comments": []}
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=first.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=first.owner,
+            kind="review",
+            payload={"primary": review, "fallback": review},
+            result_state="done",
+            now=world.now,
+        )
+    searching = asyncio.Event()
+    release = asyncio.Event()
+    first_search = True
+
+    async def github(request: httpx.Request) -> httpx.Response:
+        nonlocal first_search
+        if first_search and request.method == "GET" and "/pulls/12/reviews" in request.url.path:
+            first_search = False
+            searching.set()
+            await release.wait()
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        world.http = http
+        first.http = http
+        second = world.runner(Model([]))
+        began = time.monotonic()
+        first.clock = second.clock = lambda: world.now + timedelta(seconds=time.monotonic() - began)
+        await first.sweep()
+        try:
+            await asyncio.wait_for(searching.wait(), 2)
+            await asyncio.sleep(0.35)
+            await second.sweep()
+            await asyncio.gather(*second.tasks.values())
+            current = await world.row(ask_id)
+            async with world.sm() as db:
+                lease_owner = await db.scalar(
+                    select(GithubAsk.lease_owner).where(GithubAsk.id == ask_id)
+                )
+            assert current.state == "delivering" and lease_owner == first.owner
+        finally:
+            release.set()
+            await first.wait()
+    assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
 
 
 async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(world: World) -> None:

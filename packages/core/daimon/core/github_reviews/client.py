@@ -157,13 +157,17 @@ class RepoClient:
         params: Mapping[str, str | int] | None = None,
         accept: str = "application/vnd.github+json",
         retry: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> httpx.Response:
         async def once() -> httpx.Response:
             async def send() -> httpx.Response:
+                headers = await self._headers(accept)
+                if before_send is not None:
+                    await before_send()
                 return await self._http.request(
                     method,
                     f"{_API}/repos/{self.repo}/{path}",
-                    headers=await self._headers(accept),
+                    headers=headers,
                     json=json,
                     params=params,
                     follow_redirects=method == "GET",
@@ -322,9 +326,20 @@ class RepoClient:
         made = await self._call("POST", f"issues/{number}/comments", json={"body": body})
         return int(made.json()["id"])
 
-    async def edit_comment(self, comment_id: int, body: str, *, retry: bool = True) -> str:
+    async def edit_comment(
+        self,
+        comment_id: int,
+        body: str,
+        *,
+        retry: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         edited = await self._call(
-            "PATCH", f"issues/comments/{comment_id}", json={"body": body}, retry=retry
+            "PATCH",
+            f"issues/comments/{comment_id}",
+            json={"body": body},
+            retry=retry,
+            before_send=before_send,
         )
         return str(edited.json()["html_url"])
 
@@ -338,32 +353,63 @@ class RepoClient:
         return None
 
     async def _post_once(
-        self, listed: str, path: str, body: Mapping[str, object], mark: str
+        self,
+        listed: str,
+        path: str,
+        body: Mapping[str, object],
+        mark: str,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Post, unless a post with this mark is already there: an answer may have been lost."""
 
         if url := await self._ours(listed, mark):
             return url
-        return str((await self._call("POST", path, json=body)).json()["html_url"])
+        return str(
+            (await self._call("POST", path, json=body, before_send=before_send)).json()["html_url"]
+        )
 
-    async def post_review(self, number: int, payload: Mapping[str, object], *, mark: str) -> str:
+    async def post_review(
+        self,
+        number: int,
+        payload: Mapping[str, object],
+        *,
+        mark: str,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         """Post a review once."""
         path = f"pulls/{number}/reviews"
         try:
-            return await self._post_once(path, path, payload, mark)
+            return await self._post_once(path, path, payload, mark, before_send)
         except httpx.HTTPStatusError as error:
             if error.response.status_code == 422 and payload.get("comments"):
                 raise LineRefused from error
             raise
 
-    async def answer(self, number: int, body: str, *, mark: str) -> str:
+    async def answer(
+        self,
+        number: int,
+        body: str,
+        *,
+        mark: str,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         path = f"issues/{number}/comments"
-        return await self._post_once(path, path, {"body": body}, mark)
+        return await self._post_once(path, path, {"body": body}, mark, before_send)
 
-    async def reply(self, number: int, comment_id: int, body: str, *, mark: str) -> str:
+    async def reply(
+        self,
+        number: int,
+        comment_id: int,
+        body: str,
+        *,
+        mark: str,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         """Answer in a line thread, once."""
         path = f"pulls/{number}/comments"
-        return await self._post_once(path, f"{path}/{comment_id}/replies", {"body": body}, mark)
+        return await self._post_once(
+            path, f"{path}/{comment_id}/replies", {"body": body}, mark, before_send
+        )
 
 
 def unpack(archive: bytes) -> list[RepoFile]:
