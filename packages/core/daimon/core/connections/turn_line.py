@@ -36,9 +36,9 @@ _WAITING_WIDTH = 600
 
 def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = None) -> str:
     """The line, empty where nothing can be used now. `only` is what a workflow step's tool list
-    leaves. Past `_NAMES` it counts the rest and says where they are. An agent alone with its
-    person also reads what waits for their yes and what works only elsewhere (`AgentUse.waiting`
-    and `away`), so it does not take one they name for one they lack."""
+    leaves. Past `_NAMES` it counts the rest and says where they are. It also says what waits for
+    their yes (`AgentUse.waits`) and, alone with its person, what works only elsewhere (`away`),
+    so it does not take one they name for one they lack."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
@@ -54,7 +54,7 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
         how = "use_tool, or make_change for one that asks first" if attended else "use_tool"
         said.append(f"You have {have}: {how}.")
     if attended:
-        more = filter(None, (use.waiting, use.away))
+        more = filter(None, (use.waits, use.away))
         said.extend(card_words(line, limit=_WAITING_WIDTH) for line in more)
     return "<connections>\n{}\n</connections>\n\n".format("\n".join(said)) if said else ""
 
@@ -63,11 +63,11 @@ async def _titles(
     sessions: Sessions, settings: Settings, use: AgentUse, *, tenant_id: uuid.UUID
 ) -> dict[str, Mapping[str, str]]:
     """What a person reads for a connection's tool while it runs, by the names a call may give
-    the connection: the operator's title, or the one the server gave the wording an admin let in."""
+    the connection: the operator's title, or the server's."""
     conns = {reach.connection.id: reach.connection for reach in use.usable}
     titles: dict[uuid.UUID, dict[str, str]] = {found: {} for found in conns}
     async with sessions() as session:
-        rows = await store.approved_titles(session, tenant_id=tenant_id, connection_ids=conns)
+        rows = await store.titles(session, tenant_id=tenant_id, connection_ids=conns)
     for found, tool, title in rows:
         titles[found][tool] = title
     for found, conn in conns.items():

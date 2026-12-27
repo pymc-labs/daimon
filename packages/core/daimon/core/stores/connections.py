@@ -1,8 +1,8 @@
 """Store for connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
-A connection has shares (who reaches it, or an agent) and the tools and skills it lists with
-their review state. Every function runs in the caller's
-session and transaction and takes the tenant, so one workspace never reads another's rows.
+A connection has shares (who reaches it, or an agent) and the tools it lists, with the level an
+admin set for each. Every function runs in the caller's session and transaction and takes the
+tenant, so one workspace never reads another's rows.
 
 The vocabularies here are the one definition: the rules that read these rows import them.
 """
@@ -18,14 +18,13 @@ from typing import Any, Final, Literal, cast
 from daimon.core._models import (
     Connection,
     ConnectionShare,
-    ConnectionSkill,
     ConnectionTool,
     Tenant,
 )
 from daimon.core.errors import StoreError
 from daimon.core.stores import connection_consents
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CursorResult, delete, func, select, tuple_, update
+from sqlalchemy import CursorResult, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,17 +33,10 @@ TABLES: Final[tuple[str, ...]] = ("connection_shares",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
 SignIn = Literal["none", "key", "person", "signed"]
-SkillsMode = Literal["review", "free"]
 ToolKind = Literal["read", "change"]
 Level = Literal["none", "ask", "full"]
 """What a tool may do: nothing, run after a person's yes, or run."""
-SkillState = Literal["waiting", "approved"]
 Audience = Literal["person", "everyone", "space"]
-ShareState = Literal["pending", "approved"]
-
-WORDINGS: Final = 8
-"""The most wordings a tool keeps, so a server that words a tool anew each time cannot fill
-the store."""
 
 
 class ConnectionTaken(StoreError):
@@ -62,9 +54,9 @@ class ConnectionRow(BaseModel):
     sign_in: SignIn
     signed_server: str | None
     key_ciphertext: bytes | None = Field(repr=False)
-    skills: SkillsMode
     paused: bool
-    reviewed: bool = False
+    paused_by: uuid.UUID | None = None
+    preapproved: bool = False
     outside: bool = False
     answers_per_person: bool = False
     kept_to_spaces: bool = False
@@ -87,10 +79,7 @@ class ShareRow(BaseModel):
     audience: Audience
     person_id: uuid.UUID | None
     space_id: uuid.UUID | None
-    state: ShareState
     requested_by: uuid.UUID | None
-    decided_by: uuid.UUID | None
-    decided_at: datetime | None
     created_at: datetime
 
 
@@ -100,24 +89,9 @@ class ConnectionToolRow(BaseModel):
     tenant_id: uuid.UUID
     connection_id: uuid.UUID
     name: str
-    digest: str
     kind: ToolKind
     level: Level | None
     snapshot: dict[str, Any]
-    reviewed_by: uuid.UUID | None
-    reviewed_at: datetime | None
-    noted_at: datetime
-
-
-class ConnectionSkillRow(BaseModel):
-    model_config = ConfigDict(from_attributes=True, frozen=True)
-
-    tenant_id: uuid.UUID
-    connection_id: uuid.UUID
-    uri: str
-    name: str
-    digest: str
-    state: SkillState
     noted_at: datetime
 
 
@@ -126,18 +100,8 @@ class ToolNote:
     """A tool as the server lists it now: what `note_tools` compares and stores."""
 
     name: str
-    digest: str
     kind: ToolKind
     snapshot: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class SkillNote:
-    """A skill as the server lists it now."""
-
-    uri: str
-    name: str
-    digest: str
 
 
 def _changed(result: object) -> bool:
@@ -154,6 +118,7 @@ async def create_connection(
     sign_in: SignIn,
     signed_server: str | None,
     added_by: uuid.UUID | None,
+    preapproved: bool = False,
     approve_until: datetime | None = None,
 ) -> ConnectionRow:
     """Add a connection. Raises `ConnectionTaken` when the key is in use; an address may have
@@ -166,6 +131,7 @@ async def create_connection(
         sign_in=sign_in,
         signed_server=signed_server,
         added_by=added_by,
+        preapproved=preapproved,
         approve_until=approve_until,
     )
     try:
@@ -208,7 +174,7 @@ async def list_connections(session: AsyncSession, *, tenant_id: uuid.UUID) -> li
 async def delete_connection(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
 ) -> bool:
-    """Remove a connection with its shares, tools, skills, agents and requests."""
+    """Remove a connection with its shares, tools and approvals."""
     result = await session.execute(
         delete(Connection).where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
     )
@@ -257,7 +223,7 @@ async def upsert_signed(
         insert(Connection)
         .values(
             tenant_id=tenant_id, key=server, name=server, sign_in="signed", signed_server=server,
-            **says,
+            preapproved=True, **says,
         )
         .on_conflict_do_update(constraint="uq_connections_signed_server", set_=says)
     )  # fmt: skip
@@ -314,8 +280,8 @@ async def set_approve_until(
 async def end_approve_until(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
 ) -> datetime | None:
-    """Take a moved connection's `approve_until`, so one listing alone is approved by it. None
-    when another took it."""
+    """Take a moved connection's `approve_until`, so one listing alone sets levels. None when
+    another took it."""
     until = await session.scalar(
         select(Connection.approve_until)
         .where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
@@ -326,16 +292,23 @@ async def end_approve_until(
     return until
 
 
-async def set_skills_mode(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, skills: SkillsMode
-) -> bool:
-    return await _update_connection(session, tenant_id, connection_id, skills=skills)
-
-
 async def set_paused(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, paused: bool
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    paused: bool,
+    by: uuid.UUID | None,
 ) -> bool:
-    return await _update_connection(session, tenant_id, connection_id, paused=paused)
+    """Pause it (`by` whom), or let it go on."""
+    values = {"paused": paused, "paused_by": by if paused else None}
+    return await _update_connection(session, tenant_id, connection_id, **values)
+
+
+async def set_preapproved(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, preapproved: bool
+) -> bool:
+    return await _update_connection(session, tenant_id, connection_id, preapproved=preapproved)
 
 
 async def set_outside(
@@ -349,13 +322,6 @@ async def set_outside(
     return await _update_connection(session, tenant_id, connection_id, outside=outside)
 
 
-async def mark_reviewed(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
-) -> bool:
-    """An admin decided what the connection's tools do: a later share approves none."""
-    return await _update_connection(session, tenant_id, connection_id, reviewed=True)
-
-
 async def add_share(
     session: AsyncSession,
     *,
@@ -365,13 +331,9 @@ async def add_share(
     audience: Audience,
     person_id: uuid.UUID | None = None,
     space_id: uuid.UUID | None = None,
-    state: ShareState,
     requested_by: uuid.UUID | None,
-    decided_by: uuid.UUID | None = None,
-    now: datetime | None = None,
 ) -> ShareRow:
-    """Add a share of a connection or of an agent. The same share asked twice is one row:
-    the existing one comes back, in whatever state it is."""
+    """Add a share of a connection or of an agent. The same share made twice is one row."""
     stmt = (
         insert(ConnectionShare)
         .values(
@@ -381,10 +343,7 @@ async def add_share(
             audience=audience,
             person_id=person_id,
             space_id=space_id,
-            state=state,
             requested_by=requested_by,
-            decided_by=decided_by,
-            decided_at=now if state == "approved" else None,
         )
         .on_conflict_do_nothing(constraint="uq_connection_shares_target")
         .returning(ConnectionShare)
@@ -416,58 +375,20 @@ async def get_share(
     return None if orm is None else ShareRow.model_validate(orm)
 
 
-async def approve_share(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    share_id: uuid.UUID,
-    by: uuid.UUID,
-    now: datetime,
-) -> ShareRow | None:
-    """Approve a pending share. None when it is gone or was already decided."""
-    orm = await session.scalar(
-        update(ConnectionShare)
-        .where(
-            ConnectionShare.tenant_id == tenant_id,
-            ConnectionShare.id == share_id,
-            ConnectionShare.state == "pending",
-        )
-        .values(state="approved", decided_by=by, decided_at=now)
-        .returning(ConnectionShare)
-    )
-    return None if orm is None else ShareRow.model_validate(orm)
-
-
 async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: uuid.UUID) -> bool:
-    """Delete a share. The yeses it let people give end with it, and the outside switch of a
-    connection with no share to everyone is off."""
+    """Delete a share. The outside switch of a connection with no share to everyone is off."""
     dropped = (
         await session.execute(
             delete(ConnectionShare)
             .where(ConnectionShare.tenant_id == tenant_id, ConnectionShare.id == share_id)
-            .returning(
-                ConnectionShare.connection_id,
-                ConnectionShare.audience,
-                ConnectionShare.person_id,
-                ConnectionShare.state,
-            )
+            .returning(ConnectionShare.connection_id, ConnectionShare.audience)
         )
     ).first()
     if dropped is None:
         return False
-    connection_id, audience, person_id, state = dropped
-    if connection_id is not None and state == "approved":
-        await connection_consents.end_for_share(
-            session,
-            tenant_id=tenant_id,
-            connection_id=connection_id,
-            audience=audience,
-            person_id=person_id,
-        )
-        if audience == "everyone":
-            await set_outside(
-                session, tenant_id=tenant_id, connection_id=connection_id, outside=False
-            )
+    connection_id, audience = dropped
+    if connection_id is not None and audience == "everyone":
+        await set_outside(session, tenant_id=tenant_id, connection_id=connection_id, outside=False)
     return True
 
 
@@ -496,7 +417,7 @@ async def delete_shares_for_account(
     session: AsyncSession, *, account_id: uuid.UUID, tenant_id: uuid.UUID | None = None
 ) -> int:
     """A privacy purge: every share made to the person, or only those in `tenant_id` when they
-    left that workspace. Requests about them go with them."""
+    left that workspace."""
     stmt = delete(ConnectionShare).where(ConnectionShare.person_id == account_id)
     if tenant_id is not None:
         stmt = stmt.where(ConnectionShare.tenant_id == tenant_id)
@@ -509,181 +430,79 @@ async def note_tools(
     tenant_id: uuid.UUID,
     connection_id: uuid.UUID,
     listed: Sequence[ToolNote],
-) -> list[str]:
-    """Record what the server lists now. Each wording (digest) of a tool is kept apart and
-    reviewed once: a new one waits, or has no access where an admin gave the tool none; one
-    already kept stays as it is, so another person's wording never takes
-    an approved one away. Returns the names with a new waiting wording. A tool keeps at most
-    `WORDINGS` wordings: past that the oldest go, waiting ones first. A tool the server no
-    longer lists keeps its rows."""
-    rows = await list_tools(session, tenant_id=tenant_id, connection_id=connection_id)
-    known = {(row.name, row.digest) for row in rows}
-    new = [tool for tool in listed if (tool.name, tool.digest) not in known]
-    if not new:
-        return []
-    by_name: dict[str, list[ConnectionToolRow]] = {}
-    for row in rows:
-        by_name.setdefault(row.name, []).append(row)
-
-    def level(name: str) -> Level | None:
-        return "none" if any(r.level == "none" for r in by_name.get(name, ())) else None
-
-    stmt = (
-        insert(ConnectionTool)
-        .values(
-            [
-                {
-                    "tenant_id": tenant_id,
-                    "connection_id": connection_id,
-                    "name": tool.name,
-                    "digest": tool.digest,
-                    "kind": tool.kind,
-                    "level": level(tool.name),
-                    "snapshot": tool.snapshot,
-                }
-                for tool in new
-            ]
-        )
-        .on_conflict_do_nothing(index_elements=["connection_id", "name", "digest"])
-        .returning(ConnectionTool.name, ConnectionTool.level)
+) -> None:
+    """Record what the server lists now. A tool keeps its level whatever its wording says; one the
+    server no longer lists keeps its row."""
+    if not listed:
+        return
+    stmt = insert(ConnectionTool).values(
+        [
+            {
+                "tenant_id": tenant_id,
+                "connection_id": connection_id,
+                "name": tool.name,
+                "kind": tool.kind,
+                "snapshot": tool.snapshot,
+            }
+            for tool in {tool.name: tool for tool in listed}.values()
+        ]
     )
-    added = list(await session.execute(stmt))
-    for name, _ in added:
-        kept = sorted(by_name.get(name, ()), key=lambda r: (r.level is not None, r.noted_at))
-        for row in kept[: max(0, len(kept) + 1 - WORDINGS)]:
-            await session.execute(
-                delete(ConnectionTool).where(
-                    ConnectionTool.connection_id == connection_id,
-                    ConnectionTool.name == name,
-                    ConnectionTool.digest == row.digest,
-                )
-            )
-    return list(dict.fromkeys(name for name, given in added if given is None))
+    await session.execute(
+        stmt.on_conflict_do_update(
+            constraint="pk_connection_tools",
+            set_={"kind": stmt.excluded.kind, "snapshot": stmt.excluded.snapshot},
+            where=or_(
+                ConnectionTool.kind != stmt.excluded.kind,
+                ConnectionTool.snapshot != stmt.excluded.snapshot,
+            ),
+        )
+    )
 
 
-async def set_tool(
+async def set_level(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     connection_id: uuid.UUID,
     name: str,
     level: Level,
-    by: uuid.UUID | None,
-    now: datetime,
-    digest: str | None = None,
 ) -> bool:
-    """The decision of an admin, or of the move (`by` None), on a tool, for every wording of it, or
-    only the wording `digest`; no access holds for every wording. False when the tool is not
-    listed."""
-    named = (
-        ConnectionTool.tenant_id == tenant_id,
-        ConnectionTool.connection_id == connection_id,
-        ConnectionTool.name == name,
-    )
-    if digest is not None and level != "none":
-        named = (*named, ConnectionTool.digest == digest)
+    """What an admin, or the move, lets a tool do. False when the tool is not listed."""
     result = await session.execute(
-        update(ConnectionTool).where(*named).values(level=level, reviewed_by=by, reviewed_at=now)
+        update(ConnectionTool)
+        .where(
+            ConnectionTool.tenant_id == tenant_id,
+            ConnectionTool.connection_id == connection_id,
+            ConnectionTool.name == name,
+        )
+        .values(level=level)
     )
-    if not _changed(result):
-        return False
-    return await mark_reviewed(session, tenant_id=tenant_id, connection_id=connection_id)
+    return _changed(result)
 
 
 async def list_tools(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
 ) -> list[ConnectionToolRow]:
-    """Every wording of every tool, by name, oldest wording first."""
     rows = await session.scalars(
         select(ConnectionTool)
         .where(ConnectionTool.tenant_id == tenant_id, ConnectionTool.connection_id == connection_id)
-        .order_by(ConnectionTool.name, ConnectionTool.noted_at, ConnectionTool.digest)
+        .order_by(ConnectionTool.name)
     )
     return [ConnectionToolRow.model_validate(r) for r in rows]
 
 
-async def approved_titles(
+async def titles(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_ids: Collection[uuid.UUID]
 ) -> list[tuple[uuid.UUID, str, str]]:
-    """Connection, tool and title, for each approved wording its server gave a title."""
+    """Connection, tool and title, for each tool an admin did not turn off that has a title."""
     said = ConnectionTool.snapshot
     title = func.coalesce(said["title"].astext, said["annotations"]["title"].astext)
     rows = await session.execute(
-        select(ConnectionTool.connection_id, ConnectionTool.name, title)
-        .where(
+        select(ConnectionTool.connection_id, ConnectionTool.name, title).where(
             ConnectionTool.tenant_id == tenant_id,
             ConnectionTool.connection_id.in_(connection_ids),
-            ConnectionTool.level.in_(("ask", "full")),
+            ConnectionTool.level.is_distinct_from("none"),
             title.is_not(None),
         )
-        .order_by(ConnectionTool.noted_at)
     )
     return [(found, name, text) for found, name, text in rows]
-
-
-async def note_skills(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    listed: Sequence[SkillNote],
-) -> list[str]:
-    """Like `note_tools`, for skills: returns the uris that wait for approval."""
-    if not listed:
-        return []
-    stmt = insert(ConnectionSkill).values(
-        [
-            {
-                "tenant_id": tenant_id,
-                "connection_id": connection_id,
-                "uri": skill.uri,
-                "name": skill.name,
-                "digest": skill.digest,
-            }
-            for skill in listed
-        ]
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["connection_id", "uri"],
-        set_={
-            "name": stmt.excluded.name,
-            "digest": stmt.excluded.digest,
-            "state": "waiting",
-            "noted_at": func.now(),
-        },
-        where=ConnectionSkill.digest != stmt.excluded.digest,
-    ).returning(ConnectionSkill.uri)
-    return list(await session.scalars(stmt))
-
-
-async def set_skill(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    uri: str,
-    state: SkillState,
-) -> bool:
-    result = await session.execute(
-        update(ConnectionSkill)
-        .where(
-            ConnectionSkill.tenant_id == tenant_id,
-            ConnectionSkill.connection_id == connection_id,
-            ConnectionSkill.uri == uri,
-        )
-        .values(state=state)
-    )
-    return _changed(result)
-
-
-async def list_skills(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
-) -> list[ConnectionSkillRow]:
-    rows = await session.scalars(
-        select(ConnectionSkill)
-        .where(
-            ConnectionSkill.tenant_id == tenant_id, ConnectionSkill.connection_id == connection_id
-        )
-        .order_by(ConnectionSkill.uri)
-    )
-    return [ConnectionSkillRow.model_validate(r) for r in rows]

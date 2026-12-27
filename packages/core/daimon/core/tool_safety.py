@@ -223,8 +223,6 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "change_connection": "connection",
     "remove_connection": "connection",
     "share_connection": "connection",
-    "review_connection": "connection",
-    "decide_connection_request": "requests",
     "pick_message_admins": "people",
     "share_agent": "agent",
 }
@@ -236,8 +234,6 @@ CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
         "change_connection",
         "remove_connection",
         "share_connection",
-        "review_connection",
-        "decide_connection_request",
         "pick_message_admins",
         "share_agent",
     }
@@ -735,10 +731,8 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "share_connection",
         "change_connection",
-        "review_connection",
         "add_connection",
         "set_connection_key",
-        "decide_connection_request",
         "pick_message_admins",
         "share_agent",
         "unshare_agent",
@@ -1359,6 +1353,11 @@ def annotation_use(
 WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
 
 
+def _takes_yes_back(call: ToolCall) -> bool:
+    """Whether a person ends their own yes to a connection, which asks nothing."""
+    return call.tool_name == "use_my_connections" and call.input.get("stop") is True
+
+
 def _confirmed_daimon_write(
     call: ToolCall,
     *,
@@ -1376,6 +1375,7 @@ def _confirmed_daimon_write(
         (call.server_name == DAIMON_SERVER_NAME or call.server_name in trusted_servers)
         and field is not None
         and call.input.get(field) is not None
+        and not _takes_yes_back(call)
     )
 
 
@@ -1514,10 +1514,11 @@ def decide_tool_call(
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
     inner = unwrap_daimon_call(call, trusted_servers)
     # A provider move's preview changes nothing: a stored ask on it (a self-hosted
-    # harness asks every confirmed tool) runs; only the confirming call asks.
-    preview = (
-        inner.server_name in trusted_servers
-        and inner.tool_name in PROVIDER_MOVE_TOOLS
+    # harness asks every confirmed tool) runs; only the confirming call asks. Taking a
+    # yes back runs too.
+    preview = inner.server_name in trusted_servers and (
+        _takes_yes_back(inner)
+        or inner.tool_name in PROVIDER_MOVE_TOOLS
         and inner.input.get(CONFIRMED_DAIMON_TOOLS[inner.tool_name]) is None
     )
     if call.permission == "ask" and verdict.outcome == "allow" and not preview:

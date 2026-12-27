@@ -1,17 +1,16 @@
 """What a person sees of connections: a list, and one connection's screen.
 
 The web routes and the chat tools both read through here, so they show the same facts. These
-only read: every change goes through `requests`. Who sees what is decided here once. An admin
+only read: every change goes through `manage`. Who sees what is decided here once. An admin
 sees every connection of the workspace, anyone else the ones they reach (`access.reachable`).
-Only someone who manages a connection sees its shares and every tool and skill with its state.
+Only someone who manages a connection sees its shares and every tool. Whoever still has to say
+yes to it sees its name, who shared it and its server.
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections import Counter
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -19,7 +18,6 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review, skills_knowledge
 from daimon.core.connections.access import (
     agent_share_refusal,
-    approved_of,
     list_shares,
     reachable,
     reached,
@@ -28,6 +26,7 @@ from daimon.core.connections.access import (
 from daimon.core.connections.agent_use import PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.declared import within
+from daimon.core.connections.manage import ConnectionStatus, status
 from daimon.core.connections.model import (
     Actor,
     Offered,
@@ -37,14 +36,12 @@ from daimon.core.connections.model import (
     manages,
     may_resume,
 )
-from daimon.core.connections.requests import ConnectionStatus, status
 from daimon.core.connections.upstream import NeedsSignIn, asked_here, plan_upstream
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import (
     ConnectionRow,
-    ConnectionSkillRow,
     ConnectionToolRow,
     ShareRow,
 )
@@ -60,16 +57,18 @@ Sessions = async_sessionmaker[AsyncSession]
 
 @dataclass(frozen=True, slots=True)
 class Entry:
-    """One connection in a list. `shares` (waiting and approved) is empty unless the reader
-    manages it; `mine` is whether the reader added it. `via` are the approved shares that give
-    the reader the connection (all of them for who manages it): what a view by Space reads, so
-    nobody learns of a share that is not theirs."""
+    """One connection in a list. `shares` is empty unless the reader manages it; `mine` is whether
+    the reader added it. `via` are the shares that give the reader the connection (all of them for
+    who manages it): what a view by Space reads, so nobody learns of a share that is not theirs.
+    `needs_yes` and `shared_by` are the reader's own (`Reach`)."""
 
     connection: ConnectionRow
     status: ConnectionStatus
     shares: tuple[ShareRow, ...]
     mine: bool
     via: tuple[ShareRow, ...] = ()
+    needs_yes: bool = False
+    shared_by: str = ""
 
     @property
     def handle(self) -> str:
@@ -83,39 +82,35 @@ class Entry:
 @dataclass(frozen=True, slots=True)
 class Detail:
     """One connection's screen. `signed_in` is False only where the reader's own sign-in is missing.
-    `knowledge` is (name, address) pairs, empty where the server was not asked or did not
-    answer. `note` says, in plain words, why what is shown may be out of date."""
+    `skills` and `knowledge`, as (name, address) pairs, are empty where the server was not asked or
+    did not answer. `can_stop` is whether the reader's own yes is what lets it in (`approval.stop`).
+    `note` says, in plain words, why what is shown may be out of date."""
 
     entry: Entry
     signed_in: bool
     tools: tuple[ConnectionToolRow, ...]
-    skills: tuple[ConnectionSkillRow, ...]
+    skills: tuple[SkillEntry, ...]
     knowledge: tuple[tuple[str, str], ...]
     can_edit: bool
     can_resume: bool
-    can_review: bool
+    can_set_tools: bool
+    can_stop: bool
     note: str | None
 
 
 def _entry(
-    actor: Actor,
-    conn: ConnectionRow,
-    shares: list[ShareRow],
-    tools: list[ConnectionToolRow],
-    skills: list[ConnectionSkillRow],
-    managed: bool,
-    reaching: Sequence[ShareRow] = (),
+    actor: Actor, conn: ConnectionRow, shares: list[ShareRow], managed: bool, reach: Reach | None
 ) -> Entry:
-    own = tuple(s for s in shares if s.connection_id == conn.id)
-    # Whoever only reaches a connection can use it: review and waiting are not theirs to see, a
-    # missing key is.
-    state = status(conn, shares, tools, skills)
+    own = tuple(s for s in shares if managed and s.connection_id == conn.id)
+    via = own if managed or reach is None else reach.shares
     return Entry(
         conn,
-        state if managed or state in ("paused", "needs_key") else "ready",
-        own if managed else (),
+        status(conn),
+        own,
         conn.added_by == actor.person.account_id,
-        tuple(s for s in own if s.state == "approved") if managed else tuple(reaching),
+        via,
+        needs_yes=reach is not None and reach.needs_yes,
+        shared_by="" if reach is None else reach.shared_by,
     )
 
 
@@ -125,30 +120,20 @@ async def listing(
     """The connections the reader sees, in the workspace's order: all of them for an admin,
     otherwise those they reach. `only` is what a room may hear of (`agent_use.shown_in`), each
     as anyone who only reaches it sees it."""
-    person = actor.person
-    reach = only
-    reaching: dict[uuid.UUID, tuple[ShareRow, ...]] = {}
-    if only is None and not actor.admin:
-        reaching = {r.connection.id: r.shares for r in await reachable(sessions, person, now=now)}
-        reach = frozenset(reaching)
+    tenant_id = actor.person.tenant_id
+    reaches: dict[uuid.UUID, Reach] = {}
+    if only is None:
+        found = await reachable(sessions, actor.person, now=now)
+        reaches = {reach.connection.id: reach for reach in found}
     async with sessions() as session:
-        connections = await store.list_connections(session, tenant_id=person.tenant_id)
-        shares = await list_shares(session, tenant_id=person.tenant_id)
-        entries: list[Entry] = []
-        for conn in connections:
-            if (reach is not None and conn.id not in reach) or not (
-                only is None or conn.id in only
-            ):
-                continue
-            tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-            skills = await store.list_skills(
-                session, tenant_id=conn.tenant_id, connection_id=conn.id
-            )
-            managed = only is None and manages(actor, conn)
-            entries.append(
-                _entry(actor, conn, shares, tools, skills, managed, reaching.get(conn.id, ()))
-            )
-    return entries
+        connections = await store.list_connections(session, tenant_id=tenant_id)
+        shares = await list_shares(session, tenant_id=tenant_id)
+    seen = only if only is not None else None if actor.admin else reaches.keys()
+    return [
+        _entry(actor, conn, shares, only is None and manages(actor, conn), reaches.get(conn.id))
+        for conn in connections
+        if seen is None or conn.id in seen
+    ]
 
 
 async def named(
@@ -193,36 +178,13 @@ def _usable_tools(
     rows: list[ConnectionToolRow],
     offered: list[Offered] | NeedsSignIn | Refused,
 ) -> list[ConnectionToolRow]:
-    """The tool rows someone who does not manage the connection may see: the wordings offered
-    to them now, or, where the server was not asked, each tool they have (`review.usable`),
-    without its description where it has more than one wording (another person's wording is
-    not theirs to read)."""
+    """The tool rows someone who does not manage the connection may see: those offered to them
+    now, or, where the server was not asked, each they have (`review.usable`)."""
     had = review.usable(reach, rows)
-    if isinstance(offered, list):
-        worded = {(tool.name, tool.digest) for tool in offered}
-        return [row for row in had if (row.name, row.digest) in worded]
-    if reach.connection.paused:
-        return []
-    wordings = Counter(row.name for row in rows)
-    usable: dict[str, ConnectionToolRow] = {}
-    for row in had:
-        one = wordings[row.name] == 1
-        usable.setdefault(row.name, row if one else row.model_copy(update={"snapshot": {}}))
-    return list(usable.values())
-
-
-def _usable_skills(
-    conn: ConnectionRow,
-    rows: list[ConnectionSkillRow],
-    visible: list[SkillEntry] | NeedsSignIn | Refused,
-) -> list[ConnectionSkillRow]:
-    """`_usable_tools` for skills."""
-    if isinstance(visible, list):
-        uris = {skill.uri for skill in visible}
-        return [row for row in rows if row.uri in uris]
-    if conn.paused:
-        return []
-    return [row for row in rows if conn.skills == "free" or row.state == "approved"]
+    if not isinstance(offered, list):
+        return had
+    names = {tool.name for tool in offered}
+    return [row for row in had if row.name in names]
 
 
 async def _signed_in(deps: CallDeps, person: Person, conn: ConnectionRow, *, asked: bool) -> bool:
@@ -253,8 +215,8 @@ async def detail(
     """One connection's screen, or None when there is none or the reader neither manages nor
     reaches it. Where the reader reaches it the server is asked first, so tools, skills and
     knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
-    An admin who does not reach it sees them as last noted, and the server is not asked; but one
-    that nobody added has nobody to try it out, so it is asked as that admin, for its tools only.
+    Whoever does not reach it, or has not said yes to it, has nothing asked for them: who manages
+    it sees its tools as last noted, anyone else none.
     A company data server is asked by the MCP service alone: any other process shows it as last
     noted, with no `note`, as nothing is wrong.
 
@@ -280,16 +242,13 @@ async def detail(
     note = None if reach is None else unasked
     if not asked_here(deps.upstream, conn):
         pass
-    elif reach is not None and unasked is None:
+    elif reach is not None and not reach.needs_yes and unasked is None:
         offered, visible, knowledge = await asyncio.gather(
             calls.list_tools(deps, person, reach),
             skills_knowledge.list_skills(deps, person, reach),
             skills_knowledge.list_knowledge(deps, person, reach),
         )
         note = _asked_note(conn, offered, visible, knowledge)
-    elif reach is None and conn.added_by is None and actor.admin and not conn.withdrawn:
-        offered = await calls.list_tools(deps, person, Reach(conn, tester=False))
-        note = _asked_note(conn, offered)
     signed_in = await _signed_in(deps, person, conn, asked=unasked is None)
 
     async with sessions() as session:
@@ -297,17 +256,18 @@ async def detail(
         shares = await list_shares(session, tenant_id=tenant_id)
         rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
         tools = within(deps.upstream.identity, conn, rows)
-        skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
-    shared = bool(approved_of(shares, conn.id))
     return Detail(
-        entry=_entry(actor, conn, shares, tools, skills, manage),
+        entry=_entry(actor, conn, shares, manage, reach),
         signed_in=signed_in,
         tools=tuple(tools if reach is None or manage else _usable_tools(reach, tools, offered)),
-        skills=tuple(skills if manage else _usable_skills(conn, skills, visible)),
+        skills=tuple(visible) if isinstance(visible, list) else (),
         knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
         can_edit=manage,
-        can_resume=conn.paused and may_resume(actor, conn, shared=shared),
-        can_review=actor.admin,
+        can_resume=conn.paused and may_resume(actor, conn),
+        can_set_tools=actor.admin,
+        can_stop=reach is not None
+        and not (reach.needs_yes or conn.preapproved or conn.sign_in == "person")
+        and conn.added_by != person.account_id,
         note=note,
     )
 
@@ -353,7 +313,7 @@ async def audience_options(
 
 @dataclass(frozen=True, slots=True)
 class AgentShares:
-    """Who an agent is shared with, waiting and approved. `refusal` says in plain words why
+    """Who an agent is shared with. `refusal` says in plain words why
     this agent cannot be shared, None when it can."""
 
     shares: tuple[ShareRow, ...]

@@ -27,7 +27,7 @@ from daimon.core.mcp_oauth.connector_tokens import store_connector_grant
 from daimon.core.mcp_oauth.flow import refresh_scope, registered_client
 from daimon.core.mcp_oauth.handshake import FLOW_TTL
 from daimon.core.platform_words import space_for, words_for
-from daimon.core.stores import connection_consents
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as token_store
 from daimon.core.stores import credential_requests as requests_store
@@ -178,14 +178,9 @@ async def complete(
 
 
 async def end(session: AsyncSession, person: Person, conn: ConnectionRow) -> bool:
-    """Sign this person out of the connection: their grant is deleted with their yeses
-    for it, nobody else's is touched. False when they were not signed in."""
-    await connection_consents.end_for_person(
-        session,
-        tenant_id=person.tenant_id,
-        account_id=person.account_id,
-        connection_id=conn.id,
-    )
+    """Sign this person out of the connection: their grant is deleted with their yes
+    to it, nobody else's is touched. False when they were not signed in."""
+    await connection_approvals.stop(session, account_id=person.account_id, connection_id=conn.id)
     row = await token_store.get_connector_token(
         session,
         tenant_id=person.tenant_id,

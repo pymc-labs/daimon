@@ -3,7 +3,7 @@ caller names, as every message would else go to each shared server that offers o
 
 A named connection that Daimon reaches with its own key, or with none, is asked like a server
 in the agent's definition, when its context tool is a read an admin gave full access. The call goes
-through `connections.calls`, so a pause, a review and the call record hold for it. One that
+through `connections.calls`, so a pause, a tool's level and the call record hold for it. One that
 people sign in to themselves is not asked: the message would go out in a person's name.
 """
 

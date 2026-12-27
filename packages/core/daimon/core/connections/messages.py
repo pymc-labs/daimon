@@ -1,8 +1,8 @@
 """Who gets the private messages about connections and workflow publish requests, and how anyone
 stops them.
 
-Six kinds of message exist. Admins pick who gets the first four, and until they do nobody does;
-the last two reach the person they are about. Everyone can turn any kind off for themselves: that
+Admins pick who gets the first two kinds, and until they do nobody does; the last reaches
+whoever a task runs for. Everyone can turn any kind off for themselves: that
 wins over being picked, and an admin cannot turn it back on for them. Whether a person is still here
 and an admin, and the workspace's and deployment's private-message policy, are checked at each
 send, so a message never goes to someone who left, was suspended or may not be messaged. Someone
