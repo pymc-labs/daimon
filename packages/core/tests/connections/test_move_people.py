@@ -9,16 +9,19 @@ import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.connections import manage, move, move_sweep
 from daimon.core.connections.model import Actor
+from daimon.core.context_prompt import TurnContext
 from daimon.core.mcp_identity import relay_url
 from daimon.core.stores import (
     connection_consents,
     connection_moves,
     identity,
+    turn_outcomes,
 )
-from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import Platform
+from daimon.core.stores.platform_names import ChannelSighting, upsert_channel_names
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_routine
 from daimon.testing.room_readers import Rooms
 from sqlalchemy import text
@@ -29,7 +32,8 @@ from .test_move import AGENT_ID, FERNET, NOW, Install, _declare
 ANA, BEN, NEW, ADMIN, GUEST = "101", "102", "103", "104", "105"
 """Ana and Ben have an account; the new person and the admin never used Daimon."""
 TEAM = (ANA, BEN, NEW, ADMIN)
-OPEN, KEPT, SHARED = "7001", "7002", "7003"
+OPEN, KEPT, SHARED, CLIENT = "7001", "7002", "7003", "7004"
+"""People from outside read the last two."""
 
 
 @pytest.fixture(params=["discord", "slack", "teams"])
@@ -51,8 +55,13 @@ async def _set(
         guests=() if install.platform == "discord" else (GUEST,),
         admins=(ADMIN,),
         roles={BEN: ("9101",), NEW: ("9101", "9102")},
-        rooms={OPEN: None, KEPT: (BEN, NEW, GUEST), SHARED: (ANA, BEN, GUEST)},
-        shared=(SHARED,),
+        rooms={
+            OPEN: None,
+            KEPT: (BEN, NEW, GUEST),
+            SHARED: (ANA, BEN, GUEST),
+            CLIENT: (ANA, BEN, GUEST),
+        },
+        shared=(SHARED, CLIENT),
         cut=cut,
     )
     policy = TenantAccessPolicy(
@@ -216,18 +225,99 @@ async def test_a_kept_channel_that_outsiders_read(install: Install) -> None:
     await _set(install, runs_in=(SHARED,))
     await install.sweep()
     [conn] = await install.held()
-    assert conn.outside and await _yes(install, None, SHARED), "it goes on for them there"
+    assert await install.opened(conn) == {SHARED}, "and in no other channel they read"
+    assert await _yes(install, None, SHARED), "it goes on for them there"
     assert await _who(install) == {ANA, BEN, ADMIN}, "but they get no share"
+    async with install.sessions() as session:
+        people = await connection_consents.list_people(session, tenant_id=install.tenant_id)
+    assert people == set(), "the opening says all there is to say of the team there"
 
+
+async def _turn(
+    install: Install,
+    channel: str,
+    *,
+    reason: TerminationReason = TerminationReason.COMPLETED,
+    origin: TurnContext = "chat",
+    is_dm: bool = False,
+    agent_id: str = AGENT_ID,
+) -> None:
     async with install.sessions.begin() as session:
-        await store.set_outside(
-            session, tenant_id=install.tenant_id, connection_id=conn.id, outside=False
-        )
-    assert not await _yes(install, None, SHARED), "the switch ends it"
+        await turn_outcomes.record(
+            session,
+            turn_outcomes.OutcomeRecord(
+                id=uuid.uuid4(), tenant_id=install.tenant_id, account_id=None,
+                platform=install.platform, channel_id=channel, thread_id="t-1", agent_id=agent_id,
+                session_id=None, origin=origin, reason=reason, started_at=NOW, ended_at=NOW,
+                duration_ms=1, recovered=False, error_class=None, release="r", usage_refs=[],
+                is_dm=is_dm,
+            ),
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_one_that_can_be_asked_anywhere_goes_on_where_it_answered(
+    install: Install, limited: bool
+) -> None:
+    await _set(install, users=(ANA,) if limited else ())
+    for channel in (SHARED, SHARED, OPEN):
+        await _turn(install, channel)
+    await _turn(install, CLIENT, reason=TerminationReason.INTERRUPTED)
+    await _turn(install, CLIENT, origin="routine")
+    await _turn(install, CLIENT, is_dm=True)
+    await _turn(install, CLIENT, agent_id="agent_other")
+    async with install.sessions.begin() as session:
+        await upsert_channel_names(
+            session, tenant_id=install.tenant_id, platform=install.platform,
+            names={SHARED: ChannelSighting("acme"), CLIENT: ChannelSighting("birch")},
+        )  # fmt: skip
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert planned.open_in == ("acme",), "the dry run names it"
+    await install.sweep()
+
+    [conn] = await install.held()
+    assert await install.opened(conn) == {SHARED}, "an answer to somebody in that channel counts"
+    assert await _who(install) == ({ANA, ADMIN} if limited else {None}), "nobody is named for it"
+    assert not await _yes(install, None, SHARED), "nor does anything else let those outside in"
+
+    await move.undo(install.deps, install.tenant_id)
+    assert await install.opened(conn) == set()
+
+
+async def test_one_that_never_answered_where_people_from_outside_read(install: Install) -> None:
+    await _set(install)
+    await _turn(install, OPEN)
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert planned.open_in == ()
+    await install.sweep()
+    [conn] = await install.held()
+    assert await install.opened(conn) == set() and await _who(install) == {None}
+
+
+async def test_one_limited_to_some_people_and_kept_to_channels(install: Install) -> None:
+    """It works there for those people and never for the ones from outside."""
+    await _set(install, users=(ANA,), runs_in=(SHARED, KEPT))
+    await _turn(install, CLIENT)
+    await install.sweep()
+    [conn] = await install.held()
+    assert await install.opened(conn) == {SHARED}, "where it is kept, not where it once answered"
+    assert not await _yes(install, None, SHARED)
+
+
+async def test_one_not_on_claude_is_opened_nowhere(install: Install) -> None:
+    """It used no server where people from outside read."""
+    await install.on_relay()
+    await _set(install, runs_in=(SHARED,))
+    await _turn(install, SHARED)
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    await install.sweep()
+    [conn] = await install.held()
+    assert (planned.open_in, await install.opened(conn)) == ((), set())
+    assert not await _yes(install, None, SHARED)
 
 
 async def test_own_sign_ins_in_a_channel(install: Install) -> None:
-    ana, ben = install.people
+    _, ben = install.people
     await _set(install, runs_in=(SHARED,))
     await install.own(ben)
     async with install.sessions.begin() as session:
@@ -238,8 +328,23 @@ async def test_own_sign_ins_in_a_channel(install: Install) -> None:
     await install.sweep()
 
     [conn] = await install.held()
-    assert (conn.sign_in, conn.outside) == ("person", False), "nobody else uses an own account"
-    assert [await _yes(install, who, SHARED) for who in (ANA, BEN, None)] == [False, True, False]
+    assert (conn.sign_in, await install.opened(conn)) == ("person", set()), "an admin opens it"
+    assert [await _yes(install, who, SHARED) for who in (ANA, BEN, None)] == [False] * 3
     async with install.sessions() as session:
         people = await connection_consents.list_people(session, tenant_id=install.tenant_id)
-    assert people == {ben.account_id}, f"no yes for {ana.platform_user_id}, not for a routine too"
+    assert people == set(), "nothing is kept that would say who has an account there"
+
+
+async def test_own_sign_ins_in_a_channel_of_the_team(install: Install) -> None:
+    _, ben = install.people
+    await _set(install, runs_in=(KEPT,))
+    await install.own(ben)
+    async with install.sessions.begin() as session:
+        await make_routine(
+            session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id=ANA
+        )
+    await install.sweep()
+    assert [await _yes(install, who, KEPT) for who in (BEN, NEW, None)] == [True, False, False]
+    async with install.sessions() as session:
+        people = await connection_consents.list_people(session, tenant_id=install.tenant_id)
+    assert people == {ben.account_id}, "no yes for who never signed in, not for a routine too"

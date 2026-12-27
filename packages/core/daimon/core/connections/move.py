@@ -68,6 +68,7 @@ from daimon.core.stores import (
     agent_owners,
     agent_tool_rules,
     connection_consents,
+    connection_openings,
     connector_tokens,
     identity,
     mcp_oauth_flows,
@@ -77,6 +78,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_moves import MoveRow
+from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import (
     ConnectionRow,
     ConnectionToolRow,
@@ -97,6 +99,7 @@ log = structlog.get_logger(__name__)
 #: How long a server that does not answer has until its tools take the defaults.
 APPROVE_FOR: Final = timedelta(days=7)
 _ASK: Final = ResolvedAgentToolRule(rule="ask")
+_OWN: Final = " (own sign-in)"
 
 
 class NotYet(Exception):
@@ -261,8 +264,9 @@ class Askers:
     people: frozenset[uuid.UUID] | None
     """None is everyone here; nobody where it cannot be told, so an admin shares it."""
     channels: Mapping[str, frozenset[uuid.UUID] | None]
+    """Those it is kept to that only the team reads: an opening covers the others."""
     guest_channels: frozenset[str]
-    outside: bool
+    open_in: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +287,7 @@ class Place:
     rules: Sequence[agent_tool_rules.AgentToolRule]
     fernet: MultiFernet | None
     now: datetime
-    askers: Askers = Askers(frozenset(), {}, frozenset(), False)
+    askers: Askers = Askers(frozenset(), {}, frozenset(), frozenset())
 
     @property
     def tenant_id(self) -> uuid.UUID:
@@ -359,11 +363,19 @@ class Place:
             manager=self.manager if people is None or self.manager in people else None,
             askers=Askers(
                 people,
-                {channel: accounts(readers) for channel, readers in asked.channels.items()},
+                {
+                    channel: accounts(readers)
+                    for channel, readers in asked.channels.items()
+                    if channel not in asked.open_in
+                },
                 asked.guest_channels if self.on_claude else frozenset(),
-                asked.outside and self.on_claude,
+                self.opens(asked),
             ),
         )
+
+    def opens(self, asked: CouldAsk) -> frozenset[str]:
+        """Where people from outside read and the agent used its servers: only one on Claude did."""
+        return asked.open_in if self.on_claude else frozenset()
 
     def said(self, server: Server) -> MoveRow:
         """What decides about the server's tools now, as the move notes it."""
@@ -410,7 +422,7 @@ class Place:
         if mine is None and saved.holders and conn.sign_in not in ("person", "signed"):
             url = over_https(server.url)
             mine = await self._twin(url, "person", None, says, frozenset()) or await self._add(
-                f"{server.name} (own sign-in)", url, "person", None
+                f"{server.name}{_OWN}", url, "person", None
             )
         now = says.model_copy(
             update={"connection_id": conn.id, "own_connection_id": mine and mine.id}
@@ -501,10 +513,13 @@ class Place:
         self, name: str, url: str, sign_in: SignIn, key: AgentMcpCredentialRow | None
     ) -> ConnectionRow:
         """A new connection, called as the server was; with the agent's name where agents had
-        several servers of that name."""
+        several servers of that name, and then the one before it gets its agent's too."""
         taken = await moved.taken_keys(self.session, self.tenant_id)
         rows = await store.list_connections(self.session, tenant_id=self.tenant_id)
         if free_key(name, ()) in {row.key for row in rows}:
+            for row in rows:
+                if free_key(row.name, ()) == free_key(name, ()):
+                    await self._tell_apart(row)
             name = f"{name} ({self.agent_name})"
         else:
             taken.discard(free_key(name, ()))
@@ -529,6 +544,18 @@ class Place:
             if key is not None:
                 await self._copy_key(conn, key)
             return conn
+
+    async def _tell_apart(self, conn: ConnectionRow) -> None:
+        """Add the name of another agent that had it, while it is called as the move called it."""
+        rows = await moves.list_moves(self.session, tenant_id=self.tenant_id, connection_id=conn.id)
+        first = next((row for row in rows if row.agent_id != self.agent_id), None)
+        if first is not None and conn.name in (first.name, f"{first.name}{_OWN}"):
+            await store.rename(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                name=f"{conn.name} ({first.agent_name})",
+            )
 
     async def _copy_key(self, conn: ConnectionRow, key: AgentMcpCredentialRow) -> None:
         await store.set_key(
@@ -660,7 +687,7 @@ class Place:
 
     async def _share(self, conn: ConnectionRow) -> None:
         """One share to everyone here, or one to each person; none where nobody can tell who they
-        are, so an admin shares it."""
+        are, so an admin shares it. Then it is opened where people from outside read."""
         people = self.askers.people
         for person in [None] if people is None else sorted(people):
             await store.add_share(
@@ -671,15 +698,19 @@ class Place:
                 person_id=person,
                 requested_by=None,
             )
-        if self.askers.outside and not own_account(conn):
-            await store.set_outside(
-                self.session, tenant_id=self.tenant_id, connection_id=conn.id, outside=True
+        for channel in () if own_account(conn) else sorted(self.askers.open_in):
+            await connection_openings.open_in(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                channel=Channel(self.tenant.platform, channel),
+                by_move=True,
             )
 
     async def _keep_open(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
-        """The connection stays open in the channels an agent was kept to: for its people, and
-        with no person for those from outside. What uses a person's own sign-in is open only for
-        who had one."""
+        """The connection stays listed for its people in the channels an agent was kept to, and
+        with no person it stays open to those from outside. What uses a person's own sign-in is
+        listed only for who had one."""
         own, askers = conn.sign_in == "person", self.askers
 
         async def allow(channel: str, account_id: uuid.UUID | None) -> None:
@@ -805,8 +836,8 @@ async def _mark_undone(
 
 
 async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> None:
-    """End what the move shared, once every agent has the server back. What a person
-    shared stays."""
+    """End what the move shared and opened, once every agent has the server back. What a person
+    shared or opened stays."""
     rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=connection_id)
     if any(row.undone_at is None for row in rows):
         return
@@ -814,9 +845,7 @@ async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id:
         if share.connection_id == connection_id and not share.requested_by:
             await store.drop_share(session, tenant_id=tenant_id, share_id=share.id)
     await connection_consents.end_for_connection(session, connection_id=connection_id)
-    await store.set_outside(
-        session, tenant_id=tenant_id, connection_id=connection_id, outside=False
-    )
+    await connection_openings.close_moved(session, connection_id=connection_id)
 
 
 async def _hand_back(

@@ -39,7 +39,6 @@ from daimon.core.stores.connections import (
     Level,
     ToolNote,
 )
-from daimon.core.stores.security_audit import list_events
 from daimon.core.tool_safety import ToolCall
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import JsonValue
@@ -474,46 +473,3 @@ async def test_without_keys_only_a_connection_that_keeps_none_works(world: World
     assert isinstance(
         await manage.add(off, world.member, name="New", url=URL, sign_in="none"), Done
     )
-
-
-async def test_only_an_admin_opens_a_connection_to_outsiders_and_only_while_everyone_has_it(
-    world: World,
-) -> None:
-    conn = await _add(world, world.member)
-    assert not (await _stored(world, conn)).outside, "off to begin with"
-
-    unshared = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
-    assert unshared == Refused(manage.NOT_TEAM_WIDE), "nobody here has it yet"
-    shared = await manage.share(world.deps, world.admin, conn.id, audience="everyone")
-    assert isinstance(shared, Done) and shared.share is not None
-    refused = await manage.set_outside(world.deps, world.member, conn.id, outside=True)
-    assert refused == Refused(ADMIN_ONLY), "who added it may not"
-    assert not (await _stored(world, conn)).outside
-
-    opened = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
-    assert isinstance(opened, Done) and opened.connection is not None and opened.connection.outside
-    assert (await _stored(world, conn)).outside
-
-    assert isinstance(await manage.unshare(world.deps, world.admin, shared.share.id), Done)
-    assert not (await _stored(world, conn)).outside, "it ends with the share to everyone"
-    async with world.deps.sessions() as session:
-        events = await list_events(session, tenant_id=conn.tenant_id)
-    assert sorted((e.outcome, e.reason) for e in events) == [
-        ("allowed", "on"), ("denied", "not_admin"), ("denied", "not_team_wide"),
-    ], "each try is in the audit"  # fmt: skip
-
-
-async def test_a_share_to_one_person_does_not_let_outsiders_in(world: World) -> None:
-    conn = await _add(world, world.member)
-    done = await manage.share(
-        world.deps,
-        world.admin,
-        conn.id,
-        audience="person",
-        person_id=world.other_member.person.account_id,
-    )
-    assert isinstance(done, Done)
-    refused = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
-    assert refused == Refused(manage.NOT_TEAM_WIDE)
-    off = await manage.set_outside(world.deps, world.admin, conn.id, outside=False)
-    assert isinstance(off, Done), "turning it off needs no share"

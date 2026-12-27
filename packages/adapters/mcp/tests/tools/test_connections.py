@@ -222,7 +222,7 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
             session, tenant_id=scene.tenant_id, connection_id=conn.id,
             listed=[store.ToolNote("search", "read", {})],
         )  # fmt: skip
-    for change in ({"tools": {"search": "full"}}, {"preapproved": True}, {"outside": True}):
+    for change in ({"tools": {"search": "full"}}, {"preapproved": True}):
         with pytest.raises(ToolError, match="[Aa]n admin"):
             await tool.change_connection_impl(
                 scene.runtime, await scene.carded(scene.member), connection=handle, **change
@@ -230,7 +230,7 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
     async with scene.runtime.session_factory() as session:
         (now,) = await store.list_connections(session, tenant_id=scene.tenant_id)
         (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert not now.preapproved and not now.outside
+    assert not now.preapproved
     assert row.level is None, "who added it did not set it by any of these"
 
 

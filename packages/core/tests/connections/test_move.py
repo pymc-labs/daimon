@@ -40,6 +40,7 @@ from daimon.core.stores import (
     agent_owners,
     agent_tool_rules,
     connection_moves,
+    connection_openings,
     connector_tokens,
     credential_requests,
     mcp_oauth_flows,
@@ -47,6 +48,7 @@ from daimon.core.stores import (
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, Role
@@ -350,6 +352,15 @@ class Install:
             shares = await store.list_shares(session, tenant_id=self.tenant_id)
         return {s.person_id for s in shares if s.connection_id == conn.id}
 
+    async def opened(self, conn: ConnectionRow) -> set[str]:
+        """The channels people from outside read where it works."""
+        async with self.sessions() as session:
+            found = await connection_openings.list_channels(
+                session, tenant_id=self.tenant_id, connection_id=conn.id
+            )
+        assert {channel.platform for channel in found} <= {self.platform}
+        return {channel.channel_id for channel in found}
+
     def servers(self, agent_id: str = AGENT_ID) -> list[object]:
         agent = self.state.agents[agent_id]
         toolsets = [t for t in agent["tools"] if t["type"] == "mcp_toolset"]  # type: ignore[attr-defined]
@@ -382,7 +393,7 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
     [conn] = first
     assert conn.key_ciphertext is not None
     assert decrypt_token(FERNET, conn.key_ciphertext) == "s3cret", "the key is kept"
-    assert (conn.sign_in, conn.key, conn.outside) == ("key", "docs", False)
+    assert (conn.sign_in, conn.key, await install.opened(conn)) == ("key", "docs", set())
     assert await install.shared(conn) == {None}, "everyone here could ask the agent"
     assert await install.levels(conn) == {"search": "full", "delete": "ask", "wipe": "none"}, (
         "each tool does what it did"
@@ -453,7 +464,9 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
                 person_id=person.account_id,
                 requested_by=ana.account_id,
             )
-        await store.set_outside(session, **ids, outside=True)
+        for channel_id, by_move in (("moved", True), ("admin", False)):
+            channel = Channel(install.platform, channel_id)
+            await connection_openings.open_in(session, **ids, channel=channel, by_move=by_move)
     theirs = {ana.account_id, ben.account_id}
 
     updates = 0
@@ -469,13 +482,14 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
         True,
     ]
     assert await install.shared(conn) == {None, *theirs}, "one agent still needs it"
+    assert await install.opened(conn) == {"moved", "admin"}
     install.on_update = lambda: None
     for agent_id in agents:  # somebody added it by hand meanwhile
         install.agent(agent_id)
     [undone] = await move.undo(install.deps, install.tenant_id)
     assert undone.back == ("docs",) and [len(install.servers(each)) for each in agents] == [1, 1]
     [conn] = await install.held()
-    assert (await install.shared(conn), conn.outside) == (theirs, False)
+    assert (await install.shared(conn), await install.opened(conn)) == (theirs, {"admin"})
 
 
 async def test_undo_during_a_move_leaves_the_agent_its_server(install: Install) -> None:
@@ -633,8 +647,43 @@ async def test_who_manages_it(install: Install) -> None:
     [one], [two], [three], [four] = [await install.held(f"agent_{n}") for n in range(1, 5)]
     assert one.id == two.id == four.id, "one server, one key, the same people: one connection"
     assert (one.key, one.added_by) == ("docs", None), "two managers leave it to the admins"
+    assert one.name == "docs (agent_1)", "each is told by its agent once there are two"
     assert (three.key, three.name) == ("docs-agent-3", "docs (agent_3)"), "another key stays apart"
     assert three.added_by == ana.account_id
+
+
+@pytest.mark.parametrize("order", [("agent_1", "agent_2"), ("agent_2", "agent_1")])
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_two_servers_of_one_name_are_each_called_after_their_agent(
+    install: Install, order: tuple[str, str], renamed: bool
+) -> None:
+    """Also when the second is found after the first moved; a name an admin gave stays."""
+    first, second = order
+    install.agent(first)
+    await install.key(first, first)
+    await install.start_move()
+    await move.move_agent(install.deps, install.tenant_id, first)
+    [one] = await install.held(first)
+    assert (one.name, one.key) == ("docs", "docs"), "alone it has the server's own name"
+    if renamed:
+        async with install.sessions.begin() as session:
+            await store.rename(
+                session, tenant_id=install.tenant_id, connection_id=one.id, name="Handbook"
+            )
+    install.agent(second)
+    await install.key(second, second)
+    await move.move_agent(install.deps, install.tenant_id, second)
+
+    [one], [two] = await install.held(first), await install.held(second)
+    assert one.name == ("Handbook" if renamed else f"docs ({first})")
+    assert (one.key, two.name) == ("docs", f"docs ({second})"), "a key never changes"
+    async with install.sessions() as session:
+        for agent_id, own, other in ((first, one, two), (second, two, one)):
+            rows = await connection_moves.list_moves(
+                session, tenant_id=install.tenant_id, agent_id=agent_id
+            )
+            found = moved.handles(rows, {own.id: own.key, other.id: other.key}, frozenset())
+            assert found[own.id] == "docs", "its instructions still name its own server"
 
 
 async def test_rules_and_names_go_on(install: Install) -> None:
@@ -883,7 +932,7 @@ async def test_an_agent_daimon_keeps_itself_moves_too(install: Install, provider
     [conn] = await install.held(agent_id)
     levels = await install.levels(conn)
     assert (levels["search"], levels["wipe"]) == (("full", "none") if harness else ("ask", "ask"))
-    assert not conn.outside, "people from outside never had it there"
+    assert await install.opened(conn) == set(), "it never had it where people from outside read"
     after = (await records.resolve(scope, agent_id)).spec
     assert after.mcp_servers == (keyed,), "only the harness has the key of that one"
 

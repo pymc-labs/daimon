@@ -29,6 +29,8 @@ from daimon.core.connections.agent_safety import (
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.decide import Via, decide_call
 from daimon.core.connections.model import ADMIN_ONLY, Offered, Reach, Refused
+from daimon.core.connections.openings import ONLY_THIS_HERE
+from daimon.core.connections.views import NOT_CLEAR
 from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, Level
@@ -381,26 +383,20 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
     assert await card(unattended.id) == agent_use.YOUR_OWN, "nobody is there to press"
 
 
-@pytest.mark.parametrize(
-    ("permissions", "status", "admin"),
-    [("8", 200, True), ("0", 200, False), ("8", 503, False)],
-    ids=["admin", "member", "discord_down"],
-)
-async def test_an_admin_stays_one_in_a_web_chat(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
+async def _on_discord(
+    sessions: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     permissions: str,
-    status: int,
-    admin: bool,
-) -> None:
-    """Claim 1: the web app admits everybody as a member, so the card asks the workspace itself."""
-    async with committing_sessionmaker.begin() as s:
+    status: int = 200,
+) -> World:
+    """A server whose member the asker is, with these permissions, as Discord answers it."""
+    async with sessions.begin() as s:
         tenant = await make_tenant(s, workspace_id="4000")
         asker = await make_account(s, tenant=tenant)
         await make_platform_principal(
             s, platform="discord", external_id="10", tenant=tenant, account=asker
         )
-    world = World(committing_sessionmaker, tenant, asker, {})
+    world = World(sessions, tenant, asker, {})
     await world.set("connections", "on")
     answers: dict[str, object] = {
         "/api/v10/guilds/4000/members/10": {"user": {"id": "10"}, "roles": ["4101"]},
@@ -415,9 +411,26 @@ async def test_an_admin_stays_one_in_a_web_chat(
         return httpx.Response(status, json=answers[request.url.path], request=request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", discord)
+    return world
+
+
+@pytest.mark.parametrize(
+    ("permissions", "status", "admin"),
+    [("8", 200, True), ("0", 200, False), ("8", 503, False)],
+    ids=["admin", "member", "discord_down"],
+)
+async def test_an_admin_stays_one_in_a_web_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    permissions: str,
+    status: int,
+    admin: bool,
+) -> None:
+    """Claim 1: the web app admits everybody as a member, so the card asks the workspace itself."""
+    world = await _on_discord(committing_sessionmaker, monkeypatch, permissions, status)
     origin = await _origin(world, platform="web")
     lookup = connection_card_lookup(
-        world.sessions, make_settings(), origin_id=origin.id, tenant_id=tenant.id,
+        world.sessions, make_settings(), origin_id=origin.id, tenant_id=world.tenant.id,
         platform="web", held=None, client=None, admin=False,
     )  # fmt: skip
     card = await lookup(_call("pick_message_admins", kind="ownerless", people=["me"]))
@@ -426,6 +439,72 @@ async def test_an_admin_stays_one_in_a_web_chat(
         assert "the person with the user id 10" in card.note, 'and "me" is the person asking'
     else:
         assert card == ADMIN_ONLY
+
+
+@pytest.mark.parametrize(("permissions", "admin"), [("8", True), ("0", False)])
+async def test_a_card_in_front_of_people_from_outside_only_opens_or_closes_there(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    permissions: str,
+    admin: bool,
+) -> None:
+    """A turn held to its channel has this one card of those that manage connections, and it says
+    nothing of who has the connection. Whoever is no admin learns nothing of a name."""
+    world = await _on_discord(committing_sessionmaker, monkeypatch, permissions)
+    async with world.sessions.begin() as s:
+        for name in ("Tracker", "Tracker"):
+            await store.create_connection(
+                s, tenant_id=world.tenant.id, key=f"tracker-{uuid.uuid4().hex[:4]}", name=name,
+                url="https://tracker.example.com/mcp", sign_in="none", signed_server=None,
+                added_by=world.asker.id,
+            )  # fmt: skip
+        docs = await store.create_connection(
+            s, tenant_id=world.tenant.id, key="docs", name="Docs",
+            url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
+        )  # fmt: skip
+        await store.add_share(
+            s, tenant_id=world.tenant.id, connection_id=docs.id, audience="everyone",
+            requested_by=None,
+        )  # fmt: skip
+        await upsert_channel_names(
+            s, tenant_id=world.tenant.id, platform="discord", names={"100": ChannelSighting("acme")}
+        )
+
+    async def ask(tool: str, **sent: Any) -> object:
+        return await connection_card_lookup(
+            world.sessions, make_settings(), origin_id=origin.id, tenant_id=world.tenant.id,
+            platform="discord", held="100", client=None, admin=True,
+        )(_call(tool, **sent))  # fmt: skip
+
+    origin = await _origin(
+        world, parent_channel_id="100", thread_id="300", platform_channel_id="300",
+        shared_channel=True,
+    )  # fmt: skip
+    card = await ask("change_connection", connection="Docs", outside=True)
+    if admin:
+        assert isinstance(card, ConnectionCard) and card.title == "Change Docs?"
+        assert card.note == (
+            "It works in #acme and its threads while people from outside read there. "
+            "People from outside can use it too."
+        ), "its name, the channel's, and what the press does"
+        for name in ("Tracker", "nothing"):
+            told = await ask("change_connection", connection=name, outside=True)
+            assert told == NOT_CLEAR, "a name of several is answered as one of none"
+    else:
+        for name in ("Docs", "Tracker", "nothing"):
+            assert await ask("change_connection", connection=name, outside=True) == ADMIN_ONLY
+    for more in ({"paused": True}, {"outside": True, "paused": True}, {"preapproved": True}, {}):
+        assert await ask("change_connection", connection="Docs", **more) != card
+        assert await ask("change_connection", connection="Docs", **more) == await ask(
+            "change_connection", connection="nothing", **more
+        )
+    for tool, sent in (
+        ("remove_connection", {"connection": "Docs"}),
+        ("share_connection", {"connection": "Docs", "everyone": True}),
+        ("pick_message_admins", {"kind": "ownerless", "people": ["me"]}),
+        ("share_agent", {"agent": "Analyst", "everyone": True}),
+    ):
+        assert await ask(tool, **sent) == ONLY_THIS_HERE, tool
 
 
 # --- The tool behind the call ---------------------------------------------------------

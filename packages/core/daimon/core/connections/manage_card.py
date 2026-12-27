@@ -18,8 +18,9 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_github import agent_name_of
 from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
-from daimon.core.connections import manage, views
+from daimon.core.connections import manage, openings, views
 from daimon.core.connections.access import Sessions, agent_share_refusal, shares_of
+from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     MESSAGE_LABELS,
@@ -28,6 +29,7 @@ from daimon.core.connections.model import (
     AdminKind,
     Refused,
     manages,
+    own_account,
 )
 from daimon.core.connections.people import (
     NO_SPACE_MEMBERS,
@@ -56,10 +58,7 @@ NOTHING_NAMED: Final = "Say what to change: tools, preapproved, paused or outsid
 CHOOSE: Final = "Choose who to share with."
 WHICH_ADMINS: Final = "Say which admins."
 _FROM_A_CODING_TOOL: Final = "They can use it from their coding tool."
-_OUTSIDE: Final = (
-    "It also works in rooms that people from outside read, and anyone there can use it."
-)
-_NOT_OUTSIDE: Final = "It stops working in rooms that people from outside read."
+_ALSO_OUTSIDE: Final = "In channels an admin opens it in, people from outside can use it too."
 _PREAPPROVED: Final = "Nobody is asked before it is used for them."
 _NOT_PREAPPROVED: Final = "Each person is asked once before it is used for them."
 _TITLE_NAME: Final = 80
@@ -115,16 +114,17 @@ class _Reading:
         identity: McpIdentitySettings,
         client: AsyncAnthropic | None,
         actor: Actor,
+        turn: AgentTurn | None,
     ) -> None:
         self.sessions, self.identity, self.client, self.actor = sessions, identity, client, actor
+        self.turn, self.held = turn, turn is not None and turn.place.held is not None
         self.tenant_id, self.platform = actor.person.tenant_id, actor.person.platform or ""
 
-    async def connection(self, name: str) -> ConnectionRow | Refused:
-        found = await views.named(self.sessions, self.actor, name, now=datetime.now(UTC))
-        return found if isinstance(found, Refused) else found.connection
-
-    async def managed(self, name: str) -> ConnectionRow | Refused:
-        conn = await self.connection(name)
+    async def managed(self, name: str, *, quiet: bool = False) -> ConnectionRow | Refused:
+        found = await views.named(
+            self.sessions, self.actor, name, now=datetime.now(UTC), quiet=quiet
+        )
+        conn = found if isinstance(found, Refused) else found.connection
         if isinstance(conn, Refused) or manages(self.actor, conn):
             return conn
         return Refused(NOT_YOURS)
@@ -207,15 +207,17 @@ def _card(title: str, denied: str, lines: Sequence[str]) -> ConnectionCard:
 
 
 async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
-    conn = await on.managed(sent.connection)
-    if isinstance(conn, Refused):
-        return conn
+    rest = (sent.tools, sent.preapproved, sent.paused) != (None, None, None)
+    if not rest and sent.outside is None:
+        return Refused(NOTHING_NAMED)
+    if on.held and (rest or sent.outside is None):
+        return Refused(openings.ONLY_THIS_HERE)
+    # Before the name is looked up, so nobody else learns what it opens.
     if (sent.tools, sent.preapproved, sent.outside) != (None, None, None) and not on.actor.admin:
         return Refused(ADMIN_ONLY)
-    if (sent.tools, sent.preapproved, sent.paused, sent.outside) == (None, None, None, None):
-        return Refused(NOTHING_NAMED)
-    if sent.outside is not None and conn.kept_to_spaces:
-        return Refused(manage.SPACES_ONLY)
+    conn = await on.managed(sent.connection, quiet=sent.outside is not None)
+    if isinstance(conn, Refused):
+        return conn
     lines: list[str] = []
     if sent.tools is not None:
         async with on.sessions() as session:
@@ -231,10 +233,26 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
         lines.append(
             "Nobody can use it until it is resumed." if sent.paused else "It can be used again."
         )
-    if sent.outside is not None:
-        lines.append(_OUTSIDE if sent.outside else _NOT_OUTSIDE)
+    if sent.outside is None:
+        lines.append(await on.holders(conn))
+    else:  # people from outside read this card, so it does not say who has the connection
+        said = await _opening(on, conn, sent.outside)
+        if isinstance(said, Refused):
+            return said
+        lines.append(said)
     name = _name(conn.name)
-    return _card(f"Change {name}?", f"{name} not changed", [*lines, await on.holders(conn)])
+    return _card(f"Change {name}?", f"{name} not changed", lines)
+
+
+async def _opening(on: _Reading, conn: ConnectionRow, outside: bool) -> str | Refused:
+    channel = openings.channel_asked_in(on.turn)
+    if isinstance(channel, Refused):
+        return channel
+    async with on.sessions() as session:
+        shares = await shares_of(session, conn)
+        if outside and (refusal := openings.refusal(conn, shares)) is not None:
+            return refusal
+        return await openings.effect(session, conn, shares, channel, outside=outside)
 
 
 async def _remove(on: _Reading, sent: _Remove) -> ConnectionCard | Refused:
@@ -258,7 +276,10 @@ async def _share(on: _Reading, sent: _Share) -> ConnectionCard | Refused:
     if isinstance(who, Refused):
         return who
     name = _name(conn.name)
-    return _card(f"Share {name}?", f"{name} not shared", [f"With: {', '.join(who)}."])
+    lines = [f"With: {', '.join(who)}."]
+    if sent.everyone and not own_account(conn):
+        lines.append(_ALSO_OUTSIDE)
+    return _card(f"Share {name}?", f"{name} not shared", lines)
 
 
 async def _share_agent(on: _Reading, sent: _ShareAgent) -> ConnectionCard | Refused:
@@ -319,11 +340,17 @@ async def manage_card(
     client: AsyncAnthropic | None,
     actor: Actor,
     call: ToolCall,
+    *,
+    turn: AgentTurn | None = None,
 ) -> ConnectionCard | Refused:
-    """The card for one call of a tool that manages connections, for the person who asks, or
-    why there is none. A connection they do not see gets the answer of one that is not there."""
+    """The card for one call of a tool that manages connections, for the person who asks in
+    `turn`, or why there is none. A connection they do not see gets the answer of one that is not
+    there. Where the turn is held to its channel, as people from outside read it, only opening and
+    closing a connection there has a card."""
+    if turn is not None and turn.place.held is not None and call.tool_name != "change_connection":
+        return Refused(openings.ONLY_THIS_HERE)
     try:
-        card = await _written(_Reading(sessions, identity, client, actor), call)
+        card = await _written(_Reading(sessions, identity, client, actor, turn), call)
     except ValidationError:
         return Refused(UNREADABLE)
     if isinstance(card, ConnectionCard) and len(headline_words(card.note)) > CHANGE_VALUES_LIMIT:

@@ -43,10 +43,18 @@ from daimon.core.mcp_oauth.discovery import (
 from daimon.core.mcp_oauth.urls import McpUrlError
 from daimon.core.mcp_tool_call import McpCallError, pinned_http_client
 from daimon.core.stores import connection_moves as moves
+from daimon.core.stores import (
+    connection_openings,
+    connector_tokens,
+    identity,
+    routines,
+    watches,
+    workflows,
+)
 from daimon.core.stores import connections as store
-from daimon.core.stores import connector_tokens, identity, routines, watches, workflows
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connections import ConnectionRow, Level
+from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.tenants import background_tenant_ids
 from daimon.core.workflows.catalog import agent_key
 from daimon.core.workflows.lanes import agent_of
@@ -197,6 +205,8 @@ async def list_moved(deps: CallDeps) -> bool:
                             connection_id=connection_id,
                             sign_in=look.sign_in,
                         )
+                        if look.sign_in == "person":  # nobody's own account is opened by the move
+                            await connection_openings.close_moved(session, connection_id=conn.id)
                     if look.listed is not None:
                         await review.note_listing(session, conn, look.listed, now=now)
                 if look.needs is not None:
@@ -344,6 +354,9 @@ class Planned:
     people: frozenset[str] | None
     """Who may use it, by platform user id: those who could ask the agent. None is everyone
     here; nobody where it cannot be told, so an admin shares it."""
+    open_in: tuple[str, ...]
+    """The channels people from outside read where it goes on, by name, or by id where Daimon knows
+    none. It works in no other one they read."""
     waits: bool
     """The agent keeps it for now: who could ask the agent cannot be said yet."""
     sign_in_again: tuple[str, ...]
@@ -480,6 +493,13 @@ async def _planned(
             for account_id in (saved.lost if saved.sign_in == "person" else ())
         ]
         stops = await _stops(place, agent, asked, saved)
+        opens = place.opens(asked)
+        names = await get_channel_names(
+            session,
+            tenant_id=tenant_id,
+            platform=place.tenant.platform,
+            channel_ids=sorted(opens),
+        )
     if server.declared is not None:  # only a call for a person can ask it
         look = Look(None, "signed")
     else:
@@ -507,9 +527,15 @@ async def _planned(
         )
     # Spaces say who reaches a data server, and nobody could use one that wants a sign-in nobody
     # ever made.
+    signed = {server.name: server for server in deps.settings.mcp_identity.servers}
     in_spaces = {kept.name for kept, *_ in declared.kinds_of(deps.settings.mcp_identity)}
     loses_nothing = server.declared in in_spaces or (
         look.sign_in == "person" and saved.sign_in != "person"
+    )
+    # Nobody's own account, and nothing that is kept to its Spaces, is opened.
+    never_opened = look.sign_in == "person" or (
+        server.declared is not None
+        and (server.declared in in_spaces or signed[server.declared].answers_per_person)
     )
     return Planned(
         tenant_id=tenant_id,
@@ -520,6 +546,9 @@ async def _planned(
         own=bool(saved.holders) and look.sign_in not in ("person", "signed"),
         tools=tools,
         people=asked.people,
+        open_in=()
+        if never_opened
+        else tuple(sorted(names.get(channel) or channel for channel in opens)),
         waits=wait,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)

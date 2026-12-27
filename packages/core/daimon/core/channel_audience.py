@@ -32,10 +32,14 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
+from daimon.core.stores.audience_facts import (
+    list_channel_facts,
+    read_channel_facts,
+    settle_facts,
+)
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
-from daimon.core.stores.platform_names import get_channel_row
+from daimon.core.stores.platform_names import get_channel_row, list_channel_names
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import member_is_internal
@@ -218,6 +222,55 @@ async def teams_audience(
         narrow=False,
         source="facts",
     )
+
+
+async def connection_audience(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str | None = None,
+    public_thread: bool = False,
+) -> ChannelAudience:
+    """The audience connections go by: `settled_audience`, and in Teams the channel's kind
+    where the registry does not know the room."""
+    audience = await settled_audience(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        wait=True,
+        thread_id=thread_id,
+        public_thread=public_thread,
+    )
+    if platform == "teams" and not audience.known:
+        return await teams_audience(session, tenant_id=tenant_id, channel_id=channel_id)
+    return audience
+
+
+async def named_channels_with_outsiders(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str
+) -> dict[str, str]:
+    """The channels, by id with their names, that `connection_audience` knows people from
+    outside read. One that is gone, or that Daimon has no name for, is left out."""
+    if (
+        platform == "discord"
+        and await audience_mode(session, FeaturePlace(tenant_id, platform)) == "on"
+    ):
+        facts = await list_channel_facts(session, tenant_id=tenant_id)
+        outside = {f.parent_id or f.channel_id for f in facts if f.contained}
+    else:
+        outside = await channels_with_outsiders(session, tenant_id=tenant_id, platform=platform)
+    return {
+        row.channel_id: row.name
+        for row in await list_channel_names(session, tenant_id=tenant_id, platform=platform)
+        if row.status == "named"
+        and (
+            row.channel_id in outside
+            or (platform == "teams" and (row.kind == "shared" or is_group_chat(row.channel_id)))
+        )
+    }
 
 
 def _registry_audience(shared: bool, *, shadow: ChannelAudience | None = None) -> ChannelAudience:
@@ -449,7 +502,9 @@ __all__ = [
     "mode_of",
     "channel_has_outsiders",
     "channels_with_outsiders",
+    "connection_audience",
     "log_shadow",
+    "named_channels_with_outsiders",
     "person_standing",
     "requester_standing",
     "settled_audience",

@@ -58,6 +58,8 @@ Sessions = async_sessionmaker[AsyncSession]
 #: What an agent reads of a connection its person does not reach, where an admin may see it.
 NOT_SHARED: Final = "It is not shared with them, so I can't use it. They can see it in the web app."
 
+NOT_CLEAR: Final = "I can't tell which connection that is. Do this in the web app."
+
 
 @dataclass(frozen=True, slots=True)
 class Entry:
@@ -147,13 +149,17 @@ async def named(
     *,
     now: datetime,
     only: frozenset[uuid.UUID] | None = None,
+    quiet: bool = False,
 ) -> Entry | Refused:
     """The connection the reader names, by handle, else by a name only one has. Only what they
     see is searched, so nobody learns of one they do not reach; `only` is `listing`'s, and in a
-    room a hidden one gets the same answer as one that does not exist. A card and the call it
-    approves both find it here."""
+    room a hidden one gets the same answer as one that does not exist. `quiet`: people from
+    outside may read the answer, so a name of none and one of several get one answer. A card and
+    the call it approves both find it here."""
     entries = await listing(sessions, actor, now=now, only=only)
     found = pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
+    if quiet and isinstance(found, Refused):
+        return Refused(NOT_CLEAR)
     if found == Refused(UNKNOWN):
         return Refused(await unread_note(sessions, actor, now=now) or UNKNOWN)
     return found

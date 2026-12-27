@@ -21,7 +21,7 @@
           }
         ],
         "default": null,
-        "description": "Admin only, and only when they ask for it: whether it also works in rooms that people from outside read. Everyone here must have it."
+        "description": "Admin only, and only when they ask for it, in the channel it is for: true lets it work in this channel and its threads while people from outside read here, false stops that. Not in a private chat."
       },
       "paused": {
         "anyOf": [

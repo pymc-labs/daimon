@@ -54,6 +54,12 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
+from daimon.core.connections.openings import (
+    ONLY_THIS_HERE,
+    admin_of,
+    channel_asked_in,
+    set_outside,
+)
 from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import (
     NO_SPACE_MEMBERS,
@@ -72,6 +78,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import space_for
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
+from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.identity import (
     find_platform_principal,
@@ -202,12 +209,18 @@ def _not_a_member(platform: str) -> str:
 
 
 async def _asker(
-    runtime: McpRuntime, auth: AuthIdentity, *, private: bool = False, card: str | None = None
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    private: bool = False,
+    card: str | None = None,
+    opening: bool = False,
 ) -> tuple[CallDeps, Actor, Asking | None]:
     """The connection deps, who asks, with their admin standing read now, and the agent's turn.
     An agent asks only for the person who asks it now: never in a routine, a watch or a helper's
     turn, nor in another person's. `private` is for what no room may hear, and `card` names a
-    tool that runs only on that person's press."""
+    tool that runs only on that person's press. `opening` is for a call that only opens or closes
+    a connection in the channel it is asked in: the one that also runs in a turn held to it."""
     deps = runtime.connections
     if deps is None:
         raise ToolError(NOT_SET_UP)
@@ -217,15 +230,21 @@ async def _asker(
     if not may_own(auth):
         raise ToolError(_NOT_HERE)
     if (asking := await live_asker(runtime, auth)) is not None:
-        person = asking.turn.person
-        if person is None or not asking.turn.asks or person.account_id != auth.account_id:
-            raise ToolError(ask_in_person(deps.settings, asking.turn))
+        turn, person = asking.turn, asking.turn.person
+        if turn.place.held is not None and not opening:
+            raise ToolError(ONLY_THIS_HERE)
+        there = turn.asks or (opening and turn.present)
+        if person is None or not there or person.account_id != auth.account_id:
+            raise ToolError(ask_in_person(deps.settings, turn))
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
     if card is not None:
-        await require_card_in(runtime, auth, asking and asking.origin, tool_name=card)
+        origin = asking and asking.origin
+        await require_card_in(runtime, auth, origin, tool_name=card, held=opening)
     async with runtime.session_factory() as session:
         admin = await current_admin(session, auth)
+    if asking is not None:
+        admin = await admin_of(runtime.session_factory, deps.settings, asking.turn, admin=admin)
     person = Person(
         auth.tenant_id, auth.account_id, platform, auth.platform_user_id, auth.external_id
     )
@@ -244,11 +263,16 @@ async def _shown(
 
 
 async def _entry(
-    deps: CallDeps, actor: Actor, name: str, *, only: frozenset[uuid.UUID] | None = None
+    deps: CallDeps,
+    actor: Actor,
+    name: str,
+    *,
+    only: frozenset[uuid.UUID] | None = None,
+    quiet: bool = False,
 ) -> views.Entry:
     """The connection the asker names (`views.named`)."""
     found = await views.named(
-        deps.upstream.sessions, actor, name, now=deps.upstream.clock(), only=only
+        deps.upstream.sessions, actor, name, now=deps.upstream.clock(), only=only, quiet=quiet
     )
     if isinstance(found, Refused):
         raise ToolError(found.text)
@@ -262,11 +286,12 @@ async def _carded(
     connection: str,
     *,
     card: str,
+    quiet: bool = False,
 ) -> ConnectionRow:
     """The connection `card`'s press was about, by the name it gave. One made since under that
     name is another."""
     deps, actor, asking = asked
-    conn = (await _entry(deps, actor, connection)).connection
+    conn = (await _entry(deps, actor, connection, quiet=quiet)).connection
     await require_older_than_card(
         runtime,
         auth,
@@ -576,6 +601,15 @@ async def list_agent_shares_impl(
     )
 
 
+async def _channel(runtime: McpRuntime, auth: AuthIdentity) -> Channel:
+    """The channel this call is made in, where a connection is opened or closed."""
+    asking = await live_asker(runtime, auth)
+    channel = channel_asked_in(asking and asking.turn)
+    if isinstance(channel, Refused):
+        raise ToolError(channel.text)
+    return channel
+
+
 async def change_connection_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -586,10 +620,16 @@ async def change_connection_impl(
     paused: bool | None = None,
     outside: bool | None = None,
 ) -> str:
-    asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
+    channel = None if outside is None else await _channel(runtime, auth)
+    opening = channel is not None and (tools, preapproved, paused) == (None, None, None)
+    asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection", opening=opening)
     if (tools, preapproved, paused, outside) == (None, None, None, None):
         raise ToolError(NOTHING_NAMED)
-    conn = await _carded(runtime, auth, asked, connection, card="change_connection")
+    if channel is not None and not actor.admin:  # before a name is looked up, as on the card
+        raise ToolError(ADMIN_ONLY)
+    conn = await _carded(
+        runtime, auth, asked, connection, card="change_connection", quiet=outside is not None
+    )
     changes, done = deps.changes, list[tuple[str, Outcome]]()
     if tools is not None:
         done.append(("Tools", await manage.set_tools(changes, actor, conn.id, tools)))
@@ -599,8 +639,8 @@ async def change_connection_impl(
     if paused is not None:
         act = manage.pause if paused else manage.resume
         done.append(("Paused" if paused else "Resumed", await act(changes, actor, conn.id)))
-    if outside is not None:
-        let = await manage.set_outside(changes, actor, conn.id, outside=outside)
+    if outside is not None and channel is not None:
+        let = await set_outside(changes, actor, conn.id, channel=channel, outside=outside)
         done.append(("People from outside", let))
     return _said(done)
 
@@ -779,8 +819,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         outside: Annotated[
             bool | None,
             Field(
-                description="Admin only, and only when they ask for it: whether it also works in "
-                "rooms that people from outside read. Everyone here must have it."
+                description="Admin only, and only when they ask for it, in the channel it is for: "
+                "true lets it work in this channel and its threads while people from outside "
+                "read here, false stops that. Not in a private chat."
             ),
         ] = None,
     ) -> str:

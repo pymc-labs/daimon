@@ -41,7 +41,8 @@ from daimon.core.stores.domain import (
     WebMessageRow,
     WebPersonRow,
 )
-from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.platform_names import KnownName, upsert_channel_names, upsert_user_names
+from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.web_people import list_people
@@ -734,28 +735,46 @@ async def test_a_group_of_tools_is_set_all_together_or_not_at_all(
     assert levels["summary"] is True, "the tool that was listed did not change either"
 
 
-async def test_only_an_admin_opens_a_connection_to_people_from_outside_and_only_after_everyone_has_it(
+async def test_only_an_admin_opens_a_connection_in_a_channel_people_from_outside_read(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
         conn = await _add(member)
         path = f"{BASE}/{conn['id']}"
-        early = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
-        await admin.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
-        by_member = await member.put(f"{path}/outside", json={"outside": True}, headers=OWN)
-        on = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        unread = (await admin.get(path)).json()["outside"]
+        async with db_session_factory.begin() as session:
+            tenant = await get_tenant(session, owner.tenant_id)
+            assert tenant is not None
+            ids: dict[str, Any] = {"tenant_id": tenant.id, "platform": tenant.platform}
+            await upsert_channel_names(session, names={"100": "acme", "200": "team"}, **ids)
+            await mark_channel_shared(session, channel_id="100", source="platform", **ids)
+
+        async def put(
+            client: httpx.AsyncClient, on: bool = True, *, at: str = path, channel: str = "100"
+        ) -> httpx.Response:
+            body = {"channel_id": channel, "outside": on}
+            return await client.put(f"{at}/outside", json=body, headers=OWN)
+
+        by_member, elsewhere = await put(member), await put(admin, channel="200")
+        on = await put(admin)
         seen = {
-            who: (await c.get(path)).json() for who, c in (("admin", admin), ("member", member))
+            who: (await c.get(path)).json()["outside"]
+            for who, c in (("admin", admin), ("member", member))
         }
-        ledger = await _ledger(db_session_factory, owner.tenant_id)
-        kept = await admin.put(f"{BASE}/{ledger}/outside", json={"outside": True}, headers=OWN)
-        kept_doc = (await admin.get(f"{BASE}/{ledger}")).json()
+        off = await put(admin, False)
+        await admin.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
+        ledger = f"{BASE}/{await _ledger(db_session_factory, owner.tenant_id)}"
+        kept = await put(admin, at=ledger)
+        kept_doc = (await admin.get(ledger)).json()
         listed = (await admin.get(BASE)).json()["connections"]
-    assert early.status_code == 422, "it needs everyone here first"
+    acme = [{"id": "100", "name": "acme"}]
+    assert unread is None, "nothing to open it in before people from outside read a channel"
     assert by_member.status_code == 403, "the person who added it is no admin"
-    assert on.status_code == 200 and on.json()["outside"] is True, on.text
-    assert seen["admin"]["can"]["outside"] and not seen["member"]["can"]["outside"]
-    assert kept.status_code == 422 and not kept_doc["can"]["outside"], "a Space-only one has none"
+    assert elsewhere.status_code == 422, "nobody from outside reads that one"
+    assert on.status_code == 200 and on.json()["outside"]["open_in"] == acme, on.text
+    assert seen["admin"]["open_in"] == acme and seen["member"] is None, "a member is not told"
+    assert off.json()["outside"] == {"open_in": [], "channels": acme}, off.text
+    assert kept.status_code == 422 and kept_doc["outside"] is None, "a Space-only one has none"
     assert {c["name"]: c["everyone"] for c in listed} == {"Docs": True, "ledger": False}, listed
 
 

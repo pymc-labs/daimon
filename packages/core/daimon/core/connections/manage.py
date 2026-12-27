@@ -3,8 +3,8 @@
 Each function takes an `Actor` and answers with an outcome a route or a chat tool can show:
 `Done` or `Refused` (plain words ending in what to do). Everything applies at once. Whoever added
 a connection manages it, and so do admins: they share it, stop sharing it, pause and remove it.
-Only an admin says what a tool may do, whether everyone may use it without a question, and whether
-people from outside may.
+Only an admin says what a tool may do, whether everyone may use it without a question, and where it
+works for people from outside (`connections.openings`).
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from daimon.core.connections.access import (
     list_shares,
     on_the_team_in,
     set_space_entry,
-    shares_of,
 )
 from daimon.core.connections.declared import looks_declared, mixes_alphabets, within
 from daimon.core.connections.model import (
@@ -67,7 +66,6 @@ from daimon.core.stores.connections import (
 from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agent
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
-from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -355,53 +353,6 @@ async def set_preapproved(
     if preapproved:
         return Done(f"Nobody is asked before {conn.name} is used for them.")
     return Done(f"Each person is asked once before {conn.name} is used for them.")
-
-
-_OUTSIDE_AUDIT: Final = "connection_outside"
-NOT_TEAM_WIDE: Final = "Share this connection with everyone here first."
-
-
-async def set_outside(
-    deps: Deps, actor: Actor, connection_id: uuid.UUID, *, outside: bool
-) -> Outcome:
-    """Let people from outside the team use the connection where they read, or stop. Only an
-    admin decides, and only while everyone here has it: it goes off when that share ends.
-    Each try is audited."""
-    async with deps.sessions.begin() as session:
-        conn = await _connection(session, actor, connection_id)
-        if conn is None:
-            return Refused(GONE)
-        if conn.kept_to_spaces:
-            return Refused(SPACES_ONLY)
-        team_wide = any(s.audience == "everyone" for s in await shares_of(session, conn))
-        changed = actor.admin and (team_wide or not outside)
-        if changed:
-            await store.set_outside(
-                session, tenant_id=conn.tenant_id, connection_id=conn.id, outside=outside
-            )
-            conn = await _connection(session, actor, connection_id) or conn
-        person = actor.person
-        await append_event(
-            session,
-            tenant_id=conn.tenant_id,
-            account_id=person.account_id,
-            agent_id=None,
-            platform=person.platform,
-            platform_user_id=person.platform_user_id,
-            tool_name=_OUTSIDE_AUDIT,
-            operation=_OUTSIDE_AUDIT,
-            outcome="allowed" if changed else "denied",
-            reason=("on" if outside else "off")
-            if changed
-            else ("not_team_wide" if actor.admin else "not_admin"),
-            scope=f"connection:{conn.id}",
-        )
-    if not actor.admin:
-        return Refused(ADMIN_ONLY)
-    if not changed:
-        return Refused(NOT_TEAM_WIDE)
-    can = "can now" if outside else "can no longer"
-    return Done(f"People from outside {can} use {conn.name}.", connection=conn)
 
 
 async def set_tools(

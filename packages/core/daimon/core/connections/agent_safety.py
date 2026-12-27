@@ -37,6 +37,7 @@ from daimon.core.connections.declared import own_card_server
 from daimon.core.connections.here import readers
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
+from daimon.core.connections.openings import admin_of, channel_asked_in
 from daimon.core.connections.words import USES
 from daimon.core.stores import connection_moves
 from daimon.core.stores.connections import ConnectionRow
@@ -228,11 +229,13 @@ async def connection_card(
     now. A connection that cannot be used here is refused in the words its name alone gets, so
     no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
-        if turn.person is None or not turn.asks:
+        opens = call.tool_name == "change_connection" and call.input.get("outside") is not None
+        if opens and isinstance(channel := channel_asked_in(turn), Refused):
+            return channel
+        if turn.person is None or not (turn.asks or turn.present):
             return Refused(ask_in_person(settings, turn))
-        return await manage_card(
-            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
-        )
+        actor = Actor(turn.person, await admin_of(sessions, settings, turn, admin=admin))
+        return await manage_card(sessions, settings.mcp_identity, client, actor, call, turn=turn)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use

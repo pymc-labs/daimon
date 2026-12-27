@@ -2,8 +2,8 @@
 
 A row covers one person there, or, with none, whoever reads from outside: it is never read as a
 team member's. Each ends when the agent, the connection or the person goes, and one with no person
-when the connection's outside switch goes off. Nothing but the move writes them, and nothing here
-decides whether one counts in a room.
+when an admin opens or closes the connection in that channel, or it stops being everyone's.
+Nothing but the move writes them, and nothing here decides whether one counts in a room.
 """
 
 from __future__ import annotations
@@ -62,14 +62,22 @@ async def end_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id
         await session.execute(delete(table).filter_by(tenant_id=tenant_id, agent_id=agent_id))
 
 
-async def end_for_connection(
-    session: AsyncSession, *, connection_id: uuid.UUID, outside: bool = False
+async def end_for_connection(session: AsyncSession, *, connection_id: uuid.UUID) -> None:
+    """The move is undone."""
+    await session.execute(delete(ConnectionConsent).filter_by(connection_id=connection_id))
+
+
+async def end_for_guests(
+    session: AsyncSession, *, connection_id: uuid.UUID, channel: tuple[str, str] | None = None
 ) -> None:
-    """The move is undone, or with `outside` the switch for people from outside is off: then only
-    the channels with no person go."""
-    stmt = delete(ConnectionConsent).where(ConnectionConsent.connection_id == connection_id)
-    if outside:
-        stmt = stmt.where(ConnectionConsent.account_id.is_(None))
+    """Whatever the move kept for people from outside ends, in one channel (its platform and id)
+    or in all."""
+    stmt = delete(ConnectionConsent).where(
+        ConnectionConsent.connection_id == connection_id, ConnectionConsent.account_id.is_(None)
+    )
+    if channel is not None:
+        platform, place_id = channel
+        stmt = stmt.filter_by(platform=platform, place_id=place_id)
     await session.execute(stmt)
 
 

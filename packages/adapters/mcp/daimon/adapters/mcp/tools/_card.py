@@ -41,14 +41,20 @@ async def require_card(
 
 
 async def require_card_in(
-    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow | None, *, tool_name: str
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow | None,
+    *,
+    tool_name: str,
+    held: bool = False,
 ) -> None:
-    """`require_card` in the turn `origin` records, for a caller that found it itself."""
+    """`require_card` in the turn `origin` records, for a caller that found it itself. `held`
+    lets in a member's turn held to its channel, for a call that acts on that channel alone."""
     if (
         auth.agent_id is not None
         or auth.fire_bound
         or auth.is_external_agent
-        or auth.hold is not None
+        or (auth.hold is not None and not held)
         or auth.client
         or (auth.no_confirmation_surface and not card_satisfied(auth))
         or auth.platform_user_id is None

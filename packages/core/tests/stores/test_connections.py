@@ -10,8 +10,9 @@ import pytest
 from daimon.core._models import Tenant
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
-from daimon.core.stores import connection_approvals
+from daimon.core.stores import connection_approvals, connection_openings
 from daimon.core.stores import connections as store
+from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ConnectionRow, ConnectionTaken, ToolNote
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import delete, func, select, text
@@ -204,6 +205,9 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         connection_id=connection.id,
         listed=[ToolNote("find", "read", {})],
     )
+    await connection_openings.open_in(
+        db_session, tenant_id=tenant.id, connection_id=connection.id, channel=Channel("slack", "C1")
+    )
     await db_session.flush()
 
     await db_session.execute(delete(Tenant).where(Tenant.id == tenant.id))
@@ -213,5 +217,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connection_tools",
         "connection_approvals",
         "connection_consents",
+        "connection_openings",
     ):
         assert await _count(db_session, table) == 0, f"{table} goes with the workspace"

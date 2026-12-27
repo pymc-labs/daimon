@@ -37,9 +37,11 @@ from daimon.core.stores import (
     agent_owners,
     connection_approvals,
     connection_consents,
+    connection_openings,
     connector_tokens,
 )
 from daimon.core.stores import connections as store
+from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -74,9 +76,10 @@ def _reach(*shares: ShareRow, sign_in: SignIn = "key", **fields: object) -> Reac
 
 EVERYONE, THIS_SPACE = share("everyone"), share("space", HERE)
 ROOMS: tuple[RoomKind, ...] = ("private", "space", "open", "outsiders", "unreadable")
-SOME = ("run", "named", "named", "channel", "never")
-EVERYBODY = ("run", "run", "run", "switch", "switch")
+SOME = ("run", "named", "named", "opened", "never")
+EVERYBODY = ("run", "run", "run", "opened", "opened")
 OF_THE_SPACE = ("run", "run", "named", "never", "never")
+OF_ANOTHER_SPACE = ("run", "named", "named", "never", "never")
 
 
 @pytest.mark.parametrize(
@@ -85,7 +88,7 @@ OF_THE_SPACE = ("run", "run", "named", "never", "never")
         (_reach(), SOME),
         (_reach(share("person")), SOME),
         (_reach(THIS_SPACE), OF_THE_SPACE),
-        (_reach(share("space", ELSEWHERE)), SOME),
+        (_reach(share("space", ELSEWHERE)), OF_ANOTHER_SPACE),
         (_reach(EVERYONE), EVERYBODY),
         (_reach(share("person"), THIS_SPACE), OF_THE_SPACE),
         (_reach(EVERYONE, THIS_SPACE, sign_in="person"), EVERYBODY),
@@ -98,8 +101,8 @@ OF_THE_SPACE = ("run", "run", "named", "never", "never")
 )  # fmt: skip
 def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) -> None:
     """The widest share decides, and whose account it uses does not. A Space's connection is
-    `some` in a room that is not that Space's: it works there once it is named, which a room
-    outsiders read never lets it."""
+    `some` in a room that is not that Space's: it works there once it is named. No room people
+    from outside read can have it opened."""
     rooms = [Room(kind, HERE if kind != "private" else None) for kind in ROOMS]
     assert tuple(rule.ROOM_RULE[rule.who_has(reach, room)][room.kind] for room in rooms) == answers
 
@@ -315,9 +318,9 @@ class World:
             assert isinstance(done, Done), done
 
     async def keep_open(self, *keys: str, person: bool = True) -> None:
-        """The move keeps these usable in the channel of `ROOM`, for the asker or for whoever
+        """The move keeps these listed in the channel of `ROOM`, for the asker or for whoever
         reads it from outside."""
-        channel = self.turn(ROOM).channel
+        channel = self.turn(ROOM).kept_under
         assert channel is not None
         async with self.sessions.begin() as session:
             for key in keys:
@@ -326,11 +329,21 @@ class World:
                     self.ids[key],
                 )  # fmt: skip
 
-    async def outside(self, *keys: str, on: bool = True) -> None:
+    async def open_in(self, channel: str, *keys: str, by_move: bool = False) -> None:
+        at = Channel(self.platform, channel)
         async with self.sessions.begin() as session:
             for key in keys:
-                await store.set_outside(
-                    session, tenant_id=self.tenant.id, connection_id=self.ids[key], outside=on
+                await connection_openings.open_in(
+                    session, tenant_id=self.tenant.id, connection_id=self.ids[key], channel=at,
+                    by_move=by_move,
+                )  # fmt: skip
+
+    async def close_in(self, channel: str, *keys: str) -> None:
+        at = Channel(self.platform, channel)
+        async with self.sessions.begin() as session:
+            for key in keys:
+                await connection_openings.close_in(
+                    session, tenant_id=self.tenant.id, connection_id=self.ids[key], channel=at
                 )
 
     async def outsiders_read(self, channel: str = "100") -> None:
@@ -536,10 +549,12 @@ async def test_a_room_uses_what_only_the_person_has_once_it_is_named(any_world: 
     await world.outsiders_read()
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), use.closed) == ([], rule.OUTSIDERS), "people from outside read it"
-    await world.outside("all", "mine")
+    await world.open_in("100", "all")
     use = await world.ready(world.turn(ROOM))
-    assert _keys(use) == ["all"], "the switch opens what everyone has, and only that"
+    assert _keys(use) == ["all"], "what an admin opened there, and only that"
     assert _says(use, "mine") == _says(use, "nothing") == rule.OUTSIDERS
+    await world.open_in("100", "mine")
+    assert _keys(await world.ready(world.turn(ROOM))) == ["all", "mine"], "it is opened to them"
     use = await world.ready(world.turn(DM))
     assert "named" in _keys(use), "a direct message is private"
 
@@ -572,7 +587,7 @@ async def test_a_teams_group_chat_may_have_people_from_outside(
     chat = replace(ROOM, kind="group", room_id="19:abc@thread.v2")
     use = await world.ready(world.turn(chat))
     assert (_keys(use), use.closed) == ([], rule.OUTSIDERS), "no one can say who is in it"
-    await world.outside("all")
+    await world.open_in("19:abc@thread.v2", "all")
     assert _keys(await world.ready(world.turn(chat))) == ["all"], "an admin opened it to them"
 
 
@@ -631,13 +646,13 @@ def test_a_sign_in_is_named_only_for_the_chat_platform_that_has_one(platform: st
 
 
 async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:
-    """Mode On with no room facts: only what has the switch on runs."""
+    """Mode On with no room facts: only what everyone has runs, once opened there."""
     await world.allow()
     await world.set("audience_hold", "on")
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), use.closed) == ([], rule.TRY_AGAIN)
     assert _says(use, "all") == rule.TRY_AGAIN
-    await world.outside("all", "mine")
+    await world.open_in("100", "all", "mine")
     assert _keys(await world.ready(world.turn(ROOM))) == ["all"]
 
 
@@ -697,7 +712,7 @@ async def _sign_in(world: World, at: datetime, key: str = "mail") -> None:
 async def test_a_channel_the_move_kept_open_lists_there_what_only_the_person_has(
     world: World,
 ) -> None:
-    """In that channel and its threads alone; where outsiders read, only with the switch; and
+    """In that channel and its threads alone; where outsiders read, only what is opened there; and
     never an account its person signed in to after it."""
     await world.allow()
     await world.keep_open("mine", "named")
@@ -712,7 +727,7 @@ async def test_a_channel_the_move_kept_open_lists_there_what_only_the_person_has
 
     await world.outsiders_read()
     assert _keys(await world.ready(world.turn(ROOM))) == []
-    await world.outside("mine")
+    await world.open_in("100", "mine", by_move=True)
     assert _keys(await world.ready(world.turn(ROOM))) == ["mine"]
 
 
@@ -735,14 +750,25 @@ async def test_an_account_signed_in_to_after_the_move_is_not_kept_open(world: Wo
 
 
 async def test_a_yes_with_no_person_serves_only_who_asks_there_from_outside(world: World) -> None:
-    """Claim 1's one exception: only in its channel, through its agent, with the switch on."""
-    await world.outside("mine", "mail")
+    """Claim 1's one exception: only in its channel, through its agent, while it is open there."""
+    for channel in ("100", "200"):
+        await world.open_in(channel, "mine", "mail", by_move=True)
     await world.keep_open("mine", "mail", person=False)
     await world.outsiders_read()
     await world.outsiders_read("200")
     asker = AgentTurn(replace(world.turn(ROOM).place, person=None), AGENT, person=None, asked=True)
     assert _keys(await world.ready(asker)) == ["mine"], "never one that uses an own account"
-    assert _keys(await world.ready(world.turn(ROOM))) == [], "a team member needs their own entry"
+    async with world.sessions.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="u2", tenant=world.tenant, account=other
+        )
+    colleague = replace(
+        world.turn(ROOM),
+        place=replace(world.turn(ROOM).place, person=other.id),
+        person=Person(world.tenant.id, other.id, "discord", "u2"),
+    )
+    assert _keys(await world.ready(colleague)) == [], "a team member without it is no guest"
     for change in (
         {"asked": False},
         {"agent_id": "agent_other"},
@@ -753,8 +779,10 @@ async def test_a_yes_with_no_person_serves_only_who_asks_there_from_outside(worl
         assert _keys(await world.ready(replace(asker, **change))) == [], change
     await _guest(world)
     assert _keys(await world.ready(world.turn(ROOM, own=False))) == ["mine"], "a guest"
-    await world.outside("mine", on=False)
+    await world.close_in("100", "mine")
     assert _keys(await world.ready(asker)) == []
+    await world.open_in("100", "mine")
+    assert _keys(await world.ready(asker)) == [], "an admin opens it to those who have it"
 
 
 async def test_a_thread_people_share_never_uses_anyone_s_own_account(world: World) -> None:
@@ -781,9 +809,10 @@ async def test_a_page_uses_only_what_everyone_who_opens_it_has(world: World) -> 
 
     assert _keys(await world.ready(asks("open"))) == ["all"], "a page for the team"
     assert _keys(await world.ready(asks("outsiders"))) == [], "one people outside can open"
-    await world.outside("all", "mine", "mail")
-    assert _keys(await world.ready(asks("outsiders"))) == ["all"]
-    await world.outside("all", on=False)
+    await world.open_in("100", "all", "mine", "mail")
+    about_the_channel = world.turn(ROOM, own=False, common=True, page="outsiders")
+    for page in (asks("outsiders"), about_the_channel):
+        assert _keys(await world.ready(page)) == [], "a page is in no channel"
     async with world.sessions.begin() as s:
         await make_web_person(s, tenant=world.tenant, account=world.asker)
         await s.execute(update(WebPerson).values(kind="visitor"))
