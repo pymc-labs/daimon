@@ -94,7 +94,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     legs = _legs(jobs["pytest-db"])
     settled_legs = _legs(jobs["pytest-db-settled"])
     discord_legs = _legs(jobs["pytest-discord"])
-    for suite, count in (("core", 6), ("mcp", 2), ("discord", 2)):
+    for suite, count in (("core", 6), ("mcp", 3), ("discord", 2)):
         suite_legs = [leg for leg in legs + discord_legs if leg["suite"] == suite]
         shards = [leg["shard"] for leg in suite_legs]
         assert shards == list(range(count)), f"{suite} must run every shard exactly once"

@@ -3,7 +3,7 @@
 import uuid
 from datetime import UTC, datetime
 from typing import cast
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock
 
 import anthropic
 import httpx
@@ -20,6 +20,8 @@ from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 from .shared_fakes import SessionFactory
 
@@ -47,14 +49,17 @@ def mapping(*, stamp: str | None = "") -> ThreadSessionRow:
 
 def host(
     monkeypatch: pytest.MonkeyPatch, client: anthropic.AsyncAnthropic, row: ThreadSessionRow | None
-) -> tuple[TurnDeps, AsyncMock, AsyncMock, Mock]:
+) -> tuple[TurnDeps, AsyncMock, AsyncMock]:
     factory = cast(async_sessionmaker[AsyncSession], SessionFactory())
-    lookup, write, warning = AsyncMock(return_value=row), AsyncMock(), Mock()
+    lookup, write = AsyncMock(return_value=row), AsyncMock()
     monkeypatch.setattr(session_preparation, "get_live_thread_session", lookup)
     monkeypatch.setattr(session_preparation, "set_budget_channel_stamp", write)
-    monkeypatch.setattr(session_preparation.log, "warning", warning)
     deps = deps_for(client, factory)
-    return deps, lookup, write, warning
+    return deps, lookup, write
+
+
+def _warnings(logs: list[EventDict]) -> list[EventDict]:
+    return [event for event in logs if event["log_level"] == "warning"]
 
 
 async def resolve(deps: TurnDeps) -> tuple[uuid.UUID, BetaManagedAgentsSession] | None:
@@ -101,8 +106,9 @@ async def test_budget_native_read_preserves_sdk_request_reply_and_tenant_scope(
     async with old.client() as legacy, new.client() as client:
         original = await legacy.beta.sessions.retrieve(SESSION)
         original_stamp = original.metadata.get(MA_METADATA_KEY_BUDGET_CHANNEL)
-        deps, lookup, write, warning = host(monkeypatch, client, row)
-        result = await resolve(deps)
+        deps, lookup, write = host(monkeypatch, client, row)
+        with capture_logs() as logs:
+            result = await resolve(deps)
     old.assert_consumed()
     new.assert_consumed()
     assert result is not None and result[0] == row.id
@@ -118,7 +124,7 @@ async def test_budget_native_read_preserves_sdk_request_reply_and_tenant_scope(
         thread_id="thread",
     )
     write.assert_awaited_once_with(deps.sessionmaker, id=row.id, budget_channel_id=original_stamp)
-    warning.assert_not_called()
+    assert _warnings(logs) == []
     assert old.requests == new.requests and len(new.requests) == 1
     assert len(scopes) == 1
     scope, ref = scopes[0]
@@ -143,15 +149,15 @@ async def test_budget_native_read_keeps_legacy_missing_metadata_failure(
         original = await legacy.beta.sessions.retrieve(SESSION)
         with pytest.raises(AttributeError) as before:
             original.metadata.get(MA_METADATA_KEY_BUDGET_CHANNEL)
-        deps, _, write, warning = host(monkeypatch, client, mapping())
-        with pytest.raises(AttributeError) as after:
+        deps, _, write = host(monkeypatch, client, mapping())
+        with capture_logs() as logs, pytest.raises(AttributeError) as after:
             await resolve(deps)
     old.assert_consumed()
     new.assert_consumed()
     assert type(after.value) is type(before.value) and str(after.value) == str(before.value)
     assert old.requests == new.requests and len(new.requests) == 1
     write.assert_not_awaited()
-    warning.assert_not_called()
+    assert _warnings(logs) == []
 
 
 @pytest.mark.parametrize("status", [400, 404, 409, 429, 500])
@@ -169,19 +175,22 @@ async def test_budget_native_read_preserves_sdk_failure_retry_marker_and_notice(
     async with old.client() as legacy, new.client() as client:
         with pytest.raises(anthropic.APIError) as before:
             await legacy.beta.sessions.retrieve(SESSION)
-        deps, _, write, warning = host(monkeypatch, client, row)
-        assert await resolve(deps) is None
+        deps, _, write = host(monkeypatch, client, row)
+        with capture_logs() as logs:
+            assert await resolve(deps) is None
     old.assert_consumed()
     new.assert_consumed()
     assert old.requests == new.requests and len(new.requests) == 1
     write.assert_not_awaited()
-    warning.assert_called_once_with(
-        "session_preparation.budget_stamp_unreadable",
-        session_id=SESSION,
-        error=type(before.value).__name__,
-        causes=ANY,
-    )
-    assert warning.call_args.kwargs["causes"][0]["status"] == status, "the cause names its status"
+    [warning] = _warnings(logs)
+    assert warning == {
+        "event": "session_preparation.budget_stamp_unreadable",
+        "session_id": SESSION,
+        "error": type(before.value).__name__,
+        "causes": ANY,
+        "log_level": "warning",
+    }
+    assert warning["causes"][0]["status"] == status, "the cause names its status"
     assert row.budget_channel_id == ""
 
 
@@ -191,11 +200,12 @@ async def test_budget_native_read_skips_an_already_known_mapping(
 ) -> None:
     transport = ScriptedTransport()
     async with transport.client() as client:
-        deps, lookup, write, warning = host(monkeypatch, client, mapping(stamp=stamp))
-        assert await resolve(deps) is None
+        deps, lookup, write = host(monkeypatch, client, mapping(stamp=stamp))
+        with capture_logs() as logs:
+            assert await resolve(deps) is None
     lookup.assert_awaited_once()
     write.assert_not_awaited()
-    warning.assert_not_called()
+    assert _warnings(logs) == []
     transport.assert_consumed()
     assert not transport.requests
 
@@ -203,11 +213,12 @@ async def test_budget_native_read_skips_an_already_known_mapping(
 async def test_budget_native_read_skips_a_missing_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
     transport = ScriptedTransport()
     async with transport.client() as client:
-        deps, lookup, write, warning = host(monkeypatch, client, None)
-        assert await resolve(deps) is None
+        deps, lookup, write = host(monkeypatch, client, None)
+        with capture_logs() as logs:
+            assert await resolve(deps) is None
     lookup.assert_awaited_once()
     write.assert_not_awaited()
-    warning.assert_not_called()
+    assert _warnings(logs) == []
     transport.assert_consumed()
     assert not transport.requests
 
@@ -233,13 +244,13 @@ async def test_budget_native_read_refuses_foreign_metadata_before_stamp_write(
         )
     )
     async with transport.client() as client:
-        deps, _, write, warning = host(monkeypatch, client, mapping())
-        with pytest.raises(ScopeViolation):
+        deps, _, write = host(monkeypatch, client, mapping())
+        with capture_logs() as logs, pytest.raises(ScopeViolation):
             await resolve(deps)
     transport.assert_consumed()
     assert len(transport.requests) == 1
     write.assert_not_awaited()
-    warning.assert_not_called()
+    assert _warnings(logs) == []
 
 
 async def test_budget_native_read_refuses_foreign_account_reference_before_io(
@@ -253,10 +264,10 @@ async def test_budget_native_read_refuses_foreign_account_reference_before_io(
     monkeypatch.setattr(session_preparation, "resource_ref", foreign_ref)
     transport = ScriptedTransport()
     async with transport.client() as client:
-        deps, _, write, warning = host(monkeypatch, client, mapping())
-        with pytest.raises(ScopeViolation):
+        deps, _, write = host(monkeypatch, client, mapping())
+        with capture_logs() as logs, pytest.raises(ScopeViolation):
             await resolve(deps)
     transport.assert_consumed()
     assert not transport.requests
     write.assert_not_awaited()
-    warning.assert_not_called()
+    assert _warnings(logs) == []

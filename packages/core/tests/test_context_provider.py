@@ -28,6 +28,7 @@ from daimon.testing.factories import make_tenant
 from daimon.testing.stopped_clock import StoppedClock, stopped_clock
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from .context_card_stub import Card, FixtureProvider
 
@@ -657,16 +658,21 @@ async def test_late_exception_is_consumed_without_logging_provider_text() -> Non
         raise ValueError("private provider text")
 
     owner = ContextProviders(provider=lambda *_: None)
-    with mock.patch("daimon.core.context_provider.log.warning") as warning:
+    with capture_logs() as logs:
         async with owner.turn(REQUEST, slow_load):
             pass
         pending = tuple(owner._detached)
         release.set()
         await asyncio.wait(pending)
         await asyncio.sleep(0)
-    warning.assert_called_once_with(
-        "context_provider.dropped", tenant_id=str(TENANT), error_class="TimeoutError"
-    )
+    assert [event for event in logs if event["log_level"] == "warning"] == [
+        {
+            "event": "context_provider.dropped",
+            "tenant_id": str(TENANT),
+            "error_class": "TimeoutError",
+            "log_level": "warning",
+        }
+    ]
     assert not owner._detached
     assert all(not task._log_traceback for task in pending)
 
