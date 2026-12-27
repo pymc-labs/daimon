@@ -16,8 +16,9 @@ from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.workers import PACKAGE_SITES, NeonWorker, NotStarted, Order
 from daimon.core.stores.github_asks import Step
 from daimon.testing.factories import make_tenant
+from mux.contracts.completions import CompletionResult, CompletionUsage
 from mux.errors import ProviderError
-from mux.testing.drivers.gemini.fake import FakeTransport
+from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import JsonValue, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -214,17 +215,74 @@ async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
 
 
-async def test_outsider_text_gets_code_tool_but_no_network_or_files(
+async def test_outsider_text_uses_plain_model_with_no_agent_or_sandbox(
     committing_sessionmaker: Sessions,
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
-    google.responses = [run("completed")]
-    answer = await NeonWorker(google, poll_s=0.01).run(await order(sm, files=None))
-    assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
-    assert google.requests[0]["tools"] == [{"type": "code_execution"}]
-    assert not google.uploads, "no files go in"
-    assert google.environment_files == {}, "no repository files or secrets are placed there"
-    assert answer.cost.cost_usd == 5, "a run that reports no cost counts as the most it can be"
+    plain = FakeCompletions(
+        [
+            CompletionResult(
+                text='{"summary":"Read it.","findings":[]}',
+                usage=CompletionUsage(input_tokens=100, output_tokens=20),
+            )
+        ]
+    )
+    given = await order(sm, files=None)
+    answer = await NeonWorker(google, completions=plain, poll_s=0.01).run(given)
+    assert not google.environments and not google.requests and not google.uploads
+    assert len(plain.calls) == 1
+    scope, model, system, prompt, max_tokens, effort = plain.calls[0]
+    assert scope.tenant_id == str(given.tenant_id)
+    assert model == workers.MODEL and system == "" and prompt == given.prompt
+    assert max_tokens > 0 and effort is None
+    assert answer.outcome == "done" and answer.text.startswith('{"summary"')
+    assert answer.cost.cost_usd > 0 and answer.cost.cost_usd < given.max_usd
+
+
+@pytest.mark.parametrize("reason", ["stop", "deadline"])
+async def test_plain_model_call_stops_with_its_reserve_and_no_sandbox(
+    committing_sessionmaker: Sessions, reason: str
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    plain = FakeCompletions(
+        [CompletionResult(text="late", usage=CompletionUsage(input_tokens=10, output_tokens=1))]
+    )
+    plain.release = asyncio.Event()
+    given = await order(sm, files=None)
+    if reason == "deadline":
+        given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
+    work = asyncio.create_task(NeonWorker(google, plain).run(given))
+    await asyncio.wait_for(plain.entered.wait(), 1)
+    if reason == "stop":
+        given.stop.set()
+    answer = await asyncio.wait_for(work, 0.2)
+    assert answer.outcome == ("stopped" if reason == "stop" else "timed_out")
+    assert answer.cost.cost_usd == given.max_usd and answer.cost.cost_estimated
+    assert not google.environments and not google.requests
+
+
+@pytest.mark.parametrize(
+    ("usage", "refused", "outcome"),
+    [
+        (CompletionUsage(input_tokens=2_000_000, output_tokens=1_000_000), False, "over_budget"),
+        (CompletionUsage(input_tokens=100, output_tokens=10), True, "failed"),
+        (CompletionUsage(input_tokens=0, output_tokens=0), False, "done"),
+    ],
+)
+async def test_plain_result_obeys_limit_and_accounts_for_missing_usage(
+    committing_sessionmaker: Sessions,
+    usage: CompletionUsage,
+    refused: bool,
+    outcome: str,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    plain = FakeCompletions([CompletionResult(text="answer", usage=usage, refused=refused)])
+    given = await order(sm, files=None)
+    answer = await NeonWorker(google, plain).run(given)
+    assert answer.outcome == outcome
+    assert answer.cost.cost_usd >= 0
+    if not any((usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens)):
+        assert answer.cost.cost_usd == given.max_usd and answer.cost.cost_estimated
 
 
 @pytest.mark.parametrize(

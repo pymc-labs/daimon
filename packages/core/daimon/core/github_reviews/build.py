@@ -24,10 +24,12 @@ def build_runner(
     if not settings.github_reviews.on or app.app_id is None or app.private_key is None:
         return None
     transport = None
+    completions = None
     # The key chat turns on Gemini use; the scheduler has no other.
     if key := environ.get(DEFAULT_KEY_ENV[INLINE_REUSE.provider], "").strip():
         # The provider's SDK is loaded only where it is used.
-        from mux.drivers.gemini import configured_transport
+        from mux.drivers.gemini import configured_completions, configured_transport
 
         transport = configured_transport(api_key=key)
-    return ReviewRunner(sm, settings, http, NeonWorker(transport))
+        completions = configured_completions(api_key=key)
+    return ReviewRunner(sm, settings, http, NeonWorker(transport, completions))

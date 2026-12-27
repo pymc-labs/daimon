@@ -23,6 +23,8 @@ import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_price_on
 from daimon.core.stores.github_asks import RunCost, Step
+from mux.contracts.completions import CompletionResult, Completions
+from mux.contracts.ids import Scope
 from mux.drivers.gemini import EnvironmentTransport, Transport
 from mux.errors import ProviderError
 from pydantic import JsonValue
@@ -135,6 +137,8 @@ class NeonWorker:
 
     transport: Transport | None
     """None: the deployment has no Gemini key."""
+    completions: Completions | None = None
+    """A text-only call never creates an agent or sandbox."""
     poll_s: float = 5.0
     usage_gap_s: float = USAGE_EVENT_GAP_S
     unreadable_s: float = USAGE_UNREADABLE_S
@@ -143,16 +147,13 @@ class NeonWorker:
         started = time.monotonic()
         if order.prompt is None:
             raise ValueError("a new provider run needs a prompt")
+        if order.files is None:
+            return await self._plain(order, started)
         transport = self.transport
         if transport is None:
             raise NotStarted("the deployment has no Gemini key")
         assert isinstance(transport, EnvironmentTransport)
-        # Its one tool both reads and runs code, so an order without files gets no network.
-        network: JsonValue = (
-            "disabled"
-            if order.files is None
-            else {"allowlist": [{"domain": site} for site in PACKAGE_SITES]}
-        )
+        network: JsonValue = {"allowlist": [{"domain": site} for site in PACKAGE_SITES]}
         keep_environment = False
         create_started = False
         try:
@@ -161,15 +162,14 @@ class NeonWorker:
             raise _unpaid(error) from error
         try:
             await order.holds(environment, None)
-            if order.files is not None:
-                try:
-                    await _bounded(
-                        transport.upload_archive(
-                            environment, "/workspace", order.files, overwrite=False
-                        )
+            try:
+                await _bounded(
+                    transport.upload_archive(
+                        environment, "/workspace", order.files, overwrite=False
                     )
-                except ProviderError as error:
-                    raise _unpaid(error) from error
+                )
+            except ProviderError as error:
+                raise _unpaid(error) from error
             price = provider_price_on(MODEL, datetime.now(UTC).date())
             assert price is not None, "the model has a price"
             request: dict[str, JsonValue] = {
@@ -212,6 +212,97 @@ class NeonWorker:
         finally:
             if not keep_environment:
                 await self._delete(transport, environment)
+
+    async def _plain(self, order: Order, started: float) -> Answer:
+        """One ordinary generate-content call, with no tool or environment request."""
+        completions = self.completions
+        if completions is None:
+            raise NotStarted("the deployment has no Gemini key")
+        if order.stop.is_set() or datetime.now(UTC) >= order.deadline:
+            raise NotStarted("the request stopped before the model call")
+        price = provider_price_on(MODEL, datetime.now(UTC).date())
+        assert price is not None, "the model has a price"
+        max_tokens = max(1, min(65_536, int(order.max_usd * 1_000_000 / price.output)))
+        scope = Scope(
+            tenant_id=str(order.tenant_id),
+            account_id="github-reviews",
+            principal_id="daimon",
+            authorization_id=str(order.ask_id),
+            platform_reason="github pull request review",
+        )
+        await order.creating()
+        assert order.prompt is not None
+        call = asyncio.create_task(
+            _bounded(completions.complete(scope, MODEL, "", order.prompt, max_tokens))
+        )
+        stopped = asyncio.create_task(order.stop.wait())
+        result: CompletionResult | None = None
+        try:
+            remaining = max(0.0, (order.deadline - datetime.now(UTC)).total_seconds())
+            done, _ = await asyncio.wait(
+                {call, stopped}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if call in done:
+                try:
+                    result = call.result()
+                except ProviderError as error:
+                    if create_may_have_started(error):
+                        raise
+                    raise _unpaid(error) from error
+            else:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+        finally:
+            stopped.cancel()
+            await asyncio.gather(stopped, return_exceptions=True)
+        usage = result.usage if result is not None else None
+        measurable = usage is not None and any(
+            (usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens)
+        )
+        cost = (
+            provider_cost_of_bucket(
+                UsageTokens(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    0,
+                    usage.cache_read_input_tokens,
+                ),
+                price,
+                long_prompt=False,
+            )
+            if measurable and usage is not None
+            else None
+        )
+        amount = usage.cost_usd if usage is not None and usage.cost_usd is not None else cost
+        outcome: Outcome = (
+            "stopped"
+            if order.stop.is_set()
+            else "timed_out"
+            if datetime.now(UTC) >= order.deadline
+            else "failed"
+            if result is None or result.refused
+            else "over_budget"
+            if amount is not None and amount >= order.max_usd
+            else "done"
+        )
+        return Answer(
+            outcome,
+            result.text if result is not None and outcome == "done" else "",
+            RunCost(
+                step=order.step,
+                provider="gemini",
+                model=MODEL,
+                native_id=(usage.request_id if usage is not None else None)
+                or f"plain:{order.ask_id}",
+                outcome=outcome,
+                input_tokens=usage.input_tokens if usage is not None else 0,
+                cached_tokens=usage.cache_read_input_tokens if usage is not None else 0,
+                output_tokens=usage.output_tokens if usage is not None else 0,
+                cost_usd=amount if amount is not None else order.max_usd,
+                cost_estimated=amount is None,
+                seconds=round(time.monotonic() - started, 1),
+            ),
+        )
 
     async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
         transport = self.transport

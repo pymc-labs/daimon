@@ -12,6 +12,8 @@ from pathlib import PurePosixPath
 
 from pydantic import JsonValue
 
+from mux.contracts.completions import CompletionEffort, CompletionResult
+from mux.contracts.ids import Scope
 from mux.drivers.gemini.storage import (
     ALL,
     Keys,
@@ -31,6 +33,34 @@ from mux.drivers.gemini.transport import (
     OwnedStream,
 )
 from mux.errors import ProviderError
+
+
+class FakeCompletions:
+    """The no-tool generate-content edge, with the exact completion call recorded."""
+
+    def __init__(self, results: list[CompletionResult | ProviderError]) -> None:
+        self.results = results
+        self.calls: list[tuple[Scope, str, str, str, int, CompletionEffort | None]] = []
+        self.entered = asyncio.Event()
+        self.release: asyncio.Event | None = None
+
+    async def complete(
+        self,
+        scope: Scope,
+        model: str,
+        system: str,
+        prompt: str,
+        max_tokens: int,
+        effort: CompletionEffort | None = None,
+    ) -> CompletionResult:
+        self.calls.append((scope, model, system, prompt, max_tokens, effort))
+        self.entered.set()
+        if self.release is not None:
+            await self.release.wait()
+        result = self.results.pop(0)
+        if isinstance(result, ProviderError):
+            raise result
+        return result
 
 
 class MemoryStorage:

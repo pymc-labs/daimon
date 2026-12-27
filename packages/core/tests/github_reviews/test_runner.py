@@ -35,7 +35,7 @@ from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.github_reviews.client import RepoFile
 from daimon.core.github_reviews.publish import safe_rendered
 from daimon.core.github_reviews.runner import ReviewRunner
-from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
+from daimon.core.github_reviews.workers import Answer, NeonWorker, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
 from daimon.core.retention import rules
 from daimon.core.stores import feature_values, github_links
@@ -46,6 +46,8 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub, comment_event
+from mux.contracts.completions import CompletionResult, CompletionUsage
+from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -351,6 +353,28 @@ async def test_saved_text_is_checked_again_after_database_read(world: World, kin
     assert "@victim" not in posted
     if kind == "line":
         assert safe_rendered(world.github.reviews[0]["comments"][0]["body"])
+
+
+async def test_outsider_review_uses_plain_model_and_records_its_cost(world: World) -> None:
+    world.now = datetime.now(UTC)
+    world.github.author = "eve"
+    ask_id = await world.ask()
+    google = FakeTransport()
+    plain = FakeCompletions(
+        [
+            CompletionResult(
+                text=review_text(), usage=CompletionUsage(input_tokens=1000, output_tokens=100)
+            )
+        ]
+    )
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, plain)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "done" and row.cost_usd > 0
+    assert not google.environments and not google.requests and not google.uploads
+    assert len(plain.calls) == 1 and len(world.github.reviews) == 1
+    assert "without checking out its code" in world.github.reviews[0]["body"]
 
 
 async def test_slow_delivery_keeps_its_lease_until_the_post_finishes(

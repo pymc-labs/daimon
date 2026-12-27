@@ -30,7 +30,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import cast as cast_sql
-from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 LEASE = timedelta(minutes=3)
@@ -464,7 +465,13 @@ async def note(
     return bool(cast(CursorResult[Any], result).rowcount)
 
 
-async def mark_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
+async def mark_create_sent(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    needs_environment: bool = True,
+) -> bool:
     """Persist uncertainty before the external create call can reach the provider."""
     updated = await session.execute(
         update(GithubAsk)
@@ -472,7 +479,7 @@ async def mark_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
             GithubAsk.id == ask_id,
             GithubAsk.state == "running",
             GithubAsk.lease_owner == owner,
-            GithubAsk.environment_id.is_not(None),
+            GithubAsk.environment_id.is_not(None) if needs_environment else literal(True),
             GithubAsk.run_id.is_(None),
             GithubAsk.stop_requested.is_(False),
         )

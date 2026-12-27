@@ -10,6 +10,8 @@ import httpx
 import pytest
 from google import genai
 from google.genai.types import HttpOptions, HttpRetryOptions
+from mux.contracts.ids import Scope
+from mux.drivers.gemini.completions import GeminiCompletions
 from mux.drivers.gemini.transport import (
     API_REVISION,
     MAX_LISTED_FILES,
@@ -24,6 +26,37 @@ from mux.drivers.gemini.transport import (
 )
 from mux.errors import ProviderError
 from pydantic import JsonValue
+
+
+async def test_plain_generation_request_sends_no_tool_or_agent() -> None:
+    sent: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Read it."}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        result = await GeminiCompletions(client).complete(
+            Scope.platform(reason="test"), "gemini-4-neon", "", "Changed code as text", 500
+        )
+        await client.aio.aclose()
+    assert result.text == "Read it."
+    assert len(sent) == 1
+    assert not {"tools", "toolConfig", "agent", "environment"} & set(sent[0])
+    config = sent[0].get("generationConfig")
+    assert not isinstance(config, dict) or "tools" not in config
 
 
 @pytest.mark.asyncio

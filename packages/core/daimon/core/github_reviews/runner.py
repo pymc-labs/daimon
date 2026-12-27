@@ -828,7 +828,12 @@ class ReviewRunner:
                 await self.worker.resume(order, current.environment_id, current.run_id)
                 if current.run_id is not None and current.environment_id is not None
                 else await self.worker.run(
-                    replace(order, creating=partial(self._creating, order.ask_id))
+                    replace(
+                        order,
+                        creating=partial(
+                            self._creating, order.ask_id, needs_environment=order.files is not None
+                        ),
+                    )
                 )
             )
         except NotStarted:
@@ -850,9 +855,11 @@ class ReviewRunner:
             raise _LostLease
         return answer
 
-    async def _creating(self, ask_id: uuid.UUID) -> None:
+    async def _creating(self, ask_id: uuid.UUID, *, needs_environment: bool = True) -> None:
         async with self.sm.begin() as db:
-            if not await store.mark_create_sent(db, ask_id, owner=self.owner):
+            if not await store.mark_create_sent(
+                db, ask_id, owner=self.owner, needs_environment=needs_environment
+            ):
                 raise _LostLease
         self._spending.add(ask_id)
 
