@@ -346,7 +346,7 @@ async def claim(
     money, or another process took it."""
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('github_asks.claim'))"))
     ask = await session.get(GithubAsk, ask_id, populate_existing=True)
-    if ask is None or ask.state != "queued":
+    if ask is None or ask.state != "queued" or ask.cleanup_pending:
         return None
     if ask.stop_requested:
         return await _refuse(session, ask, "stopped", now=now, monthly_usd=monthly_usd)

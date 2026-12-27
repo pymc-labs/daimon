@@ -1996,6 +1996,32 @@ async def test_retryable_refusal_keeps_unconfirmed_sandbox_for_cleanup(world: Wo
     assert not row.cleanup_pending and row.environment_id is None
 
 
+async def test_stale_runner_cannot_claim_ask_requeued_for_cleanup(world: World) -> None:
+    ask_id = await world.ask()
+    first, second = world.runner(Model([])), world.runner(Model([]))
+    async with world.sm() as db:
+        stale = await store.queued(db, limit=50)
+    assert any(row.id == ask_id for row in stale), "first runner read the queue"
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db, ask_id, owner=second.owner, now=world.now,
+                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(db, ask_id, owner=second.owner, environment_id="environment-1")
+        assert await store.put_back(db, ask_id, owner=second.owner)
+    assert (await world.row(ask_id)).cleanup_pending
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db, ask_id, owner=first.owner, now=world.now,
+            max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+        )
+    assert claimed is None, "claim rechecks cleanup inside its transaction"
+    assert (await world.row(ask_id)).environment_id == "environment-1"
+
+
 async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:
     ask_id = await world.ask()
     creating = asyncio.Event()
