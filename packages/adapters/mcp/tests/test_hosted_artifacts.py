@@ -26,11 +26,7 @@ _NOW = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
 
 
 def _warnings(logs: list[EventDict]) -> list[EventDict]:
-    return [
-        event
-        for event in logs
-        if event["log_level"] == "warning" and event["event"].startswith("mcp.hosted_artifact.")
-    ]
+    return [event for event in logs if event["log_level"] == "warning"]
 
 
 def _png(*, width: int = 40, height: int = 20) -> bytes:

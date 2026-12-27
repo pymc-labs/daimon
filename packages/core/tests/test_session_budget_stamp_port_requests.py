@@ -59,11 +59,7 @@ def host(
 
 
 def _warnings(logs: list[EventDict]) -> list[EventDict]:
-    return [
-        event
-        for event in logs
-        if event["log_level"] == "warning" and event["event"].startswith("session_preparation.")
-    ]
+    return [event for event in logs if event["log_level"] == "warning"]
 
 
 async def resolve(deps: TurnDeps) -> tuple[uuid.UUID, BetaManagedAgentsSession] | None:

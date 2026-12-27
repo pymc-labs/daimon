@@ -287,7 +287,7 @@ async def test_a_failure_is_logged_at_the_boundary_and_never_raised(
     with capture_logs() as logs:
         await _cog(MagicMock()).on_message(message)
 
-    [logged] = [event for event in logs if event["event"] == "away_reaction.failed"]
+    [logged] = [event for event in logs if event["log_level"] == "error"]
     assert logged == {
         "event": "away_reaction.failed",
         "err_type": "OSError",
@@ -307,7 +307,7 @@ async def test_a_reaction_the_platform_refuses_is_logged_and_not_raised(
     with capture_logs() as logs:
         await _cog(db_session_factory).on_message(message)
 
-    [logged] = [event for event in logs if event["event"] == "away_reaction.failed"]
+    [logged] = [event for event in logs if event["log_level"] == "error"]
     assert logged == {
         "event": "away_reaction.failed",
         "err_type": "Forbidden",

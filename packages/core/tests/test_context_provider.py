@@ -665,11 +665,7 @@ async def test_late_exception_is_consumed_without_logging_provider_text() -> Non
         release.set()
         await asyncio.wait(pending)
         await asyncio.sleep(0)
-    assert [
-        event
-        for event in logs
-        if event["log_level"] == "warning" and event["event"].startswith("context_provider.")
-    ] == [
+    assert [event for event in logs if event["log_level"] == "warning"] == [
         {
             "event": "context_provider.dropped",
             "tenant_id": str(TENANT),
