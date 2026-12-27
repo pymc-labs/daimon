@@ -108,7 +108,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     def using(reach: Reach) -> _Approved | None:
         only = None
         if listed is not None:
-            only = frozenset(t.tool for t in listed if t.server == reach.handle)
+            only = frozenset(t.tool for t in listed if t.server == reach.rule_name)
             if not only:
                 return None
         return _Approved(

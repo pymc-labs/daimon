@@ -8,6 +8,7 @@ from datetime import timedelta
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.call_place import CallPlace
+from daimon.core.channel_ids import normalize_channel_id
 from daimon.core.connections import manage, move, move_sweep
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Actor, Person
@@ -407,6 +408,36 @@ async def test_an_old_answer_where_another_agent_answers_now_opens_nothing(
     assert await _outsider_has(install, CLIENT, AGENT_ID) == [conn.name]
     assert await _outsider_has(install, SHARED, "agent_birch") == [], "nor for the other agent"
     assert await _outsider_has(install, SHARED, AGENT_ID) == []
+
+
+async def test_a_teams_channel_is_the_same_one_in_an_answer_and_in_its_rules(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An answer in a reply thread is kept under its channel, as a rule names the channel."""
+    channel = "19:0123456789abcdef0123456789abcdef@thread.tacv2"
+    thread = f"{channel};messageid=1766900000000"
+    assert normalize_channel_id("teams", thread) == channel, "a rule names the channel alone"
+    install = await Install(committing_sessionmaker, "teams").start()
+    install.agent()
+    install.rooms = Rooms(
+        install.tenant, TEAM, guests=(GUEST,), admins=(ADMIN,), roles={},
+        rooms={channel: (ANA, BEN, GUEST)}, shared=(channel,), cut=False,
+    )  # fmt: skip
+    async with install.sessions.begin() as session:
+        await install.rooms.store(session, FERNET, NOW)
+        await set_access_policy(session, tenant_id=install.tenant_id, policy=TenantAccessPolicy())
+    await _turn(install, channel)  # the turn's channel: the thread's id up to its `;`
+    async with install.sessions.begin() as session:
+        await set_fields(
+            session, scope=ChannelScopeRef(tenant_id=install.tenant_id, channel_id=channel),
+            tenant_id=install.tenant_id, agent_name="agent_birch",
+        )  # fmt: skip
+        await upsert_channel_names(
+            session, tenant_id=install.tenant_id, platform="teams",
+            names={channel: ChannelSighting("birch")},
+        )  # fmt: skip
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert (planned.open_in, planned.left_out) == ((), ("birch",)), "its rule is found by it"
 
 
 async def test_two_clients_with_one_address_and_key_keep_two_connections(install: Install) -> None:

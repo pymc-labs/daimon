@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
@@ -75,10 +76,11 @@ class Entry:
     via: tuple[ShareRow, ...] = ()
     needs_yes: bool = False
     shared_by: str = ""
+    shown: str | None = None
 
     @property
     def handle(self) -> str:
-        return self.connection.key
+        return self.shown or self.connection.key
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -121,11 +123,17 @@ def _entry(
 
 
 async def listing(
-    sessions: Sessions, actor: Actor, *, now: datetime, only: frozenset[uuid.UUID] | None = None
+    sessions: Sessions,
+    actor: Actor,
+    *,
+    now: datetime,
+    only: frozenset[uuid.UUID] | None = None,
+    shown: Mapping[uuid.UUID, str] | None = None,
 ) -> list[Entry]:
     """The connections the reader sees, in the workspace's order: all of them for an admin,
     otherwise those they reach. `only` is what a room may hear of (`agent_use.shown_in`), each
-    as anyone who only reaches it sees it."""
+    as anyone who only reaches it sees it. `shown` are the names a room people from outside read
+    goes by (`agent_use.room_handles`), so no key tells of a connection hidden there."""
     tenant_id = actor.person.tenant_id
     reaches: dict[uuid.UUID, Reach] = {}
     if only is None:
@@ -136,7 +144,12 @@ async def listing(
         shares = await list_shares(session, tenant_id=tenant_id)
     seen = only if only is not None else None if actor.admin else reaches.keys()
     return [
-        _entry(actor, conn, shares, only is None and manages(actor, conn), reaches.get(conn.id))
+        replace(
+            _entry(
+                actor, conn, shares, only is None and manages(actor, conn), reaches.get(conn.id)
+            ),
+            shown=None if shown is None else shown.get(conn.id),
+        )
         for conn in connections
         if seen is None or conn.id in seen
     ]
@@ -149,6 +162,7 @@ async def named(
     *,
     now: datetime,
     only: frozenset[uuid.UUID] | None = None,
+    shown: Mapping[uuid.UUID, str] | None = None,
     quiet: bool = False,
 ) -> Entry | Refused:
     """The connection the reader names, by handle, else by a name only one has. Only what they
@@ -156,7 +170,7 @@ async def named(
     room a hidden one gets the same answer as one that does not exist. `quiet`: people from
     outside may read the answer, so a name of none and one of several get one answer. A card and
     the call it approves both find it here."""
-    entries = await listing(sessions, actor, now=now, only=only)
+    entries = await listing(sessions, actor, now=now, only=only, shown=shown)
     found = pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
     if quiet and isinstance(found, Refused):
         return Refused(NOT_CLEAR)

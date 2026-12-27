@@ -275,7 +275,16 @@ class _Classifier:
 
     def _guard(self, node: ast.Call, env: dict[str, list[str]]) -> None:
         """Note the question whether a workspace waits for the move. Until a refusal follows it,
-        any call that names what the move needs, other than a SELECT, is a finding."""
+        any call that names what the move needs, other than a SELECT or an `op.create_*` (which
+        takes nothing away), is a finding. Each statement of a text counts alone."""
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr.startswith("create_")
+            and isinstance(func.value, ast.Name)
+            and func.value.id in self.ops
+        ):
+            return
         texts: list[str] = []
         for arg in [*node.args, *(k.value for k in node.keywords)]:
             for part in ast.walk(arg):
@@ -284,11 +293,11 @@ class _Classifier:
                 elif isinstance(part, ast.Name):
                     texts += self._resolve(part, env) or []
         named: set[str] = set()
-        for text in texts:
-            if text.lstrip().upper().startswith("SELECT"):
-                self.asked |= all(name in text for name in _HELD)
+        for statement in (each.strip() for text in texts for each in text.split(";")):
+            if statement.upper().startswith("SELECT"):
+                self.asked |= all(name in statement for name in _HELD)
             else:
-                named |= {name for name in _SERVER_MOVE if name in text.lower()}
+                named |= {name for name in _SERVER_MOVE if name in statement.lower()}
         if not self.refuses:
             self.unguarded += [(node.lineno, name) for name in sorted(named)]
 

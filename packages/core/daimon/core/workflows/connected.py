@@ -160,7 +160,7 @@ def behind_of(
             return decision.text
         assert tool is not None, "a missing tool was refused above"
         inner = call.model_copy(
-            update={"server_name": reach.handle, "tool_name": name, "input": arguments}
+            update={"server_name": reach.rule_name, "tool_name": name, "input": arguments}
         )
         verdict = await safety_of(sm, policy, turn, reach, inner, reads=tool.reads)
         rule: Rule = "alone" if runs_alone(policy, turn, reach, tool) else "allow"

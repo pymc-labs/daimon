@@ -38,6 +38,7 @@ from daimon.core.connections.agent_use import (
     agent_use,
     ask_in_person,
     outsiders_may_read,
+    room_handles,
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
@@ -216,13 +217,16 @@ async def _asker(
     *,
     private: bool = False,
     card: str | None = None,
+    posts_card: bool = False,
     opening: bool = False,
 ) -> tuple[CallDeps, Actor, Asking | None]:
     """The connection deps, who asks, with their admin standing read now, and the agent's turn.
     An agent asks only for the person who asks it now: never in a routine, a watch or a helper's
     turn, nor in another person's. `private` is for what no room may hear, and `card` names a
-    tool that runs only on that person's press. `opening` is for a call that only opens or closes
-    a connection in the channel it is asked in: the one that also runs in a turn held to it."""
+    tool that runs only on that person's press. `posts_card` is for one that posts a card
+    itself, which no room people from outside read gets either. `opening` is for a call that
+    only opens or closes a connection in the channel it is asked in: the one that also runs in
+    a turn held to it."""
     deps = runtime.connections
     if deps is None:
         raise ToolError(NOT_SET_UP)
@@ -236,7 +240,7 @@ async def _asker(
         if not opening and (
             turn.place.held is not None
             or (
-                card is not None
+                (card is not None or posts_card)
                 and await outsiders_may_read(
                     runtime.session_factory,
                     turn.place,
@@ -275,17 +279,33 @@ async def _shown(
     return await shown_in(sessions, actor.person, asking.turn.place, now=now)
 
 
+async def _named_here(deps: CallDeps, asking: Asking | None) -> Mapping[uuid.UUID, str] | None:
+    """What the connections are called where people from outside read, as the agent says them."""
+    if asking is None:
+        return None
+    return await room_handles(
+        deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
+    )
+
+
 async def _entry(
     deps: CallDeps,
     actor: Actor,
     name: str,
     *,
     only: frozenset[uuid.UUID] | None = None,
+    shown: Mapping[uuid.UUID, str] | None = None,
     quiet: bool = False,
 ) -> views.Entry:
     """The connection the asker names (`views.named`)."""
     found = await views.named(
-        deps.upstream.sessions, actor, name, now=deps.upstream.clock(), only=only, quiet=quiet
+        deps.upstream.sessions,
+        actor,
+        name,
+        now=deps.upstream.clock(),
+        only=only,
+        shown=shown,
+        quiet=quiet,
     )
     if isinstance(found, Refused):
         raise ToolError(found.text)
@@ -480,12 +500,16 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
     deps, actor, asking = await _asker(runtime, auth)
     only, note = await _shown(deps, actor, asking)
     entries = await views.listing(
-        deps.upstream.sessions, actor, now=deps.upstream.clock(), only=only
+        deps.upstream.sessions,
+        actor,
+        now=deps.upstream.clock(),
+        only=only,
+        shown=await _named_here(deps, asking),
     )
     lines = [
         ConnectionLine(
             name=e.connection.name,
-            handle=e.connection.key,
+            handle=e.handle,
             server=shown_host(e.connection),
             status=words.STATUS[e.status],
             sign_in=words.SIGN_IN[e.connection.sign_in],
@@ -507,7 +531,8 @@ async def show_connection_impl(
 ) -> ConnectionDetail:
     deps, actor, asking = await _asker(runtime, auth)
     only, _ = await _shown(deps, actor, asking)
-    conn = (await _entry(deps, actor, connection, only=only)).connection
+    named = await _entry(deps, actor, connection, only=only, shown=await _named_here(deps, asking))
+    conn = named.connection
     unasked = None
     if asking is not None:
         # An agent has a server asked only where `use_tool` could reach it.
@@ -528,7 +553,7 @@ async def show_connection_impl(
     entry = detail.entry
     return ConnectionDetail(
         name=conn.name,
-        handle=conn.key,
+        handle=named.handle,
         server=shown_host(conn),
         address=None if in_room else shown_address(actor, conn),
         status=words.STATUS[entry.status],
@@ -707,7 +732,7 @@ async def unshare_connection_impl(
 ) -> str:
     deps, actor, asking = await _asker(runtime, auth)
     only, _ = await _shown(deps, actor, asking)
-    entry = await _entry(deps, actor, connection, only=only)
+    entry = await _entry(deps, actor, connection, only=only, shown=await _named_here(deps, asking))
     done: list[tuple[str, Outcome]] = []
     targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
     for t in targets:

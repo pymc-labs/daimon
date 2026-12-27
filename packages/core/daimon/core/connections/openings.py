@@ -49,7 +49,7 @@ NOT_FOR_OUTSIDE: Final = (
 )
 NEEDS_ROOMS_SETTING: Final = (
     "Turn on Rooms with outside people in the web app first. Until then Daimon can't tell which "
-    "Discord channels people from outside read."
+    "channels people from outside read."
 )
 NOT_KNOWN: Final = "People from outside don't read that channel. Choose another one."
 _AUDIT: Final = "connection_outside"
@@ -203,8 +203,9 @@ async def openings(sessions: Sessions, conn: ConnectionRow) -> Openings:
 async def set_outside_from_web(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, *, channel_id: str, outside: bool
 ) -> Outcome:
-    """`set_outside` for a channel picked from `Openings.choices`. An open one can always be
-    closed, also once nobody from outside reads it."""
+    """`set_outside` for a channel picked from `Openings.choices`. An open one can be
+    closed also once nobody from outside reads it, on Discord only with Rooms with outside
+    people on."""
     tenant_id = actor.person.tenant_id
     async with deps.sessions() as session:
         tenant = await get_tenant(session, tenant_id)

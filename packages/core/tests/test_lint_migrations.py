@@ -471,6 +471,7 @@ _REFUSE = _ASK + "    if waiting:\n        raise RuntimeError('Run `daimon conne
         "    for table in ('agent_mcp_credentials', 'widgets'):\n"
         "        op.execute(f'DROP TABLE {table}')\n",
         "    op.drop_column('agent_mcp_credentials', 'encrypted_token')\n",
+        "    op.execute('SELECT 1; DELETE FROM agent_mcp_credentials')\n",
         "    op.execute(sa.text('DROP TABLE ' + 'agent_mcp_credentials'))\n",
     ],
 )
@@ -495,6 +496,8 @@ def test_only_what_the_move_needs_wants_a_refusal(tmp_path: Path) -> None:
         "    op.drop_column('widgets', 'x')\n"
         "    op.drop_table('widgets')\n"
         "    op.execute('SELECT count(*) FROM agent_mcp_credentials')\n"
+        "    op.create_index('ix', 'agent_mcp_credentials', ['x'])\n"
+        "    op.create_foreign_key('fk', 'widgets', 'agent_mcp_credentials', ['a'], ['id'])\n"
     )
     path.write_text(_expand(body, "contract"), encoding="utf-8")
     assert lint_migrations.lint_file(path) == []

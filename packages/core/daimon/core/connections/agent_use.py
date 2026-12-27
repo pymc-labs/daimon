@@ -29,7 +29,7 @@ from daimon.core.channel_audience import ChannelAudience, connection_audience
 from daimon.core.config import Settings
 from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
-from daimon.core.connections.model import Person, Reach, Refused, free_key, own_account
+from daimon.core.connections.model import Person, Reach, Refused, own_account, room_names
 from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
@@ -729,15 +729,11 @@ def _called(
     found = tuple(replace(reach, called=words.get(reach.connection.id)) for reach in reaches)
     if room.kind not in ("outsiders", "unreadable"):
         return found
-    taken = {reach.called for reach in found if reach.called}
-    shown: list[Reach] = []
-    for reach in found:
-        if reach.called is None:
-            name = free_key(reach.connection.name, taken)
-            taken.add(name)
-            reach = replace(reach, shown=name)
-        shown.append(reach)
-    return tuple(shown)
+    unnamed = [reach for reach in found if reach.called is None]
+    names = room_names(
+        (reach.connection for reach in unnamed), {reach.called for reach in found if reach.called}
+    )
+    return tuple(replace(reach, shown=names.get(reach.connection.id)) for reach in found)
 
 
 def ask_in_person(settings: Settings, turn: AgentTurn) -> str:
@@ -914,6 +910,20 @@ async def usable_in_room(
     )
 
 
+async def room_handles(
+    sessions: Sessions, settings: Settings, turn: AgentTurn, *, now: datetime
+) -> dict[uuid.UUID, str] | None:
+    """What every connection is called where the turn is, for a list or a screen to say as the
+    agent does. None where keys are not hidden: a private room or one of people from here."""
+    if not await outsiders_may_read(sessions, turn.place, now, page=turn.page):
+        return None
+    use = await agent_use(sessions, settings, turn, now=now)
+    if isinstance(use, Refused):
+        return {}
+    every = (*use.usable, *use.waiting, *use.by_name, *use.elsewhere)
+    return {reach.connection.id: reach.handle for reach in every}
+
+
 async def room_at(
     sessions: Sessions, place: CallPlace, now: datetime, *, page: RoomKind | None = None
 ) -> Room:
@@ -966,6 +976,7 @@ __all__ = [
     "owner_turn",
     "pick",
     "room_at",
+    "room_handles",
     "room_of",
     "shown_in",
     "turn_of",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Literal
@@ -148,6 +148,18 @@ def free_key(name: str, taken: Collection[str]) -> str:
     return key
 
 
+def room_names(
+    connections: Iterable[ConnectionRow], taken: Collection[str] = ()
+) -> dict[uuid.UUID, str]:
+    """Each connection by its name, numbered only among these and `taken`. Where people from
+    outside read, a key like `crm-2` would tell of a `crm` that is hidden there."""
+    used, names = set(taken), {}
+    for conn in connections:
+        names[conn.id] = free_key(conn.name, used)
+        used.add(names[conn.id])
+    return names
+
+
 def shown_host(conn: ConnectionRow) -> str:
     """Where a connection lives, as everyone who sees it reads it: the host of its address, or
     the name an operator gave their own server, whose address is the operator's to know."""
@@ -243,6 +255,7 @@ __all__ = [
     "may_resume",
     "needs_yes",
     "own_account",
+    "room_names",
     "shown_address",
     "shown_host",
 ]

@@ -1716,3 +1716,58 @@ async def test_a_room_people_from_outside_read_has_no_card_but_for_opening_and_c
         with pytest.raises(ToolError, match=openings.ONLY_THIS_HERE):
             await scene.call(tool, sent, identity=scene.identity("hosted", **ADMIN))
     assert scene.posted == [] and not (await scene.connection()).paused
+
+
+async def _second_tracker_open_in_the_room(scene: Scene) -> None:
+    """A room people from outside read, where only a second Tracker is open."""
+    async with scene.sessions.begin() as session:
+        second = await store.create_connection(
+            session, tenant_id=scene.turns.tenant.id, key="tracker-2", name="Tracker",
+            sign_in="none", url="https://tracker-2.example.com/mcp", signed_server=None,
+            added_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=second.tenant_id, connection_id=second.id, audience="everyone",
+            requested_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await connection_openings.open_in(
+            session, tenant_id=second.tenant_id, connection_id=second.id,
+            channel=Channel("discord", "C1"),
+        )  # fmt: skip
+        await mark_channel_shared(
+            session, tenant_id=second.tenant_id, platform="discord", channel_id="C1",
+            source="platform",
+        )  # fmt: skip
+
+
+async def test_a_room_people_from_outside_read_lists_names_numbered_among_what_is_there(
+    scene: Scene,
+) -> None:
+    """`tracker-2` would tell a client that there is another Tracker. A turn not held to its
+    channel (Teams, Slack) is the same room."""
+    await _second_tracker_open_in_the_room(scene)
+    origin = await scene.turns.turn(dm=False)
+    admin = scene.identity(**ADMIN)
+
+    listed = json.loads(await scene.call("list_connections", identity=admin))
+    assert [line["handle"] for line in listed["connections"]] == ["tracker"]
+    shown = json.loads(
+        await scene.call("show_connection", {"connection": "tracker"}, identity=admin)
+    )
+    assert shown["handle"] == "tracker", "found by the name shown"
+
+    await _ended(scene, origin)
+    await scene.turns.turn()
+    listed = json.loads(await scene.call("list_connections", identity=admin))
+    assert [line["handle"] for line in listed["connections"]] == ["tracker", "tracker-2"]
+
+
+async def test_a_room_people_from_outside_read_posts_no_key_card(scene: Scene) -> None:
+    """A key card names a connection, and the room may hear of none that is hidden there."""
+    await _second_tracker_open_in_the_room(scene)
+    origin = await scene.turns.turn(dm=False)
+    admin = scene.identity(**ADMIN)
+    sent = {"connection": "Tracker", "origin_context_id": str(origin.id)}
+
+    assert await _refusal(scene, "set_connection_key", sent, admin) == openings.ONLY_THIS_HERE
+    assert scene.posted == []

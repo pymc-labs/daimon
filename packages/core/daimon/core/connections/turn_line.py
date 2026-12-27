@@ -42,7 +42,7 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
-        if not reach.connection.paused and (only is None or reach.handle in only)
+        if not reach.connection.paused and (only is None or reach.rule_name in only)
     ]
     said: list[str] = []
     if names:

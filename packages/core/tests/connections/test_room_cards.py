@@ -14,6 +14,7 @@ from daimon.core.connections import manage, manage_card, openings
 from daimon.core.connections.agent_use import AgentTurn, agent_use, usable_in_room
 from daimon.core.connections.model import Done, Reach, Refused
 from daimon.core.connections.openings import set_outside
+from daimon.core.connections.turn_line import line_of
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.domain import FeatureTarget
@@ -171,6 +172,8 @@ async def test_a_room_people_from_outside_read_numbers_names_only_among_what_is_
     assert [reach.handle for reach in here.usable] == ["crm"], "numbered among what is here"
     assert isinstance(here.find("crm"), Reach), "found by the name shown"
     assert second.key not in here.missing
+    assert line_of(here, attended=True, only={"crm"}) == "", "a step's list for the hidden crm"
+    assert "You have crm: " in line_of(here, attended=True, only={"crm-2"}), "and for this one"
 
     private = await use(dm=True)
     assert [reach.handle for reach in private.usable] == ["crm", "crm-2"], "elsewhere as before"
