@@ -1672,9 +1672,7 @@ def _backend_switch_refusal(
             ),
             "admin_required_for_shared_threads": f"Sharing threads in every channel needs {admin}.",
             "feature_disabled": f"Choosing a model provider is turned off. Ask {admin}.",
-            "backend_not_allowed": (
-                f"{provider} isn't allowed in this {space}. Ask {admin} to allow it."
-            ),
+            "provider_not_configured": f"{provider} isn't set up on this Daimon install yet.",
             "model_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "profile_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "effort_not_offered": f"Models on {provider} have no effort setting here.",

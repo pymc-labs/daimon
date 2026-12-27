@@ -51,13 +51,12 @@ AdmissionDenialReason = Literal[
     "provider_setup_pending",
 ]
 # Why a `backend_unsupported` turn refused, for copy that names the fix: the
-# channel's own backend pin, a provider the tenant's allowlist doesn't turn on,
-# or the agent's backend that this deployment can't run.
+# channel's own backend pin, a provider this deployment never set up, or the agent's
+# backend that it can't run.
 # Also carries the one balance cause: a server that never had credit ("no_credit_yet")
 # rather than one whose credit ran out.
 BackendRefusalCause = Literal[
     "channel_pin",
-    "provider_not_allowed",
     "agent_backend",
     "provider_not_configured",
     "no_credit_yet",

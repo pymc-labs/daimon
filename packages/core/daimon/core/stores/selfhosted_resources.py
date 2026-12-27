@@ -25,6 +25,7 @@ from daimon.core._models import (
     SelfHostedResourceOperation,
     Tenant,
 )
+from daimon.core.selfhosted_setup import deployment_record
 from daimon.core.stores.privacy_session_deletes import lock_account
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.receipts import DeletionReceipt, Operation
@@ -458,6 +459,10 @@ class _Resources[
             return result
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Result:
+        self._check(scope, ref)
+        # The deployment's own harness has records nobody stored (`selfhosted_setup`).
+        if (shared := deployment_record(self._tenant(scope), ref.id)) is not None:
+            return self._result(scope, shared)
         async with self.sessionmaker() as session:
             return self._result(scope, await self._row(session, scope, ref))
 

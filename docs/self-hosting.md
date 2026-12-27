@@ -52,7 +52,7 @@ See [operations](operations.md) for Postgres backups and upgrades.
 
 Every tagged release is published as `ghcr.io/pymc-labs/daimon`. The application
 services (`init`, `mcp`, `discord`, `slack`, `teams`, `scheduler`) run that one
-image. The `harness` profile has its own image, described in
+image. The `harness` service has its own image, described in
 [self-hosted harness](self-hosted-harness.md#run-the-published-image). Set the `image:` line for each in `docker-compose.override.yml`, which
 Compose reads automatically:
 
@@ -106,6 +106,10 @@ docker compose --profile slack up -d
 docker compose --profile teams up -d
 ```
 
+`--profile` replaces the `COMPOSE_PROFILES` line of `.env`. To run them with the
+[harness](self-hosted-harness.md#start-the-harness-with-compose), name them in that
+line instead: `COMPOSE_PROFILES=slack,${OPENROUTER_API_KEY:+harness}`.
+
 Add `--build` to either command only if you build from source. See
 [Slack](slack.md) and [Microsoft Teams](teams.md).
 
@@ -151,7 +155,7 @@ Each of these is off until you set it up:
 | Context providers | a binding per tenant and an HTTPS provider | [Context providers](context.md#bind-a-provider) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
-| Self-hosted harness | two lines in `.env` and the `harness` profile | [Self-hosted harness](self-hosted-harness.md#start-the-harness-with-compose) |
+| Self-hosted harness | a gateway key and a token in `.env` | [Self-hosted harness](self-hosted-harness.md#start-the-harness-with-compose) |
 
 Discord role and membership checks run in the scheduler, MCP service and web
 app as well as the Discord service. Set `DAIMON_DISCORD__BOT_TOKEN` on all four

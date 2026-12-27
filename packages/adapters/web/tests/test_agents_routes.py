@@ -286,13 +286,16 @@ async def test_the_catalog_offers_this_workspaces_skills_and_configured_channels
     assert not any(i.endswith("-fast") for i in models), "the fast variant is not a model"
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_an_owner_switches_the_agent_to_another_providers_model(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The catalog offers every allowed provider, and applying one writes the provider setting."""
+    """The catalog offers every configured provider, and applying one writes the provider setting."""
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     token = await _token(db_session_factory, owner)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True
@@ -360,6 +363,7 @@ class _Creatable(_Agents):
         return self._made()
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_a_new_agent_on_another_provider_is_made_or_left_unmade(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -371,7 +375,7 @@ async def test_a_new_agent_on_another_provider_is_made_or_left_unmade(
     agents = _Creatable(agents.agent)
     await _admin(db_session_factory, owner)
     token = await _token(db_session_factory, owner)
-    only_anthropic = await provider_choice(db_session_factory, owner, ("anthropic",))
+    only_anthropic = provider_choice(monkeypatch)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=only_anthropic
     ) as client:
@@ -380,7 +384,7 @@ async def test_a_new_agent_on_another_provider_is_made_or_left_unmade(
         )
     assert off.status_code == 403 and agents.made is None, "an off provider makes nothing"
 
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True
     ) as client:
@@ -414,6 +418,7 @@ async def test_a_new_agent_on_another_provider_is_made_or_left_unmade(
     assert retry.status_code == 200, retry.text
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_a_failed_later_step_leaves_the_provider_unchanged(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -422,7 +427,7 @@ async def test_a_failed_later_step_leaves_the_provider_unchanged(
     """The provider setting is written last, so a refused agent write leaves it as it was."""
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     token = await _token(db_session_factory, owner)
 
     async def refuse(*_a: object, **_k: object) -> None:
@@ -449,6 +454,7 @@ async def test_a_failed_later_step_leaves_the_provider_unchanged(
     ), "no half-switched agent: the provider is untouched"
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_a_failed_provider_write_keeps_the_saved_change_and_says_so(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -458,7 +464,7 @@ async def test_a_failed_provider_write_keeps_the_saved_change_and_says_so(
     gone, and the editor is told the model did not change."""
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     token = await _token(db_session_factory, owner)
 
     async def refuse(*_a: object, **_k: object) -> None:
@@ -489,15 +495,18 @@ async def test_a_failed_provider_write_keeps_the_saved_change_and_says_so(
     assert draft.json() is None, "the saved draft is gone"
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_a_draft_is_stale_once_the_provider_moved(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A draft that changes only the Anthropic model does not land while the agent runs
     on the provider an admin picked after the draft began."""
     agents, owner, admin = await _people(db_session)
     await _admin(db_session_factory, owner)
     await _admin(db_session_factory, admin)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     owner_token = await _token(db_session_factory, owner)
     admin_token = await _token(db_session_factory, admin)
     async with _client(
@@ -537,11 +546,14 @@ async def test_a_draft_is_stale_once_the_provider_moved(
     )
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_a_member_who_is_not_owner_or_admin_cannot_switch_the_provider(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agents, owner, member = await _people(db_session)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     token = await _token(db_session_factory, member)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True

@@ -85,6 +85,8 @@ from pydantic import BaseModel
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 TENANT = derive_tenant_uuid(platform="discord", workspace_id="2001")
 ACCOUNT = uuid.uuid4()
 AGENT = uuid.uuid4()
@@ -168,7 +170,7 @@ def seam(monkeypatch):
         )
     )
     policy = TenantBackendPolicy(
-        tenant_id=TENANT, revision="1", enabled_backends=("anthropic", "openai", "gemini")
+        tenant_id=TENANT, revision="1", providers=("anthropic", "openai", "gemini")
     )
     service.tenant_policy = AsyncMock(return_value=policy)
     service.model_offer = AsyncMock(return_value=ModelOffer(policy, None))
@@ -425,7 +427,7 @@ async def test_direct_mcp_refuses_untrusted_admin_evidence_before_lookup(seam, a
     assert seam.calls == []
 
 
-@pytest.mark.parametrize("reason", ["stale_revision", "backend_not_allowed", "tenant_mismatch"])
+@pytest.mark.parametrize("reason", ["stale_revision", "provider_not_configured", "tenant_mismatch"])
 async def test_direct_mcp_preserves_shared_service_refusal(seam, reason):
     seam.service.refused = reason
     auth = AuthIdentity(account_id=ACCOUNT, tenant_id=TENANT, role=Role.ADMIN, is_admin=True)
@@ -550,11 +552,8 @@ async def persisted(
         }
     )
     service = cb.make_backend_service(sessions, settings.turn, capture_source=cb.NO_CAPTURE)
-    actor = cb.BackendActor(tenant.id, account.id, Subject(is_admin=True))
-    policy = await service.tenant_policy(tenant.id)
-    await service.set_tenant_allowlist(
-        tenant.id, ("anthropic", "openai", "gemini"), policy.revision, actor
-    )
+    cb.BackendActor(tenant.id, account.id, Subject(is_admin=True))
+    await service.tenant_policy(tenant.id)
     native = ma_agent(
         id="actual-owned-agent", tenant_id=str(tenant.id), name="analyst", model="claude-opus-5-5"
     ).model_dump(mode="json")
@@ -732,7 +731,7 @@ async def test_agent_changed_after_the_preview_still_switches(persisted):
     assert result["revision"] == 1, "the switch applied at the preview's revision"
     async with persisted.sessions() as session:
         rows = await security_audit.list_events(session, tenant_id=persisted.tenant.id)
-    assert [row.operation for row in rows] == ["allowlist", "set"], "one audited write"
+    assert [row.operation for row in rows] == ["set"], "one audited write"
     assert not trace.replies and not trace.violations
 
 
@@ -778,7 +777,7 @@ async def test_missing_actual_sdk_agent_is_a_typed_mcp_refusal(persisted):
             )
     async with persisted.sessions() as session:
         rows = await security_audit.list_events(session, tenant_id=persisted.tenant.id)
-    assert [row.operation for row in rows] == ["allowlist"]
+    assert [row.operation for row in rows] == []
     assert not trace.replies and not trace.violations
 
 
@@ -1003,7 +1002,7 @@ async def test_missing_sdk_source_is_absent_selection_with_no_write(persisted):
     assert not trace.replies and not trace.violations
     async with persisted.sessions() as session:
         rows = await security_audit.list_events(session, tenant_id=persisted.tenant.id)
-    assert [row.operation for row in rows] == ["allowlist"]
+    assert [row.operation for row in rows] == []
 
 
 @pytest.mark.parametrize("typed", [True, False])

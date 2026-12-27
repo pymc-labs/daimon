@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol, cast
@@ -51,6 +52,13 @@ log = logging.getLogger(__name__)
 #: The harness's reply to a decision for a turn it does not run (a parked turn that lost its
 #: volume).
 NO_ACTIVE_TURN = "No active turn"
+
+
+def next_delay(delay: float, *, new: bool, took: float) -> float:
+    """The most to wait before the next events read. It grows while nothing happens, except
+    after a read the harness held (`wire.EVENTS_WAIT`), which was the wait."""
+    return 0.1 if new or took >= wire.EVENTS_WAIT_S / 2 else min(2.0, delay * 2)
+
 
 SkillResolver = Callable[[Scope, SkillRef], Awaitable[wire.Skill]]
 
@@ -331,9 +339,11 @@ class SelfHostedEvents:
         *,
         deadline: datetime | None = None,
         since: int | None = None,
+        wait: bool = False,
     ) -> tuple[tuple[Event, ...], bool]:
         """The session's events from the end of the turn before the cursor, or before `since`,
-        the seq a reader resumes after (an invocation recovered from its own baseline)."""
+        the seq a reader resumes after (an invocation recovered from its own baseline). With
+        `wait`, a harness that can holds the answer until a running turn writes the next one."""
         binding = self._c.binding(scope, ref)
         spec = await self._sessions.spec(scope, ref)
         if spec.environment is None:
@@ -354,7 +364,7 @@ class SelfHostedEvents:
             floor = None
         if floor is not None:
             start = max(self._history.get(ref, {}), default=floor)
-            response = await self._read(ref, after, start, deadline)
+            response = await self._read(ref, after, start, deadline, wait=wait)
         else:
             # Everything up to the cursor is persisted; only the turn open across it, or
             # across `since`, needs its earlier events: read back to the end of the turn before.
@@ -394,12 +404,20 @@ class SelfHostedEvents:
         return tuple(result), response.complete and pending.issubset(ended)
 
     async def _read(
-        self, ref: ResourceRef, after: int, start: int, deadline: datetime | None
+        self,
+        ref: ResourceRef,
+        after: int,
+        start: int,
+        deadline: datetime | None,
+        *,
+        wait: bool = False,
     ) -> wire.EventsResponse:
         """The session's events after `start`, fenced at `after`."""
         query = {"after_seq": after}
         if start < after:
             query["replay_after_seq"] = start
+        if wait and wire.EVENTS_WAIT in self._capabilities.get(ref, ()):
+            query["wait_s"] = wire.EVENTS_WAIT_S
         raw = await self._c.transport.request(
             "GET",
             f"/v0/sessions/{segment(ref.id)}/events?{urlencode(query)}",
@@ -1009,14 +1027,15 @@ class SelfHostedEvents:
                 if done and observed_end and pending.issubset(ended):
                     return
                 await asyncio.sleep(random.uniform(0.1, delay))
+                asked = time.monotonic()
                 replayed, done = await self.replay(
-                    scope, session, deadline=datetime.now(UTC) + timedelta(seconds=30)
+                    scope,
+                    session,
+                    deadline=datetime.now(UTC) + timedelta(seconds=30),
+                    wait=True,
                 )
-                delay = (
-                    0.1
-                    if any(event.sequence > cursor for event in replayed)
-                    else min(2.0, delay * 2)
-                )
+                new = any(event.sequence > cursor for event in replayed)
+                delay = next_delay(delay, new=new, took=time.monotonic() - asked)
 
         return iterate()
 
@@ -1106,8 +1125,9 @@ class SelfHostedEvents:
     ) -> StopObservation:
         delay = 0.1
         while (deadline - datetime.now(UTC)).total_seconds() > 0:
+            asked = time.monotonic()
             try:
-                values, _ = await self.replay(scope, receipt.session, deadline=deadline)
+                values, _ = await self.replay(scope, receipt.session, deadline=deadline, wait=True)
             except ProviderError as error:
                 if error.native_code == "polling_deadline":
                     break
@@ -1123,7 +1143,7 @@ class SelfHostedEvents:
                     )
             remaining = (deadline - datetime.now(UTC)).total_seconds()
             await asyncio.sleep(max(0, min(random.uniform(0.1, delay), remaining)))
-            delay = min(2.0, delay * 2)
+            delay = next_delay(delay, new=False, took=time.monotonic() - asked)
         return StopObservation(
             receipt_operation_id=receipt.operation_id, stopped=False, observed_at=datetime.now(UTC)
         )

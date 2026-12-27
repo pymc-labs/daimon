@@ -80,7 +80,7 @@ from .discord import (
     _user,  # pyright: ignore[reportPrivateUsage]  # reuse simulator gateway payloads
     answer_of,
 )
-from .world import World, enable_backend, set_agent_backend, world
+from .world import World, set_agent_backend, world
 
 SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daimon-mcp")
 
@@ -1569,7 +1569,6 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
 
 async def _on(w: World, d: Discord, provider: Provider) -> None:
     if provider != "anthropic":
-        await enable_backend(w, d.tenant_id, provider)
         await set_agent_backend(
             w, d.tenant_id, platform="discord", user_id=str(PERSON), backend=provider
         )

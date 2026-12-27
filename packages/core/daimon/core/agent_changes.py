@@ -54,7 +54,6 @@ from daimon.core.channel_backend import (
     AgentSettings,
     BackendActor,
     BackendUnsupported,
-    backend_is_enabled,
     load_backend_agent,
 )
 from daimon.core.constants import MODEL_DISPLAY_NAMES
@@ -603,8 +602,8 @@ _PROVIDER_REFUSALS: dict[str, tuple[str, AgentEditRefusal]] = {
 
 
 def _provider_refusal(exc: AgentBackendRefused, provider: str) -> AgentEditError:
-    if exc.reason == "backend_not_allowed":
-        text = f"{provider_name(provider)} isn't turned on here. Ask an admin."
+    if exc.reason == "provider_not_configured":
+        text = f"{provider_name(provider)} isn't set up on this Daimon install yet."
         return AgentEditError(f"{text} Nothing was saved.", kind="forbidden")
     if exc.reason in HOST_REFUSALS:
         return AgentEditError(f"{refusal_card(exc)[0]} Nothing was saved.", kind="invalid")
@@ -683,7 +682,7 @@ async def check_provider_switch(
             settings = replace(kept, effort=effort or kept.effort, hosts=hosts or kept.hosts)
         preview = await deps.backends.preview(source, backend, model, settings)
         if not preview.allowed:
-            raise AgentBackendRefused("backend_not_allowed")
+            raise AgentBackendRefused("provider_not_configured")
         if expected_revision is not None and preview.setting_revision != expected_revision:
             raise AgentBackendRefused("stale_revision")
     except (AgentBackendRefused, BackendUnsupported) as exc:
@@ -761,8 +760,8 @@ async def _require_in_catalog(
     if backends is None or not backends.enabled:
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
     offer = await backends.model_offer(agent.tenant_id)
-    if not backend_is_enabled(model.provider, offer.policy.enabled_backends):
-        raise AgentBackendRefused("backend_not_allowed", provider=model.provider)
+    if model.provider not in offer.policy.providers:
+        raise AgentBackendRefused("provider_not_configured", provider=model.provider)
     choices = list_model_choices(offer=offer, default=None)
     if not any(choice.model == model for choice in choices):
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
@@ -784,8 +783,8 @@ async def change_model(
     the provider setting; what the target can't run is off there.
     Capture is the one `backends` was built with (None: provider choice is off here).
     `expected_revision` is the setting the change was made against; None takes the current.
-    Refused with `AgentBackendRefused` (`backend_not_allowed`: the tenant hasn't enabled
-    the provider; `model_not_selectable`: not in the catalog), `BackendUnsupported`, or
+    Refused with `AgentBackendRefused` (`provider_not_configured`: this deployment has
+    no such provider; `model_not_selectable`: not in the catalog), `BackendUnsupported`, or
     `AgentEditError` for a record edit.
     """
     await _require_in_catalog(backends, agent, model)

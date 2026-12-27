@@ -25,17 +25,15 @@ async def offer_hosted_models(
         )
     )
     await session.flush()
-    await selfhosted_catalog.upsert_setup(
-        session,
-        SelfHostedSetupRow(
-            tenant_id=tenant_id,
-            environment_id=environment_id,
-            agent_id="sh_agent_a",
-            harness_origin="https://harness.example",
-            auth_ref="TOKEN",
-            default_model=next(iter(models)),
-        ),
+    setup = SelfHostedSetupRow(
+        tenant_id=tenant_id,
+        environment_id=environment_id,
+        agent_id="sh_agent_a",
+        harness_origin="https://harness.example",
+        auth_ref="TOKEN",
+        default_model=next(iter(models)),
     )
+    await selfhosted_catalog.upsert_setup(session, setup)
     now = datetime.now(UTC)
     rows = [
         catalog_row(
@@ -55,6 +53,4 @@ async def offer_hosted_models(
         )
         for model, hosts in models.items()
     ]
-    await selfhosted_catalog.replace_models(
-        session, tenant_id=tenant_id, environment_id=environment_id, rows=rows
-    )
+    await selfhosted_catalog.replace_models(session, setup, rows)

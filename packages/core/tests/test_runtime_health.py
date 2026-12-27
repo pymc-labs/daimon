@@ -10,10 +10,12 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from daimon.core.config import load_settings
+from daimon.core.features.deployment import env_features
 from daimon.core.release import current_release
 from daimon.core.runtime_health import (
     current_turn_counts,
     log_health_once,
+    log_runtime_started,
     runtime_health,
     stall_watch,
     take_anthropic_window,
@@ -83,6 +85,7 @@ async def test_health_interval_and_emitted_shape(monkeypatch: pytest.MonkeyPatch
             "loop_lag_ms",
             "turns_in_flight",
             "turn_queue",
+            "selfhosted_harness",
         }
         assert fields["turns_in_flight"] == {"global": 2, "per_tenant_max": 1}
         assert set(fields["db_pool"]) == {"checkedout", "overflow", "size"}
@@ -192,3 +195,29 @@ async def test_a_blocked_loop_logs_the_blocking_stack() -> None:
             await asyncio.sleep(0.2)
     stalls = [log for log in logs if log["event"] == "runtime.loop_stalled"]
     assert any(s["stalled_ms"] >= 400 and "in block_the_loop" in s["stack"] for s in stalls)
+
+
+@pytest.mark.parametrize(
+    ("env", "problem"),
+    [
+        ({"HARNESS_URL": "https://harness.example"}, "harness_token_missing"),
+        ({"HARNESS_TOKEN_PRIMARY": "t"}, "harness_url_missing"),
+        ({"HARNESS_URL": "https://harness.example", "HARNESS_TOKEN_PRIMARY": "t"}, None),
+        ({}, None),
+    ],
+)
+def test_a_half_configured_harness_is_reported_at_startup_unless_switched_off(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], problem: str | None
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(f"DAIMON_SELFHOSTED__{name}", value)
+    with capture_logs() as logs:
+        log_runtime_started("scheduler")
+    found = [e["problem"] for e in logs if e["event"] == "selfhosted.harness_misconfigured"]
+    assert found == ([] if problem is None else [problem])
+    with monkeypatch.context() as off, capture_logs() as logs:
+        off.setenv("DAIMON_FEATURES__SELFHOSTED_HARNESS", "off")
+        env_features.cache_clear()
+        log_runtime_started("scheduler")
+    env_features.cache_clear()
+    assert [e["event"] for e in logs] == ["runtime.started"]

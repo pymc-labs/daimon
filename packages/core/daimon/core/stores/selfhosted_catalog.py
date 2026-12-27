@@ -1,7 +1,8 @@
-"""A tenant's harness setup and the model catalog refreshed from it.
+"""A tenant's harness setup and the model list of each harness.
 
-Every read and write names its tenant. The catalog of a (tenant, environment) pair is
-replaced whole, in the caller's transaction, so a reader sees one refresh or the other.
+A harness's list is stored once, for every tenant whose setup names the same address and
+token, and replaced whole in the caller's transaction, so a reader sees one refresh or the
+other.
 """
 
 from __future__ import annotations
@@ -15,27 +16,29 @@ from daimon.core._models import (
     ProviderBinding,
     SeededSkill,
     SelfHostedEnvironmentRecord,
-    SelfHostedModel,
+    SelfHostedHarnessModel,
     SelfHostedSetup,
 )
+from daimon.core.selfhosted_setup import deployment_record, deployment_setup
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted import HarnessConfig
 from mux.errors import ScopeViolation
 from mux.profiles.selfhosted import LOOP
-from sqlalchemy import Select, delete, exists, func, insert, or_, select
+from sqlalchemy import ColumnElement, delete, exists, func, insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
+async def own_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
+    """The setup `daimon selfhosted init` saved for the tenant, or None."""
     row = await session.get(SelfHostedSetup, tenant_id)
     return None if row is None else SelfHostedSetupRow.model_validate(row)
 
 
-def setup_tenant_ids() -> Select[tuple[uuid.UUID]]:
-    """Every team with a setup, as a subquery for another store's filter."""
-    return select(SelfHostedSetup.tenant_id)
+async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
+    """The tenant's own setup, else the deployment's harness; None when it has neither."""
+    return await own_setup(session, tenant_id=tenant_id) or deployment_setup(tenant_id)
 
 
 async def uses_other_provider(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
@@ -75,24 +78,16 @@ async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None
     )
 
 
-async def list_setups_due(
-    session: AsyncSession, *, fetched_before: datetime
-) -> list[SelfHostedSetupRow]:
-    """Setups whose newest catalog row was fetched before `fetched_before`, or that have none."""
-    newest = (
-        select(func.max(SelfHostedModel.fetched_at))
-        .where(
-            SelfHostedModel.tenant_id == SelfHostedSetup.tenant_id,
-            SelfHostedModel.environment_id == SelfHostedSetup.environment_id,
-        )
-        .scalar_subquery()
-    )
-    rows = await session.scalars(
-        select(SelfHostedSetup)
-        .where(or_(newest.is_(None), newest < fetched_before))
-        .order_by(SelfHostedSetup.tenant_id)
-    )
+async def list_own_setups(session: AsyncSession) -> list[SelfHostedSetupRow]:
+    rows = await session.scalars(select(SelfHostedSetup).order_by(SelfHostedSetup.tenant_id))
     return [SelfHostedSetupRow.model_validate(row) for row in rows]
+
+
+async def last_fetched(session: AsyncSession, setup: SelfHostedSetupRow) -> datetime | None:
+    """When the setup's harness last gave its list."""
+    return await session.scalar(
+        select(func.max(SelfHostedHarnessModel.fetched_at)).where(*_of_harness(setup))
+    )
 
 
 async def get_harness_config(
@@ -107,64 +102,64 @@ async def get_harness_config(
         )
     )
     if spec is None:
-        return None
+        record = deployment_record(tenant_id, environment_id)
+        if record is None:
+            return None
+        spec = record.spec
     native = EnvironmentSpec.model_validate(spec).native_config
     if native is None or (native.namespace, native.version) != ("selfhosted.environment", 1):
         return None
     return HarnessConfig.model_validate(dict(native.value))
 
 
-async def replace_models(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    environment_id: str,
-    rows: Sequence[SelfHostedModelRow],
-) -> None:
-    """Make `rows` the pair's whole catalog. Call inside a transaction."""
-    if any((row.tenant_id, row.environment_id) != (tenant_id, environment_id) for row in rows):
-        raise ValueError("catalog rows belong to another tenant or environment")
-    await session.execute(
-        delete(SelfHostedModel).where(
-            SelfHostedModel.tenant_id == tenant_id,
-            SelfHostedModel.environment_id == environment_id,
-        )
+def _of_harness(setup: SelfHostedSetupRow) -> tuple[ColumnElement[bool], ...]:
+    return (
+        SelfHostedHarnessModel.harness_origin == setup.harness_origin,
+        SelfHostedHarnessModel.auth_ref == setup.auth_ref,
     )
+
+
+_FOR_TENANT = {"tenant_id", "environment_id"}
+"""What a row is loaded for; the harness's list is the same for everyone."""
+
+
+async def replace_models(
+    session: AsyncSession, setup: SelfHostedSetupRow, rows: Sequence[SelfHostedModelRow]
+) -> None:
+    """Make `rows` the whole list of the setup's harness. Call inside a transaction."""
+    harness = {"harness_origin": setup.harness_origin, "auth_ref": setup.auth_ref}
+    # One writer at a time: two would delete the same rows and then both insert.
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended("harness:" + str(harness), 0)))
+    )
+    await session.execute(delete(SelfHostedHarnessModel).where(*_of_harness(setup)))
     if rows:
         await session.execute(
-            insert(SelfHostedModel),
+            insert(SelfHostedHarnessModel),
             [
-                {**row.model_dump(), **row.model_dump(mode="json", include={"hosts"})}
+                {
+                    **row.model_dump(exclude=_FOR_TENANT),
+                    **row.model_dump(mode="json", include={"hosts"}),
+                    **harness,
+                }
                 for row in rows
             ],
         )
 
 
-async def drop_other_environments(
-    session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
-) -> None:
-    """Delete the tenant's catalog rows of every environment but `environment_id`.
-
-    A setup that moved to another environment leaves the old one's rows nothing reads.
-    Call inside a transaction.
-    """
-    await session.execute(
-        delete(SelfHostedModel).where(
-            SelfHostedModel.tenant_id == tenant_id,
-            SelfHostedModel.environment_id != environment_id,
-        )
-    )
-
-
-async def load_models(
-    session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
-) -> list[SelfHostedModelRow]:
+async def load_models(session: AsyncSession, setup: SelfHostedSetupRow) -> list[SelfHostedModelRow]:
+    """The stored list of the setup's harness, stamped with who asked."""
     rows = await session.scalars(
-        select(SelfHostedModel)
-        .where(
-            SelfHostedModel.tenant_id == tenant_id,
-            SelfHostedModel.environment_id == environment_id,
-        )
-        .order_by(SelfHostedModel.model_id)
+        select(SelfHostedHarnessModel)
+        .where(*_of_harness(setup))
+        .order_by(SelfHostedHarnessModel.model_id)
     )
-    return [SelfHostedModelRow.model_validate(row) for row in rows]
+    names = SelfHostedModelRow.model_fields.keys() - _FOR_TENANT
+    return [
+        SelfHostedModelRow(
+            tenant_id=setup.tenant_id,
+            environment_id=setup.environment_id,
+            **{name: getattr(row, name) for name in names},
+        )
+        for row in rows
+    ]

@@ -399,7 +399,7 @@ async def _recorded_as_gated_for(
     # that one more gated tool; it still proves every card it gated.
     legacy = confirmed | ({"request_channel_backend_switch"} if selection else set[str]())
     before_config = confirmed - {
-        "request_provider_allowlist",
+        "request_selfhosted_models",
         "request_channel_pin",
         "request_channel_pin_clear",
     }

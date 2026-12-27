@@ -165,6 +165,10 @@ POOL_FULL = "pool_full"
 # The query key, `true`, of an events read nobody waits for: the pool manager runs one at a time,
 # in a slot no person needs, else refuses it with `POOL_FULL`. A lone harness ignores it.
 IF_ROOM = "if_room"
+# The capability of answering an events read with `wait_s` at the running turn's next event, or
+# after that many seconds. A harness without it ignores the query and answers at once.
+EVENTS_WAIT = "events_wait"
+EVENTS_WAIT_S = 5
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"

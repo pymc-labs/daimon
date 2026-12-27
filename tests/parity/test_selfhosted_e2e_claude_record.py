@@ -31,7 +31,7 @@ from daimon.core.direct_messages import run_dm_timer
 from daimon.core.mcp_oauth import discovery
 from daimon.core.model_switch import SwitchRefusal
 from daimon.core.scope import ChannelScopeRef, ScopeContext
-from daimon.core.stores import scoped_config_write
+from daimon.core.stores import scoped_config_write, selfhosted_catalog
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, TaskContinuationRow
@@ -46,6 +46,7 @@ from daimon.testing.membership import FixtureMembershipResolver
 from mux.contracts.config import BackendConfig
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.fake_model_server import say
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from . import selfhosted_e2e as kit
@@ -243,6 +244,23 @@ async def _answered_with_its_tools(e2e: E2E, text: str, *, builtins: bool = True
     assert [row.reason for row in await e2e.ledger()] == ["turn_debit"]
 
 
+async def test_a_team_nobody_set_up_replies_on_the_deployments_harness(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no stored setup, the harness settings alone carry the reply, tools and bill."""
+    async with e2e.sessionmaker() as db, db.begin():
+        setup = await selfhosted_catalog.own_setup(db, tenant_id=e2e.tenant_id)
+        assert setup is not None
+        await db.execute(
+            text("DELETE FROM selfhosted_setups WHERE tenant_id = :team"), {"team": e2e.tenant_id}
+        )
+    monkeypatch.setenv("DAIMON_SELFHOSTED__HARNESS_URL", setup.harness_origin)
+    monkeypatch.setenv("DAIMON_SELFHOSTED__ALLOW_INSECURE_HTTP", "true")
+    monkeypatch.setenv("DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY", kit.HARNESS_TOKEN)
+    await _pin(e2e, PLATFORM, CHANNEL)
+    await _replies_with_its_tools(e2e)
+
+
 async def _timer_due(e2e: E2E, parent: str, scope: str) -> TaskContinuationRow:
     """A timer `Writer` set for the Discord member in `parent`, due now."""
     request = ContinuationRequest(
@@ -287,7 +305,6 @@ async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies
                 db,
                 tenant_id=e2e.tenant_id,
                 policy=TenantAccessPolicy(
-                    enabled_backends=("anthropic", "selfhosted"),
                     channel_rules={CHANNEL: ChannelRule(readers="inside")},
                 ),
             )

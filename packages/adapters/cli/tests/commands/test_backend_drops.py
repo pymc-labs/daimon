@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ..harness import build_cli_runtime
 
-pytestmark = pytest.mark.no_cli_local_seed
+pytestmark = [pytest.mark.no_cli_local_seed, pytest.mark.usefixtures("provider_keys")]
 
 
 @pytest.fixture
@@ -93,11 +93,8 @@ async def operator(db_preflight, db_nullpool_engine, db_clean, request):
             ),
         )
         service = make_backend_service(sessions, settings.turn, capture_source=NO_CAPTURE)
-        actor = BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
-        policy = await service.tenant_policy(tenant.id)
-        await service.set_tenant_allowlist(
-            tenant.id, ("anthropic", "openai", "gemini"), policy.revision, actor
-        )
+        BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
+        await service.tenant_policy(tenant.id)
         yield rt, tenant, agent, environment, requests
 
 
@@ -1214,13 +1211,6 @@ async def test_hosts_named_on_the_command_line_hold_the_agent(operator):
     acme = {"slug": "acme-ai", "name": "Acme", "no_retention": True}
     async with rt.sessionmaker.begin() as db:
         await offer_hosted_models(db, tenant.id, {"gateway/a": [acme], "gateway/b": [acme]})
-        principal = await get_or_create_cli_principal(db, tenant_id=tenant.id, os_user="operator")
-    service = make_backend_service(rt.sessionmaker, rt.settings.turn, capture_source=NO_CAPTURE)
-    policy = await service.tenant_policy(tenant.id)
-    actor = BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
-    await service.set_tenant_allowlist(
-        tenant.id, ("anthropic", "selfhosted"), policy.revision, actor
-    )
 
     said = await run(operator, "selfhosted", hosts=["Acme"], hosts_keep_no_data=True)
     assert "Who may run it: only Acme, while they keep no data" in said

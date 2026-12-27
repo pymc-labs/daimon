@@ -21,6 +21,7 @@ from daimon.adapters.cli.commands.defaults import (
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
+from daimon.core.defaults.owned import NoKeyedProvider
 from daimon.core.defaults.provisioning import archive_tenant
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.errors import DefaultsError
@@ -136,15 +137,11 @@ def _run_defaults_apply(rt: CliRuntime) -> str:
     return buf.getvalue()
 
 
-@pytest.mark.parametrize("setup", [None, object()], ids=["no_setup", "selfhosted_setup"])
-def test_defaults_apply_with_no_provider_key_runs_only_on_a_selfhosted_setup(
-    monkeypatch: pytest.MonkeyPatch, setup: object | None
+@pytest.mark.parametrize("model", [None, ModelRef(provider=LOOP.provider, id="gw/a")])
+def test_defaults_apply_with_no_provider_key_runs_only_on_a_selfhosted_model(
+    monkeypatch: pytest.MonkeyPatch, model: ModelRef | None
 ) -> None:
-    """Keyless: a local self-hosted setup runs the defaults on it; without one, nothing can."""
-    from daimon.core.stores import selfhosted_catalog
-
-    for env in DEFAULT_KEY_ENV.values():
-        monkeypatch.delenv(env, raising=False)
+    """Keyless: a self-hosted model runs the defaults; without one, nothing can."""
     calls: list[Path] = []
 
     async def no_renames(*_args: Any, **_kwargs: Any) -> ApplyReport:
@@ -154,29 +151,25 @@ def test_defaults_apply_with_no_provider_key_runs_only_on_a_selfhosted_setup(
         calls.append(root)
         return ApplyReport()
 
-    async def get_setup(_session: Any, *, tenant_id: uuid.UUID) -> object | None:
+    async def keyless_model(_sessions: Any, tenant_id: uuid.UUID) -> ModelRef:
         assert tenant_id == derive_tenant_uuid(platform="cli", workspace_id="local")
-        return setup
-
-    @asynccontextmanager
-    async def no_db() -> AsyncIterator[None]:
-        yield None
+        if model is None:
+            raise NoKeyedProvider("Set a key.")
+        return model
 
     monkeypatch.setattr(cmd_mod, "rename_selfhosted_defaults", no_renames)
     monkeypatch.setattr(cmd_mod, "apply_defaults", fake_apply)
-    monkeypatch.setattr(selfhosted_catalog, "get_setup", get_setup)
+    monkeypatch.setattr(cmd_mod, "keyless_model", keyless_model)
     rt = _keyless_runtime()
-    object.__setattr__(rt, "sessionmaker", no_db)
+    object.__setattr__(rt, "sessionmaker", None)
     object.__setattr__(rt, "anthropic", None)
 
     out = _run_defaults_apply(rt)
 
-    if setup is None:
-        assert calls == [] and "or run `daimon selfhosted init`" in out, (
-            "a keyless install without a setup is told what to configure"
-        )
+    if model is None:
+        assert calls == [] and "Set a key." in out, "it is told what to configure"
     else:
-        assert calls == [Path("unused")] and "nothing to run" not in out, "it runs on the setup"
+        assert calls == [Path("unused")] and "skipped" not in out, "it runs on the model"
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
@@ -200,7 +193,7 @@ def test_defaults_apply_runs_with_only_a_non_anthropic_key(
     out = _run_defaults_apply(rt)
 
     assert calls == [Path("unused")], "the defaults are applied on a non-Anthropic key alone"
-    assert "nothing to run" not in out
+    assert "skipped" not in out
 
 
 def _managed_spec(name: str) -> AgentSpec:
@@ -251,7 +244,7 @@ def test_defaults_apply_when_no_key_then_skips_anthropic_and_renames_selfhosted(
     )
 
     out = buf.getvalue()
-    assert "no Anthropic, OpenAI or Gemini key or self-hosted setup is configured" in out, out
+    assert "No provider can run an agent yet" in out, out
     assert "renamed" in out, f"the report lists the self-hosted rename: {out}"
 
     async def names() -> list[str]:

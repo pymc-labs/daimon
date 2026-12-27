@@ -5,20 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
+import structlog
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime, persisted_cursor
+from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from mux.drivers.selfhosted import HarnessConfig
 
 PROFILE = SELFHOSTED.profile
+log = structlog.get_logger(__name__)
 #: All the time an old session's files get to be read (`reading_runtime`).
 READING_S = 30
 
@@ -79,8 +83,13 @@ def host_tool_policy(
 def merge_tool_policy(
     original: JsonValue,
     host: Mapping[str, Literal["auto", "ask", "deny"]],
+    *,
+    carded: Collection[str] = (),
 ) -> dict[str, JsonValue]:
-    """Combine effective permissions, including wildcard defaults, without widening."""
+    """Combine effective permissions, including wildcard defaults, without widening.
+
+    `carded` names the signed servers, where the relay posts Daimon's own card before a call
+    that needs one: the harness asks nothing there, so a person is asked once."""
     if not isinstance(original, dict):
         raise ValueError("invalid driver tool policy")
     rank = {"auto": 0, "ask": 1, "deny": 2}
@@ -91,9 +100,13 @@ def merge_tool_policy(
             raise ValueError("invalid driver permission")
         return value
 
-    return {
+    merged = {
         key: max((permission(original, key), permission(host, key)), key=rank.__getitem__)
         for key in original.keys() | host.keys()
+    }
+    return {
+        key: "auto" if each == "ask" and key.partition("/")[0] in carded else each
+        for key, each in merged.items()
     }
 
 
@@ -242,8 +255,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     transport_high_water: dict[str, int] = {}
     history_floors: dict[tuple[str, str | None], int] = {}
     ended_turns: set[str] = set()
+    started, stage_ms = perf_counter(), dict[str, float]()
+    mark = stage_timer(stage_ms)
     agent_policy: dict[str, JsonValue] = {}
     host_policy: dict[str, Literal["auto", "ask", "deny"]] = {}
+    signed_servers: frozenset[str] = frozenset()
 
     def left_s() -> float:
         """What is left of the reply's time limit, the one its place sets for every agent."""
@@ -259,7 +275,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             )
 
     async def plan(preparation: ProviderPreparationRequest) -> SessionSpec:
-        nonlocal config, prepared_tools, prepared_spec, environment_pin, host_policy
+        nonlocal config, prepared_tools, prepared_spec, environment_pin, host_policy, signed_servers
         if preparation.admission.backend_revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
         check(preparation.admission.backend_revision, preparation.scope)
@@ -390,9 +406,16 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         )
         from daimon.core.connector_relay import harness_connectors
         from daimon.core.features.snapshot import deployment_on
+        from daimon.core.mcp_identity import identity_relay_urls
 
         relay_on = deployment_on(settings, "mcp_connector_relay", request.platform)
-        relayed = frozenset(harness_connectors(agent.spec)) if relay_on else frozenset[str]()
+        connectors = harness_connectors(agent.spec) if relay_on else {}
+        relayed = frozenset(connectors)
+        signed_servers = frozenset(
+            name
+            for name, connector in connectors.items()
+            if identity_relay_urls((connector.url,), public_url=str(public_url))
+        )
         prepared_tools = await asyncio.to_thread(
             build_turn_tools,
             daimon_mcp_url=str(public_url),
@@ -439,6 +462,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
     async def mint_reply_credential() -> MintedMcpAuthorization:
         """This reply's MCP credential: its limits, valid to its deadline at most."""
+        from daimon.core.lead_intake_execution import current_routine_fire
         from daimon.core.turn.runtime_manifest import caller_scope
         from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
         from daimon.core.turn.template_mcp import (
@@ -466,6 +490,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             answering_agent_id=request.admission.agent.id if agent_origin else None,
             host_builtins=host_builtins_allowed(),
             workflow_execution=current_workflow_step(),
+            routine_fire=current_routine_fire(),
             isolated=not request.admission.toolset.daimon_tools,
         )
 
@@ -550,7 +575,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         for name in names:
                             if name not in BUILTIN_TOOLS:
                                 effective_host_policy.setdefault(name, "ask")
-                    body["tool_policy"] = merge_tool_policy(original_policy, effective_host_policy)
+                    body["tool_policy"] = merge_tool_policy(
+                        original_policy,
+                        effective_host_policy,
+                        # Unattended, Daimon's decider answers first and the relay after it.
+                        carded=() if unattended_execution.get() else signed_servers,
+                    )
                 from daimon.core.turn.persistence import current_persistence
 
                 active = current_persistence.get()
@@ -623,6 +653,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 )
                 if not finalized:
                     client, transport_impl, own = own, transport, None
+            sends = method == "POST" and route == "/v0/turns"
+            if sends:
+                mark("prepare")
             try:
                 result = await transport.request(
                     method,
@@ -638,6 +671,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             finally:
                 if own is not None:
                     await own.aclose()
+            if sends:
+                mark("send")
             if method == "GET" and "/events?" in path:
                 await reconcile_receipts(session_id, result)
             return result
@@ -727,9 +762,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             record=lambda value: record(value, binding_id),
             turn_id=None if active_turn is None else active_turn[1],
         )
-        ended_turns.update(
-            event.turn_id for event in events if event.seq > after and event.type == "turn_ended"
-        )
+        fresh = [event for event in events if event.seq > after]
+        ended_turns.update(event.turn_id for event in fresh if event.type == "turn_ended")
+        types = {event.type for event in fresh}
+        if "model_request_started" in types and "model_start" not in stage_ms:
+            mark("model_start")
+        if types & {"agent_message_delta", "agent_message"} and "first_text" not in stage_ms:
+            mark("first_text")
+        if "turn_ended" in types:
+            mark("end")
 
     def transport(configured: ConfigRevision, authorized: Scope) -> ConfiguredTransport:
         check(configured, authorized)
@@ -835,6 +876,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 minted = None
         except Exception:
             logging.getLogger(__name__).warning("self-hosted MCP token revocation failed")
+        if active_turn is not None and not finalized:
+            mark("close")
+            log.info(
+                "turn.selfhosted_timing",
+                session_id=active_turn[0],
+                turn_id=active_turn[1],
+                total_ms=elapsed_ms(started),
+                stage_ms=stage_ms,
+            )
         finalized = True
         if client is not None:
             try:

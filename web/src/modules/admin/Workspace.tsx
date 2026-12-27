@@ -6,7 +6,7 @@ import { QueryState } from "@/components/QueryState"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { api } from "@/lib/api"
 import { useChatAgents } from "@/lib/hooks"
-import { Access, Providers } from "./Access"
+import { Access, SelfHostedModels } from "./Access"
 import { WorkspaceDm } from "./DirectMessages"
 import type { SettingsPatch, WorkspaceSettings } from "./types"
 
@@ -57,7 +57,7 @@ function Settings({ s }: { s: WorkspaceSettings }) {
         ),
       }]} />
       <Access access={s.access} save={save.mutate} />
-      {s.providers && <Providers providers={s.providers} save={save.mutate} />}
+      {s.selfhosted_models && <SelfHostedModels models={s.selfhosted_models} save={save.mutate} />}
       <WorkspaceDm />
     </div>
   )

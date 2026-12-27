@@ -154,6 +154,22 @@ def test_host_policy_keeps_stricter_agent_and_operator_rules():
     )
 
 
+def test_a_signed_servers_calls_are_asked_by_daimons_card_alone():
+    from daimon.core.turn.selfhosted_deployment import merge_tool_policy
+
+    merged = merge_tool_policy(
+        {"records/drop": "deny", "records/write": "ask"},
+        {"records/*": "ask", "reports/*": "ask"},
+        carded={"records"},
+    )
+    assert merged == {
+        "records/drop": "deny",
+        "records/write": "auto",
+        "records/*": "auto",
+        "reports/*": "ask",
+    }
+
+
 def test_host_policy_asks_publishing_and_rule_tools():
     from daimon.core.tool_safety import PUBLISH_TOOLS, ToolSafetyPolicy
     from daimon.core.turn.selfhosted_deployment import host_tool_policy

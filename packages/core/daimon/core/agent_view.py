@@ -78,7 +78,7 @@ from daimon.core.stores.domain import AgentBackendRevision, HostRule
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.thread_models import agent_effort
+from daimon.core.thread_models import agent_effort, model_label
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
@@ -477,7 +477,7 @@ def summary_of(view: AgentView, *, draft_changes: int, runs_in: Sequence[str]) -
         spend_estimated=view.spend_estimated,
         can_edit=view.can_edit,
         draft_changes=draft_changes,
-        model_label=model_choice_id({"id": view.model.id, "speed": view.model.speed}),
+        model_label=model_label(model_choice_id({"id": view.model.id, "speed": view.model.speed})),
         backend=view.model.backend,
         runs_in=[kind for kind in _RUNS_IN if kind in runs_in],
     )

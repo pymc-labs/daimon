@@ -33,9 +33,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import scoped_config_write, tenant_ledger
 from daimon.core.stores.access_policy import (
-    load_access_policy,
     policy_write_transaction,
-    set_access_policy,
 )
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import set_provision_status
@@ -291,6 +289,7 @@ async def ingress(
         await client.close()
 
 
+@pytest.mark.usefixtures("provider_keys")
 @pytest.mark.parametrize("backend", ["anthropic", "openai", "gemini"])
 async def test_real_forbidden_path(ingress: OwnedIngress, backend: Provider) -> None:
     hook, overwrite = await configured_hook(ingress, backend)
@@ -337,15 +336,6 @@ async def ready_hook(
     async with policy_write_transaction(
         ingress.bot.runtime.sessionmaker, tenant_id=ingress.tenant_id
     ) as session:
-        policy = await load_access_policy(session, tenant_id=ingress.tenant_id)
-        if backend not in policy.enabled_backends:
-            await set_access_policy(
-                session,
-                tenant_id=ingress.tenant_id,
-                policy=type(policy).model_validate(
-                    {**policy.model_dump(), "enabled_backends": (*policy.enabled_backends, backend)}
-                ),
-            )
         await set_channel_backend(
             session,
             channel_ref(ingress.tenant_id, "discord", "101"),
@@ -537,6 +527,7 @@ async def test_every_database_bind_is_refused_before_connection(
         await foreign.dispose()
 
 
+@pytest.mark.usefixtures("provider_keys")
 @pytest.mark.parametrize("backend", ["anthropic", "openai", "gemini"])
 async def test_default_host_naming_post_is_present_and_excluded(
     ingress: OwnedIngress, backend: Provider

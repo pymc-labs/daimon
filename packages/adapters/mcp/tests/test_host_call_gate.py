@@ -550,10 +550,10 @@ _GATED_ARGS = {
     # What these cards need to read as a configuration change.
     "request_channel_pin": {"preview_digest": _DIGEST, "expected_revision": 0, "model": "m"},
     "request_channel_pin_clear": {"preview_digest": _DIGEST, "expected_revision": 1},
-    "request_provider_allowlist": {
+    "request_selfhosted_models": {
         "preview_digest": _DIGEST,
         "expected_revision": "r1",
-        "providers": ["openai"],
+        "models": ["openai/*"],
     },
 }
 

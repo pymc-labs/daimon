@@ -339,7 +339,7 @@ async def _state(
 ) -> None:
     preview = await service.preview_settings(agent, settings)
     if not preview.allowed:
-        raise AgentBackendRefused("backend_not_allowed", provider=preview.target_backend)
+        raise AgentBackendRefused("provider_not_configured", provider=preview.target_backend)
     await service.set_settings(agent, settings, preview.setting_revision, backend)
 
 

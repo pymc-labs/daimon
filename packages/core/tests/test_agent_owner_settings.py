@@ -24,6 +24,8 @@ from mux.contracts.config import BackendConfig, CapabilityRequirement
 from mux.contracts.ids import ChannelRef
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 REQUIRES_MULTIAGENT = {"multiagent": CapabilityRequirement(level="required")}
 REQUIRES_TOOLS = {"tool_loop": CapabilityRequirement(level="required")}
 
@@ -64,10 +66,7 @@ async def people(db_preflight: DatabasePreflight, db_committing_engine: AsyncEng
                 owner_account_id=stranger.id,
                 source="admin_assigned",
             )
-    policy = await service.tenant_policy(tenant.id)
-    await service.set_tenant_allowlist(
-        tenant.id, ("anthropic", "openai", "gemini"), policy.revision, actors["admin"]
-    )
+    await service.tenant_policy(tenant.id)
     return service, agent, actors, sessions
 
 
@@ -118,9 +117,7 @@ async def test_the_owner_can_not_change_tenant_settings(people) -> None:
     service, agent, actors, _ = people
     policy = await service.tenant_policy(agent.tenant_id)
     with pytest.raises(AgentBackendRefused, match="admin required"):
-        await service.set_tenant_allowlist(
-            agent.tenant_id, ("anthropic",), policy.revision, actors["owner"]
-        )
+        await service.set_selfhosted_models(agent.tenant_id, None, policy.revision, actors["owner"])
 
 
 @pytest.mark.parametrize("trust", ["via_agent_key", "client"])

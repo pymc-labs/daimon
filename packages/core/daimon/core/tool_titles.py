@@ -289,7 +289,7 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "request_channel_pin": "Ask to change a channel's model",
     "request_channel_pin_clear": "Ask to reset a channel's model",
     "request_github_access": "Ask for GitHub access",
-    "request_provider_allowlist": "Ask to change allowed models",
+    "request_selfhosted_models": "Ask to change the self-hosted models",
     "restore_library_skill_version": "Restore an older skill version",
     "resume_watch": "Resume a watch",
     "resync_agent_skills": "Refresh an agent's skills",

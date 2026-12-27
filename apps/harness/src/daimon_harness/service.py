@@ -32,6 +32,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    EVENTS_WAIT,
+    EVENTS_WAIT_S,
     MODEL_INCOMPLETE,
     OPEN_EVENT_TYPES,
     THREAD_TOO_LONG,
@@ -150,6 +152,7 @@ CAPABILITIES = frozenset(
     {
         "command_limit",
         "deny_message",
+        EVENTS_WAIT,
         "file_parts",
         "keys_file",
         "open_events",
@@ -541,6 +544,11 @@ class Supervisor:
         if owner is not None and (owner.cancelled() or owner.exception() is not None):
             self.tasks.pop(turn_id, None)
 
+    def notify(self) -> None:
+        """Wake every reader waiting on the `changed` it took before it looked."""
+        self.changed.set()
+        self.changed = asyncio.Event()
+
     def busy(self) -> bool:
         """A turn is running; one parked on an approval or host call is not. Nor is a stopped
         request's cost still being looked up: a stop leaves it to the next start."""
@@ -570,7 +578,7 @@ class Supervisor:
                 thread_id: str | None = error.thread_id,
             ) -> None:
                 await self.io(self.durable_append, request, kind, data, thread_id)
-                self.changed.set()
+                self.notify()
                 if kind == "usage":
                     self.keep_looking(request, data, thread_id)
 
@@ -600,7 +608,7 @@ class Supervisor:
 
         async def emit(kind: EventType, data: dict[str, JsonValue]) -> None:
             await self.io(self.durable_append, request, kind, data, thread_id)
-            self.changed.set()
+            self.notify()
 
         keep_looking(provider, self.provider_keys.get(provider.id, {}), emit, usage, age)
 
@@ -643,7 +651,7 @@ class Supervisor:
                         }
                     )
                 )
-        self.changed.set()
+        self.notify()
 
     def turn_timeout(self, request: TurnRequest) -> asyncio.Timeout:
         return asyncio.timeout(request.limits.deadline_s)
@@ -715,7 +723,7 @@ class Supervisor:
                     # Release owner finalization, but keep supervising its tail.
                     self.cleanup_failures.pop(turn_id, None)
                     result.set_result(None)
-                    self.changed.set()
+                    self.notify()
                 # Worker verification success is never an owner-tail failure.
                 # The owner can still have several bounded durable commits.
                 if owner is not None:
@@ -751,7 +759,7 @@ class Supervisor:
                     self.cleanup_failures.pop(turn_id, None)
                     if self.session_mode == "single":
                         self.refresh_unhealthy()
-                    self.changed.set()
+                    self.notify()
                     return
                 # Retain the lease and retry journal finalization too. A failed
                 # terminal write must not strand a sealed conversation forever.
@@ -777,7 +785,7 @@ class Supervisor:
                 self.cleanup_failures.pop(turn_id, None)
                 if self.session_mode == "single":
                     self.refresh_unhealthy()
-                self.changed.set()
+                self.notify()
                 return
 
     def close_unseen(self, request: TurnRequest, message: str, *, later: bool = False) -> None:
@@ -1056,7 +1064,7 @@ class Supervisor:
         data: dict[str, JsonValue] = {"outcome": "interrupted", "reason": reason}
         snapshot = await self.io(self.durable_append, request, "turn_ended", data)
         self.schedule_checkpoint(request.session_id, snapshot)
-        self.changed.set()
+        self.notify()
 
     async def write_ahead(self, request: TurnRequest) -> None:
         if self.checkpoints is None:
@@ -1104,11 +1112,11 @@ class Supervisor:
                 self.keep_looking(request, data, thread_id)
             if kind == "turn_ended":
                 self.schedule_checkpoint(request.session_id, snapshot)
-            self.changed.set()
+            self.notify()
 
         async def deliver(input_id: str) -> None:
             await self.io(self.journal.deliver_input, request, input_id, request.open_events)
-            self.changed.set()
+            self.notify()
 
         async def park(history: list[JsonValue], parked: Parked) -> None:
             redacted = cast(list[JsonValue], redact(history, credentials))
@@ -1263,7 +1271,7 @@ class Supervisor:
                 finally:
                     self.stops.pop(request.turn_id, None)
                     credentials.clear()
-                    self.changed.set()
+                    self.notify()
 
             finalization = asyncio.create_task(finalize())
             try:
@@ -1281,7 +1289,7 @@ class Supervisor:
                     self.contexts.pop(request.turn_id, None)
                 elif context is not None:
                     asyncio.get_running_loop().call_soon(self.start_cleanup, request.turn_id)
-                self.changed.set()
+                self.notify()
 
     async def submit(
         self, request: TurnRequest, mcp_authorization: str | None = None, after_seq: int = 0
@@ -1358,7 +1366,7 @@ class Supervisor:
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
         after = 0
         while True:
-            self.changed.clear()
+            changed = self.changed
             try:
                 await self.ensure_session(request.session_id)
             except HarnessError as exc:
@@ -1382,7 +1390,7 @@ class Supervisor:
             events = await self.io(self.journal.events, request.session_id, after)
             if not events and not complete:
                 try:
-                    await asyncio.wait_for(self.changed.wait(), timeout=15)
+                    await asyncio.wait_for(changed.wait(), timeout=15)
                 except TimeoutError:
                     yield ": keepalive\n\n"
                 continue
@@ -1599,12 +1607,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if loop == "pi" and not test_mode:
-            await check_pi_version(pi_binary)
         with (supervisor.journal.root / "process.lock").open("a") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not test_mode:
-                await asyncio.to_thread(
+                sweep = asyncio.to_thread(
                     subprocess.run,
                     [sys.executable, "-I", str(Path(__file__).with_name("startup_sweep.py"))],
                     user=0,
@@ -1616,6 +1622,10 @@ def create_app(
                     stderr=subprocess.DEVNULL,
                     timeout=10,
                     check=True,
+                )
+                # The sweep leaves the service's own user alone, so both run at once.
+                await asyncio.gather(
+                    sweep, *([check_pi_version(pi_binary)] if loop == "pi" else [])
                 )
             completions.recover()
             if supervisor.checkpoints is None:
@@ -1895,7 +1905,10 @@ def create_app(
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
         context_session_id: Annotated[str | None, Query(alias="session_id")] = None,
         replay_after_seq: Annotated[int | None, Query(ge=0, le=MAX_CURSOR)] = None,
+        wait_s: Annotated[float, Query(ge=0, le=EVENTS_WAIT_S)] = 0,
     ) -> EventsResponse:
+        """The events after a cursor. With `wait_s`, while a turn runs and has written none yet,
+        the answer waits that long for the next one."""
         if context_session_id is not None and context_session_id != session_id:
             raise HTTPException(status_code=409, detail="session_mismatch")
         try:
@@ -1915,15 +1928,18 @@ def create_app(
                 await supervisor.io(supervisor.journal.bind_session, session_id)
             except ConflictError as exc:
                 raise HTTPException(status_code=409, detail="session_bound") from exc
-        complete = await supervisor.io(supervisor.journal.complete, session_id)
-        return EventsResponse(
-            events=await supervisor.io(
-                supervisor.journal.events,
-                session_id,
-                after_seq if replay_after_seq is None else min(after_seq, replay_after_seq),
-            ),
-            complete=complete,
-        )
+        start = after_seq if replay_after_seq is None else min(after_seq, replay_after_seq)
+        clock = asyncio.get_running_loop().time
+        until = clock() + wait_s
+        while True:
+            changed = supervisor.changed
+            complete = await supervisor.io(supervisor.journal.complete, session_id)
+            found = await supervisor.io(supervisor.journal.events, session_id, start)
+            left = until - clock()
+            if found or complete or left <= 0 or not supervisor.busy():
+                return EventsResponse(events=found, complete=complete)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(changed.wait(), left)
 
     async def output_sandbox(
         session_id: str, context_session_id: str | None, after_seq: int
@@ -2119,7 +2135,8 @@ def create_app(
                     raise HTTPException(status_code=422, detail="Cancel body must be empty")
                 return JSONResponse((await cancel(turn_id, context_id, cursor)).model_dump())
             if method == "GET" and (match := re.fullmatch(r"/v0/sessions/([^/]+)/events", path)):
-                if set(route.query) - {"after_seq", "session_id", "replay_after_seq"}:
+                # Answered at once, whatever `wait_s` says.
+                if set(route.query) - {"after_seq", "session_id", "replay_after_seq", "wait_s"}:
                     raise HTTPException(status_code=422, detail="Unexpected query parameters")
                 raw_after = route.query.get("after_seq", 0)
                 if isinstance(raw_after, bool) or not isinstance(raw_after, (str, int)):

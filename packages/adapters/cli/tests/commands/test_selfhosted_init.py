@@ -218,13 +218,7 @@ def _stored(sessions, tenant_id):
     async def read():
         async with sessions() as db:
             setup = await selfhosted_catalog.get_setup(db, tenant_id=tenant_id)
-            models = (
-                []
-                if setup is None
-                else await selfhosted_catalog.load_models(
-                    db, tenant_id=tenant_id, environment_id=setup.environment_id
-                )
-            )
+            models = [] if setup is None else await selfhosted_catalog.load_models(db, setup)
             return setup, models
 
     return asyncio.run(read())
@@ -474,27 +468,6 @@ def test_init_repeats_in_place_and_follows_a_changed_default(cli_db, harness):
         return (await SelfHostedAgents(cli_db).resolve(scope, setup.agent_id)).spec.model.id
 
     assert asyncio.run(agent_model()) == ASTRA, "the agent record follows the default"
-
-
-def test_init_notes_a_provider_list_that_leaves_selfhosted_out(cli_db, harness):
-    from daimon.core.stores.access_policy import set_access_policy
-
-    (tenant,) = _seed_tenants(cli_db, 1)
-
-    async def restrict():
-        from daimon.core.access_policy import TenantAccessPolicy
-
-        async with cli_db.begin() as db:
-            await set_access_policy(
-                db,
-                tenant_id=tenant,
-                policy=TenantAccessPolicy.model_validate({"enabled_backends": ["anthropic"]}),
-            )
-
-    asyncio.run(restrict())
-    result = CliRunner().invoke(app, _args("--default-model", FLASH))
-    assert result.exit_code == 0, result.output
-    assert "to do: An admin must add selfhosted" in result.stdout
 
 
 def _agent_backend(sessions, tenant_id, agent_id):
@@ -892,29 +865,6 @@ def test_init_reports_an_agent_it_cannot_move_and_keeps_the_rest(cli_db, harness
     assert setup is not None and len(models) == 2, "the setup stands"
 
 
-def test_init_does_not_move_agents_while_the_provider_list_leaves_selfhosted_out(cli_db, harness):
-    from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
-
-    (tenant,) = _seed_tenants(cli_db, 1)
-
-    async def restrict():
-        async with cli_db.begin() as db:
-            await set_access_policy(
-                db,
-                tenant_id=tenant,
-                policy=TenantAccessPolicy.model_validate({"enabled_backends": ["anthropic"]}),
-            )
-
-    asyncio.run(restrict())
-    _research_on_openai(cli_db, tenant)
-    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--agent", "research"))
-    assert result.exit_code == 1
-    assert "to do: An admin must add selfhosted" in result.stdout
-    assert "to do: Move research yourself" in result.stdout
-    assert _audited(cli_db, tenant) == [], "nothing was switched"
-
-
 @pytest.mark.parametrize(
     "flag",
     ["--auth-mode", "--transport", "--agent-name", "--project-endpoint", "--environment-name"],
@@ -941,7 +891,7 @@ def test_init_refuses_a_health_answer_that_is_not_a_harness(cli_db, harness):
     assert _stored(cli_db, tenant) == (None, []) and _records(cli_db, tenant) == []
 
 
-def test_init_leaves_no_rows_of_a_replaced_environment_and_none_of_another_tenant(cli_db, harness):
+def test_init_serves_the_new_list_and_leaves_another_tenants_setup(cli_db, harness):
     first, other = _seed_tenants(cli_db, 2)
     runner = CliRunner()
     assert (
@@ -960,7 +910,7 @@ def test_init_leaves_no_rows_of_a_replaced_environment_and_none_of_another_tenan
         ).exit_code
         == 0
     )
-    before = _stored(cli_db, other), _audited(cli_db, other), _records(cli_db, other)
+    before = _stored(cli_db, other)[0], _audited(cli_db, other), _records(cli_db, other)
 
     one = runner.invoke(app, _args("--default-model", FLASH, "--tenant-id", str(first)))
     assert one.exit_code == 0, one.output
@@ -982,17 +932,11 @@ def test_init_leaves_no_rows_of_a_replaced_environment_and_none_of_another_tenan
     setup, models = _stored(cli_db, first)
     assert setup is not None and setup.environment_id != old.environment_id
     assert [m.model_id for m in models] == [ASTRA]
-
-    async def left_over():
-        async with cli_db() as db:
-            return await selfhosted_catalog.load_models(
-                db, tenant_id=first, environment_id=old.environment_id
-            )
-
-    assert asyncio.run(left_over()) == [], "the replaced environment's rows are gone"
-    assert (_stored(cli_db, other), _audited(cli_db, other), _records(cli_db, other)) == before, (
-        "the other tenant's setup, catalog, records and audit trail are untouched"
-    )
+    assert (
+        _stored(cli_db, other)[0],
+        _audited(cli_db, other),
+        _records(cli_db, other),
+    ) == before, "the other tenant's setup, records and audit trail are untouched"
 
 
 @pytest.mark.parametrize("option", ["--auth-ref", "--harness-url"])

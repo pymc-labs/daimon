@@ -23,6 +23,7 @@ from typing import Any, Literal
 import httpx
 import pytest
 import uvicorn
+from daimon.testing.eventually import eventually
 from daimon_harness import pool as pool_module
 from daimon_harness.auth import Authenticator
 from daimon_harness.catalog import Catalog
@@ -32,6 +33,7 @@ from daimon_harness.pool import (
     BUSY_GRACE_S,
     GENERATION_KEEP_S,
     MODEL_REQUESTS,
+    SPARE_KEEP_S,
     Pool,
     PoolConfig,
     _every,
@@ -80,6 +82,7 @@ api = "chat_completions"
 base_url = "http://upstream.test/v1"
 key_env = "LOCAL_KEY"
 headers = { x-extra = "operator-header-cdef" }
+quiet_efforts = { tiny = "none" }
 price = "free"
 [[provider.model]]
 id = "tiny"
@@ -233,7 +236,7 @@ class Setup:
 def root() -> Iterator[Path]:
     # Short: a Unix socket path must fit in 108 bytes.
     path = Path(tempfile.mkdtemp(prefix="pool", dir="/tmp"))
-    for name in ("run/shared", "run/conv", "run/named", "checkpoints"):
+    for name in ("run/shared", "run/conv", "run/named", "run/homes", "checkpoints/homes"):
         (path / name).mkdir(parents=True)
     (path / "providers.toml").write_text(PROVIDERS)
     yield path
@@ -521,6 +524,7 @@ async def test_a_container_gets_its_providers_with_no_key_and_loads_them(setup: 
         {},
     ), "the pass-through, the conversation's pool token and no extra header"
     assert registry.default == setup.registry.default
+    assert local.quiet_efforts == {"tiny": "none"}, "a container knows what can skip thinking"
 
     def dated_aside(entry: ModelEntry) -> dict[str, object]:
         return entry.model_dump(mode="json", exclude={"price": {"as_of"}})
@@ -1374,7 +1378,88 @@ async def test_retention_deletes_conversations_unused_for_keep_days(setup: Setup
     await setup.pool.retain()
     assert setup.runtime.volume_keys == {key(1), key(3)}, "running and recent ones stay"
     for directory in ("run/conv", "checkpoints", "run/named"):
-        assert {p.name for p in (setup.root / directory).iterdir()} == {key(1), key(3)}
+        assert {p.name for p in (setup.root / directory).glob("sh-*")} == {key(1), key(3)}
+
+
+async def test_new_conversations_take_the_spare_for_good(root: Path) -> None:
+    """The spare serves one conversation, still does after a manager restart that lost either
+    volume, and an earlier conversation keeps its own container."""
+    async with running(root, spare=1) as setup:
+        await setup.client.get(events(1))
+        await setup.pool.refill()
+        spare = setup.containers.started[-1]
+        assert setup.containers.started == [KEY, spare]
+        await setup.pool.remove(KEY)
+        await setup.client.get(events(1))
+        replies = await asyncio.gather(
+            setup.client.post("/v0/turns?session_id=session-2", json=turn_for(2, "hello")),
+            setup.client.get(events(3)),
+            setup.client.get(events(2)),
+        )
+        assert [reply.status_code for reply in replies] == [200, 200, 200]
+        assert setup.containers.started == [KEY, spare, KEY, key(3)], "one start each, none for 2"
+        assert {s.key for s in setup.containers.seen if "session-2" in s.path} == {spare}
+        assert not setup.pool.spares
+
+        await setup.pool.stop()
+        shutil.rmtree(root / "run" / "homes")
+        (root / "run" / "homes").mkdir()
+        successor = make_pool(root, setup.runtime, setup.clock, setup.upstream, spare=1)
+        await successor.adopt()
+        assert successor.home(key(2), claim=True) == spare
+        assert successor.home(KEY, claim=True) == KEY
+
+
+async def test_a_spare_gives_way_and_leaves_nothing(root: Path) -> None:
+    """A known conversation gets the slot of a spare, started or still starting, before any
+    conversation loses its container; a spare is never the only slot."""
+    async with running(root, spare=1, max_running=2) as setup:
+        await setup.client.get(events(1))
+        await setup.client.get(events(2))
+        await setup.pool.remove(KEY)
+        await setup.pool.refill()
+        await setup.client.get(events(1))
+        assert set(setup.runtime.containers) == {KEY, key(2)}, "the spare made room"
+
+        await setup.pool.remove(KEY)
+
+        async def spare_never_ready(
+            started: str, env: Mapping[str, str]
+        ) -> Callable[[], Awaitable[None]]:
+            setup.containers.broken = started != KEY
+            return await setup.containers.launch(started, env)
+
+        setup.runtime.launcher = spare_never_ready
+        refill = asyncio.create_task(setup.pool.refill())
+
+        async def starting() -> bool:
+            return len(setup.runtime.containers) == 2
+
+        assert await eventually(starting)
+        assert (await setup.client.get(events(1))).status_code == 200
+        await refill
+        assert set(setup.runtime.containers) == {KEY, key(2)}
+        assert setup.runtime.volume_keys == {KEY, key(2)}, "a spare nobody took leaves no volume"
+        assert {p.name for p in (root / "run" / "conv").iterdir()} == {KEY, key(2)}
+        assert not setup.pool.spares
+    async with running(root, spare=1, max_running=1) as setup:
+        await setup.pool.refill()
+        assert setup.containers.started == []
+
+
+async def test_a_full_pool_frees_a_slot_for_a_spare_sooner(root: Path) -> None:
+    async with running(root, spare=1, max_running=2) as setup:
+        await setup.client.get(events(1))
+        await setup.client.get(events(2))
+        setup.clock.now += setup.pool.config.idle_s / 3 + 1
+        await setup.pool.reap()
+        assert set(setup.runtime.containers) == {key(2)}, "only the longest idle one"
+        await setup.pool.refill()
+        (spare,) = setup.pool.spares
+        setup.clock.now += SPARE_KEEP_S + 1
+        await setup.pool.reap()
+        assert setup.runtime.volume_keys == {KEY, key(2)}, "an old spare is replaced"
+        assert spare not in setup.pool.conversations
 
 
 def test_the_pool_secret_is_made_once_and_tokens_are_scoped(root: Path) -> None:
@@ -1417,7 +1502,8 @@ def test_pool_settings_come_from_the_environment() -> None:
             "HARNESS_POOL_EGRESS_ALLOW": "models.internal:8443",
         }
     )
-    assert (config.max_running, config.cpus, config.idle_s) == (8, 0.5, 900)
+    assert (config.max_running, config.cpus, config.idle_s, config.spare) == (8, 0.5, 900, 1)
+    assert PoolConfig.from_env({"HARNESS_POOL_SPARE": "0"}).spare == 0, "0 turns spares off"
     assert config.egress_allow == {("models.internal", 8443)}
     bad_settings = (
         {"HARNESS_POOL_PIDS": "1.5"},

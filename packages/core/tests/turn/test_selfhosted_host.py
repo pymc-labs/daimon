@@ -924,7 +924,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             db,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(
-                enabled_backends=("anthropic", "selfhosted"),
                 # An agent tied to its rooms asks before publishing.
                 agent_channel_pins={"test": (REVISION.channel.channel_id,)}
                 if scenario.startswith("page")
@@ -1120,22 +1119,18 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             entry, tenant_id=TENANT, environment_id=environment.ref.id, now=datetime.now(UTC)
         )
         async with request.deps.sessionmaker() as db, db.begin():
-            await selfhosted_catalog.replace_models(
-                db, tenant_id=TENANT, environment_id=environment.ref.id, rows=[row]
-            )
+            await selfhosted_catalog.replace_models(db, setup, [row])
 
+    setup = SelfHostedSetupRow(
+        tenant_id=TENANT,
+        environment_id=environment.ref.id,
+        agent_id=agent.ref.id,
+        harness_origin="https://harness",
+        auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+        default_model="gpt-6-luna",
+    )
     async with request.deps.sessionmaker() as db, db.begin():
-        await selfhosted_catalog.upsert_setup(
-            db,
-            SelfHostedSetupRow(
-                tenant_id=TENANT,
-                environment_id=environment.ref.id,
-                agent_id=agent.ref.id,
-                harness_origin="https://harness",
-                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
-                default_model="gpt-6-luna",
-            ),
-        )
+        await selfhosted_catalog.upsert_setup(db, setup)
     await store_catalog({})
     if scenario == "harness_off":
         off = Settings(

@@ -25,7 +25,6 @@ from daimon.core.channel_backend import (
     AgentBackendRefused,
     BackendUnsupported,
     agent_selection,
-    backend_is_enabled,
     check_backend,
 )
 from daimon.core.constants import MODEL_DISPLAY_NAMES
@@ -109,7 +108,7 @@ def _runnable(entry: AgentModel, tenant: TenantBackendPolicy | None) -> bool:
     provider = entry.model.provider
     if provider == DEFAULT_BACKEND:
         return True
-    if tenant is None or not backend_is_enabled(provider, tenant.enabled_backends):
+    if tenant is None or provider not in tenant.providers:
         return False
     channel = ChannelRef(tenant_id="catalog", platform="cli", channel_id="catalog")
     try:

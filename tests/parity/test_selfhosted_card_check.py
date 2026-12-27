@@ -47,7 +47,7 @@ CALLERS: dict[str, tuple[dict[str, Any], ...]] = {
     "long_jobs.py": ({"tool_name": "start_long_job"},),
     "graph.py": ({"tool_name": "microsoft_send"},),
     "own_tidy.py": ({"tool_name": "delete_post"},),
-    "provider_config.py": ({"tool_name": "request_provider_allowlist"},),
+    "provider_config.py": ({"tool_name": "request_selfhosted_models"},),
     "skill_uploads.py": ({"tool_name": "add_skill"},),
     "watches.py": ({"tool_name": "create_watch"},),
 }

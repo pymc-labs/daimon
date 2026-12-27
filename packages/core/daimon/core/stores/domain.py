@@ -1568,10 +1568,8 @@ class BackendAgent(_Facts):
 class TenantBackendPolicy(_Facts):
     tenant_id: uuid.UUID
     revision: str
-    enabled_backends: tuple[Provider, ...] = ("anthropic",)
-    # False: the tenant follows the deployment default (`default_enabled_backends`). A snapshot from
-    # before this field reads as an admin's choice, as it was then.
-    explicit: bool = True
+    # What this deployment has configured for the tenant (`provider_keys.team_providers`).
+    providers: tuple[Provider, ...] = ("anthropic",)
     # The self-hosted model globs an admin allows, in order; None allows every offered model.
     selfhosted_models: tuple[str, ...] | None = None
 

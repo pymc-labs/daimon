@@ -82,9 +82,19 @@ export const ENTITY_FALLBACK = { agent: "Deleted agent", channel: "Deleted chann
 const upper = new Set(["gpt", "ai", "llm"])
 const titled = (w: string) => (upper.has(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1))
 
+// How makers of open models write their names; the server's `_gateway_model_name` follows the same rule.
+const written: Record<string, string> = { deepseek: "DeepSeek", glm: "GLM", gpt: "GPT", minimax: "MiniMax", oss: "OSS" }
+/** A self-hosted model without its gateway and maker: "openrouter/z-ai/glm-5.3-flash" is "GLM 5.3 Flash". */
+function gatewayModelLabel(id: string) {
+  const [name = "", variant] = id.slice(id.lastIndexOf("/") + 1).split(":", 2)
+  const said = name.split("-").filter(Boolean).map((w) => written[w] ?? (/^[a-z]?\d+[bk]$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1))).join(" ")
+  return variant ? `${said} (${variant})` : said
+}
+
 /** A model id as people say it: "gpt-5" is "GPT-5", "claude-sonnet-4-5" is "Claude Sonnet 4.5". A known `label` wins. */
 export function modelLabel(id: string, label?: string | null) {
   if (label) return label
+  if (id.includes("/")) return gatewayModelLabel(id)
   const parts: string[] = []
   for (const w of id.replace(/-\d{8}$/, "").split(/[-_]/).filter(Boolean)) {
     const last = parts.length - 1
