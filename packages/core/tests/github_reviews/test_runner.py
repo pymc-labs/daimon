@@ -465,6 +465,77 @@ async def test_resume_budget_excludes_the_current_runs_recorded_cost(world: Worl
     assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
 
 
+async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            environment_id="environment",
+            run_context={"sha": SHA},
+        )
+        assert await store.mark_create_sent(db, ask_id, owner=owner)
+    assert (await world.row(ask_id)).run_context == {"sha": SHA, "create_sent": True}
+    async with world.sm.begin() as db:
+        lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    row = await world.row(ask_id)
+    assert not lost
+    assert (row.state, row.cost_usd, row.cost_estimated) == ("delivering", Decimal(5), True)
+    assert row.cleanup_pending and row.environment_id == "environment"
+    assert row.delivery_kind == "notice" and row.reserved_usd == 0
+    await world.drain(world.runner(Model([])))
+    assert (await world.row(ask_id)).state == "failed"
+    assert "failed" in world.github.comments[100]
+
+
+async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            environment_id="environment",
+            run_context={"sha": SHA, "changed": []},
+        )
+        assert await store.mark_create_sent(db, ask_id, owner=owner)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            run_id="run",
+            run_context={"sha": SHA, "changed": []},
+        )
+    assert (await world.row(ask_id)).run_context == {"sha": SHA, "changed": []}
+
+
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     ask_id = await world.ask()
     editing = asyncio.Event()
@@ -1619,7 +1690,8 @@ async def test_an_uncertain_create_charges_the_reserved_limit(world: World) -> N
 
     class Uncertain(Model):
         async def run(self, order: Order) -> Answer:
-            order.creating()
+            await order.holds("environment", None)
+            await order.creating()
             raise RuntimeError("network response lost during create")
 
     await world.drain(world.runner(Uncertain([])))
@@ -1649,7 +1721,7 @@ async def test_shutdown_during_create_charges_and_cleans_without_restarting(worl
         async def run(self, order: Order) -> Answer:
             self.orders.append(order)
             await order.holds("environment", None)
-            order.creating()
+            await order.creating()
             creating.set()
             await asyncio.Event().wait()
             raise AssertionError("unreachable")

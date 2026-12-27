@@ -144,7 +144,7 @@ class ReviewRunner:
             return
         self.tasks = {key: task for key, task in self.tasks.items() if not task.done()}
         async with self.sm.begin() as db:
-            lost = await store.take_lost(db, now=self.clock())
+            lost = await store.take_lost(db, now=self.clock(), markup=self.settings.billing.markup)
             waiting = await store.queued(db, limit=50)
             delivering = await store.deliveries(db, limit=50)
             cleanup = await store.pending_cleanup(db, limit=50)
@@ -779,7 +779,7 @@ class ReviewRunner:
                 await self.worker.resume(order, current.environment_id, current.run_id)
                 if current.run_id is not None and current.environment_id is not None
                 else await self.worker.run(
-                    replace(order, creating=lambda: self._spending.add(order.ask_id))
+                    replace(order, creating=partial(self._creating, order.ask_id))
                 )
             )
         except NotStarted:
@@ -798,6 +798,12 @@ class ReviewRunner:
         if not owned:
             raise _LostLease
         return answer
+
+    async def _creating(self, ask_id: uuid.UUID) -> None:
+        async with self.sm.begin() as db:
+            if not await store.mark_create_sent(db, ask_id, owner=self.owner):
+                raise _LostLease
+        self._spending.add(ask_id)
 
     async def _ended(self, ask: GithubAskRow, sha: str, outcome: Outcome) -> bool:
         """Say why a run gave no result, and end the ask. False when it gave one."""

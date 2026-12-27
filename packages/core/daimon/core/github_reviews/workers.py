@@ -68,7 +68,7 @@ class Order:
     #: Called once a run that had to wait for room, or might have, is under way.
     started: Callable[[], Awaitable[None]] = _nothing
     #: The create call may have reached the provider even if its answer is lost.
-    creating: Callable[[], None] = lambda: None
+    creating: Callable[[], Awaitable[None]] = _nothing
 
 
 @dataclass(frozen=True)
@@ -168,7 +168,7 @@ class NeonWorker:
                 ],
             }
             try:
-                order.creating()
+                await order.creating()
                 create_started = True
                 made = await transport.create(request)
             except ProviderError as error:

@@ -414,10 +414,34 @@ async def note(
         & GithubAsk.lease_owner.is_(None)
         & GithubAsk.run_id.is_(None)
     )
+    if values.get("run_id") is not None:
+        # A saved provider id resolves the uncertain-create mark atomically.
+        context = values.get("run_context")
+        values["run_context"] = (
+            {key: value for key, value in context.items() if key != "create_sent"}
+            if isinstance(context, dict)
+            else GithubAsk.run_context.op("-")("create_sent")
+        )
     result = await session.execute(
         update(GithubAsk).where(GithubAsk.id == ask_id, state).values(**without_nul(values))
     )
     return bool(cast(CursorResult[Any], result).rowcount)
+
+
+async def mark_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
+    """Persist uncertainty before the external create call can reach the provider."""
+    updated = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.environment_id.is_not(None),
+            GithubAsk.run_id.is_(None),
+        )
+        .values(run_context=GithubAsk.run_context.op("||")({"create_sent": True}))
+    )
+    return bool(cast(CursorResult[Any], updated).rowcount)
 
 
 async def record_run(
@@ -610,7 +634,9 @@ async def finish(
     return bool(cast(CursorResult[Any], done).rowcount)
 
 
-async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRow]:
+async def take_lost(
+    session: AsyncSession, *, now: datetime, markup: Decimal = Decimal(1)
+) -> list[GithubAskRow]:
     """Requeue known provider runs; end only work that never saved a run id."""
     rows = (
         await session.scalars(
@@ -628,6 +654,22 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
             # The live run still holds its full monthly reservation.
             ask.lease_owner = None
             ask.lease_expires_at = None
+            continue
+        if ask.run_context and ask.run_context.get("create_sent") is True:
+            assert ask.lease_owner is not None
+            await charge_reserve(session, ask.id, owner=ask.lease_owner, markup=markup)
+            await save_delivery(
+                session,
+                ask.id,
+                owner=ask.lease_owner,
+                kind="notice",
+                payload={
+                    "body": f"The {'review' if ask.kind == 'review' else 'answer'} failed "
+                    "on our side. Ask again to retry."
+                },
+                result_state="failed",
+                now=now,
+            )
             continue
         ask.state = "failed"
         ask.cleanup_pending = ask.environment_id is not None

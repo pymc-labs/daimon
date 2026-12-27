@@ -269,18 +269,18 @@ async def test_create_boundary_is_after_upload_and_before_provider_create(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     calls: list[str] = []
+
+    async def async_create() -> None:
+        calls.append("create")
+
     google.upload_errors = [ProviderError("overloaded", retryable=True)]
     with pytest.raises(NotStarted):
-        await NeonWorker(google, sm, SETTINGS).run(
-            replace(await order(sm), creating=lambda: calls.append("create"))
-        )
+        await NeonWorker(google, sm, SETTINGS).run(replace(await order(sm), creating=async_create))
     assert calls == []
     google.upload_errors = []
     google.responses = [ProviderError("transient_network", retryable=True)]
     with pytest.raises(ProviderError):
-        await NeonWorker(google, sm, SETTINGS).run(
-            replace(await order(sm), creating=lambda: calls.append("create"))
-        )
+        await NeonWorker(google, sm, SETTINGS).run(replace(await order(sm), creating=async_create))
     assert calls == ["create"]
 
 
