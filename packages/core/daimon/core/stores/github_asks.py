@@ -190,10 +190,17 @@ async def pending_cleanup(session: AsyncSession, *, limit: int) -> list[GithubAs
     return [GithubAskRow.model_validate(row) for row in rows]
 
 
-async def cleaned(session: AsyncSession, ask_id: uuid.UUID) -> None:
+async def cleaned(
+    session: AsyncSession, ask_id: uuid.UUID, *, environment_id: str, run_id: str | None
+) -> None:
     await session.execute(
         update(GithubAsk)
-        .where(GithubAsk.id == ask_id, GithubAsk.cleanup_pending.is_(True))
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.cleanup_pending.is_(True),
+            GithubAsk.environment_id == environment_id,
+            GithubAsk.run_id == run_id,
+        )
         .values(cleanup_pending=False, environment_id=None, run_id=None)
     )
 

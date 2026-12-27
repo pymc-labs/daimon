@@ -192,7 +192,9 @@ class ReviewRunner:
             return
         if await self.worker.clear(ask.environment_id, ask.run_id):
             async with self.sm.begin() as db:
-                await store.cleaned(db, ask.id)
+                await store.cleaned(
+                    db, ask.id, environment_id=ask.environment_id, run_id=ask.run_id
+                )
 
     async def _save_and_deliver(
         self,

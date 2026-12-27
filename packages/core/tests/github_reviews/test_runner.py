@@ -1961,6 +1961,50 @@ async def test_two_sweeps_start_one_cleanup_per_ask(world: World) -> None:
     await runner.wait()
 
 
+@pytest.mark.parametrize("later_environment", ["e1", "e2"])
+async def test_late_cleanup_cannot_clear_a_newer_resource(
+    world: World, later_environment: str
+) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GithubAsk)
+            .where(GithubAsk.id == ask_id)
+            .values(state="queued", environment_id="e1", run_id="r1", cleanup_pending=True)
+        )
+    stale = await world.row(ask_id)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowCleanup(Model):
+        async def clear(self, environment: str, run_id: str | None) -> bool:
+            assert (environment, run_id) == ("e1", "r1")
+            entered.set()
+            await release.wait()
+            return True
+
+    first = world.runner(SlowCleanup([]))
+    second = world.runner(Model([]))
+    old_cleanup = asyncio.create_task(first._cleanup(stale))
+    await asyncio.wait_for(entered.wait(), 1)
+    await second._cleanup(stale)
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db, ask_id, owner=second.owner, now=world.now,
+            max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db, ask_id, owner=second.owner, environment_id=later_environment, run_id="r2"
+        )
+        assert await store.finish(db, ask_id, owner=second.owner, state="failed", now=world.now)
+    release.set()
+    await old_cleanup
+    current = await world.row(ask_id)
+    assert (current.environment_id, current.run_id, current.cleanup_pending) == (
+        later_environment, "r2", True,
+    )
+
+
 async def test_retirement_captures_review_provider_resources(world: World) -> None:
     ask_id = await world.ask()
     async with world.sm.begin() as db:
