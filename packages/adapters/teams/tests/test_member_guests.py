@@ -67,7 +67,7 @@ class Organisation:
             )  # fmt: skip
             await store.add_share(
                 session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
-                state="approved", requested_by=adder.id,
+                requested_by=adder.id,
             )  # fmt: skip
             for user in users:
                 account = await make_account(session, tenant=tenant)
@@ -120,7 +120,7 @@ class Organisation:
         async with self.sessions.begin() as session:
             await store.add_share(
                 session, tenant_id=self.tenant_id, connection_id=self.connection_id,
-                audience="person", person_id=self.people[user].account_id, state="approved",
+                audience="person", person_id=self.people[user].account_id,
                 requested_by=self.adder_id,
             )  # fmt: skip
 
