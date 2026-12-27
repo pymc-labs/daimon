@@ -1,7 +1,8 @@
 """The scheduled clock shift and its suite selection."""
 
-import fnmatch
+import glob
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -13,7 +14,7 @@ from xml.etree import ElementTree
 import pytest
 import yaml
 
-from scripts.ci.clock_ahead import compare, legs
+from scripts.ci.clock_ahead import NOT_JUDGED_MIXED_CLOCK, compare, failing_ids, legs
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,45 +61,84 @@ def test_clock_ahead_defaults_when_no_dispatch_input(monkeypatch: pytest.MonkeyP
 
 
 def test_every_testpath_has_a_clock_leg() -> None:
-    """The matrix must follow new test folders and files in pytest's default selection."""
+    """Shell-expanded leg paths assign each default pytest test file to one suite."""
     config = tomllib.loads((_ROOT / "pyproject.toml").read_text())
     paths = config["tool"]["pytest"]["ini_options"]["testpaths"]
-    targets = {target for leg in legs() for target in str(leg["paths"]).split()}
-    assert targets
+    all_files: set[Path] = set()
     for path in paths:
         files = set((_ROOT / path).rglob("test_*.py")) | set((_ROOT / path).rglob("*_test.py"))
         assert files, f"no tests found under {path}"
-        uncovered = [
-            file.relative_to(_ROOT).as_posix()
-            for file in files
-            if not any(
-                fnmatch.fnmatch(file.relative_to(_ROOT).as_posix(), target)
-                or file.relative_to(_ROOT).as_posix().startswith(target.rstrip("/") + "/")
-                for target in targets
-            )
-        ]
-        assert not uncovered, f"no clock leg covers {path}: {sorted(uncovered)}"
+        all_files.update(files)
+
+    owners: dict[Path, set[str]] = {file: set() for file in all_files}
+    for suite, targets in {str(leg["suite"]): str(leg["paths"]) for leg in legs()}.items():
+        for target in targets.split():
+            matches = [_ROOT / match for match in glob.glob(target, root_dir=_ROOT)]
+            assert matches, f"no shell match for {suite}: {target}"
+            for match in matches:
+                if match.is_dir():
+                    selected = set(match.rglob("test_*.py")) | set(match.rglob("*_test.py"))
+                else:
+                    selected = {match}
+                for file in selected & all_files:
+                    owners[file].add(suite)
+    assert all(len(suites) == 1 for suites in owners.values()), {
+        file.relative_to(_ROOT).as_posix(): sorted(suites)
+        for file, suites in owners.items()
+        if len(suites) != 1
+    }
 
 
 def test_every_suite_has_all_of_its_shards() -> None:
-    groups: dict[str, set[int]] = {}
-    counts: dict[str, set[int]] = {}
+    groups: dict[str, list[dict[str, str | int]]] = {}
     for leg in legs():
-        suite = str(leg["suite"])
-        groups.setdefault(suite, set()).add(int(leg["shard"]))
-        counts.setdefault(suite, set()).add(int(leg["shards"]))
-    for suite, sizes in counts.items():
+        groups.setdefault(str(leg["suite"]), []).append(leg)
+    for suite, suite_legs in groups.items():
+        sizes = {int(leg["shards"]) for leg in suite_legs}
+        paths = {str(leg["paths"]) for leg in suite_legs}
         assert len(sizes) == 1, suite
-        assert groups[suite] == set(range(next(iter(sizes)))), suite
+        assert len(paths) == 1, suite
+        assert sorted(int(leg["shard"]) for leg in suite_legs) == list(range(next(iter(sizes)))), (
+            suite
+        )
 
 
 def test_clock_workflow_is_read_only_and_checks_out_full_history() -> None:
     workflow = yaml.safe_load((_ROOT / ".github/workflows/clock-ahead.yml").read_text())
     assert workflow["permissions"] == {"contents": "read"}
+    plan_step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "legs")
+    assert plan_step["run"] == "python3 scripts/ci/clock_ahead.py matrix"
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
                 assert step["with"]["fetch-depth"] == 0
+
+
+def test_matrix_writes_one_output_line(tmp_path: Path) -> None:
+    output = tmp_path / "github-output"
+    output.touch()
+    result = subprocess.run(
+        [sys.executable, "scripts/ci/clock_ahead.py", "matrix"],
+        cwd=_ROOT,
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert len(output.read_text().splitlines()) == 1
+
+
+def test_clock_workflow_pins_every_third_party_action() -> None:
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/clock-ahead.yml").read_text())
+    uses = [
+        step["uses"] for job in workflow["jobs"].values() for step in job["steps"] if "uses" in step
+    ]
+    assert uses
+    for action in uses:
+        if not action.startswith("./"):
+            assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
 
 
 def test_comparison_uses_real_pytest_junit_reports(
@@ -143,3 +183,39 @@ def test_comparison_uses_real_pytest_junit_reports(
     assert compare(reports[0], reports[1], "sample") == 1
     assert "test_cases::test_future" in summary.read_text()
     assert compare(reports[1], reports[1], "sample") == 0
+
+
+def test_mixed_clock_table_matches_real_junit_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert NOT_JUDGED_MIXED_CLOCK
+    for index, (expected_id, reason) in enumerate(NOT_JUDGED_MIXED_CLOCK.items()):
+        module, test = expected_id.split("::")
+        path = _ROOT / (module.replace(".", "/") + ".py")
+        assert path.is_file(), expected_id
+        assert reason and "\n" not in reason
+        real = tmp_path / f"real-{index}.xml"
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", f"{path}::{test}", f"--junitxml={real}", "-q"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        tree = ElementTree.parse(real)
+        cases = list(tree.getroot().iter("testcase"))
+        assert len(cases) == 1, expected_id
+        case = cases[0]
+        assert all(case.find(result) is None for result in ("failure", "error", "skipped"))
+        assert f"{case.get('classname')}::{case.get('name')}" == expected_id
+
+        case.append(ElementTree.Element("failure"))
+        ahead = tmp_path / f"ahead-{index}.xml"
+        tree.write(ahead)
+        assert failing_ids(ahead) == {expected_id}
+        summary = tmp_path / f"summary-{index}.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        assert compare(real, ahead, "harness") == 0
+        assert "Not judged: mixed clock" in summary.read_text()
+        assert expected_id in summary.read_text()

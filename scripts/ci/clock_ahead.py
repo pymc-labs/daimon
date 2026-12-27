@@ -20,6 +20,14 @@ EXTRA_LEGS: tuple[dict[str, str | int], ...] = (
     {"suite": "notebook-host", "paths": "apps/notebook-host", "shard": 0, "shards": 1},
 )
 
+# Python issues a short-lived certificate under the shifted clock; a Git child checks it today.
+NOT_JUDGED_MIXED_CLOCK: dict[str, str] = {
+    (
+        "apps.harness.tests.test_repository_git::"
+        "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows"
+    ): ("Git checks a Python-generated certificate against the real clock."),
+}
+
 
 def legs() -> list[dict[str, str | int]]:
     """Use CI's suite paths and file shards, plus its separately declared pytest jobs."""
@@ -83,7 +91,8 @@ def failing_ids(report: Path) -> set[str]:
 def compare(real: Path, ahead: Path, suite: str) -> int:
     today = failing_ids(real)
     future = failing_ids(ahead)
-    new = sorted(future - today)
+    new = sorted((future - today) - NOT_JUDGED_MIXED_CLOCK.keys())
+    not_judged = sorted(future & NOT_JUDGED_MIXED_CLOCK.keys())
     lines = [
         f"## Clock ahead: {suite}",
         "",
@@ -97,6 +106,9 @@ def compare(real: Path, ahead: Path, suite: str) -> int:
         lines += [f"- `{test_id}`" for test_id in new]
     else:
         lines += ["No new failures or errors with the clock ahead."]
+    if not_judged:
+        lines += ["", "### Not judged: mixed clock", ""]
+        lines += [f"- `{test_id}` — {NOT_JUDGED_MIXED_CLOCK[test_id]}" for test_id in not_judged]
     summary = "\n".join(lines) + "\n"
     print(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
