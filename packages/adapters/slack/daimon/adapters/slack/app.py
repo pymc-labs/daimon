@@ -1659,8 +1659,8 @@ class SlackApp:
             self._spawn(self._confirmations.handle_click(payload))
         elif is_workflow_action(action_id):
             self._spawn(handle_workflow_click(self.runtime, payload))
-        elif connection_cards.is_request_card_action(action_id):
-            self._spawn(connection_cards.press_request_card(self.runtime, payload))
+        elif connection_cards.is_run_card_action(action_id):
+            self._spawn(connection_cards.press_run_card(self.runtime, payload))
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:

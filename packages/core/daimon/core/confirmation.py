@@ -177,6 +177,11 @@ class ConfirmationPrompt(BaseModel):
     # What the two buttons say, yes first, where not the usual words.
     buttons: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    @property
+    def answers(self) -> tuple[str, str]:
+        """What the two buttons say on every platform, yes first."""
+        return self.buttons or ("Confirm" if self.admin else "Approve", "Deny")
+
     @model_validator(mode="after")
     def _aware_expiry(self) -> ConfirmationPrompt:
         if self.expires_at.tzinfo is None:

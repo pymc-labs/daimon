@@ -1,4 +1,4 @@
-"""Connection cards on Teams: the press, the admin's request cards, and the round that sends them.
+"""Connection cards on Teams: the press, and the card a run's owner gets.
 
 The core holds every rule (`daimon.core.connections.connect` and `chat_cards`). Teams waits about
 five seconds for the answer to a press and then calls it failed, while a server may take longer.
@@ -144,12 +144,11 @@ class TeamsConnectionCards:
             await self._edit(row, "expired", SERVICE_URL)
         return len(kept) + len(lapsed)
 
-    async def press_request_card(
+    async def press_run_card(
         self, activity: AdaptiveCardInvokeActivity, clicker: Clicker, custom_id: str
     ) -> AdaptiveCardInvokeResponse:
-        """A press on an admin's request card or a task owner's card, answered on the card; a
-        refusal is shown to the presser alone. Deciding may ask the agents' host, so a slow one
-        changes the card after."""
+        """A press on the card a run's owner got, answered on the card; a refusal is shown to
+        the presser alone. A slow answer changes the card after."""
 
         async def late(pressed: PostedCard | Refused) -> None:
             if isinstance(pressed, Refused):
@@ -179,7 +178,7 @@ class TeamsConnectionCards:
             return await chat_cards.press(deps.changes, self._runtime.settings, presser, custom_id)
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
-            log.exception("connection.request_press_failed", custom_id=custom_id)
+            log.exception("connection.run_card_press_failed", custom_id=custom_id)
             return Refused(chat_cards.UNAVAILABLE)
 
     async def _press(

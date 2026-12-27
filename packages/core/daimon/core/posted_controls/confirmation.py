@@ -117,9 +117,11 @@ def build_confirmation_card(
     if state == "pending":
         headline = prompt.title
         body = None
-        footer = "Only {requester} can approve or deny\nExpires {expires}"
+        may = "answer" if prompt.buttons else "approve or deny"
+        footer = f"Only {{requester}} can {may}\nExpires {{expires}}"
     else:
-        headline = state.capitalize()
+        declined = state == "denied" and prompt.buttons is not None
+        headline = prompt.answers[1] if declined else state.capitalize()
         body = (
             prompt.action or prompt.title.removesuffix("?")
             if state == "approved"
@@ -134,7 +136,7 @@ def build_confirmation_card(
                 else None
             )
         elif state == "denied":
-            footer = "Denied by {actor}"
+            footer = "by {actor}" if declined else "Denied by {actor}"
         elif how == "always":
             footer = "Always allowed by {actor}"
         elif how == "channel":
@@ -177,18 +179,19 @@ def build_confirmation_blocks(
         blocks.append({"type": "section", "text": {"type": "plain_text", "text": card.consequence}})
     if card.token is not None:
         blocks.append({"type": "divider"})
+        yes, no = prompt.answers
         buttons = [
             {
                 "type": "button",
-                "text": {"type": "plain_text", "text": "Approve"},
+                "text": {"type": "plain_text", "text": yes},
                 "style": "primary",
                 "action_id": confirmation_custom_id(card.token, "approve"),
                 "value": card.token,
             },
             {
                 "type": "button",
-                "text": {"type": "plain_text", "text": "Deny"},
-                "style": "danger",
+                "text": {"type": "plain_text", "text": no},
+                **({} if prompt.buttons else {"style": "danger"}),
                 "action_id": confirmation_custom_id(card.token, "deny"),
                 "value": card.token,
             },
@@ -202,14 +205,15 @@ def build_confirmation_blocks(
                     "value": card.token,
                 }
             )
-        buttons.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Details"},
-                "action_id": confirmation_custom_id(card.token, "details"),
-                "value": card.token,
-            }
-        )
+        if prompt.buttons is None:
+            buttons.append(
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Details"},
+                    "action_id": confirmation_custom_id(card.token, "details"),
+                    "value": card.token,
+                }
+            )
         blocks.append({"type": "actions", "elements": buttons})
     if card.footer is not None:
         footer = card.footer.format(

@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.connection_cards import (
     press_connection_card,
-    press_request_card,
+    press_run_card,
     retire_lapsed_sign_ins,
     run_connect_submission,
 )
@@ -264,7 +264,7 @@ class Scene:
 
     async def decide(self, user: str, request_id: uuid.UUID, action: str = "approve") -> None:
         """A press on the card about a request."""
-        await press_request_card(
+        await press_run_card(
             self.runtime,
             {
                 "team": {"id": _TEAM},
