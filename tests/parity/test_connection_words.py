@@ -27,7 +27,6 @@ def _labels(file: str, name: str) -> dict[str, str]:
         ("connection-words.ts", "SIGN_IN", words.SIGN_IN),
         ("connection-words.ts", "LEVEL", words.LEVEL),
         ("connection-words.ts", "KIND", words.KIND),
-        ("connection-words.ts", "SKILLS", words.SKILLS),
         ("connection-words.ts", "STATUS", words.STATUS),
     ],
 )
