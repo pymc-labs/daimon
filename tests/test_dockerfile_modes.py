@@ -29,7 +29,7 @@ def test_the_final_stage_builds_on_base_and_reads_nothing_from_builder_or_web() 
     assert not [line for line in final if re.search(r"from=(builder|web)\b", line)], final
 
 
-@pytest.mark.parametrize("app", ["harness", "notebook-host", "report-host"])
+@pytest.mark.parametrize("app", ["eval-sandbox", "harness", "notebook-host", "report-host"])
 def test_a_step_that_reads_the_whole_repository_is_the_last_of_its_stage(app: str) -> None:
     """Every change to the repository runs it again, and all that follows it in its stage."""
     lines = [line for line in _logical_lines(f"apps/{app}/Dockerfile") if line]
