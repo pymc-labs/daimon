@@ -18,6 +18,7 @@ _LATER = (
     "0202_agent_backend_environment",
     "0298_connections",
     "0301_connections_first_use",
+    "0302_connection_openings",
 )
 
 

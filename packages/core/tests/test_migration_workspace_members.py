@@ -37,12 +37,14 @@ async def test_workspace_members_migration_down_up_matches_the_model(
     # It adds a column to workspace_members after this one, so it is cycled too.
     later_one = migration("0298_connections")
     newest = migration("0301_connections_first_use")  # what it leaves behind 0298 takes away
+    openings = migration("0302_connection_openings")
 
     def cycle(sync: Connection) -> None:
         # The index is built concurrently, which needs alembic to own each transaction.
         context = MigrationContext.configure(sync, opts={"transaction_per_migration": True})
         with Operations.context(context):
             with context.begin_transaction(_per_migration=True):
+                openings.downgrade()
                 newest.downgrade()
                 later_one.downgrade()
                 module.downgrade()
@@ -53,6 +55,7 @@ async def test_workspace_members_migration_down_up_matches_the_model(
                 module.upgrade()
                 later_one.upgrade()
                 newest.upgrade()
+                openings.upgrade()
             inspector = inspect(sync)
             for table in _TABLES:
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]
