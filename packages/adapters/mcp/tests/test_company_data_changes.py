@@ -458,7 +458,7 @@ def test_only_an_app_that_always_asks_is_told_to_call(
     monkeypatch: pytest.MonkeyPatch, client: str, marked: bool, asks: bool
 ) -> None:
     monkeypatch.setattr(hub_changes, "get_http_headers", lambda **_: {"user-agent": client})
-    meta = SimpleNamespace(model_extra={"claudecode/toolUseId": "t"} if marked else {})
+    meta = {"claudecode/toolUseId": "t"} if marked else {}
     ctx = SimpleNamespace(request_context=SimpleNamespace(meta=meta))
     assert hub_changes.app_asks(ctx) is asks  # type: ignore[arg-type]
 

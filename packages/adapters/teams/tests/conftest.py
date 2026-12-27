@@ -25,6 +25,7 @@ from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.output_delivery import TeamsOutputDelivery
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.config import (
+    AllowedWorkspacesSettings,
     PrivateChannelMessagesSettings,
     SupportSettings,
     TeamsSettings,
@@ -484,6 +485,7 @@ def build_teams_runtime(
     deployment_default: DeploymentDefault | None = None,
     private_channel_messages: bool = False,
     admins: tuple[str, ...] = (),
+    allowed_workspaces: AllowedWorkspacesSettings | None = None,
 ) -> TeamsRuntime:
     """A runtime over the test DB and a fake MA transport, with real turn deps.
 
@@ -493,6 +495,7 @@ def build_teams_runtime(
     settings = MagicMock()
     settings.agent_identity.enabled = False
     settings.teams = teams or teams_settings()
+    settings.allowed_workspaces = allowed_workspaces or AllowedWorkspacesSettings()
     if admins:
         settings.teams = settings.teams.model_copy(update={"admin_team_id": ADMIN_TEAM})
     settings.turn_queue = TurnQueueSettings()
@@ -613,9 +616,13 @@ async def post_activity(service: TeamsHttpService, payload: dict[str, object]) -
 
 @contextmanager
 def patched_turns(
-    answer: str = "On it.", *, tools: Sequence[ToolUseBlock] = ()
+    answer: str = "On it.",
+    *,
+    tools: Sequence[ToolUseBlock] = (),
+    refused: Exception | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
-    """Admission patched and every MA turn calling `tools`, then answering `answer`.
+    """Admission patched and every MA turn calling `tools`, then answering `answer`, or
+    raising `refused` before it answers.
 
     Yields each turn's kwargs.
     """
@@ -623,6 +630,8 @@ def patched_turns(
 
     async def fake_run_turn(*, lifecycle: Any, **kwargs: Any) -> TurnState:
         turns.append(kwargs)
+        if refused is not None:
+            raise refused
         state = TurnState(content=[*tools, TextBlock(kind="text", text=answer)])
         await lifecycle.on_terminal_success(state)
         return state

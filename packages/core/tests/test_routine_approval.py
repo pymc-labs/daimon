@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core import routine_approval, scheduler, tool_safety
+from daimon.core import tool_safety
 from daimon.core.confirmation import confirmed_tools_for_turn
 from daimon.core.erasure import ERASABLE, subject_of
 from daimon.core.fire.run import Dispatch, fire
@@ -37,6 +37,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.unattended_capabilities import protected_tools
+from daimon.testing.builders import revision_of
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -202,7 +203,7 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
         tenant.id,
         routine.id,
         lifetime_s=60,
-        revision=None if fire == "unrecorded" else began,
+        revision=None if fire == "unrecorded" else revision_of(began),
     ):
         grant = current_intake_execution.get()
         assert grant is not None
@@ -261,7 +262,7 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
         )
     try:
         async with routine_execution(
-            sessions, tenant.id, routine.id, lifetime_s=60, revision=began
+            sessions, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
         ):
             grant = current_intake_execution.get()
             assert grant is not None
@@ -353,39 +354,76 @@ async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
     assert (status, kept) == ("ok", [claimed_revision])
 
 
-@pytest.mark.parametrize("trouble", ["fails", "slow"])
-async def test_a_fire_whose_revision_cannot_be_read_runs_with_none(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    trouble: str,
+async def test_a_fire_waits_for_a_slow_revision_read_and_keeps_the_revision_it_claimed(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """The revision only adds what the fire's calls may do: a failed or slow read fires as
-    before, with no revision, so the fire is placed nowhere and uses no approval."""
+    """The fire starts only once its revision is read, on the one connection that writes its
+    grant, and the revision is the one of the routine as claimed, though the routine is edited
+    while the read waits."""
+    tenant = await make_tenant(db_session)
+    routine = await make_routine(db_session, tenant=tenant, created_by_user_id="u1")
+    await db_session.commit()
+    claimed = await revision_now(db_session, routine)
+    waiting, answer = asyncio.Event(), asyncio.Event()
+    opened: list[AsyncSession] = []
+
+    class Slow(AsyncSession):
+        """The first statement of a session waits for `answer`: a busy database."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            opened.append(self)
+
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            if not waiting.is_set():
+                waiting.set()
+                await answer.wait()
+            return await super().execute(*args, **kwargs)
+
+    slow = async_sessionmaker(class_=Slow, **db_session_factory.kw)
+
+    async def fire() -> str | None:
+        async with RoutineFireStore(slow, routine).execution(60):
+            grant = current_intake_execution.get()
+            assert grant is not None
+            assert len(opened) == 1, "a second session could wait for a connection of its own"
+            async with db_session_factory() as s:
+                return await s.scalar(
+                    text("SELECT routine_revision FROM lead_intake_executions WHERE id = :g"),
+                    {"g": grant[1]},
+                )
+
+    running = asyncio.ensure_future(fire())
+    await waiting.wait()
+    assert not running.done(), "the fire waits for its revision"
+    await _edit(db_session, routine.id)
+    await db_session.commit()
+    answer.set()
+
+    assert await running == claimed
+
+
+async def test_a_fire_whose_revision_cannot_be_read_does_not_start(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A failed read fails the grant, as a database fault does: no fire runs without a revision."""
     tenant = await make_tenant(db_session)
     routine = await make_routine(db_session, tenant=tenant, created_by_user_id="u1")
     await db_session.commit()
 
-    async def unreadable(*_: Any) -> str:
-        if trouble == "slow":
-            await asyncio.Event().wait()
-        raise RuntimeError("the read failed")
+    class Broken(AsyncSession):
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            raise DBAPIError("SELECT 1", None, RuntimeError("the read failed"))
 
-    monkeypatch.setattr(routine_approval, "revision_now", unreadable)
-    monkeypatch.setattr(scheduler, "REVISION_READ_S", 0.01)
-    ran: list[str | None] = []
+    started: list[str] = []
+    with pytest.raises(DBAPIError):
+        async with RoutineFireStore(
+            async_sessionmaker(class_=Broken, **db_session_factory.kw), routine
+        ).execution(60):
+            started.append("ran")
 
-    async with RoutineFireStore(db_session_factory, routine).execution(60):
-        grant = current_intake_execution.get()
-        assert grant is not None
-        async with db_session_factory() as s:
-            kept = await s.execute(
-                text("SELECT routine_revision FROM lead_intake_executions WHERE id = :g"),
-                {"g": grant[1]},
-            )
-            ran.extend(kept.scalars())
-
-    assert ran == [None], "the fire ran, on a grant with no revision"
+    assert started == []
+    assert await db_session.scalar(text("SELECT count(*) FROM lead_intake_executions")) == 0
 
 
 async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or_an_erasure(
@@ -417,7 +455,7 @@ async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or
         )
         await db_session.commit()
         async with routine_execution(
-            db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=began
+            db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
         ):
             grant = current_intake_execution.get()
             assert grant is not None

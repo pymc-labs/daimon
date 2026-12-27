@@ -174,7 +174,7 @@ async def test_a_request_card_is_sent_declined_with_a_comment_and_shows_the_outc
     outcome, and the member who asked outside chat gets it with the comment in their own DM."""
     standing = AsyncMock(return_value=True)
     asked = await _asked(db_session, monkeypatch, standing)
-    assert asked.card.control_labels == ("Decline", "Approve"), asked.card
+    assert asked.card.control_labels == ("Decline", "Approve", "Stop these"), asked.card
     await asked.click_decline()
     [view] = asked.client.opened
     assert view["submit"]["text"] == "Decline" and view["blocks"][0]["optional"], view

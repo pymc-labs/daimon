@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, cast
 
 import jwt as pyjwt
@@ -893,3 +894,11 @@ async def test_pre_receiver_verifier_refuses_registered_receiver_tokens(
         row, claims=claims, identity=identity, now=now, hold_claim=hold_claim
     )
     assert reason == expected
+
+
+def test_the_google_skill_says_what_to_do_where_a_held_turn_has_no_token() -> None:
+    """`bind-google` changes nothing in a room with guests, so the skill must not lead there."""
+    assert "get_cli_token" not in HELD_TOOL_ALLOWLIST
+    root = Path(__file__).parents[4]
+    skill = " ".join((root / "defaults/skills/cli-auth/SKILL.md").read_text().split())
+    assert "Google access doesn't work in this room" in skill

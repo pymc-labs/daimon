@@ -22,7 +22,7 @@ from pydantic import JsonValue
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from mcp.types import LATEST_PROTOCOL_VERSION
+from mcp.types.version import LATEST_HANDSHAKE_VERSION
 
 #: Tools only eval callers see.
 EVAL_WORLD_TAG: Final = "eval-world"
@@ -68,8 +68,9 @@ async def answer_rpc(
     recorded = next((s for s in item.case.world.mcp_servers or () if s.name == server), None)
     tools: list[McpTool] = list(recorded.tools or ()) if recorded else []
     if method == "initialize":
+        # The newest revision with an initialize; the stateless one has none.
         info: dict[str, JsonValue] = {
-            "protocolVersion": LATEST_PROTOCOL_VERSION,
+            "protocolVersion": LATEST_HANDSHAKE_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": server, "version": "1"},
         }

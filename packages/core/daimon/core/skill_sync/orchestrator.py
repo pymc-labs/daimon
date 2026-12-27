@@ -34,6 +34,7 @@ import hashlib
 import tempfile
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -89,6 +90,7 @@ from daimon.core.skill_sync.fetcher import (
 from daimon.core.skill_sync.selfhosted import SelfHostedSkillSync, sync_writer
 from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.skills.attachments import delete_skill_unless_attached
+from daimon.core.skills.plan import digest
 from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
 from daimon.core.stores.connection_consents import end_for_change
@@ -209,6 +211,26 @@ class SyncReport:
     # Uploads succeeded; only the agents.update binding failed.
     attach_failures: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     retryable_failure: bool = False
+    #: A `gate` said no: nothing was uploaded, attached or deleted.
+    declined: bool = False
+
+
+@dataclass(frozen=True)
+class SourcePlan:
+    """What syncing one recorded source would do to an agent, read before it does anything."""
+
+    repo_url: str
+    branch: str
+    path: str
+    adds: tuple[str, ...]
+    replaces: tuple[str, ...]
+    removes: tuple[str, ...]
+    #: A hash of the files themselves, so an approval names this content, not a moving branch.
+    digest: str
+
+
+#: Asked once per fetched source, before any upload or delete; False stops the sync there.
+SyncGate = Callable[[SourcePlan], Awaitable[bool]]
 
 
 def _is_retryable_error(err: Exception) -> bool:
@@ -308,6 +330,18 @@ class _PendingSkill:
     prebuilt_zip: bytes | None
 
 
+def _zip_of(pending: _PendingSkill) -> bytes:
+    """The archive that is uploaded for `pending`."""
+    if pending.prebuilt_zip is not None:
+        return pending.prebuilt_zip
+    return canonical_zip_bytes(pending.skill_dir, arcname_prefix=pending.name)
+
+
+def _pending_digest(items: list[_PendingSkill]) -> str:
+    """One hash over the archives that would be uploaded for `items`."""
+    return digest((item.name, hashlib.sha256(_zip_of(item)).hexdigest()) for item in items)
+
+
 async def _process_one(
     *,
     pending: _PendingSkill,
@@ -327,14 +361,7 @@ async def _process_one(
     Raises on unexpected errors — the caller's wait_for+except block catches.
     """
     # 1. Build deterministic zip bytes (in to_thread for split-mode CPU work).
-    if pending.prebuilt_zip is not None:
-        zip_bytes = pending.prebuilt_zip
-    else:
-        zip_bytes = await asyncio.to_thread(
-            canonical_zip_bytes,
-            pending.skill_dir,
-            arcname_prefix=pending.name,
-        )
+    zip_bytes = await asyncio.to_thread(_zip_of, pending)
 
     new_hash = hashlib.sha256(zip_bytes).hexdigest()
     display_title = tenant_scoped_display_title(
@@ -542,8 +569,15 @@ async def sync_agent_skills(
     max_tarball_bytes: int = 50 * 1024 * 1024,
     max_tarball_decompressed_bytes: int = DEFAULT_MAX_TARBALL_DECOMPRESSED_BYTES,
     max_tarball_members: int = MAX_TARBALL_MEMBERS,
+    gate: SyncGate | None = None,
+    tarballs: dict[tuple[str, str], bytes] | None = None,
 ) -> SyncReport:
     """Sync an agent's skill repos using its active GitHub App grants.
+
+    With a `gate`, each fetched source is shown to it first (what it would add, replace and
+    remove, and a hash of its files); the first `False` ends the sync before anything changes.
+    `tarballs` keeps each downloaded repository by (url, branch), so a second run that is given
+    the same dict syncs the very files the first run showed, without downloading them again.
 
     A repo without a grant is fetched anonymously, allowing public skills.
     Private repos need a grant on this agent before their tarball can be read.
@@ -610,36 +644,40 @@ async def sync_agent_skills(
     with tempfile.TemporaryDirectory(prefix="daimon-skill-sync-") as tmp_root:
         tmp_root_path = Path(tmp_root)
         for repo in repos:
-            try:
-                async with sessionmaker() as session:
-                    credential = await mint_granted_skill_token(
-                        session,
-                        http_client,
-                        tenant_id=tenant_id,
-                        agent_id=resolved_agent_id,
-                        repo_url=repo.url,
-                        app_id=app_id,
-                        app_private_key=app_private_key,
-                        now=int(time.time()),
-                    )
-            except DaimonError as err:
-                report.skipped_repos.append((repo.url, type(err).__name__))
-                continue
+            tarball = tarballs.get((repo.url, repo.branch)) if tarballs is not None else None
+            if tarball is None:
+                try:
+                    async with sessionmaker() as session:
+                        credential = await mint_granted_skill_token(
+                            session,
+                            http_client,
+                            tenant_id=tenant_id,
+                            agent_id=resolved_agent_id,
+                            repo_url=repo.url,
+                            app_id=app_id,
+                            app_private_key=app_private_key,
+                            now=int(time.time()),
+                        )
+                except DaimonError as err:
+                    report.skipped_repos.append((repo.url, type(err).__name__))
+                    continue
 
-            try:
-                tarball = await fetcher.fetch_tarball(
-                    credential=credential, url=repo.url, branch=repo.branch
-                )
-            except (GitHubAuthError, GitHubUnreachable, TarballTooLarge) as err:
-                report.skipped_repos.append((repo.url, type(err).__name__))
-                continue
-            except GitHubRateLimitError:
-                raise
-            except Exception as err:  # boundary
-                _log.warning("skill_sync.repo_fetch_failed", url=repo.url, error=str(err))
-                report.skipped_repos.append((repo.url, str(err)))
-                report.retryable_failure |= _is_retryable_error(err)
-                continue
+                try:
+                    tarball = await fetcher.fetch_tarball(
+                        credential=credential, url=repo.url, branch=repo.branch
+                    )
+                except (GitHubAuthError, GitHubUnreachable, TarballTooLarge) as err:
+                    report.skipped_repos.append((repo.url, type(err).__name__))
+                    continue
+                except GitHubRateLimitError:
+                    raise
+                except Exception as err:  # boundary
+                    _log.warning("skill_sync.repo_fetch_failed", url=repo.url, error=str(err))
+                    report.skipped_repos.append((repo.url, str(err)))
+                    report.retryable_failure |= _is_retryable_error(err)
+                    continue
+                if tarballs is not None:
+                    tarballs[(repo.url, repo.branch)] = tarball
 
             extract_root = tmp_root_path / hashlib.sha256(repo.url.encode()).hexdigest()
             extract_root.mkdir(parents=True, exist_ok=True)
@@ -699,6 +737,43 @@ async def sync_agent_skills(
                     skill_dir=entry.skill_dir,
                     prebuilt_zip=entry.prebuilt_zip,
                 )
+
+        if gate is not None:
+            async with sessionmaker() as session:
+                held = await list_user_skills_for_agent(
+                    session,
+                    tenant_id=tenant_id,
+                    principal_id=ledger_principal_id,
+                    agent_name=agent_name,
+                )
+            held_names = {row.name for row in held}
+            for repo in repos:
+                if repo.url not in successfully_fetched:
+                    # A source nobody read cannot be approved; nothing may change for it.
+                    report.declined = True
+                    return report
+                mine = sorted(
+                    (item for item in pending.values() if item.repo_url == repo.url),
+                    key=lambda item: item.name,
+                )
+                plan = SourcePlan(
+                    repo_url=repo.url,
+                    branch=repo.branch,
+                    path=repo.path,
+                    adds=tuple(item.name for item in mine if item.name not in held_names),
+                    replaces=tuple(item.name for item in mine if item.name in held_names),
+                    removes=tuple(
+                        sorted(
+                            row.name
+                            for row in held
+                            if row.source_repo_url == repo.url and row.name not in pending
+                        )
+                    ),
+                    digest=_pending_digest(mine),
+                )
+                if not await gate(plan):
+                    report.declined = True
+                    return report
 
         # Recheck a bound target after any successful repo fetch and before
         # upload or orphan cleanup. Even an empty tarball can trigger orphan

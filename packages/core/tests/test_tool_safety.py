@@ -314,15 +314,19 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "remove_my_data",
                 "restore_library_skill_version",
                 "resume_watch",
+                "resync_agent_skills",
                 "revert_agent",
                 "review_connection",
                 "revoke_web_link",
                 "rotate_watch_key",
+                "save_agent_skill_files",
+                "save_library_skill_files",
                 "set_agent_owners",
                 "set_agent_web_access",
                 "share_agent",
                 "share_connection",
                 "start_long_job",
+                "sync_skills",
                 "update_watch",
                 "update_web_person",
                 "use_my_connections",
@@ -471,8 +475,12 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
                 "create_watch",
                 "delete_post",
                 "resume_watch",
+                "resync_agent_skills",
                 "rotate_watch_key",
+                "save_agent_skill_files",
+                "save_library_skill_files",
                 "start_long_job",
+                "sync_skills",
                 "update_watch",
                 *CARDED_TOOLS,
             )
@@ -867,8 +875,12 @@ def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
         "compute_extend_session",
         "compute_launch_session",
         "resume_watch",
+        "resync_agent_skills",
         "rotate_watch_key",
+        "save_agent_skill_files",
+        "save_library_skill_files",
         "start_long_job",
+        "sync_skills",
         "update_watch",
         *CARDED_TOOLS,
     }
@@ -899,8 +911,12 @@ def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
             "delete_post",
             "publish_report",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -958,8 +974,12 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "create_watch",
             "delete_post",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -983,8 +1003,12 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "delete_post",
             "get_session",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -1351,3 +1375,67 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
     assert found - projections - passed_on == set(), (
         "ask operator_denied_key instead of reading the deny list"
     )
+
+
+# --- every way to change an agent's skills asks first ----------------------------
+
+_SKILL_WRITES = {
+    "sync_skills": {"url": "https://github.com/o/r", "preview": "Adds: a."},
+    "save_agent_skill_files": {"agent_id": "ag", "files": {"SKILL.md": "x"}},
+    "resync_agent_skills": {"agent_id": "ag"},
+    "save_library_skill_files": {"skill_id": "sk", "files": {"SKILL.md": "x"}},
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_SKILL_WRITES))
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_skill_write_asks_on_a_card_and_never_runs_unattended(tool: str, wrapped: bool) -> None:
+    """The preview reads; the call that names its `content_hash` is the write."""
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    arguments = _SKILL_WRITES[tool]
+
+    def make(extra: dict[str, object]) -> ToolCall:
+        shown = {**arguments, **extra}
+        if wrapped:
+            return unwrap_daimon_call(_proxy(tool, **shown), trusted)
+        return ToolCall(
+            tool_use_id="tu_s", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=shown
+        )
+
+    def decide(call: ToolCall, *, attended: bool) -> tuple[str, str | None]:
+        verdict = decide_tool_call(_ON, call, attended=attended, trusted_servers=trusted)
+        return verdict.outcome, verdict.reason
+
+    assert decide(make({}), attended=True)[0] == "allow", "the preview changes nothing"
+    assert decide(make({"content_hash": "h"}), attended=True)[0] == "ask"
+    assert decide(make({"content_hash": "h"}), attended=False) == ("deny", "unattended_write")
+
+
+@pytest.mark.parametrize("tool", sorted(CONFIRMED_DAIMON_TOOLS))
+def test_a_preview_never_asks_even_where_the_provider_asks_every_call(tool: str) -> None:
+    """A self-hosted harness asks each confirmed tool; only the call naming the confirming
+    field is a write that waits for a card."""
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    field = CONFIRMED_DAIMON_TOOLS[tool]
+    for wrapped in (False, True):
+        call = ToolCall(
+            tool_use_id="tu_p",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name=tool,
+            input={"x": 1},
+            permission="ask",
+        )
+        if wrapped:
+            call = call.model_copy(
+                update={"tool_name": "call_tool", "input": {"name": tool, "arguments": {"x": 1}}}
+            )
+        preview = decide_tool_call(_ON, call, attended=True, trusted_servers=trusted)
+        assert preview.outcome == "allow", (tool, wrapped, preview)
+    write = ToolCall(
+        tool_use_id="tu_w",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name=tool,
+        input={field: "v"},
+        permission="ask",
+    )
+    assert decide_tool_call(_ON, write, attended=True, trusted_servers=trusted).outcome == "ask"

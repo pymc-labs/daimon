@@ -631,7 +631,16 @@ async def test_each_gated_tool_asks_and_runs_as_on_claude(
     settings = _settings()
     policy = settings.tool_safety.model_copy(update={"enabled": on, "agent_rules": on})
     settings = settings.model_copy(update={"tool_safety": policy})
-    runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
+    # A connection's card reads the agent from Anthropic, as it does in production.
+    router = MARouter()
+    agent = ma_agent(id=_MA_AGENT, name="Researcher", tenant_id=rig.tenant_id)
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    runtime = SimpleNamespace(
+        session_factory=rig.sessions,
+        settings=settings,
+        client=build_fake_anthropic(router.dispatch),
+    )
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
     if rule is not None:
         await _set_rule(
@@ -825,6 +834,35 @@ async def test_ask_refuses_a_malformed_reach_plan_before_any_card(rig: Rig) -> N
 
     assert await _cards(rig) == [], "no record for a malformed plan"
     assert rig.posted == [], "no card is posted"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["sync_skills", "save_agent_skill_files", "resync_agent_skills", "save_library_skill_files"],
+)
+async def test_a_skill_change_posts_the_plan_in_words_not_the_call_s_values(
+    rig: Rig, name: str
+) -> None:
+    """On OpenAI and Gemini the card is the one Claude's turn shows: its title and the plan, no
+    ids, no hash, and a large SKILL.md cannot make it too long to post."""
+    rig.extra = (name,)
+    _attach(rig)
+    args = {
+        "agent_id": "ag_secret",
+        "skill_id": "sk_secret",
+        "files": {"SKILL.md": "x" * 60_000},
+        "preview": "Replaces 1: notes. Adds 2: a, b.",
+    }
+    await _call(rig, rig.identity(), name, {"content_hash": "h" * 32, **args})
+
+    card = await _card(rig)
+    assert card.reference["values"] is False, "the call's values are not on the card"
+    assert str(card.reference["title"]).endswith("?")
+    assert card.reference["note"] and "Replaces 1: notes. Adds 2: a, b." in card.reference["note"]
+    ((_, _, sent),) = rig.posted
+    assert len(sent) < 3000, "a large file does not reach the posted card"
+    for raw in ("ag_secret", "sk_secret", "h" * 32, "xxxx", name):
+        assert raw not in sent, f"{raw} is not on the card"
 
 
 async def test_approve_moves_the_asking_turns_reach_tally_to_the_wake_turn_once(

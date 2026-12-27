@@ -380,6 +380,7 @@ async def test_socket_dispatch_acks_before_provider_click_and_retains_connect_ga
 ) -> None:
     from daimon.adapters.slack.app import SlackApp
     from daimon.adapters.slack.runtime import SlackRuntime
+    from daimon.core.config import AllowedWorkspacesSettings
     from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
     from slack_sdk.socket_mode.request import SocketModeRequest
     from slack_sdk.socket_mode.response import SocketModeResponse
@@ -394,7 +395,13 @@ async def test_socket_dispatch_acks_before_provider_click_and_retains_connect_ga
     )
     token, posted = await pending(host)
     app = SlackApp.__new__(SlackApp)
-    app.runtime = cast(SlackRuntime, SimpleNamespace(sessionmaker=async_sessionmaker()))
+    app.runtime = cast(
+        SlackRuntime,
+        SimpleNamespace(
+            sessionmaker=async_sessionmaker(),
+            settings=SimpleNamespace(allowed_workspaces=AllowedWorkspacesSettings()),
+        ),
+    )
     app._provider_actions = host  # pyright: ignore[reportPrivateUsage]
     app._bg_tasks = set()  # pyright: ignore[reportPrivateUsage]
     acknowledged: list[str] = []

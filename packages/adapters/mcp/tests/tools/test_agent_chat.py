@@ -892,7 +892,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
         ],
         next_page=None,
     )
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     turn_started_at = dt.datetime(2026, 8, 25, 12, 0, tzinfo=dt.UTC)
 
     with (
@@ -1120,7 +1120,7 @@ async def test_ask_ends_a_refused_turn_without_waiting(
 
 
 async def test_ask_tool_result_preserves_images_and_structured_urls() -> None:
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     chart = ChartUrl(
         filename="chart.png",
         url="https://bucket.example.test/chart.png?signed=yes",
@@ -1332,7 +1332,7 @@ async def test_deliver_turn_charts_uses_newest_completed_turn_window() -> None:
             next_page=None,
         ),
     ]
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
 
     with (
         patch(
@@ -1494,7 +1494,7 @@ async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
     tool = await mcp.get_tool("deliver_turn_charts")
 
     assert tool is not None
-    assert tool.annotations is None or tool.annotations.readOnlyHint is not True
+    assert tool.annotations is None or tool.annotations.read_only_hint is not True
 
 
 # ---------------------------------------------------------------------------
@@ -4778,7 +4778,7 @@ async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
     news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
     delivered = await _deliver_turn_charts_impl(runtime, auth, handle)
     for name, result in (("await_turn", news), ("deliver_turn_charts", delivered)):
-        assert [block.mimeType for block in result.image_blocks] == ["image/png"], (
+        assert [block.mime_type for block in result.image_blocks] == ["image/png"], (
             f"{name} carries the reply's chart as an image"
         )
     assert news.messages == ("here",), "the reply's text is unchanged without a chart store"

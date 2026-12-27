@@ -15,12 +15,14 @@ from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
+from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import ENTRA_TENANT_ID
 
+_EVERYONE = AllowedWorkspaces()
 TENANT = derive_tenant_uuid(platform="teams", workspace_id=ENTRA_TENANT_ID)
 
 
@@ -29,6 +31,7 @@ async def _provision(
     *,
     failed: bool,
     admins: tuple[str, ...] | None = (),
+    allowed: AllowedWorkspaces = _EVERYONE,
 ) -> Any:
     report = MagicMock()
     report.is_failure.return_value = failed
@@ -56,6 +59,7 @@ async def _provision(
             signup_credit=Decimal("0"),
             settings=make_settings(),
             admin_ids=admins,
+            allowed=allowed,
         )
     return await get_tenant_liveness(db_factory, TENANT)
 
@@ -143,4 +147,37 @@ async def test_a_failed_demotion_never_blocks_provisioning(
         AsyncMock(side_effect=SQLAlchemyError("boom")),
     ):
         tenant = await _provision(db_session_factory, failed=False)
+    assert tenant is not None and tenant.provision_status == "ready"
+
+
+_OTHER_ORG = frozenset({"6f2e8c1a-0000-4000-8000-000000000001"})
+
+
+async def test_a_boot_does_not_set_up_an_organisation_that_is_not_listed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await _provision(
+        db_session_factory, failed=False, allowed=AllowedWorkspaces(teams=_OTHER_ORG)
+    )
+    assert tenant is None
+
+
+async def test_a_boot_does_not_bring_back_an_archived_organisation_that_is_not_listed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _provision(db_session_factory, failed=False)
+    await set_provision_status(db_session_factory, tenant_id=TENANT, archive=True)
+    tenant = await _provision(
+        db_session_factory, failed=False, allowed=AllowedWorkspaces(teams=_OTHER_ORG)
+    )
+    assert tenant is not None and tenant.archived_at is not None
+
+
+async def test_a_boot_keeps_a_live_organisation_that_is_not_listed_working(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _provision(db_session_factory, failed=False)
+    tenant = await _provision(
+        db_session_factory, failed=False, allowed=AllowedWorkspaces(teams=_OTHER_ORG)
+    )
     assert tenant is not None and tenant.provision_status == "ready"

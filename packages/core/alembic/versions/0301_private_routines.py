@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0301_private_routines"
-down_revision: str | None = "0299_message_choices"
+down_revision: str | None = "0300_message_choices_publish"
 branch_labels: str | None = None
 depends_on: str | None = None
 

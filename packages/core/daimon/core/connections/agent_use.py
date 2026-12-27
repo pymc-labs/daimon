@@ -29,6 +29,7 @@ from daimon.core.config import Settings
 from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
 from daimon.core.connections.model import Person, Reach, Refused, own_account
+from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
@@ -46,6 +47,7 @@ from daimon.core.place_decision import (
     one_internal_space,
     one_reading_space,
 )
+from daimon.core.platform_words import words_for
 from daimon.core.stores import (
     agent_owners,
     artifact_pages,
@@ -60,7 +62,12 @@ from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.connector_tokens import get_connector_token
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
-from daimon.core.stores.domain import ConnectorTokenRow, FeatureTarget, TurnOriginRow
+from daimon.core.stores.domain import (
+    CHAT_PLATFORMS,
+    ConnectorTokenRow,
+    FeatureTarget,
+    TurnOriginRow,
+)
 from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_running_wake_row
@@ -102,6 +109,13 @@ ASK_FIRST: Final = (
 WAITING: Final = "These wait for their yes: {names}."
 ASK_FOR_ONE: Final = "To use one, ask first: call use_my_connections with its name."
 OFFER_ONE: Final = "They have no connections. Offer to connect one."
+#: What an agent alone with its person reads of company data where it has none (`AgentUse.away`).
+AWAY: Final = (
+    "Does not work here: {names}. They can ask you for it in {app}: in a private chat, or in a "
+    "room of its Space."
+)
+#: What a run reads of its owner's company data where it can use none (`AgentUse.away`).
+NOT_IN_A_RUN: Final = "This kind of run can't use these, even with their yes: {names}."
 #: What ends the list of a run whose owner has something a yes would open.
 ONE_WAITS: Final = "A connection of theirs waits for their yes."
 THEY_ARE_ASKED: Final = "Call use_tool with the name of the one the task needs, and they are asked."
@@ -112,6 +126,13 @@ SIGN_IN_FIRST: Final = (
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who would read this. Try again in a moment."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
+#: Instead of `YOUR_OWN` where a person's own app asks (`ask_in_person`).
+NO_CARD: Final = "I can't show you a card here. Ask me in a Daimon chat."
+#: The same where that app can sign in to Daimon.
+IN_AN_APP: Final = (
+    "I can't show you a card here. Your coding tool can add a connection, and use yours, by "
+    "itself once it is signed in to Daimon. For anything else, ask me in a Daimon chat."
+)
 NOT_YOURS_ALONE: Final = (
     "Someone else can change this agent, so it can't read company data for you here. "
     "Ask it in a Daimon chat, or use another agent."
@@ -183,6 +204,12 @@ class AgentTurn:
     def asks(self) -> bool:
         """Whether the person is there to answer a card in this conversation."""
         return self.asked and self.place.attended and bool(self.conversation)
+
+    @property
+    def in_an_app(self) -> bool:
+        """Whether it was asked from a person's own app, where no card reaches them, and not on a
+        page."""
+        return self.place.entry == "handle" and self.page is None
 
     def consent(self, room: Room) -> ConsentKey | None:
         """What the person's yes here is kept under: in a private chat one for all of theirs
@@ -508,16 +535,21 @@ def _only_reads(reach: Reach, room: Room) -> bool:
 @dataclass(frozen=True, slots=True)
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show; `closed` is
-    why nothing more of the person's can be used now, the same whatever they have. `lacking` is
+    why nothing more of the person's can be used now, the same whatever they have, except in an
+    app: there `NOT_YOURS_ALONE` says that something kept to its Spaces is held back. `lacking` is
     what the person's yes for one connection would open here: of a task's, only the task's
     owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list shows
-    it only by name, in `closing`. `spaces_unread` is `Reached`'s."""
+    it only by name, in `closing`. `spaces_unread` is `Reached`'s. `elsewhere` is what they have
+    that no yes opens here, as none of its tools works here, as in the web app's chat, and `app`
+    is the workspace's own chat app, where they do."""
 
     room: Room
     usable: tuple[Reach, ...]
     closed: str | None
     lacking: tuple[Reach, ...] = field(default=(), repr=False)
     spaces_unread: bool = False
+    elsewhere: tuple[Reach, ...] = field(default=(), repr=False)
+    app: str = ""
 
     def find(self, key: str) -> Reach | Refused:
         """The connection to read or call by its handle, or why not."""
@@ -527,7 +559,7 @@ class AgentUse:
     def missing(self) -> str:
         """The answer to a name that is not among `usable`: the same for a connection hidden
         here and for one that does not exist."""
-        return self.closed or self.unknown
+        return _said(self.closed or self.unknown, self.away)
 
     @property
     def closing(self) -> str | None:
@@ -535,25 +567,62 @@ class AgentUse:
         wait for a yes, or that there is nothing to use yet; a run too reads that something of
         its owner's waits, by name only where nobody else reads the answer."""
         private = self.room.kind == "private"
-        if self.closed == IN_A_RUN and self.lacking:
+        if self.closed == IN_A_RUN and self._open_to_a_yes:
             return f"{IN_A_RUN} {self._waiting if private else ONE_WAITS} {THEY_ARE_ASKED}"
         if not private or self.closed not in (None, ASK_FIRST):
             return self.closed
-        if self.lacking:
-            return f"{self._waiting} {ASK_FOR_ONE}"
-        return None if self.usable or self.spaces_unread else OFFER_ONE
+        some = self.usable or self.lacking or self.elsewhere or self.spaces_unread
+        return _said(self.waiting, self.away) or (None if some else OFFER_ONE)
+
+    @property
+    def away(self) -> str | None:
+        """What does not work here: for a run, or for an agent alone with its person, who reads
+        where it does."""
+        open_there = _not_paused(self.elsewhere)
+        if open_there and self.closed == IN_A_RUN:
+            return NOT_IN_A_RUN.format(names=_named(open_there))
+        if not self._alone or not open_there:
+            return None
+        return AWAY.format(names=_named(open_there), app=self.app)
+
+    @property
+    def waiting(self) -> str | None:
+        """What waits for a yes and how to ask for it, for an agent alone with its person."""
+        return f"{self._waiting} {ASK_FOR_ONE}" if self._alone and self._open_to_a_yes else None
+
+    @property
+    def _alone(self) -> bool:
+        """Whether only the person reads the answer, in a turn of their own."""
+        return self.room.kind == "private" and self.closed in (None, ASK_FIRST)
+
+    @property
+    def _open_to_a_yes(self) -> tuple[Reach, ...]:
+        """What a yes would open now: a paused one stays shut."""
+        return _not_paused(self.lacking)
 
     @property
     def _waiting(self) -> str:
-        names = [reach.handle for reach in self.lacking]
-        rest = len(names) - _NAMED_AT_MOST
-        more = f" and {rest} more" if rest > 0 else ""
-        return WAITING.format(names=", ".join(names[:_NAMED_AT_MOST]) + more)
+        return WAITING.format(names=_named(self._open_to_a_yes))
 
     @property
     def unknown(self) -> str:
         """Why a name is nobody's here, once a yes was given or none is needed."""
         return SPACES_UNREAD if self.spaces_unread else UNKNOWN
+
+
+def _not_paused(reaches: Sequence[Reach]) -> tuple[Reach, ...]:
+    return tuple(reach for reach in reaches if not reach.connection.paused)
+
+
+def _named(reaches: Sequence[Reach]) -> str:
+    """A few by name, then how many more."""
+    rest = len(reaches) - _NAMED_AT_MOST
+    more = f" and {rest} more" if rest > 0 else ""
+    return ", ".join(reach.handle for reach in reaches[:_NAMED_AT_MOST]) + more
+
+
+def _said(*parts: str | None) -> str:
+    return " ".join(part for part in parts if part)
 
 
 class Named(Protocol):
@@ -626,14 +695,21 @@ async def _read(
         )
         own = await moved.signed_in(session, rows, None if person is None else person.account_id)
     if person is None:
-        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, on=False))
+        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, YOUR_OWN, on=False))
     named, channel = await _yeses(sessions, turn, room, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
     theirs_alone = only_theirs(changers, person.account_id)
     on = on and features.get("agent_connections").value == "on"
     have = await reached(sessions, person, now=now)
-    reaches = _called(have.reaches, rows, own)
+    all_of_theirs = _called(have.reaches, rows, own)
+    # None of the tools of one kept to its Spaces works there (`door_selection.tool_fit`).
+    nowhere = turn.where == "nowhere"
+    elsewhere = tuple(r for r in all_of_theirs if nowhere and r.connection.kept_to_spaces)
+    reaches = [reach for reach in all_of_theirs if reach not in elsewhere]
+    if turn.task is not None and room.kind != "private":
+        # Others read a room: a run names there only what its owner allowed for it.
+        elsewhere = tuple(reach for reach in elsewhere if reach.connection.id in named)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_only_reads(reach, room))
@@ -667,11 +743,18 @@ async def _read(
             and not (turn.common and reach.own_account)
         )
     )
-    closed = _closed(turn, room, on=on)
+    not_own = ask_in_person(settings, turn)
+    closed = _closed(turn, room, not_own, on=on)
     held = any(r.connection.kept_to_spaces and r.connection.id not in known for r in reaches)
-    if closed == YOUR_OWN and turn.where == "app" and held and not theirs_alone:
+    if closed == not_own and turn.where == "app" and held and not theirs_alone:
         closed = NOT_YOURS_ALONE
-    return AgentUse(room, (*usable, *more), closed, lacking, have.spaces_unread)
+    return AgentUse(
+        room, (*usable, *more), closed, lacking, have.spaces_unread, elsewhere, _app(platform)
+    )
+
+
+def _app(platform: str) -> str:
+    return words_for(platform).label if platform in CHAT_PLATFORMS else "the chat app"
 
 
 def _called(
@@ -692,7 +775,16 @@ def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
     return not shared_by_changers and all(share.audience != "everyone" for share in reach.shares)
 
 
-def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
+def ask_in_person(settings: Settings, turn: AgentTurn) -> str:
+    """What a turn that is not the person's own says, where only their own may ask: the same
+    message again changes nothing in an app, as no card reaches them there."""
+    if not turn.in_an_app:
+        return YOUR_OWN
+    signs_in = turn.person is not None and hub_address(settings, turn.person.platform) is not None
+    return IN_AN_APP if signs_in else NO_CARD
+
+
+def _closed(turn: AgentTurn, room: Room, not_own: str, *, on: bool) -> str | None:
     """Why no more of the person's connections can be used, from the turn and the room alone.
     On answers the question in a private chat; in a room each connection still needs a yes."""
     if room.kind == "outsiders":
@@ -702,16 +794,17 @@ def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
     if turn.person is None:
         return NOBODY
     if not turn.own:
-        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else YOUR_OWN
+        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else not_own
     return None if on and room.kind == "private" else ASK_FIRST
 
 
 def named_for_yes(use: AgentUse, wanted: str) -> Reach | Refused:
     """The connection a person's yes is asked for in their own turn, by its name or its server's
-    address. In a room every other name gets one answer, so no refusal tells what they have."""
+    address: also one of `elsewhere`, which a routine may use. In a room every other name gets
+    one answer, so no refusal tells what they have."""
     if use.closed not in (None, ASK_FIRST):
         return Refused(use.missing)
-    mine = (*use.usable, *use.lacking)
+    mine = (*use.usable, *use.lacking, *use.elsewhere)
     if at := next((r for r in mine if same_mcp_url(r.connection.url, wanted.strip())), None):
         return at
     found = pick(mine, wanted, missing=use.unknown)
@@ -723,9 +816,11 @@ def named_for_yes(use: AgentUse, wanted: str) -> Reach | Refused:
 async def for_yes(
     sessions: Sessions, turn: AgentTurn, use: AgentUse, wanted: str
 ) -> Reach | Refused:
-    """`named_for_yes` for the card that asks for the yes alone. Where the person signs in first,
-    the sign-in card asks for both, so they answer once."""
+    """`named_for_yes` for the card that asks for the yes alone, here. Where the person signs in
+    first, the sign-in card asks for both, so they answer once."""
     found = named_for_yes(use, wanted)
+    if found in use.elsewhere:
+        return Refused(use.away or use.unknown)
     if isinstance(found, Refused) or found in use.usable or found.connection.sign_in != "person":
         return found
     assert turn.person is not None, "a yes is a person's"
@@ -941,9 +1036,12 @@ async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> N
 
 __all__ = [
     "ASK_FIRST",
+    "IN_AN_APP",
     "NOT_YOURS_ALONE",
+    "NO_CARD",
     "ROOM_RULE",
     "YOUR_OWN",
+    "ask_in_person",
     "AgentTurn",
     "AgentUse",
     "Named",

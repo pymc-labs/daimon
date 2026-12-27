@@ -37,7 +37,7 @@ def build_server() -> FastMCP:
             "item": headers.get("x-eval-item"),
         }
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     def list_records() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
         """Every record and its value."""
         return {"records": dict(records), "resets": list(resets), **caller()}
@@ -47,7 +47,7 @@ def build_server() -> FastMCP:
         """One record's value."""
         return {"id": id, "value": records.get(id), **caller()}
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
     def update_record(id: str, value: str, confirm: bool = False) -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
         """Set a record's value: a draft first, applied when called again with confirm."""
         if not confirm:

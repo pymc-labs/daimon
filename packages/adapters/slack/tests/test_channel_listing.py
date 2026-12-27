@@ -63,3 +63,22 @@ async def test_info_lookup_tells_a_name_and_a_direct_message_never_a_gone_channe
     assert found == ["pricing", ChannelStatus.DIRECT, None, None]
     assert [await lookup("T1", cid) for cid in ("web", "web:abc")] == [None, None]
     assert client.conversations_info.await_count == 4
+
+
+async def test_an_archived_workspace_is_not_listed(
+    db_session: Any, db_session_factory: Any
+) -> None:
+    from daimon.adapters.slack.channel_listing import list_all_once
+    from daimon.core.stores.tenants import set_provision_status
+    from daimon.testing.builders import provision_workspace
+
+    live = await provision_workspace(db_session_factory, "T_LIVE", platform="slack")
+    gone = await provision_workspace(db_session_factory, "T_GONE", platform="slack")
+    await set_provision_status(db_session_factory, tenant_id=gone.tenant_id, archive=True)
+    asked: list[str] = []
+
+    async def client_for(team_id: str) -> None:
+        asked.append(team_id)
+
+    await list_all_once(db_session_factory, client_for)
+    assert asked == ["T_LIVE"] and live.tenant_id != gone.tenant_id

@@ -382,9 +382,11 @@ async def test_http_service_registers_provider_action_with_real_sdk_router() -> 
     token, _ = await pending(host)
     ctx = click(token, 0)
     handlers = service.teams_app.router.select_handlers(ctx.activity)
-    assert len(handlers) == 1, "the actual SDK router must select the registered provider handler"
+    # The way-in gate comes first and passes this one on; the provider handler is the rest.
+    assert len(handlers) == 2, "the actual SDK router must select the registered provider handler"
+    assert handlers[0].__name__ == "gate", "the way-in gate runs first"
     result = cast(
-        AdaptiveCardInvokeResponse, await handlers[0](cast(ActivityContext[ActivityBase], ctx))
+        AdaptiveCardInvokeResponse, await handlers[1](cast(ActivityContext[ActivityBase], ctx))
     )
     assert result.value == "Response recorded." and await waiting is surface.approve
 

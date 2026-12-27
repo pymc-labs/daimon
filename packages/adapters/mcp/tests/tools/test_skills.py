@@ -55,6 +55,16 @@ def _runtime(
     )
 
 
+async def _sync_written(runtime: McpRuntime, auth: AuthIdentity, *args: Any, **kwargs: Any) -> Any:
+    """What `sync_skills` does once a person approves: preview it, then write what it showed."""
+    shown = await _sync_impl(runtime, auth, *args, **kwargs)
+    if shown.status != "preview":
+        return shown
+    return await _sync_impl(
+        runtime, auth, *args, content_hash=shown.content_hash, shown=shown.plan, **kwargs
+    )
+
+
 async def test_list_impl_returns_skill_info_list(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -490,7 +500,7 @@ async def test_sync_impl_returns_outcomes(
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -533,7 +543,7 @@ async def test_sync_impl_passes_the_tenant_seeded_names_to_the_sync(
         from daimon.core.skills.fetch import FetchResult
 
         mock_fetch.return_value = FetchResult(path=tmp_path, cleanup_dir=cleanup_dir)
-        await _sync_impl(
+        await _sync_written(
             _runtime(build_fake_anthropic(router.dispatch), sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -563,7 +573,7 @@ async def test_sync_impl_raises_tool_error_for_invalid_path(
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
         with pytest.raises(ToolError, match="not found in fetched repository"):
-            await _sync_impl(
+            await _sync_written(
                 _runtime(client, sessionmaker),
                 auth,
                 url="https://github.com/org/repo",
@@ -593,7 +603,7 @@ async def test_sync_impl_rejects_path_traversal(
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
         with pytest.raises(ToolError, match="escapes the repository root"):
-            await _sync_impl(
+            await _sync_written(
                 _runtime(client, sessionmaker),
                 auth,
                 url="https://github.com/org/repo",
@@ -671,7 +681,7 @@ async def test_sync_impl_reports_zero_attached_when_no_agent_attaches_synced_ski
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -726,7 +736,7 @@ async def test_sync_impl_reports_one_attached_when_an_existing_agent_already_has
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -775,7 +785,7 @@ async def test_sync_impl_excludes_failed_outcome_from_both_counts(
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -886,7 +896,7 @@ async def test_sync_impl_attaches_to_the_named_agent_and_preserves_its_existing_
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -935,7 +945,7 @@ async def test_sync_impl_refuses_a_seeded_agent_before_importing(
         patch("daimon.core.skills.pipeline.fetch_repo") as mock_fetch,
         pytest.raises(ToolError, match="fork_agent"),
     ):
-        await _sync_impl(
+        await _sync_written(
             _runtime(build_fake_anthropic(router.dispatch), sessionmaker),
             auth,
             url="https://github.com/org/repo",
@@ -968,7 +978,7 @@ async def test_sync_impl_anonymous_404_names_the_credential_remedy(
 
         auth = auth_identity(uuid.uuid4(), uuid.uuid4(), is_platform_admin=False)
         with pytest.raises(ToolError, match="github_connect") as excinfo:
-            await _sync_impl(
+            await _sync_written(
                 _runtime(build_fake_anthropic(MARouter().dispatch), sessionmaker),
                 auth,
                 url="https://github.com/org/private-repo",
@@ -993,7 +1003,7 @@ async def test_sync_impl_404_with_a_token_does_not_blame_credentials(
 
         auth = auth_identity(uuid.uuid4(), uuid.uuid4(), is_platform_admin=False)
         with pytest.raises(ToolError) as excinfo:
-            await _sync_impl(
+            await _sync_written(
                 _runtime(build_fake_anthropic(MARouter().dispatch), sessionmaker),
                 auth,
                 url="https://github.com/org/repo",
@@ -1029,7 +1039,7 @@ async def test_private_skill_import_posts_connect_button_without_grant(
         fetch.side_effect = GitHubFetchError("HTTP 404", status_code=404)
         auth = auth_identity(uuid.uuid4(), uuid.uuid4(), is_platform_admin=False)
         with pytest.raises(ToolError, match="Connect GitHub button was posted"):
-            await _sync_impl(
+            await _sync_written(
                 _runtime(build_fake_anthropic(MARouter().dispatch), sessionmaker),
                 auth,
                 url="https://github.com/org/private-repo",
@@ -1129,7 +1139,7 @@ async def test_sync_impl_refuses_attach_when_registry_skill_collides_with_scoped
         client = build_fake_anthropic(router.dispatch)
 
         auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
-        result = await _sync_impl(
+        result = await _sync_written(
             _runtime(client, sessionmaker),
             auth,
             url="https://github.com/org/repo",

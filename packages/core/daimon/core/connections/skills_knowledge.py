@@ -18,6 +18,7 @@ from daimon.core.connections.calls import (
     Caller,
     Stop,
     let_in,
+    listing,
     reading,
     reading_channel,
     used,
@@ -110,9 +111,9 @@ async def list_skills(
     """The skills of one connection the caller may read now."""
 
     async def work() -> list[SkillEntry]:
-        async with AsyncExitStack() as stack:
-            channel = await reading_channel(deps, caller, reach, stack)
-            raw = await _skills_raw(channel, reach.connection)
+        raw = await listing(
+            deps, caller, reach, "skills", lambda c: _skills_raw(c, reach.connection)
+        )
         return await _visible(deps, reach, _entries(raw))
 
     return await _shown(reach, work)
@@ -198,15 +199,13 @@ async def list_knowledge(
 ) -> list[tuple[str, str]] | NeedsSignIn | Refused:
     """The knowledge of one connection, as (name, address) pairs, less its skills' files."""
 
-    async def work() -> list[tuple[str, str]]:
+    async def work(channel: Channel) -> list[tuple[str, str]]:
         conn = reach.connection
-        async with AsyncExitStack() as stack:
-            channel = await reading_channel(deps, caller, reach, stack)
-            skills = _skill_directories(await _skills_raw(channel, conn))
-            listed = await reading(conn, fetch_resource_listing(channel.http, channel.endpoint))
+        skills = _skill_directories(await _skills_raw(channel, conn))
+        listed = await reading(conn, fetch_resource_listing(channel.http, channel.endpoint))
         return [(name, uri) for name, uri in listed if not uri.startswith(skills)]
 
-    return await _shown(reach, work)
+    return await _shown(reach, lambda: listing(deps, caller, reach, "knowledge", work))
 
 
 async def read_knowledge(

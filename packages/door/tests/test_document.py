@@ -28,6 +28,7 @@ from daimon_door import (
     ObserverCaller,
     Off,
     Own,
+    OwnerRead,
     Person,
     PersonalCaller,
     Placed,
@@ -131,6 +132,21 @@ def test_a_document_without_a_version_or_not_an_object_is_refused() -> None:
     assert refusal(text_of(no_version)) == "unknown_version", "no v is not version 2"
     for text in ("[2]", "2", "null", "not json", ""):
         assert refusal(text) == "document_unreadable", text
+
+
+def test_a_private_routine_can_read_as_its_owner() -> None:
+    wire = _valid()
+    wire["caller"] = {"kind": "unattended", "entry": "routine", "person": dict(NULL_PAIR)}
+    wire["operation"] = {"kind": "owner_read"}
+    wire["place"] = {
+        **wire["place"],
+        "kind": "private",
+        "room": None,
+        "spaces": [],
+        "private_coverage": "checked",
+    }
+    document = read_document(text_of(wire))
+    assert document_text(document) == text_of(wire)
 
 
 def _valid(**place: Any) -> dict[str, Any]:
@@ -387,6 +403,7 @@ def _typed(wire: dict[str, Any]) -> Document:
     }[caller["kind"]]()
     typed_operation: Any = {
         "read": lambda: Read(),
+        "owner_read": lambda: OwnerRead(),
         "card_write": lambda: CardWrite(operation["id"], operation["op"]),
         "gate_off": lambda: GateOff(operation["by"], operation["op"]),
         "file_grant": lambda: FileGrantWrite(
@@ -578,6 +595,7 @@ MATRIX_CALLERS: dict[str, dict[str, Any]] = {
 }
 MATRIX_OPERATIONS: dict[str, dict[str, Any]] = {
     "read": {"kind": "read"},
+    "owner_read": {"kind": "owner_read"},
     "card": {"kind": "card_write", "id": "card-1", "op": DIGEST},
     **{by: {"kind": "gate_off", "by": by, "op": DIGEST} for by in ("operator", "rule", "admin")},
     "routine": {"kind": "gate_off", "by": "routine", "op": DIGEST},
@@ -605,7 +623,7 @@ def contract_allows(caller: str, operation: str, place: str, own: bool, coverage
     read in a shared room carries their own scope."""
     kind = caller.split("-")[0]
     named = kind in ("live", "personal") or caller.endswith("-named")
-    read = operation == "read"
+    read = operation in ("read", "owner_read")
     placed = place in ("private", "space", "outside")
     private_read = read and place == "private"
     allowed = {
@@ -618,6 +636,8 @@ def contract_allows(caller: str, operation: str, place: str, own: bool, coverage
         and not (caller.startswith("observer-handle") and (named or place == "private")),
         "agent": read and not placed,
     }[kind]
+    if operation == "owner_read":
+        allowed = caller == "unattended-routine-named" and place == "private"
     if placed:
         allowed = allowed and coverage == private_read
         if own:
@@ -1216,7 +1236,7 @@ def test_every_document_daimon_can_build_is_read_back_as_itself(data: st.DataObj
             )
         op = draw(DIGESTS | ANY)
         operation = draw(
-            st.sampled_from([Read(), CardWrite(draw(words), op)])
+            st.sampled_from([Read(), OwnerRead(), CardWrite(draw(words), op)])
             | st.builds(
                 GateOff,
                 st.sampled_from(["operator", "rule", "admin", "routine"]) | ANY,

@@ -28,6 +28,7 @@ from daimon.adapters.mcp.company_data_changes import (
     ChangeRefused,
     outcome,
 )
+from daimon.adapters.mcp.connection_tools import Found
 from daimon.adapters.mcp.door_transport import DoorRequest
 from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.personal_decision import (
@@ -47,7 +48,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools.agent_chat import session_setup
 from daimon.adapters.mcp.tools.connection_use import look
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note
-from daimon.core.connections.agent_use import NOT_YOURS_ALONE, member_owners, only_theirs
+from daimon.core.connections.agent_use import NOT_YOURS_ALONE
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.door_selection import door_declaration
@@ -163,9 +164,14 @@ def register_agent_company_data_tools(
         # transcript; a conversation without it is not private, whoever drives it now.
         stamp = (session.metadata or {}).get(MA_METADATA_KEY_PRIVATE_DM)
         if stamp != private_person_stamp(auth.account_id):
-            alone = await _theirs_alone(auth, str(session.agent.id))
-            note("refused", "new_conversation" if alone else "connection")
-            raise ToolError(NEW_CONVERSATION if alone else NOT_YOURS_ALONE)
+            # A new conversation helps only where the connections would answer in it.
+            found_now = await _looked(auth)
+            mine, targets = _targets(auth, found_now, None)
+            if targets:
+                note("refused", "new_conversation")
+                raise ToolError(NEW_CONVERSATION)
+            note("refused", "connection")
+            raise ToolError(_no_connection(found_now if mine else None))
         driver = AgentChatDriver(
             auth.tenant_id,
             auth.account_id,
@@ -176,12 +182,32 @@ def register_agent_company_data_tools(
         )
         return found.managed_session_id, driver, access.token, session.agent
 
-    async def _theirs_alone(auth: AuthIdentity, agent_id: str) -> bool:
-        """Whether nobody but the person and the admins can change the agent."""
-        changers = await member_owners(
-            runtime.session_factory, tenant_id=auth.tenant_id, agent_id=agent_id
-        )
-        return only_theirs(changers, auth.account_id)
+    async def _looked(auth: AuthIdentity) -> Found | None:
+        """What the connections let the agent use for this person now; None when off."""
+        try:
+            return await look(runtime, auth)
+        except ToolError:
+            return None
+
+    def _targets(
+        auth: AuthIdentity, found: Found | None, server: str | None
+    ) -> tuple[list[PersonalRegistration], list[PersonalRegistration]]:
+        """The workspace's company-data servers, and those the agent may use for them now."""
+        sources = () if found is None else found.sources
+        names = {source.reach.connection.signed_server for source in sources}
+        mine = [
+            target
+            for target in personal_registrations(runtime.settings)
+            if target.workspace_id == auth.external_id
+            and server in (None, target.registration.name)
+        ]
+        return mine, [target for target in mine if target.registration.name in names]
+
+    def _no_connection(found: Found | None) -> str:
+        """Why no company data is reachable, in the connections' own words where they say."""
+        if found is not None and found.missing == NOT_YOURS_ALONE:
+            return NOT_YOURS_ALONE
+        return refusal_answer("connection")[1]
 
     async def _setup(
         ctx: Context, driver: AgentChatDriver, target: PersonalRegistration, agent_id: str
@@ -205,21 +231,11 @@ def register_agent_company_data_tools(
         return digest(session_setup(agent))
 
     async def _target(
-        auth: AuthIdentity, driver: AgentChatDriver, server: str | None, agent_id: str
+        auth: AuthIdentity, driver: AgentChatDriver, server: str | None
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
-        try:
-            sources = (await look(runtime, auth)).sources
-        except ToolError:
-            sources = ()
-        names = {source.reach.connection.signed_server for source in sources}
-        mine = [
-            target
-            for target in personal_registrations(runtime.settings)
-            if target.workspace_id == auth.external_id
-            and server in (None, target.registration.name)
-        ]
-        targets = [target for target in mine if target.registration.name in names]
+        found = await _looked(auth)
+        mine, targets = _targets(auth, found, server)
         if len(targets) > 1:
             note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))
@@ -232,9 +248,7 @@ def register_agent_company_data_tools(
                 # Giving the agent the server back must not bring a permission back.
                 await files.agent_gone(driver, target)
             note("refused", "connection")
-            if mine and not await _theirs_alone(auth, agent_id):
-                raise ToolError(NOT_YOURS_ALONE)
-            raise ToolError(refusal_answer("connection")[1])
+            raise ToolError(_no_connection(found if mine else None))
         return targets[0]
 
     async def _requester(
@@ -243,7 +257,7 @@ def register_agent_company_data_tools(
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
         session_id, driver, token, agent = await _driver(auth)
-        return session_id, driver, token, await _target(auth, driver, server, str(agent.id)), agent
+        return session_id, driver, token, await _target(auth, driver, server), agent
 
     async def _call(
         driver: AgentChatDriver,

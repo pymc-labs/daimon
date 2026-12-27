@@ -28,6 +28,7 @@ from daimon.core.stores.domain import (
     TenantRow,
     ThreadSessionRow,
 )
+from daimon.core.stores.lead_intake import RevisionReader
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -47,6 +48,15 @@ async def set_routine_enabled(
 ) -> None:
     """Set the paused fact without changing the schedule or delivery state of the fixture."""
     await session.execute(update(Routine).where(Routine.id == routine_id).values(enabled=enabled))
+
+
+def revision_of(revision: str) -> RevisionReader:
+    """A revision reader that answers `revision`, for a grant that holds a known one."""
+
+    async def read(_session: AsyncSession) -> str:
+        return revision
+
+    return read
 
 
 async def new_routine_execution(

@@ -21,6 +21,17 @@ change and updates with the result. Only a tool an admin gave
 mention. There, the agent can save a Gmail draft without a card. Slack and Teams
 have no cards for these changes.
 
+Importing skills from GitHub, saving a skill's files and refreshing an agent's repo
+skills each show a plan first: what is replaced, removed and added, and where. You
+approve that same plan on a card, on every provider, and a repository or skill that
+changed since the plan is not imported. These changes do nothing from a direct
+connection such as Claude Code, from a routine, or when approval cards are off; the
+agent says where to make the change instead.
+
+<!-- knowledge: web -->
+The web app has its own buttons for the same changes, so it shows no card.
+<!-- /knowledge -->
+
 ## Ask or allow writes
 
 The **Approvals** feature has two values. **Ask** is the default and posts the card

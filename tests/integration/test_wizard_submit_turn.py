@@ -66,6 +66,7 @@ from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant, make_thread_session, make_wizard_session
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.settings_mock import with_open_workspace_list
 from discord.components import ActionRow
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -140,6 +141,7 @@ def _make_runtime(
     sessionmaker: async_sessionmaker[AsyncSession], router: MARouter
 ) -> DiscordRuntime:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.mcp = McpSettings()
     settings.billing.markup = Decimal("1.0")
     settings.billing.signup_credit = Decimal("0")

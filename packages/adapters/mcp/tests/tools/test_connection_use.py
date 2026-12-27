@@ -30,7 +30,6 @@ from daimon.adapters.mcp.tools.connection_forms import (
 from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.adapters.mcp.tools.connections import (
-    YOUR_OWN,
     register_connection_chat_tools,
     show_connection_impl,
 )
@@ -78,7 +77,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.builders import new_routine, set_routine_private
+from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.shared_helpers import door_settings
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -518,7 +517,9 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
         row = await get_routine(session, routine, tenant_id=tenant.id)
         assert row is not None
         began = await revision_now(session, row)
-    async with routine_execution(scene.sessions, tenant.id, routine, lifetime_s=60, revision=began):
+    async with routine_execution(
+        scene.sessions, tenant.id, routine, lifetime_s=60, revision=revision_of(began)
+    ):
         grant = current_intake_execution.get()
         assert grant is not None
         yield scene.turns.auth(routine_id=routine, execution_id=grant[1], is_chat_execution=True)
@@ -1434,7 +1435,7 @@ async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene
     await _ended(scene, origin)
     await scene.turns.turn(attended=False)
     for name, sent in (("list_connections", {}), ("show_connection", show)):
-        assert await _refusal(scene, name, sent) == YOUR_OWN
+        assert await _refusal(scene, name, sent) == rule.YOUR_OWN
 
 
 @pytest.mark.parametrize("isolated", [False, True])
@@ -1600,7 +1601,7 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
     assert await sign_in("Tracker") == await sign_in("nothing") == rule.PRIVATE_ONLY
     await _ended(scene, origin)
     origin = await scene.turns.turn(scene.turns.ben)
-    assert await sign_in("Tracker") == await sign_in("nothing") == YOUR_OWN, "it is Ben's turn"
+    assert await sign_in("Tracker") == await sign_in("nothing") == rule.YOUR_OWN, "it is Ben's turn"
     await _ended(scene, origin)
     origin = await scene.turns.turn()
     assert await sign_in("Tracker") == NO_OWN_SIGN_IN, "hers, in private, is looked at"
@@ -1633,3 +1634,20 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
             )  # fmt: skip
         said = await refusal()  # the server has no such skill
         assert (said == connection_use.NOT_SHARED) is (audience == "person"), (audience, said)
+
+
+async def test_a_connections_error_answer_stays_an_error_in_the_result_daimon_audits() -> None:
+    from daimon.adapters.mcp import connection_tools
+    from mcp.types import CallToolResult, TextContent
+
+    raw = CallToolResult(content=[TextContent(type="text", text="nope")], is_error=True)
+
+    class Source:
+        names = ("Example",)
+
+        async def call(self, *_: object) -> dict[str, object]:
+            return raw.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    answered = await connection_tools.run(Source(), "find", {}, None)  # type: ignore[arg-type]
+    assert answered.is_error is True
+    assert answered.to_mcp_result().is_error is True

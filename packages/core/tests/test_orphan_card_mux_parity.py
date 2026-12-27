@@ -9,8 +9,8 @@ import httpx
 import pytest
 import structlog.testing
 from anthropic import AsyncAnthropic
-from daimon.adapters.discord import startup_replay
 from daimon.core.stores.domain import ThreadSessionRow
+from daimon.core.turn import orphan_card
 from daimon.core.turn.io import TurnConnectionLost
 from daimon.testing.turn_router import turn_events
 from mux.contracts.ids import Scope
@@ -40,8 +40,19 @@ def row(*, marker: datetime | None = NOW, account: UUID | None = ACCOUNT) -> Thr
     )
 
 
+STOPS: dict[str, dict[str, object]] = {
+    "failed": {"type": "retries_exhausted"},
+    "waits-for-approval": {"type": "requires_action", "event_ids": ["event-tool"]},
+    "an-old-pause": {"type": "requires_action", "event_ids": ["event-tool"]},
+}
+
+
 def events(
-    *, old: bool = False, user: bool = True, failed: bool = False
+    *,
+    old: bool = False,
+    user: bool = True,
+    stop: dict[str, object] | None = None,
+    approved: bool = False,
 ) -> list[dict[str, object]]:
     processed = NOW - timedelta(seconds=1) if old else NOW
     result: list[dict[str, object]] = (
@@ -63,8 +74,19 @@ def events(
             now=processed,
         )
     )
-    if failed:
-        result[-1]["stop_reason"] = {"type": "retries_exhausted"}
+    if stop:
+        result[-1]["stop_reason"] = stop
+    if approved:  # the turn paused for an approval, got it, and went on to its answer
+        pause = turn_events(agent_text="", usage_event_id=None, now=processed, event_id_suffix="-p")
+        pause[-1]["stop_reason"] = STOPS["waits-for-approval"]
+        approval: dict[str, object] = {
+            "id": "event-approval",
+            "type": "user.tool_confirmation",
+            "processed_at": processed.isoformat(),
+            "result": "allow",
+            "tool_use_id": "event-tool",
+        }
+        result[1:1] = [pause[-1], approval]
     return result
 
 
@@ -96,9 +118,10 @@ def replies(
                     200,
                     json={
                         "data": events(
-                            old=scenario == "old",
+                            old=scenario in ("old", "an-old-pause"),
                             user=scenario != "no-user",
-                            failed=scenario == "failed",
+                            stop=STOPS.get(scenario),
+                            approved=scenario == "approved",
                         ),
                         "has_more": False,
                         "next_page": None,
@@ -110,7 +133,7 @@ def replies(
 
 
 def test_the_read_deadline_is_unchanged() -> None:
-    assert startup_replay.ORPHAN_RESULT_READ_TIMEOUT_S == 5.0
+    assert orphan_card.ORPHAN_RESULT_READ_TIMEOUT_S == 5.0
 
 
 @pytest.mark.parametrize(
@@ -140,6 +163,7 @@ def test_the_read_deadline_is_unchanged() -> None:
         ({"status": "idle"}, "no-user", None),
         ({"status": "idle"}, "no-marker", None),
         ({"status": "idle"}, "failed", None),
+        ({"status": "idle"}, "approved", "Recovered answer"),
     ],
 )
 async def test_status_only_read_and_recovery_match_main(
@@ -149,9 +173,31 @@ async def test_status_only_read_and_recovery_match_main(
     after.queue(*replies(payload, scenario=scenario))
     mapping = row(marker=None if scenario == "no-marker" else NOW)
     async with after.client() as new:
-        assert await startup_replay.completed_orphan_text(new, mapping) == expected
+        assert (await orphan_card.read_orphan_turn(new, mapping)).text == expected
     after.assert_consumed()
     assert all(request.method == "GET" for request in after.requests)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "finished"),
+    [
+        ("current", True),
+        ("failed", True),
+        ("no-user", True),
+        ("waits-for-approval", False),
+        ("approved", True),
+        ("an-old-pause", False),
+    ],
+)
+async def test_an_idle_session_is_finished_unless_it_waits_for_an_approval(
+    scenario: str, finished: bool
+) -> None:
+    """Such a session refuses the next message until it is interrupted."""
+    after = ScriptedTransport()
+    after.queue(*replies({"status": "idle"}, scenario=scenario))
+    async with after.client() as new:
+        assert (await orphan_card.read_orphan_turn(new, row())).finished is finished
+    after.assert_consumed()
 
 
 @pytest.mark.parametrize("code", [401, 404, 429, 500])
@@ -160,7 +206,7 @@ async def test_api_error_is_still_handled_without_an_event_read(code: int) -> No
     after = ScriptedTransport()
     after.queue(*replies(payload, scenario="current", code=code))
     async with after.client() as new:
-        assert await startup_replay.completed_orphan_text(new, row()) is None
+        assert (await orphan_card.read_orphan_turn(new, row())).text is None
     after.assert_consumed()
     assert len(after.requests) == 1
 
@@ -184,7 +230,7 @@ async def test_a_mux_error_on_the_event_replay_reads_no_result(
         async def replay(self, *, timeout_s: float) -> list[object]:
             raise error
 
-    monkeypatch.setattr(startup_replay, "turn_io", lambda *args, **kwargs: FailingReplay())
+    monkeypatch.setattr(orphan_card, "turn_io", lambda *args, **kwargs: FailingReplay())
     after = ScriptedTransport()
     after.queue(
         ScriptedReply(
@@ -193,7 +239,7 @@ async def test_a_mux_error_on_the_event_replay_reads_no_result(
     )
     with structlog.testing.capture_logs() as logs:
         async with after.client() as new:
-            assert await startup_replay.completed_orphan_text(new, row()) is None
+            assert (await orphan_card.read_orphan_turn(new, row())).text is None
     after.assert_consumed()
     assert [entry["event"] for entry in logs] == ["turn.orphan_result_read_failed"]
     assert logs[0]["error_type"] == type(error).__name__
@@ -206,15 +252,35 @@ async def test_missing_consumed_status_keeps_the_sdk_none_default(
     after = ScriptedTransport()
     after.queue(*replies(payload, scenario="current"))
     async with after.client() as new:
-        assert await startup_replay.completed_orphan_text(new, row()) is None
+        assert (await orphan_card.read_orphan_turn(new, row())).text is None
     after.assert_consumed()
+
+
+@pytest.mark.parametrize(
+    ("status", "known"),
+    [
+        ("running", True),
+        ("rescheduling", True),
+        ("terminated", False),
+        (None, False),
+        ("future-provider-status", False),
+    ],
+)
+async def test_only_a_running_session_is_known_to_be_running(
+    status: str | None, known: bool
+) -> None:
+    after = ScriptedTransport()
+    after.queue(*replies({"status": status}, scenario="current"))
+    async with after.client() as new:
+        turn = await orphan_card.read_orphan_turn(new, row())
+    assert (turn.finished, turn.known) == (False, known)
 
 
 async def test_sdk_read_retries_and_then_replays_without_mutating_client_policy() -> None:
     after = ScriptedTransport()
     after.queue(*replies({"status": "idle"}, scenario="current", retry=True))
     async with after.client(max_retries=1) as new:
-        assert await startup_replay.completed_orphan_text(new, row()) == "Recovered answer"
+        assert (await orphan_card.read_orphan_turn(new, row())).text == "Recovered answer"
         assert new.max_retries == 1
     after.assert_consumed()
     assert [request.path for request in after.requests] == [
@@ -228,7 +294,7 @@ async def test_sdk_read_retries_and_then_replays_without_mutating_client_policy(
 async def test_read_authorizes_only_the_mapping_session_and_uses_its_tenant(
     monkeypatch: pytest.MonkeyPatch, account: UUID | None
 ) -> None:
-    original = startup_replay.managed_agents
+    original = orphan_card.managed_agents
     observed: list[tuple[Scope, frozenset[tuple[str, str]]]] = []
 
     def capture(
@@ -237,11 +303,11 @@ async def test_read_authorizes_only_the_mapping_session_and_uses_its_tenant(
         observed.append((scope, resources))
         return original(client, scope=scope, resources=resources)
 
-    monkeypatch.setattr(startup_replay, "managed_agents", capture)
+    monkeypatch.setattr(orphan_card, "managed_agents", capture)
     transport = ScriptedTransport()
     transport.queue(*replies({"status": "running"}, scenario="current"))
     async with transport.client() as client:
-        assert await startup_replay.completed_orphan_text(client, row(account=account)) is None
+        assert (await orphan_card.read_orphan_turn(client, row(account=account))).text is None
     transport.assert_consumed()
     assert len(observed) == 1
     scope, resources = observed[0]
