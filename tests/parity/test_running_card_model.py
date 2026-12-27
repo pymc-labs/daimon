@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from daimon.core.turn.shown_model import card_label, shown_model
+from mux.profiles import MANAGED_AGENTS
 
 ROOT = Path(__file__).resolve().parents[2] / "packages" / "adapters"
 
@@ -75,11 +76,13 @@ def test_every_turn_card_takes_its_model_from_shown_model() -> None:
     assert not wrong, "\n".join(wrong)
 
 
-def _admission(*, profile: str | None, model: str | None) -> SimpleNamespace:
+def _admission(
+    *, profile: str | None, model: str | None, speed: str = "standard"
+) -> SimpleNamespace:
     revision = None if profile is None else SimpleNamespace(profile=profile, model=model)
     return SimpleNamespace(
         backend_revision=revision,
-        agent=SimpleNamespace(model=SimpleNamespace(id="claude-opus-5-5")),
+        agent=SimpleNamespace(model=SimpleNamespace(id="claude-opus-5-5", speed=speed)),
     )
 
 
@@ -99,3 +102,14 @@ def test_a_reply_off_anthropic_shows_its_own_model_and_provider(
 
     assert (shown.id, shown.label, shown.provider_label) == (shown_id, label, provider_label)
     assert card_label(shown.id) == label, "the card names the id the same way"
+
+
+@pytest.mark.parametrize("model", [None, "claude-opus-5-5"])
+def test_a_fast_agent_shows_the_fast_name_and_price_key(model: str | None) -> None:
+    profile = None if model is None else MANAGED_AGENTS.profile_id
+    admission = _admission(profile=profile, model=model, speed="fast")
+    shown = shown_model(admission)  # pyright: ignore[reportArgumentType]
+
+    assert (shown.id, shown.label) == ("claude-opus-5-5-fast", "Opus 5.5 fast"), (
+        "the cost line prices the shown id, so a fast reply must not use the standard one"
+    )

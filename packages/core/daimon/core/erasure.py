@@ -53,6 +53,7 @@ from daimon.core.stores import (
     monitoring,
     ops_events,
     prompt_backups,
+    repo_memory,
     routine_approvals,
     routines,
     secret_shares,
@@ -848,5 +849,9 @@ ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "selfhosted_memories",
         (selfhosted_memory.count_for_account, selfhosted_memory.delete_for_account),
+    ),
+    by_account(
+        "personal_repo_memories",
+        (repo_memory.count_personal_for_account, repo_memory.delete_personal_for_account),
     ),
 )

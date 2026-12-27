@@ -28,6 +28,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.hosted_io import root_failed
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy
 from daimon.core.turn.state import TurnState
+from daimon.testing.turn_fakes import data_retention_refusal
 from mux.contracts.errors import ProviderErrorCategory
 from mux.errors import ProviderError
 
@@ -118,6 +119,10 @@ _NO_CREDIT = (
     "Daimon's account with its AI provider is out of credit.",
     "Ask whoever runs Daimon to top it up.",
 )
+_BLOCKED = (
+    "Daimon's Anthropic account can't use this model.",
+    "Pick another model, like Opus 5.5.",
+)
 _SERVER_BUSY = (
     "Daimon's agent server is busy with other conversations.",
     "Try again in a minute.",
@@ -143,6 +148,7 @@ _SERVER_BUSY = (
             _SERVER_BUSY,
         ),
         (_spent_anthropic_limit(), _LIMIT),
+        (data_retention_refusal(), _BLOCKED),
     ],
     ids=[
         "rate limited",
@@ -155,6 +161,7 @@ _SERVER_BUSY = (
         "self-hosted overloaded",
         "agent server full",
         "Claude limit",
+        "Claude model needs data retention",
     ],
 )
 def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(

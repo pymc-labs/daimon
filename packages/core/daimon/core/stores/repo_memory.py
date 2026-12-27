@@ -10,7 +10,7 @@ from daimon.core._models import Account, RepoMemory, RepoMemorySession
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from mux.profiles import MANAGED_AGENTS
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -107,6 +107,22 @@ async def delete_entry(
         .returning(RepoMemory.name)
     )
     return deleted is not None
+
+
+def _personal(account_id: uuid.UUID) -> ColumnElement[bool]:
+    return and_(RepoMemory.created_by_account_id == account_id, RepoMemory.scope == "user")
+
+
+async def count_personal_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    count = select(func.count()).select_from(RepoMemory).where(_personal(account_id))
+    return await session.scalar(count) or 0
+
+
+async def delete_personal_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """Delete the person's own directives; shared entries stay without their name."""
+    count = await count_personal_for_account(session, account_id=account_id)
+    await session.execute(delete(RepoMemory).where(_personal(account_id)))
+    return count
 
 
 async def turn_entries(

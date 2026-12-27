@@ -10,6 +10,7 @@ import pytest
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
 from daimon.core.workflows.step_errors import Restart, classify_step_error
+from daimon.testing.turn_fakes import data_retention_refusal
 
 RETRY_REASONS = {"provider_setup_pending", "membership_unavailable"}
 RETRY_CAUSES = {
@@ -47,6 +48,9 @@ def test_other_errors_are_named_without_their_text() -> None:
     gone = classify_step_error(miss, site="test")
     assert (gone.error_class, gone.reason) == ("fatal", "environment_gone")
     assert classify_step_error(Restart("again"), site="test").error_class == "retryable"
+    blocked = classify_step_error(data_retention_refusal(), site="test")
+    assert (blocked.error_class, blocked.reason) == ("gate", "model_unavailable")
+    assert blocked.message.endswith("Pick another model, like Opus 5.5."), "and what to do"
     bug = classify_step_error(KeyError("private detail"), site="test")
     assert (bug.error_class, bug.reason) == ("fatal", "step_error")
     assert "private detail" not in bug.message
