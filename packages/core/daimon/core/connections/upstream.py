@@ -26,11 +26,17 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import TracebackType
 from typing import Final, Protocol, assert_never
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    McpOAuthClientSettings,
+    SignedIdentityServer,
+)
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.declared import agrees, server_of
 from daimon.core.connections.model import KEYS_OFF, Person, Refused
@@ -106,6 +112,8 @@ class UpstreamDeps:
     resolve: Resolver = resolve_public_address
     wire: httpx.AsyncBaseTransport | None = None
     sender: Sender | None = None
+    oauth_clients: Sequence[McpOAuthClientSettings] | None = None
+    """The operator's own OAuth clients: a person's sign-in made with one is not replaced."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +236,34 @@ def signed_out(conn: ConnectionRow, status: int | None) -> NeedsSignIn | Refused
     return Refused(f"{conn.name} did not let you in. Ask whoever added it.")
 
 
+async def _forget_refused_token(
+    deps: UpstreamDeps,
+    person: Person | None,
+    conn: ConnectionRow,
+    plan: Plan,
+    err: BaseException | None,
+) -> None:
+    """Where `err` says the server refused the person's own sign-in, one that has not expired,
+    keep it no longer, or they are sent to sign in and told they have the server already, for
+    ever. Only the token that was sent goes; one made since is another sign-in."""
+    if not isinstance(err, McpCallError) or person is None or deps.fernet is None:
+        return
+    if not isinstance(plan, _Public) or not isinstance(signed_out(conn, err.status), NeedsSignIn):
+        return
+    async with deps.sessions.begin() as session:
+        row = await token_store.get_connector_token(
+            session,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            agent_id=conn.id,
+            server_url=conn.url,
+        )
+        if row is not None and decrypt_token(deps.fernet, row.access_token_encrypted) == plan.token:
+            await token_store.delete_connector_token(
+                session, tenant_id=person.tenant_id, token_id=row.id, read_at=row.updated_at
+            )
+
+
 async def open_upstream(
     deps: UpstreamDeps,
     user: Person | None,
@@ -272,10 +308,19 @@ async def open_upstream(
                     clock=deps.clock,
                     wire=deps.wire,
                 )
+
+        async def refused_later(
+            _kind: type[BaseException] | None, err: BaseException | None, _tb: TracebackType | None
+        ) -> None:
+            await _forget_refused_token(deps, user, conn, plan, err)
+
+        # Some servers open a session for anybody and ask who it is at the first call.
+        stack.push_async_exit(refused_later)
         try:
             return await stack.enter_async_context(opened)
         except McpCallError as err:
             if err.kind == "refused" and (refusal := signed_out(conn, err.status)) is not None:
+                await _forget_refused_token(deps, user, conn, plan, err)
                 return refusal
             raise
     except DirectCallRefused as refusal:
@@ -383,6 +428,7 @@ async def _person_token(
                 token_id=row.id,
                 fernet=fernet,
                 clock=deps.clock,
+                clients=deps.oauth_clients,
             )
         except ConnectorReconnectRequiredError:
             return NeedsSignIn(conn)

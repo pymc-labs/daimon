@@ -77,6 +77,7 @@ HAVE_IT: Final = (
 UNAVAILABLE: Final = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
 FAILED: Final = "Something went wrong. Nothing was saved. Try again."
 LINK_FOR: Final = "Sign in to {server}. This link is yours alone and works for ten minutes."
+LINK_NOT_SENT: Final = "The sign-in link could not be sent. Ask Daimon to connect it again."
 NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
@@ -319,6 +320,19 @@ async def press(
         return Step("refused", stop.text, row=ended, state="refused") if ended else _SECOND
 
 
+async def lapsed(deps: CallDeps, platform: str) -> list[CredentialRequestRow]:
+    """The cards of `platform` whose person was given a sign-in link that ran out unused, ended
+    now as expired, each once. The adapter draws each one in state `expired`, which says how to
+    ask again."""
+    async with deps.upstream.sessions.begin() as session:
+        return await forms.expire_lapsed_sign_in_cards(
+            session,
+            platform=platform,
+            kinds=tuple(CONNECT_KINDS),
+            now=deps.upstream.clock(),
+        )
+
+
 async def hold(deps: CallDeps, row: CredentialRequestRow, choice: Choice) -> bool:
     """Keep a press before the chat app is answered and `press` runs, so it outlives the process.
     False where the card is over or a press on it is being answered."""
@@ -544,7 +558,6 @@ async def signed_in(
     flow: McpOAuthFlowRow,
     row: CredentialRequestRow,
     code: str,
-    configured_client: bool,
 ) -> Step:
     """The person came back from the server's own sign-in: their grant is stored and the press
     is finished, in one transaction. The press checked who they are minutes ago. Refused where
@@ -577,7 +590,6 @@ async def signed_in(
         fernet=deps.upstream.fernet,
         now=deps.upstream.clock(),
         session_factory=deps.upstream.sessions,
-        configured_client=configured_client,
         prepare=prepare,
     )
     return Step("done", row=settled[0])
@@ -587,6 +599,7 @@ __all__ = [
     "FAILED",
     "HAVE_IT",
     "LINK_FOR",
+    "LINK_NOT_SENT",
     "NO_KEY",
     "Proposed",
     "Step",
@@ -596,6 +609,7 @@ __all__ = [
     "hold",
     "key_card",
     "known",
+    "lapsed",
     "let_go",
     "opened",
     "press",

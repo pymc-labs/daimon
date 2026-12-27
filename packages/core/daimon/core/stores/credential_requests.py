@@ -14,14 +14,14 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from daimon.core._models import CredentialRequest, Tenant
+from daimon.core._models import CredentialRequest, McpOAuthFlow, Tenant
 from daimon.core.credential_requests import (
     DEFAULT_TTL,
     CredentialRequestKind,
     CredentialRequestOutcome,
 )
 from daimon.core.stores.domain import CredentialRequestRow
-from sqlalchemy import CursorResult, DateTime, delete, func, select, update
+from sqlalchemy import CursorResult, DateTime, delete, exists, func, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -262,6 +262,43 @@ async def expire_unclicked_credential_requests(
         update(CredentialRequest)
         .where(CredentialRequest.token.in_(due.scalar_subquery()))
         .values(used_at=now, outcome="expired")
+        .returning(CredentialRequest)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [CredentialRequestRow.model_validate(orm) for orm in rows]
+
+
+async def expire_lapsed_sign_in_cards(
+    session: AsyncSession,
+    *,
+    platform: str,
+    kinds: tuple[str, ...],
+    now: datetime,
+    limit: int = 20,
+) -> list[CredentialRequestRow]:
+    """End the posted cards of `kinds` on `platform` whose person was given a sign-in link that
+    has run out unused: pressed, never finished, every link of it past its time. Each is
+    returned once, as expired, for its card to be drawn so."""
+    flows = McpOAuthFlow.request_token == CredentialRequest.token
+    due = (
+        select(CredentialRequest.token)
+        .where(
+            CredentialRequest.platform == platform,
+            CredentialRequest.kind.in_(kinds),
+            CredentialRequest.posted_message_id.is_not(None),
+            CredentialRequest.used_at.is_not(None),
+            CredentialRequest.outcome.is_(None),
+            exists().where(flows, McpOAuthFlow.completed_at.is_(None)),
+            ~exists().where(flows, McpOAuthFlow.expires_at > now),
+        )
+        .order_by(CredentialRequest.expires_at.desc())
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    stmt = (
+        update(CredentialRequest)
+        .where(CredentialRequest.token.in_(due.scalar_subquery()))
+        .values(outcome="expired")
         .returning(CredentialRequest)
     )
     rows = (await session.execute(stmt)).scalars().all()

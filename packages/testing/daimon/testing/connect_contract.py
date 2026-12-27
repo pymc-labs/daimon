@@ -144,6 +144,10 @@ class ConnectChat(Protocol):
         """Press the drawn button `label`, and send `key` in the form that opens, if any."""
         ...
 
+    async def lapse(self) -> None:
+        """One round of this chat's own sweep that draws the cards whose link ran out."""
+        ...
+
 
 async def _post(
     chat: ConnectChat, who: Who, card: Proposed, kind: CredentialRequestKind = "connect"
@@ -299,6 +303,26 @@ async def with_a_sign_in(chat: ConnectChat) -> None:
     assert await _left(chat, "member") == _done(chat, "member", "everyone")
 
 
+async def a_link_nobody_used(chat: ConnectChat) -> None:
+    """The card waits while the link lives, then says it expired and how to ask again."""
+    chat.server.wants = "person"
+    row = await asked(chat, "member")
+    assert (await chat.press("member", row, ME)).link is not None
+    waiting = await chat.card(row)
+    await chat.lapse()
+    assert await chat.card(row) == waiting, "the link is still good"
+    async with chat.deps.upstream.sessions.begin() as session:
+        await session.execute(
+            text("UPDATE mcp_oauth_flows SET expires_at = now() - interval '1 minute'")
+        )
+    await chat.lapse()
+    ended = await chat.card(row)
+    assert "expired" in ended.words and "Ask" in ended.words and ended.buttons == ()
+    await chat.lapse()
+    assert await chat.card(row) == ended, "drawn once"
+    assert (await _left(chat, "member")).goes_on == [], "the work does not go on"
+
+
 async def pressed_twice(chat: ConnectChat) -> None:
     """At once and once more: the first answer is the only one."""
     row = await asked(chat, "admin")
@@ -367,6 +391,7 @@ CONTRACT: Final[tuple[Callable[[ConnectChat], Awaitable[None]], ...]] = (
     in_a_private_chat,
     with_a_key,
     with_a_sign_in,
+    a_link_nobody_used,
     pressed_twice,
     pressed_by_another_person,
     pressed_too_late,

@@ -142,7 +142,6 @@ async def complete(
     fernet: MultiFernet,
     now: dt.datetime,
     session_factory: async_sessionmaker[AsyncSession],
-    configured_client: bool = False,
     prepare: Callable[[str], Awaitable[Work]] | None = None,
 ) -> ConnectionRow:
     """Exchange the code and store the person's grant; the flow row is already spent. `prepare`
@@ -162,8 +161,7 @@ async def complete(
         redirect_uri=flow.redirect_uri,
         resource=flow.resource,
     )
-    if configured_client:
-        tokens = tokens.model_copy(update={"scope": refresh_scope(tokens.scope, flow.scope)})
+    tokens = tokens.model_copy(update={"scope": refresh_scope(tokens.scope, flow.scope)})
     work = None if prepare is None else await prepare(tokens.access_token)
     async with session_factory() as session, session.begin():
         conn = await _connection_of(session, flow)

@@ -41,7 +41,7 @@ from daimon.testing.connection_server import (
     tool,
 )
 from daimon.testing.shared_helpers import settings as make_settings
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .conftest import AGENT_ID, NOW, World
@@ -531,6 +531,49 @@ async def test_what_changed_since_the_card_ends_it(scene: Scene, change: str) ->
     assert (await scene.press(actor, row)).text != step.text, "the card is spent"
 
 
+# A link that nobody used
+
+
+async def test_a_card_whose_sign_in_link_ran_out_is_drawn_as_expired_once(scene: Scene) -> None:
+    actor = scene.who("member")
+    scene.server.wants = "person"
+    row = await scene.card(actor)
+    async with scene.deps.upstream.sessions.begin() as session:
+        await session.execute(
+            update(CredentialRequest)
+            .where(CredentialRequest.token == row.token)
+            .values(posted_message_id="m-1")
+        )
+    step = await scene.press(actor, row)
+    assert step.kind == "link" and step.state == "received"
+    assert await connect.lapsed(scene.deps, "discord") == [], "the link is still good"
+
+    later = NOW + timedelta(minutes=11)
+    scene.deps = replace(scene.deps, upstream=replace(scene.deps.upstream, clock=lambda: later))
+    assert await connect.lapsed(scene.deps, "slack") == [], "another platform's cards are not read"
+    [lapsed] = await connect.lapsed(scene.deps, "discord")
+    assert lapsed.token == row.token
+    card = card_for_request(lapsed, state="expired")
+    assert "expired" in card.headline and "Ask" in card_text(card) and "again" in card_text(card)
+    assert await connect.lapsed(scene.deps, "discord") == [], "drawn once"
+
+
+async def test_a_card_whose_person_signed_in_is_not_drawn_as_expired(scene: Scene) -> None:
+    actor = scene.who("member")
+    scene.server.wants = "person"
+    row = await scene.card(actor)
+    async with scene.deps.upstream.sessions.begin() as session:
+        await session.execute(
+            update(CredentialRequest)
+            .where(CredentialRequest.token == row.token)
+            .values(posted_message_id="m-1")
+        )
+    assert (await scene.through(actor, row)).kind == "done"
+    later = NOW + timedelta(minutes=11)
+    scene.deps = replace(scene.deps, upstream=replace(scene.deps.upstream, clock=lambda: later))
+    assert await connect.lapsed(scene.deps, "discord") == []
+
+
 # A server that is hostile, slow or down
 
 
@@ -550,6 +593,40 @@ async def test_a_server_that_does_not_answer_gets_no_card(
     scene.server.answer = answer
     found = await scene.ask(scene.who("admin"))
     assert isinstance(found, Refused) and says in found.text
+
+
+@pytest.mark.parametrize("wants", ["key", "person"])
+async def test_a_server_that_compresses_is_still_asked_what_sign_in_it_wants(
+    scene: Scene, wants: Wants
+) -> None:
+    """The stand-in gzips whatever the caller accepts, as real servers do."""
+    scene.server.wants = wants
+    admin = scene.who("admin")
+    step = await scene.press(admin, await scene.card(admin))
+    assert step.kind == ("form" if wants == "key" else "link"), step
+
+
+@pytest.mark.parametrize(
+    ("down", "says"),
+    [(httpx.ReadTimeout("slow"), "in time"), (httpx.ConnectError("down"), "could not be reached")],
+)
+async def test_a_sign_in_server_that_does_not_answer_is_not_taken_for_a_key(
+    scene: Scene, down: Exception, says: str
+) -> None:
+    """The server answers 401, then its sign-in metadata never arrives: say so, try again."""
+    scene.server.wants = "person"
+    original = scene.server
+
+    def wire(request: httpx.Request) -> httpx.Response:
+        if "/.well-known/" in request.url.path:
+            raise down
+        return original(request)
+
+    scene.deps = replace(
+        scene.deps, upstream=replace(scene.deps.upstream, wire=httpx.MockTransport(wire))
+    )
+    found = await scene.ask(scene.who("admin"))
+    assert isinstance(found, Refused) and says in found.text and "try again" in found.text
 
 
 async def test_five_hundred_tools_leave_the_card_short(scene: Scene) -> None:

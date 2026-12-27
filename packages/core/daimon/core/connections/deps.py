@@ -41,6 +41,7 @@ def build(
             identity=settings.mcp_identity,
             clock=clock,
             sender=sender,
+            oauth_clients=settings.mcp_oauth.clients,
         ),
         settings=settings,
         tools=ToolsCache(),

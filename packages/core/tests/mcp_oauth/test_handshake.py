@@ -338,9 +338,10 @@ async def test_prepare_authorization_registers_when_the_metadata_host_matches_no
     )
     query = parse_qs(urlparse(authorize_url).query)
     assert query["client_id"] == ["registered"], "the registered client signs the person in"
-    assert query["scope"] == ["mcp.read"], (
-        "a registered client asks for exactly what it did before, without offline_access"
+    assert query["scope"] == ["mcp.read offline_access"], (
+        "a registered client asks for offline_access too, so its grant is refreshed"
     )
+    assert saved.scope == "mcp.read offline_access", "the refresh keeps it from the stored scope"
     assert query["resource"] == [_EXAMPLE_MCP_URL], "resource is sent as before"
     assert saved.token_endpoint == "https://auth.example.org/token", "discovered endpoint used"
     assert saved.client_secret_encrypted is None, "the configured secret never leaves for it"
