@@ -539,7 +539,9 @@ async def test_selfhosted_thread_title_runs_on_the_tenants_harness_only(
 
     harness = SideHarness(mode, "")
     tenant = await _selfhosted_tenant(db_session, monkeypatch, harness, funded=True)
-    async with open_side_calls(db_session_factory, tenant.id, "selfhosted", settings=None) as calls:
+    async with open_side_calls(
+        db_session_factory, tenant.id, "selfhosted", agent_id=None, settings=None
+    ) as calls:
         title = await generate_thread_name(
             fallback="Opening words",
             message_text="please look at the build",
