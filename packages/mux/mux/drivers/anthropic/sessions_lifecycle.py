@@ -51,8 +51,8 @@ _SESSIONS_BETA = "managed-agents-2026-04-01"
 class _VaultSession(BaseModel):
     """The fields the vault walk needs; the frozen agent and the rest are skipped.
 
-    Every key is required and typed as the SDK types it: a page that lacks one is
-    unreadable, never "no vaults mounted".
+    Every key is required and typed as the SDK types it: a session that lacks one makes
+    the page unreadable, never "no vaults mounted".
     """
 
     model_config = ConfigDict(extra="ignore", strict=True)
@@ -63,9 +63,11 @@ class _VaultSession(BaseModel):
 
 
 class _VaultSessionPage(BaseModel):
+    """A page of the list. The last one leaves `next_page` out, as the SDK's type allows."""
+
     model_config = ConfigDict(extra="ignore", strict=True)
     data: list[_VaultSession]
-    next_page: Annotated[str, Field(min_length=1)] | None
+    next_page: Annotated[str, Field(min_length=1)] | None = None
 
 
 def _read_vault_page(response: httpx.Response) -> _VaultSessionPage:

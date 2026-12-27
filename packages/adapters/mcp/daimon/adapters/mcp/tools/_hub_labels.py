@@ -37,6 +37,7 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "ask": _SEND,
     "start_turn": _SEND,
     "continue_turn": _SEND,
+    "add_connection": _SEND,
     "artifact_upload_url": _SEND,
     "artifact_publish": _CHANGE,
     "artifact_db_write": _CHANGE,

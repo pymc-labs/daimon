@@ -309,6 +309,7 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "delete_allowance",
                 "delete_post",
                 "make_change",
+                "pick_message_admins",
                 "remove_connection",
                 "remove_my_data",
                 "restore_library_skill_version",

@@ -38,6 +38,7 @@ from typing import Final, Literal
 
 import structlog
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.errors import TurnError
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.task_continuations import (
@@ -53,8 +54,10 @@ from daimon.core.stores.task_continuations import (
     settle_wake_row,
     start_wake_row,
 )
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.stores.watches import forget_delivery_session
+from daimon.core.turn.errors import HARNESS_BUSY, HARNESS_UNREACHABLE, AdmissionDenied
 from daimon.core.turn_origin import wake_turn
+from mux.errors import ProviderError
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -84,6 +87,7 @@ __all__ = [
     "poll_wakes_once",
     "release_wake",
     "retry_admission_denial",
+    "retry_unsent",
     "run_wake_poller",
     "settle_wake",
     "skip_thread_wakes",
@@ -109,6 +113,9 @@ WAKE_MAX_ATTEMPTS: Final[int] = 5
 #: How far a released wake is pushed back — long enough for the turn that
 #: blocked it to finish.
 WAKE_RETRY_DELAY: Final[timedelta] = timedelta(seconds=30)
+
+#: How long after its first claim a wake keeps waiting for a provider or harness that refuses it.
+WAKE_WAIT_LIMIT: Final[timedelta] = timedelta(days=1)
 
 #: How far a thread the adapter could not open is pushed back, so the poll
 #: moves on to other threads instead of offering the same ones every time.
@@ -408,8 +415,47 @@ def is_transient_denial(denied: AdmissionDenied) -> bool:
     """Whether a retry can clear this refusal."""
     return denied.reason == "membership_unavailable" or (
         denied.reason == "backend_unsupported"
-        and denied.cause in ("provider_busy", "provider_cooling")
+        and denied.cause in ("provider_busy", "provider_cooling", HARNESS_UNREACHABLE)
     )
+
+
+def _waited_out(row: TaskContinuationRow, now: datetime) -> bool:
+    """Whether a wake has waited `WAKE_WAIT_LIMIT`. A handoff waits for its thread's next turn."""
+    return (
+        row.available_at is not None
+        and row.claimed_at is not None
+        and now - row.claimed_at >= WAKE_WAIT_LIMIT
+    )
+
+
+async def retry_unsent(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    claim: WakeClaim,
+    row: TaskContinuationRow,
+    error: Exception,
+    *,
+    now: Callable[[], datetime],
+) -> bool:
+    """Release a timer or a report whose turn ended before its harness was sent anything, else
+    False, as once it waited `WAKE_WAIT_LIMIT`. Such a turn shows nobody its failure, unlike one
+    with a card in a thread."""
+    cause = error.cause if isinstance(error, TurnError) else error
+    if not isinstance(cause, ProviderError) or cause.native_code not in (
+        HARNESS_BUSY,
+        HARNESS_UNREACHABLE,
+    ):
+        return False
+    if _waited_out(row, now()):
+        return False
+    async with sessionmaker.begin() as session:
+        if await release_wake_row(
+            session,
+            idempotency_key=claim.idempotency_key,
+            owner=claim.owner,
+            retry_at=busy_retry_at(row, now=now()),
+        ):
+            await forget_delivery_session(session, claim.idempotency_key)
+    return True
 
 
 async def retry_admission_denial(
@@ -421,7 +467,7 @@ async def retry_admission_denial(
     now: Callable[[], datetime],
 ) -> bool:
     """Release a retryable refusal, or let the caller settle an exhausted wake."""
-    if denied.send_attempted or not is_transient_denial(denied):
+    if denied.send_attempted or not is_transient_denial(denied) or _waited_out(row, now()):
         return False
     refund = denied.reason != "membership_unavailable"
     if not refund and claim.attempts >= WAKE_MAX_ATTEMPTS:

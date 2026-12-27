@@ -286,6 +286,17 @@ describe("Connections", () => {
     expect(screen.getAllByText("Server instructions")).toHaveLength(1)
   })
 
+  it("does not call a connection ready while its server does not answer", async () => {
+    const down = "docs did not answer. Try again in a moment."
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, status: "ready", note: down })
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByText(down)).toBeInTheDocument()
+    expect(within(panel).queryByText("Ready")).not.toBeInTheDocument()
+    cleanup()
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, status: "ready", note: null })
+    expect(await within(await screen.findByRole("dialog")).findByText("Ready")).toBeInTheDocument()
+  })
+
   it("approves a skill with the digest it showed", async () => {
     vi.mocked(api.put).mockResolvedValue(undefined as never)
     show(manage, [], list, "/integrations/connections?connection=docs", { ...open, skill_list: [{ uri: "skill://docs/style", name: "Style", digest: "d_style", state: "waiting" }] })

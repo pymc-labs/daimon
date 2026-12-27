@@ -13,12 +13,13 @@ A read that succeeds once the reply could have ended (the longest time limit plu
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
 tail is then read to its end; a request the harness closed with an estimate is read on for
 `CLOSED_WAIT` more, as the harness reports it within seconds or when its container next
-starts. Each read runs in the background. A failed read backs off and
+starts. Each read runs in the background, and only in a slot no reply could
+need until the last hour. A failed read backs off and
 retries; it gives up a day after the request was seen. Both log once, and a request still
 unknown then bills its estimate (`bill_estimate`): the harness's, else the one it shows. A
 request billed by an estimate that names its generation is read on a little past that day
-(`SETTLE_GRACE`), but only a few times (`ESTIMATE_DELAYS_S`) and never in a slot a reply
-could need: the harness reports the gateway's record when it appears, which replaces it.
+(`SETTLE_GRACE`), but only a few times (`ESTIMATE_DELAYS_S`): the harness reports the
+gateway's record when it appears, which replaces it.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -62,11 +63,14 @@ DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
 #: then asks the gateway at once, so another two minutes later reads what it was told.
 ESTIMATE_DELAYS_S = (120.0, 1800.0, 120.0, 21_600.0, 120.0, 57_600.0, 120.0)
 
-#: The wait after a harness with no free slot refused such a read, which counts as no read.
+#: The wait after a harness with no free slot refused a read, which counts as no read.
 FULL_DELAY_S = 600.0
 
 #: A request seen this long ago is given up on: logged once, left pending.
 GIVE_UP_AFTER = timedelta(days=1)
+
+#: How long before that a read of an unmeasured request starts its container in any slot.
+LAST_READS = timedelta(hours=1)
 
 #: An estimate awaiting its record is read this long past `GIVE_UP_AFTER`: the harness asks
 #: for the record last a day after the estimate, and a read must follow (`DELAYS_S`).
@@ -188,7 +192,7 @@ class SelfhostedRereads:
                 attempt=attempt + 1,
                 error_class=type(error).__name__,
             )
-        if each.estimated and full:
+        if full:
             self._due[key] = (attempt, now + timedelta(seconds=FULL_DELAY_S))
         elif each.estimated and attempt >= len(ESTIMATE_DELAYS_S):
             self._ended.add(key)
@@ -314,7 +318,9 @@ async def reread(
     if setup is None:
         raise LookupError("the tenant has no self-hosted setup")
     transport = await harness_transport(sessionmaker, setup, http, environ)
-    room = f"&{wire.IF_ROOM}=true" if waiting.estimated else ""
+    # Only a last read may take a slot from a reply: what it misses is billed by estimate.
+    last = not waiting.estimated and now - waiting.seen_at > GIVE_UP_AFTER - LAST_READS
+    room = "" if last else f"&{wire.IF_ROOM}=true"
     raw = await transport.request(
         "GET",
         f"/v0/sessions/{segment(native.id)}/events?after_seq={after}{room}",

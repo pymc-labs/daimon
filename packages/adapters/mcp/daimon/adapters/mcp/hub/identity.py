@@ -13,10 +13,12 @@ from dataclasses import dataclass
 
 from daimon.core.hub_identity import HubTenant
 from daimon.core.stores.domain import Platform
+from daimon.core.stores.workspace_members import list_chat_standings
 from fastmcp import Context
 from fastmcp.exceptions import AuthorizationError, ToolError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from sqlalchemy.ext.asyncio import AsyncSession
 
 HUB_AUTH_STATE_KEY = "hub_auth"
 
@@ -32,6 +34,23 @@ class HubIdentity:
             if t.tenant_id == tenant_id:
                 return t
         return None
+
+
+async def workspaces_now(
+    session: AsyncSession, identity: HubIdentity, *, guests: bool = True
+) -> list[HubTenant]:
+    """The workspaces of the sign-in the caller is still in: one whose member list no longer has
+    them is left out from the next call on. Without `guests`, so is one where they are from
+    another organisation."""
+    standings = await list_chat_standings(
+        session, people=[(t.tenant_id, t.account_id) for t in identity.tenants]
+    )
+    found = [(t, standings.get((t.tenant_id, t.account_id))) for t in identity.tenants]
+    return [
+        t
+        for t, standing in found
+        if standing is None or (standing.admitted and (guests or standing.foreign_home_id is None))
+    ]
 
 
 class HubIdentityMiddleware(Middleware):

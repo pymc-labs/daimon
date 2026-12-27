@@ -119,6 +119,7 @@ async def test_me_has_the_shape_the_app_reads(
             "artifacts.view",
             "evals.use",
             "credits.view_own",
+            "connections.use",
         ]
     )
     assert me["identities"] == [

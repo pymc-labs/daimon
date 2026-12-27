@@ -81,6 +81,11 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
             lines.append(f"  has to sign in again: {', '.join(each.sign_in_again)}")
         if each.needs is not None:
             lines.append(f"  {_NEEDS[each.needs]}")
+        if each.stops:
+            lines.append(
+                "  runs that lose it, as their owner may not use it or never signed in: "
+                f"{', '.join(each.stops)}"
+            )
     return lines
 
 
@@ -145,7 +150,12 @@ async def _start(rt: CliRuntime, deps: CallDeps, tenants: Sequence[TenantRow]) -
     left = await move_sweep.sweep(deps)
     if left is None:
         return "Started. Another process is moving servers now, and Daimon looks again every hour."
-    return "Some are left. Daimon tries again every hour." if left else "Moved."
+    return (
+        "Some are left, here or in another workspace that was started: an agent that could not "
+        "move yet, or a server that gave no tools. Daimon tries again every hour."
+        if left
+        else "Moved."
+    )
 
 
 @connections_app.command("move")

@@ -31,7 +31,12 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.teams_threads import new_setup_thread_id
 from daimon.core.turn.admission import AdmissionDenied
-from daimon.core.turn.errors import AdmissionDenialReason, SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import (
+    SHELL_UNATTENDED,
+    AdmissionDenialReason,
+    SessionAgentMismatch,
+    SessionBusyError,
+)
 from daimon.core.turn.notices import admission_refusal_text
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.slots import release_turn_slot
@@ -361,6 +366,44 @@ async def test_the_poller_opens_a_due_timer_and_runs_it_once(
     other = await provision_workspace(db_session_factory, str(uuid.uuid4()), platform="teams")
     foreign = gone.model_copy(update={"tenant_id": other.tenant_id})
     assert await teams._open_wake_thread(foreign) is False, "another organisation's rows wait"
+
+
+@pytest.mark.usefixtures("provisioned_tenant")
+@pytest.mark.parametrize(
+    ("denied", "words"),
+    [
+        (
+            AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED),
+            "This agent's model can't start a reply by itself.",
+        ),
+        (AdmissionDenied(reason="writers_none"), "Sorry, something went wrong"),
+    ],
+    ids=["timer_on_openai", "any_other_refusal"],
+)
+async def test_queued_work_refused_after_its_card_ends_that_card(
+    db_session_factory: async_sessionmaker[AsyncSession], denied: AdmissionDenied, words: str
+) -> None:
+    """A turn refused once its card is up replaces "Working on it…" with the error, in the
+    same message, and still raises so the work is settled."""
+    sender = FakeSender()
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=sender,
+        commands={},
+        bot_token=bot_token,
+    )
+    with (
+        patched_turns(refused=denied) as turns,
+        patch.object(app_module, "capture_exception_with_scope") as sentry,
+        pytest.raises(AdmissionDenied),
+    ):
+        await teams._run_turn(make_inbound("w"), TENANT, reraise=True)
+
+    assert len(turns) == 1, "the turn reached its run, past its card"
+    shown = [shown_text(activity) for activity in sender.activities]
+    assert len(shown) == 2 and (shown[-1] or "").startswith(words), shown
+    assert sender.activities[-1].id is not None, "the card is edited, no second message is posted"
+    sentry.assert_not_called()
 
 
 async def test_a_due_timer_waits_while_the_tenant_is_at_its_turn_cap(

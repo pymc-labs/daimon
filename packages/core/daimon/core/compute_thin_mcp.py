@@ -11,6 +11,7 @@ from collections.abc import Mapping
 
 import httpx
 from daimon.core.compute_provider import ComputeProviderError
+from daimon.core.mcp_rpc import sse_lines
 from pydantic import JsonValue, TypeAdapter
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -132,7 +133,7 @@ async def call_thin_mcp(
     try:
         if "text/event-stream" in result.headers.get("content-type", ""):
             messages = [
-                line[5:].strip() for line in result.text.splitlines() if line.startswith("data:")
+                line[5:].strip() for line in sse_lines(result.text) if line.startswith("data:")
             ]
             payload = next(
                 json.loads(line) for line in reversed(messages) if json.loads(line).get("id") == 2
