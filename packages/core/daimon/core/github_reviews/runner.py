@@ -515,8 +515,7 @@ class ReviewRunner:
             self._claim_locks.pop(ask.id, None)
 
     async def _say(self, ask: GithubAskRow, text: str) -> None:
-        """Write the ask's one status comment, or edit it once it is there."""
-        text = publish.finish_text(text)
+        """Write Daimon's own status text, including its trusted result link."""
         client = self._client(ask)
         async with self.sm.begin() as db:
             current = await store.get(db, ask.id)

@@ -24,6 +24,7 @@ from daimon.core.github_reviews.findings import (
 )
 from daimon.core.github_reviews.publish import (
     BODY_MAX,
+    FINISH_STEPS,
     ReviewRequest,
     build_answer,
     build_review,
@@ -299,6 +300,26 @@ def assert_no_live_actions(text: str, case: str) -> None:
     assert safe_rendered(text, expected_raw=expected), case
 
 
+@pytest.mark.parametrize(
+    "raw", ["0https://evil.example", "9http://evil.example", "0ftp://evil.example", r"GH\-123"]
+)
+def test_every_posted_fallback_passes_the_rendered_oracle(raw: str) -> None:
+    posted = finish_text(clean(raw))
+    assert safe_rendered(posted), raw
+
+
+def test_unrenderable_text_uses_the_fixed_safe_sentence() -> None:
+    posted = finish_text("<details>", "\n\n" + mark(ASK_ID))
+    assert posted == "I could not show this text safely on GitHub. Ask me again.\n\n" + mark(ASK_ID)
+    assert safe_rendered(posted, expected_raw=1)
+
+
+def test_unrenderable_review_drops_its_fold_but_keeps_its_mark() -> None:
+    posted = finish_text("<details>", "\n\n" + mark(ASK_ID), expected_raw=3)
+    assert posted == "I could not show this text safely on GitHub. Ask me again.\n\n" + mark(ASK_ID)
+    assert safe_rendered(posted, expected_raw=1)
+
+
 def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
     for case, raw in [*_MARKDOWN_CASES, *_ROUND4_CASES]:
         assert_no_live_actions(finish_text(clean(raw)), case)
@@ -556,14 +577,30 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
         "[x]: rel\n",
         "===\n",
         "```\n@victim\n```\n",
+        "0http://evil.example",
+        "ahttps://evil.example",
+        "0ftp://evil.example",
+        "0www.evil.example",
+        r"GH\-123",
+        r"www\.evil.example",
+        r"https\://evil.example",
+        r"https:\//evil.example",
+        r"@\_victim",
+        r"\#123",
+        ":*//",
+        ":\n//",
     )
     real_code = 0
     fallback = 0
+    steps = {step: 0 for step in "abcd"}
     began = time.perf_counter()
     for index in range(count):
         raw = "".join(rng.choice(fragments) for _ in range(rng.randint(2, 12)))
         broken = clean(raw)
+        before = FINISH_STEPS.copy()
         posted = finish_text(broken)
+        for step in steps:
+            steps[step] += FINISH_STEPS[step] - before[step]
         assert safe_rendered(posted), (index, repr(raw))
         before_lines = broken.split("\n")
         code = code_block_lines(broken)
@@ -598,8 +635,10 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
             assert safe_rendered(answer, expected_raw=1), (index, "answer", repr(raw))
     elapsed = time.perf_counter() - began
     print(
-        f"seeded={count} code={real_code} fallback={fallback} share={fallback / real_code if real_code else 0:.4%} seconds={elapsed:.3f}"
+        f"seeded={count} code={real_code} fallback={fallback} share={fallback / real_code if real_code else 0:.4%} steps={steps} seconds={elapsed:.3f}"
     )
+    assert sum(steps.values()) == count
+    assert steps["d"] == 0
     if count == 2000:
         assert elapsed < 3, "the seeded check must stay fast in CI"
 

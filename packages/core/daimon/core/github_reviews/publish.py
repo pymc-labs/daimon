@@ -7,6 +7,8 @@ Daimon's own hidden mark."""
 from __future__ import annotations
 
 import re
+import string
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
@@ -30,6 +32,9 @@ _SOURCEPOS = cmarkgfm.Options.CMARK_OPT_SOURCEPOS
 _SENTINEL = "DAIMON_END_OF_POST_9f4b1d6e"
 _ACTIVE = re.compile(r"@\w|#\d|GH-\d|www\.|://", re.I)
 _SOURCE = re.compile(r"(\d+):\d+-(\d+):(\d+)")
+_ESCAPED_PUNCTUATION = re.compile(r"\\(?=[" + re.escape(string.punctuation) + r"])")
+_FIXED_SAFE = "I could not show this text safely on GitHub. Ask me again."
+FINISH_STEPS: Counter[str] = Counter()
 BODY_MAX: Final = 60_000
 """GitHub refuses a body over 65,536 characters."""
 
@@ -126,14 +131,28 @@ def clean(text: str, limit: int = 6000) -> str:
 def finish_text(
     text: str, trailer: str = "", *, close_fence: bool = False, expected_raw: int | None = None
 ) -> str:
-    """Finish one posted text after all joins and cuts. Inline code keeps its breaks."""
+    """Return only text checked against GitHub's render, or our fixed safe sentence.
+
+    Inline code keeps its invisible breaks. FINISH_STEPS counts the accepted form.
+    """
     trusted = trailer.strip()
     mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
+    allowed = expected_raw if expected_raw is not None else int(mark is not None)
     ready = _close_open_fence(text) if trailer or close_fence else text
-    return _unbreak_code(
-        ready + trailer,
-        expected_raw=expected_raw if expected_raw is not None else int(mark is not None),
-    )
+    broken = ready + trailer
+    restored = _unbreak_code(broken)
+    if restored is not None and safe_rendered(restored, expected_raw=allowed):
+        FINISH_STEPS["a"] += 1
+        return restored
+    if safe_rendered(broken, expected_raw=allowed):
+        FINISH_STEPS["b"] += 1
+        return broken
+    hard = _hard_form(ready) + trailer
+    if safe_rendered(hard, expected_raw=allowed):
+        FINISH_STEPS["c"] += 1
+        return hard
+    FINISH_STEPS["d"] += 1
+    return _FIXED_SAFE + trailer
 
 
 def _render(text: str) -> str:
@@ -232,8 +251,25 @@ def _close_open_fence(text: str) -> str:
     return _broken_fences(text)
 
 
-def _unbreak_code(text: str, *, expected_raw: int = 0) -> str:
-    """Restore only GitHub-rendered code blocks; fail closed on a changed render."""
+def _hard_form(text: str) -> str:
+    """Break every possible action after removing prose escapes and fence markers."""
+    code: set[int]
+    try:
+        code = code_block_lines(text)
+    except Exception:
+        code = set()
+    lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
+    stripped = "".join(
+        line if index in code else _ESCAPED_PUNCTUATION.sub("", line)
+        for index, line in enumerate(lines)
+    )
+    stripped = _broken_fences(stripped)
+    stripped = re.sub(r"www|GH|[@#:]", lambda m: m[0] + _BREAK, stripped, flags=re.I)
+    return stripped
+
+
+def _unbreak_code(text: str) -> str | None:
+    """Propose restoring GitHub-rendered code blocks; caller checks the proposal."""
 
     try:
         _, before = _parsed(text)
@@ -242,13 +278,9 @@ def _unbreak_code(text: str, *, expected_raw: int = 0) -> str:
             line.replace(_BREAK, "") if n in before.ranges else line for n, line in enumerate(lines)
         )
         _, after = _parsed(restored)
-        return (
-            restored
-            if before.ranges == after.ranges and safe_rendered(restored, expected_raw=expected_raw)
-            else text
-        )
+        return restored if before.ranges == after.ranges else None
     except Exception:
-        return text
+        return None
 
 
 def mark(ask_id: UUID) -> str:
@@ -361,7 +393,7 @@ def build_review(
         unread=["" for _ in unread],
         _empty_model=True,
     )
-    expected_raw = _parsed(str(baseline.payload()["body"]))[1].raw
+    expected_raw = _parsed(str(replace(baseline, expected_raw=3).payload()["body"]))[1].raw
     return replace(request, expected_raw=expected_raw)
 
 
