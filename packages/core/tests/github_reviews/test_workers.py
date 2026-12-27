@@ -159,6 +159,38 @@ async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(
     assert answer.outcome == "over_budget"
 
 
+async def test_provider_budget_status_is_an_over_budget_result(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.responses = [run("budget_exceeded", usage=USAGE)]
+    answer = await NeonWorker(google, poll_s=0.001).run(await order(committing_sessionmaker))
+    assert answer.outcome == "over_budget"
+    assert answer.cost.cost_usd == Decimal("0.159")
+
+
+async def test_provider_budget_status_confirms_cancel(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [run("budget_exceeded", usage=USAGE)]
+    given = await order(committing_sessionmaker)
+    given.stop.set()
+    answer = await NeonWorker(google, poll_s=0.001).run(given)
+    assert answer.outcome == "stopped" and google.cancelled == ["run-1"]
+    assert google.deleted_environments == ["environment-1"]
+
+
+async def test_provider_budget_status_allows_cleanup() -> None:
+    google = FakeTransport()
+    google.saved["run-1"] = run("budget_exceeded", usage=USAGE)
+    google.environment_files["environment-1"] = {}
+    assert await NeonWorker(google, poll_s=0.001).clear("environment-1", "run-1")
+    assert not google.cancelled
+    assert google.deleted_environments == ["environment-1"]
+
+
 async def test_a_neon_run_survives_its_worker_for_reattachment(
     committing_sessionmaker: Sessions,
 ) -> None:

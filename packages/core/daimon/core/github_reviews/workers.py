@@ -25,7 +25,7 @@ from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_p
 from daimon.core.stores.github_asks import RunCost, Step
 from mux.contracts.completions import CompletionResult, Completions
 from mux.contracts.ids import Scope
-from mux.drivers.gemini import EnvironmentTransport, Transport
+from mux.drivers.gemini import OUTCOMES, EnvironmentTransport, Transport
 from mux.errors import ProviderError
 from pydantic import JsonValue
 
@@ -36,7 +36,6 @@ PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
 _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
 _GOING: Final = ("in_progress", "queued")
-_ENDED: Final = ("completed", "failed", "cancelled", "incomplete")
 
 
 def create_may_have_started(error: ProviderError) -> bool:
@@ -473,7 +472,7 @@ class NeonWorker:
             "done"
             if status == "completed"
             else "over_budget"
-            if status == "incomplete"
+            if status in ("incomplete", "budget_exceeded")
             else "failed"
         )
         outcome = why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
@@ -499,7 +498,7 @@ class NeonWorker:
             run = await _cancel_run(transport, run_id, poll_s=self.poll_s)
         except (TimeoutError, ProviderError) as error:
             raise CancellationUnconfirmed from error
-        if run.get("status") not in _ENDED:
+        if run.get("status") not in OUTCOMES:
             raise CancellationUnconfirmed("the provider has not confirmed the run ended")
         return run
 
@@ -511,9 +510,9 @@ async def clear_provider_resources(
     assert isinstance(transport, EnvironmentTransport)
     if run_id is not None:
         try:
-            if (await _bounded(transport.get(run_id))).get("status") not in _ENDED:
+            if (await _bounded(transport.get(run_id))).get("status") not in OUTCOMES:
                 ended = await _cancel_run(transport, run_id, poll_s=poll_s)
-                if ended.get("status") not in _ENDED:
+                if ended.get("status") not in OUTCOMES:
                     return False
         except TimeoutError:
             log.warning("github_reviews.cleanup_read_timed_out", run_id=run_id)
