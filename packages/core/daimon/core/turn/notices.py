@@ -334,10 +334,6 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This channel is pinned to {provider}, which can't run here.",
         'Ask {who} to say "clear this channel\'s pin", so {agent_mid} answers on its own provider.',
     ),
-    "provider_not_allowed": _Copy(
-        "{Provider} isn't turned on for this {scope}.",
-        'Ask {who} to turn it on, or to say "switch {agent_mid} to {default}".',
-    ),
     "provider_not_configured": _Copy(
         "{Provider} isn't set up on this Daimon install yet.",
         "Ask whoever runs Daimon to add the {provider} key.",
@@ -407,8 +403,8 @@ _SELFHOSTED_REFUSALS: dict[str, _Copy] = {
         "It resets at midnight UTC; use another provider until then.",
     ),
     "provider_not_configured": _Copy(
-        "Self-hosted models aren't set up for this {scope}.",
-        "Ask whoever runs Daimon to run `daimon selfhosted init`.",
+        "Self-hosted models aren't set up on this Daimon install yet.",
+        "Ask whoever runs Daimon to connect its self-hosted harness.",
     ),
 }
 _PROVIDER_NAMES = {

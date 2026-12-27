@@ -10,18 +10,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import Fernet
 from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
-from daimon.core.authz import build_subject
-from daimon.core.channel_backend import NO_CAPTURE, BackendActor, make_backend_service
 from daimon.core.config import Settings, TurnSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
 from daimon.core.stores import web_identities as identities_store
@@ -198,25 +198,15 @@ async def make_admin(factory: async_sessionmaker[AsyncSession], person: WebPerso
         )
 
 
-async def provider_choice(
-    factory: async_sessionmaker[AsyncSession], owner: WebPersonRow, providers: tuple[str, ...]
-) -> Settings:
-    """Settings with provider choice on, and ``providers`` allowed in the owner's workspace."""
-    settings = Settings(
+def provider_choice(monkeypatch: pytest.MonkeyPatch, *keyed: str) -> Settings:
+    """Settings with provider choice on, in a deployment holding only ``keyed``'s provider keys."""
+    for provider, env in DEFAULT_KEY_ENV.items():
+        if provider in keyed:
+            monkeypatch.setenv(env, "test-key")
+        else:
+            monkeypatch.delenv(env, raising=False)
+    return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
         turn=TurnSettings(channel_backends=True),
     )
-    service = make_backend_service(factory, settings.turn, capture_source=NO_CAPTURE)
-    policy = await service.tenant_policy(owner.tenant_id)
-    await service.set_tenant_allowlist(
-        owner.tenant_id,
-        providers,  # pyright: ignore[reportArgumentType]
-        policy.revision,
-        BackendActor(
-            tenant_id=owner.tenant_id,
-            account_id=owner.account_id,
-            subject=build_subject(is_admin=True, platform_user_id=None),
-        ),
-    )
-    return settings

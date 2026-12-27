@@ -2409,7 +2409,7 @@ async def test_hub_admin_can_admit_a_pinned_gemini_agent(
 
     tenant = await _seed_admittable_tenant(
         db_session,
-        policy=_PIN_DAIMON.model_copy(update={"enabled_backends": ("anthropic", "gemini")}),
+        policy=_PIN_DAIMON,
     )
     await agent_backends.put_revision(
         db_session,

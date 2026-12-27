@@ -35,7 +35,7 @@ class _Backends:
 
     async def model_offer(self, tenant_id: uuid.UUID) -> ModelOffer:
         policy = TenantBackendPolicy(
-            tenant_id=tenant_id, revision="1", enabled_backends=("anthropic", "openai")
+            tenant_id=tenant_id, revision="1", providers=("anthropic", "openai")
         )
         return ModelOffer(policy, None)
 
@@ -173,7 +173,7 @@ async def test_back_to_claude_edits_the_record_then_clears_the_pin(
         (
             ModelRef(provider="gemini", id="gemini-4-argon"),
             _Backends(on=None),
-            "backend_not_allowed",
+            "provider_not_configured",
         ),
         (LUNA, None, "model_not_selectable"),
         (

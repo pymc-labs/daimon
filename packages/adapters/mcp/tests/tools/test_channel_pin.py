@@ -10,6 +10,8 @@ from fastmcp.exceptions import ToolError
 from .test_backend_switch import active_chat as active_chat
 from .test_channel_pin_clear import pin, state
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 
 def gates(payload, frozen):
     for agent in (payload, frozen["agent"]):
@@ -17,7 +19,7 @@ def gates(payload, frozen):
             {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
             for name in (
                 "request_agent_backend_switch",
-                "request_provider_allowlist",
+                "request_selfhosted_models",
                 "request_channel_pin",
                 "request_channel_pin_clear",
             )

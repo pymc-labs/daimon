@@ -271,7 +271,7 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     # Listing names no skill and changes nothing; adding one reaches the whole library.
     "add_server_skill": "skill",
     "lead_intake_resolve": "resolution",
-    "request_provider_allowlist": "preview_digest",
+    "request_selfhosted_models": "preview_digest",
     # The preview hands out the revision; passing it is the confirming call.
     "request_agent_backend_switch": "expected_revision",
     "set_thread_model": "revision",
@@ -368,7 +368,7 @@ def backend_switch_tools(*, enabled: bool) -> frozenset[str]:
     return (
         frozenset(
             {
-                "request_provider_allowlist",
+                "request_selfhosted_models",
                 *PROVIDER_MOVE_TOOLS,
                 "request_channel_pin",
                 "request_channel_pin_clear",

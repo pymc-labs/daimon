@@ -98,8 +98,8 @@ _LOCAL_SETS: Final = {
     "policy": """
         SELECT jsonb_build_array(
             coalesce((SELECT max(rev) FROM access_policy_revisions WHERE tenant_id = :tenant), 0),
-            coalesce((SELECT jsonb_agg(jsonb_build_array(tenant_id, policy, enabled_backends,
-                             enabled_backends_explicit) ORDER BY tenant_id)
+            coalesce((SELECT jsonb_agg(jsonb_build_array(tenant_id, policy)
+                             ORDER BY tenant_id)
                       FROM tenant_access_policies WHERE tenant_id = :tenant), '[]'::jsonb)
         )
     """,

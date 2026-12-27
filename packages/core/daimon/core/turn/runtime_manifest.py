@@ -220,11 +220,11 @@ def tenant_deployments[Row: BaseModel](
 
 @cache
 def _warn_selfhosted_rows() -> None:
-    """Once per process: self-hosted turns run from each tenant's setup now."""
+    """Once per process: self-hosted turns run from the harness settings or a team's setup."""
     log.warning(
         "settings.selfhosted_runtime_rows_ignored",
-        hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
-        "for each team, then delete them.",
+        hint="Self-hosted rows in the runtime file are ignored. Delete them, and set "
+        "DAIMON_SELFHOSTED__HARNESS_URL or run `daimon selfhosted init` for one team.",
     )
 
 

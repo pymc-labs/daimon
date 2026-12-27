@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
 #: What a refusal card can offer next. `None` means nothing the person can press.
 RefusalAction = Literal[
-    "allowlist",
     "switch_back_to_claude",
     "pick_another_model",
     "fresh_preview",
@@ -82,7 +81,7 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.
-_SPECIAL: Final = frozenset({"backend_not_allowed", "feature_disabled", "source_unavailable"})
+_SPECIAL: Final = frozenset({"provider_not_configured", "feature_disabled", "source_unavailable"})
 
 #: Every reason `refusal_card` words.
 REFUSAL_REASONS: Final = frozenset(_LINES) | _SPECIAL
@@ -119,10 +118,8 @@ def refusal_card(
             return said, "pick_another_model"
         return f"{provider_name(provider)} can't run right now.", "switch_back_to_claude"
     named = provider_name(err.provider or provider)
-    if err.reason == "backend_not_allowed":
-        if admin:
-            return f"{named} isn't turned on here.", "allowlist"
-        return f"{named} isn't turned on here. Ask an admin.", None
+    if err.reason == "provider_not_configured":
+        return f"{named} isn't set up on this Daimon install yet.", None
     if err.reason == "feature_disabled":
         if (err.provider or provider) == "selfhosted":
             return "Self-hosted models aren't turned on here.", None

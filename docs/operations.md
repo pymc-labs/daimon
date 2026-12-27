@@ -307,7 +307,9 @@ These events carry identifiers, counts and durations, never message text:
 | `event` | Level | Fields |
 | --- | --- | --- |
 | `runtime.started` | info | `process`, `release`; once per process start |
-| `runtime.health` | info | `process` and the window's measurements, every [`DAIMON_OBSERVABILITY__HEALTH_INTERVAL_S`](configuration.md#daimon_observability__health_interval_s) seconds |
+| `runtime.health` | info | `process` and the window's measurements, with `selfhosted_harness` (`off`, `not_set`, `set`, `ok` or what is wrong), every [`DAIMON_OBSERVABILITY__HEALTH_INTERVAL_S`](configuration.md#daimon_observability__health_interval_s) seconds |
+| `selfhosted.harness_misconfigured` | warning | `process`, `problem`: `harness_url_missing` or `harness_token_missing`; once per process start |
+| `selfhosted.catalog_refresh_failed` | warning | `teams`, `reason`; the scheduler could not read a harness's model list |
 | `scheduler.tick_completed` | info | `duration_ms` of one check for due routines; at most once a minute |
 | `scheduler.housekeeping_completed` | info | `duration_ms` of one clean-up pass; at most once a minute |
 | `scheduler.github_sessions_completed` | info | `duration_ms` of one GitHub token pass over live sessions; at most once a minute |
@@ -420,7 +422,7 @@ writers.
 
 ## Meter self-hosted harness usage
 
-Self-hosted turns are priced from the model list each tenant's harness serves,
+Self-hosted turns are priced from the model list the harness serves,
 frozen at admission. Spend limits, allowances and summaries count each request
 at the cost it billed, infrastructure included. See
 [billing](billing.md#what-is-metered).

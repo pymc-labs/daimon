@@ -176,6 +176,16 @@ def render_env_example() -> str:
     lines.append("# POSTGRES_PASSWORD=")
     lines.append("POSTGRES_DB=daimon")
     lines.append("POSTGRES_PORT=5432")
+    lines.append(
+        "# Self-hosted models (docs/self-hosted-harness.md): a gateway key starts the harness,"
+    )
+    lines.append(
+        "# which also needs DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY (openssl rand -hex 32)."
+    )
+    lines.append("# Add other profiles in front, such as slack,${OPENROUTER_API_KEY:+harness}.")
+    lines.append("# OPENROUTER_API_KEY=")
+    lines.append("# DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY=")
+    lines.append("COMPOSE_PROFILES=${OPENROUTER_API_KEY:+harness}")
 
     return "\n".join(lines) + "\n"
 

@@ -514,9 +514,7 @@ async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
         environment_id=setup.environment_id,
         now=datetime.now(UTC),
     )
-    await selfhosted_catalog.replace_models(
-        db_session, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
-    )
+    await selfhosted_catalog.replace_models(db_session, setup, [row])
     person = await make_account(db_session, tenant=await get_tenant(db_session, setup.tenant_id))
     await db_session.commit()
     _downloads(monkeypatch)
@@ -907,9 +905,7 @@ async def _selfhosted_tenant(db: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
         environment_id=setup.environment_id,
         now=datetime.now(UTC),
     )
-    await selfhosted_catalog.replace_models(
-        db, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
-    )
+    await selfhosted_catalog.replace_models(db, setup, [row])
     person = await make_account(db, tenant=await get_tenant(db, setup.tenant_id))
     await db.commit()
     return setup.tenant_id, person.id

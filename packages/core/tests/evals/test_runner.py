@@ -707,6 +707,7 @@ def _interaction(id_: str, status: str, step: dict[str, Any]) -> JsonObject:
             "usage": {"total_input_tokens": 10, "total_output_tokens": 5}}  # fmt: skip
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_production_port_when_gemini_item_runs_then_its_environment_pod_and_tools_answer(
     db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
@@ -829,15 +830,15 @@ async def _offer_harness_model(sessions: async_sessionmaker[AsyncSession]) -> No
         db.add(SelfHostedEnvironmentRecord(id=environment_id, tenant_id=tenant_id, name="offer",
                                            spec={"name": "offer", "execution": "self_hosted"}))  # fmt: skip
         await db.flush()
-        await selfhosted_catalog.upsert_setup(db, SelfHostedSetupRow(
+        setup = SelfHostedSetupRow(
             tenant_id=tenant_id, environment_id=environment_id, agent_id="sh_agent_eval_offer",
             harness_origin="https://harness.example", auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_EVAL",
             default_model="harness-model",
-        ))  # fmt: skip
-        await selfhosted_catalog.replace_models(db, tenant_id=tenant_id, environment_id=environment_id,
-                                                rows=[catalog_row(entry, tenant_id=tenant_id,
-                                                                  environment_id=environment_id,
-                                                                  now=datetime.now(UTC))])  # fmt: skip
+        )  # fmt: skip
+        await selfhosted_catalog.upsert_setup(db, setup)
+        await selfhosted_catalog.replace_models(db, setup, [catalog_row(
+            entry, tenant_id=tenant_id, environment_id=environment_id, now=datetime.now(UTC)
+        )])  # fmt: skip
 
 
 async def test_harness_price_when_offered_then_admitted_today_so_rows_keep_their_cost(
@@ -1024,6 +1025,7 @@ class ConnectingPods(FakePods):
         return pod
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_production_port_when_openai_item_runs_then_its_pod_starts_on_connection_and_tools_answer(
     db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:

@@ -290,7 +290,7 @@ async def set_effort(
         settings = replace(AgentSettings.of(revision), effort=level)
         preview = await service.preview_settings(agent, settings)
         if not preview.allowed:
-            raise AgentBackendRefused("backend_not_allowed", provider=provider)
+            raise AgentBackendRefused("provider_not_configured", provider=provider)
         await service.set_settings(agent, settings, preview.setting_revision, backend)
     except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
         return refusal_of(error, admin=admin)

@@ -102,10 +102,6 @@ const audit: AuditEntry[] = ([
   { id: "a9", source: "web", at: ago(98), who: "Jonas Weber", action: "Changed setting", target: "Web chat agent", detail: "Daimon" },
 ] satisfies Raw[]).map(entry)
 
-// Providers the deployment holds a key for: a workspace that never chose follows them.
-const KEYED = [{ id: "anthropic", label: "Anthropic" }, { id: "openai", label: "OpenAI" }, { id: "gemini", label: "Google" }]
-const keyedIds = KEYED.map((p) => p.id)
-
 const GATEWAY = [
   { id: "openrouter/mistralai/mistral-5-flash", label: "Mistral 5 Flash", group: "openrouter" },
   { id: "openrouter/openai/gpt-6.3-astra", label: "GPT-6.3 Astra", group: "openrouter" },
@@ -115,12 +111,7 @@ const GATEWAY = [
 const settings: WorkspaceSettings = {
   default_agent: "ag_default",
   access: { people: null, others: 0 },
-  providers: {
-    offered: KEYED,
-    allowed: keyedIds,
-    followed: true,
-    selfhosted: { models: GATEWAY, allowed: null },
-  },
+  selfhosted_models: { models: GATEWAY, allowed: null },
 }
 
 const admin = () => me()?.capabilities.includes("people.manage")
@@ -319,14 +310,9 @@ export const adminHandlers: HttpHandler[] = [
       else settings.access.people = b.invokers.people.map((id) => ({ id, name: people.find((p) => p.id === id)?.name ?? "Unknown person" }))
       log("Changed setting", "Who can use the agents")
     }
-    if (b.providers && settings.providers) {
-      settings.providers.followed = b.providers === "default"
-      settings.providers.allowed = b.providers === "default" ? keyedIds : b.providers
-      log("Changed setting", "Providers")
-    }
-    if (b.selfhosted_models && settings.providers?.selfhosted) {
+    if (b.selfhosted_models && settings.selfhosted_models) {
       if (!b.selfhosted_models.length) return HttpResponse.json({ detail: "Choose at least one model." }, { status: 422 })
-      settings.providers.selfhosted.allowed = b.selfhosted_models === "all" ? null : b.selfhosted_models
+      settings.selfhosted_models.allowed = b.selfhosted_models === "all" ? null : b.selfhosted_models
       log("Changed setting", "Self-hosted models")
     }
     return HttpResponse.json(settings)

@@ -1024,7 +1024,6 @@ async def _seal_channel_on(
             db,
             tenant_id=e2e.tenant_id,
             policy=TenantAccessPolicy(
-                enabled_backends=("anthropic", "selfhosted"),
                 channel_rules={CHANNEL: ChannelRule(readers="inside")},
             ),
         )

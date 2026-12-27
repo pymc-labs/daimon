@@ -303,7 +303,7 @@ def _offer(tenant_id: uuid.UUID, *enabled: str) -> ModelOffer:
     policy = TenantBackendPolicy(
         tenant_id=tenant_id,
         revision="1",
-        enabled_backends=("anthropic", *enabled),  # type: ignore[arg-type]
+        providers=("anthropic", *enabled),  # type: ignore[arg-type]
     )
     return ModelOffer(policy, None)
 
