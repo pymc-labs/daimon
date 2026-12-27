@@ -37,3 +37,12 @@ def test_the_harness_image_copies_checkout_files_readable() -> None:
         if line.startswith("COPY ") and "--from=" not in line
     ]
     assert copies and all("--chmod=644" in line for line in copies), copies
+
+
+def test_the_eval_sandbox_image_copies_checkout_files_with_a_mode() -> None:
+    copies = [
+        line
+        for line in _logical_lines("apps/eval-sandbox/Dockerfile")
+        if line.startswith("COPY ") and "--from=" not in line and "image/agent-exec.c" not in line
+    ]
+    assert copies and all("--chmod=" in line for line in copies), copies

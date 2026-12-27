@@ -10,6 +10,7 @@ subclass `McpStatusError`, which carries the HTTP status.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import cast
 
@@ -66,6 +67,11 @@ async def mcp_request(
     return rpc_result(response.content, response.headers.get("content-type", ""), body["id"])
 
 
+def sse_lines(text: str) -> list[str]:
+    """The lines of an event stream; `splitlines` would also cut JSON at a raw U+2028 or U+0085."""
+    return re.split(r"\r\n|\r|\n", text)
+
+
 def rpc_result(content: bytes, content_type: str, request_id: object) -> dict[str, JsonValue]:
     """The `result` of the response to `request_id`, sent as JSON or as SSE frames.
 
@@ -75,7 +81,7 @@ def rpc_result(content: bytes, content_type: str, request_id: object) -> dict[st
         if content_type.startswith("text/event-stream"):
             frames = [
                 cast(JsonValue, json.loads(line[5:].strip()))
-                for line in content.decode().splitlines()
+                for line in sse_lines(content.decode())
                 if line.startswith("data:")
             ]
             results = [

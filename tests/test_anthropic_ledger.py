@@ -223,8 +223,9 @@ async def test_the_agents_probe_sees_the_facts_it_expects(agents_probe) -> None:
     assert seen == json.loads(Path(agents_probe.__file__).with_suffix(".json").read_text())
 
 
-async def test_the_sessions_probe_and_the_stand_in_agree() -> None:
-    probe = _probe("anthropic_sessions")
+@pytest.mark.parametrize("name", ["anthropic_sessions", "anthropic_session_pages"])
+async def test_the_sessions_probes_and_the_stand_in_agree(name: str) -> None:
+    probe = _probe(name)
     api = AnthropicAPI(Script())
     api.route("DELETE", "/v1/environments/([^/]+)", lambda _r, _m: httpx.Response(200, json={}))
     seen = await probe.look("test", httpx.MockTransport(api.handle))

@@ -259,7 +259,7 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
             [asks] = await scene.open()
             assert asks.kind == "share" and asks.requested_by == actor.person.account_id
             assert set(asks.payload["tools"].values()) == {"find_bug", "file_bug"}
-            assert "An admin was asked to share it." in says and here
+            assert "An admin has to share it, in the web app or by asking Daimon." in says and here
         case _:
             assert await scene.shares() == [] and await scene.open() == [], "nobody is asked"
             assert says.startswith("✅ Example is connected for you.") and here

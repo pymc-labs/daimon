@@ -1,0 +1,18 @@
+{
+  "keys of a full last page": [
+    "data",
+    "prev_page"
+  ],
+  "keys of a full only page": [
+    "data"
+  ],
+  "keys of a middle page": [
+    "data",
+    "next_page",
+    "prev_page"
+  ],
+  "keys of the first page": [
+    "data",
+    "next_page"
+  ]
+}

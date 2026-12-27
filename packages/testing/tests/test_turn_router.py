@@ -246,7 +246,7 @@ def test_catchup_does_not_shadow_later_transcript_or_idle_routes(query: dict[str
     with pytest.raises(AssertionError, match="no route for GET"):
         router.dispatch(request)
     router.add("GET", r"/v1/sessions/sess_only/events", lambda _r, _m: list_response(transcript))
-    assert router.dispatch(request).json() == {"data": transcript, "next_page": None}
+    assert router.dispatch(request).json() == {"data": transcript}
     catchup = httpx.Request(
         "GET",
         "https://offline.invalid/v1/sessions/sess_only/events",
@@ -257,7 +257,7 @@ def test_catchup_does_not_shadow_later_transcript_or_idle_routes(query: dict[str
             "types[]": "span.model_request_end",
         },
     )
-    assert router.dispatch(catchup).json() == {"data": [], "next_page": None}
+    assert router.dispatch(catchup).json() == {"data": []}
 
 
 async def test_build_turn_router_composes_with_an_existing_router() -> None:

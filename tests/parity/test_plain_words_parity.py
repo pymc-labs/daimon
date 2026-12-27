@@ -25,6 +25,7 @@ from daimon.adapters.web.refusals import refusal_for as web_refusal_for
 from daimon.core.errors import TurnError
 from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.hosted_io import root_failed
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy
 from daimon.core.turn.state import TurnState
 from mux.contracts.errors import ProviderErrorCategory
@@ -136,6 +137,7 @@ _SERVER_BUSY = (
         ),
         (ProviderError("upstream", retryable=False, native_code="model_no_credit"), _NO_CREDIT),
         (ProviderError("rate_limited", retryable=False, native_code="model_rate_limited"), _BUSY),
+        (root_failed("model_overloaded"), _BUSY),
         (
             ProviderError("rate_limited", retryable=True, native_error_code="pool_full"),
             _SERVER_BUSY,
@@ -150,6 +152,7 @@ _SERVER_BUSY = (
         "no credit",
         "self-hosted no credit",
         "self-hosted busy",
+        "self-hosted overloaded",
         "agent server full",
         "Claude limit",
     ],
@@ -180,6 +183,22 @@ def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(
 
 _UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
 _REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
+
+
+def test_a_self_hosted_model_refusing_the_request_reads_the_same_everywhere() -> None:
+    refused = root_failed("model_forbidden")
+    assert discord_error_lines(refused) == _REFUSED
+    assert slack_error_text(refused, request_id="") == "\n\n".join(_REFUSED)
+    assert teams_failure_notice(refused) == "\n\n".join(_REFUSED)
+    web = web_failed(refused)
+    assert (web.title, web.help) == _REFUSED
+    error = TurnError(kind="upstream", cause=refused)
+    notice = render_termination_notice(
+        TerminationReason.UPSTREAM,
+        state=TurnState(error=error, termination=TerminationReason.UPSTREAM),
+        error=error,
+    )
+    assert notice is not None and (notice.title, notice.next_step) == _REFUSED
 
 
 @pytest.mark.parametrize("category", ["auth", "permission", "invalid_request"])
