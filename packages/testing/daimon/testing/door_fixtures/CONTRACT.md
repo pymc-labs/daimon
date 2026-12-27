@@ -633,9 +633,8 @@ What they show:
   a standing, a revision and a GitHub id of the wrong kind (`invalid-standing`,
   `invalid-policy-revision`, `invalid-github-id`).
 
-`room-search`, `staff-room-search`, `write-card` and `routine-private-read` come from a person
-whose company email Daimon imported; in the other calls that name a person, Daimon has no
-verified address, so both email fields are null. `staff-room-search` is a room where every
+The examples use both imported and absent company emails. When Daimon has no verified address,
+both email fields are null. `staff-room-search` is a room where every
 reader is staff, `room-search` a room where they are not all staff, and
 `space-room-without-a-space` a room of a Space that attaches no server, where
 `all_readers_internal` is false whoever reads it. `reader-emails-reserved` is a reserved reader
@@ -669,12 +668,13 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   - One decision per call, in this order: an explicit denial or disabled tool stops it; a write
     that needs a person needs a live person's fresh card, and every other caller is refused; an
     explicit `ask` needs approval (an unattended run stops, unless a workflow's exact approved
-    proposal satisfies it); an admitted read is `read`, except a read by an unattended `routine`
-    with a person in their `private` place is `owner_read`; a live person's write under a permission
-    is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted unattended write
-    is `gate_off` by `routine`. After a card press, check denial and disabled status again before
-    execution. The card belongs to the run that asked for it, is consumed once in that run, and
-    resumes that run after approval.
+    proposal satisfies it); an admitted read is `owner_read` only for an unattended `routine`
+    with a person in their `private` place when Daimon has verified that the job can only read
+    and report to that person; every other admitted read is `read`; a live person's write under a
+    permission is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted
+    unattended write is `gate_off` by `routine`. After a card press, check denial and disabled
+    status again before execution. The card belongs to the run that asked for it, is consumed
+    once in that run, and resumes that run after approval.
   - The caller's email only with imported evidence that passes section 3's rule, else two
     nulls; `reader_emails` null.
   - Each Space's real settings for this server and the asker's standing, `policy_rev` as
