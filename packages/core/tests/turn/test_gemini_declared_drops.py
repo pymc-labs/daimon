@@ -9,6 +9,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from daimon.core.neutral_resources import NeutralResourceHost
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.errors import AdmissionDenied
@@ -567,6 +568,8 @@ async def test_a_template_never_serves_another_tenant(ordinary, tmp_path, monkey
     request, plan, *_ = ordinary
     service, source, actor, accepted = ordinary[8:]
     row = _as_template(plan, tmp_path, monkeypatch)
+    # Without the deployment's own key, only a row could serve this tenant.
+    monkeypatch.delenv(DEFAULT_KEY_ENV["gemini"])
     foreign = row.model_copy(update={"tenant_id": "00000000-0000-0000-0000-00000000000b"})
     (tmp_path / "template.json").write_text(json.dumps([foreign.model_dump(mode="json")]))
     await service.clear_backend(source, accepted.local, actor)
