@@ -475,6 +475,16 @@ async def record_run(
     return True
 
 
+async def recorded_cost_for_run(session: AsyncSession, ask_id: uuid.UUID, run_id: str) -> Decimal:
+    """The cumulative cost already recorded for one provider run."""
+    value = await session.scalar(
+        select(func.coalesce(func.sum(GithubAskRun.cost_usd), 0)).where(
+            GithubAskRun.ask_id == ask_id, GithubAskRun.native_id == run_id
+        )
+    )
+    return Decimal(value or 0)
+
+
 async def _debit(
     session: AsyncSession,
     ask: GithubAsk,

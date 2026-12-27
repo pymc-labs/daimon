@@ -415,6 +415,56 @@ async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(wor
     assert "failed" in world.github.comments[100]
 
 
+async def test_resume_budget_excludes_the_current_runs_recorded_cost(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([review_text()])
+    model.cost = Decimal(3)
+    runner = world.runner(model)
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            ask_id,
+            owner=runner.owner,
+            environment_id="env",
+            run_id="run",
+            run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
+        )
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=runner.owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="run",
+                outcome="done",
+                cost_usd=Decimal(3),
+            ),
+        )
+        assert await store.put_back(db, ask_id, owner=runner.owner, keep_run=True)
+    async with world.sm.begin() as db:
+        resumed = await store.claim_resume(db, ask_id, owner=runner.owner, now=world.now)
+    assert resumed is not None
+    assert await runner._left(resumed) == Decimal(5)
+    await runner._resume(resumed, runner._client(resumed), asyncio.Event())
+    assert model.resumed == ["run"]
+    assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
+
+
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     ask_id = await world.ask()
     editing = asyncio.Event()

@@ -629,7 +629,7 @@ class ReviewRunner:
         what = "review" if ask.kind == "review" else "answer"
         if ask.status_comment_id is None:
             await self._working(ask, pr.head_sha)
-        if self._left(ask) < _MIN_USD:
+        if await self._left(ask) < _MIN_USD:
             await self._ended(ask, pr.head_sha, "over_budget")
             return
         # A change from a fork or someone who cannot push is text, never checked out.
@@ -677,7 +677,7 @@ class ReviewRunner:
                     step="review" if ask.kind == "review" else "answer",
                     prompt=None,
                     files=None,
-                    max_usd=self._left(ask),
+                    max_usd=await self._left(ask),
                     deadline=deadline,
                     stop=stop,
                 )
@@ -690,9 +690,13 @@ class ReviewRunner:
         else:
             await self._answer(ask, client, None, stop, deadline, context=context)
 
-    def _left(self, ask: GithubAskRow) -> Decimal:
-        """What a started ask may spend: its limit less what it spent before a restart."""
-        return self.settings.github_reviews.max_usd - ask.cost_usd
+    async def _left(self, ask: GithubAskRow) -> Decimal:
+        """The limit for this run, excluding only what other runs have spent."""
+        own = Decimal(0)
+        if ask.run_id is not None:
+            async with self.sm() as db:
+                own = await store.recorded_cost_for_run(db, ask.id, ask.run_id)
+        return self.settings.github_reviews.max_usd - (ask.cost_usd - own)
 
     async def _gather(self, client: RepoClient, pr: PullRequest, trusted: bool) -> _Material:
         for _ in range(3):
@@ -871,7 +875,7 @@ class ReviewRunner:
                 step="review",
                 prompt=prompt,
                 files=files,
-                max_usd=self._left(ask),
+                max_usd=await self._left(ask),
                 deadline=deadline,
                 stop=stop,
                 holds=partial(self._holds, ask),
@@ -960,7 +964,7 @@ class ReviewRunner:
                 step="answer",
                 prompt=prompt,
                 files=files,
-                max_usd=self._left(ask),
+                max_usd=await self._left(ask),
                 deadline=deadline,
                 stop=stop,
                 holds=partial(self._holds, ask),
