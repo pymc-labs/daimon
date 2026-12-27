@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from daimon_harness import model_adapter, tools
@@ -16,7 +17,8 @@ from daimon_harness.credentials import turn_credentials
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext, discard_event
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import MCPServer as SdkServer
 from mux.drivers.selfhosted.wire import CALL_META, ActionRequest, MCPServer, TurnRequest
 from openai import AsyncAzureOpenAI
 
@@ -38,7 +40,7 @@ async def mcp_turn_probe(
     secret = "Bearer synthetic-operator-mcp-secret"
     monkeypatch.setenv("HARNESS_MCP_CRED_SAMPLE", secret)
     journal = Journal(tmp_path)
-    mcp = FastMCP("unit-test", stateless_http=True)
+    mcp = SdkServer("unit-test")
     executed: list[str] = []
     named: list[object] = []
 
@@ -46,7 +48,7 @@ async def mcp_turn_probe(
     def echo(text: str, ctx: Context) -> str:
         executed.append(text)
         meta = ctx.request_context.meta
-        # A model on FastMCP 3, a plain dict on FastMCP 4.
+        # A plain dict on MCP SDK 2 (a model on SDK 1).
         extra = meta if meta is None or isinstance(meta, dict) else meta.model_extra
         named.append((extra or {}).get(CALL_META))
         return text if interop else text + " " + secret
@@ -83,7 +85,7 @@ async def mcp_turn_probe(
     )
     server = uvicorn.Server(
         uvicorn.Config(
-            mcp.streamable_http_app(),
+            mcp.streamable_http_app(stateless_http=True),
             log_level="error",
             ssl_certfile=str(certificate),
             ssl_keyfile=str(private_key),
@@ -93,7 +95,7 @@ async def mcp_turn_probe(
     def local_tls_client(headers=None, timeout=None, auth=None):
         import ssl
 
-        return httpx.AsyncClient(
+        return httpx2.AsyncClient(
             headers=headers,
             timeout=timeout,
             auth=auth,

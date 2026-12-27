@@ -26,6 +26,7 @@ from daimon.core.stores.session_settle_state import SessionProvenance, record_ag
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import revision_of
 from daimon.testing.factories import make_platform_principal, make_routine, make_web_person
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -233,7 +234,9 @@ async def test_a_routine_runs_for_its_owner(turns: Turns) -> None:
         assert row is not None
         began = await revision_now(session, row)
 
-    async with routine_execution(sessions, tenant.id, made.id, lifetime_s=60, revision=began):
+    async with routine_execution(
+        sessions, tenant.id, made.id, lifetime_s=60, revision=revision_of(began)
+    ):
         grant = current_intake_execution.get()
         assert grant is not None
         auth = turns.auth(routine_id=made.id, execution_id=grant[1])

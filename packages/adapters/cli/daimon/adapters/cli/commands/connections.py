@@ -150,7 +150,12 @@ async def _start(rt: CliRuntime, deps: CallDeps, tenants: Sequence[TenantRow]) -
     left = await move_sweep.sweep(deps)
     if left is None:
         return "Started. Another process is moving servers now, and Daimon looks again every hour."
-    return "Some are left. Daimon tries again every hour." if left else "Moved."
+    return (
+        "Some are left, here or in another workspace that was started: an agent that could not "
+        "move yet, or a server that gave no tools. Daimon tries again every hour."
+        if left
+        else "Moved."
+    )
 
 
 @connections_app.command("move")

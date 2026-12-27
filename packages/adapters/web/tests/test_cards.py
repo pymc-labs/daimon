@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from daimon.adapters.web.cards import WebCards
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.posted_controls.confirmation import NOT_READY_MESSAGE
 from daimon.core.posted_controls.tool_rule_confirmation import ONLY_ADMIN_MESSAGE
 from daimon.core.stores import turn_outcomes
 from daimon.core.turn.outcomes import drain_outcomes
@@ -24,6 +26,7 @@ from daimon.testing.coordination import (
     intervening_rule,
 )
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -50,6 +53,8 @@ async def _chat(
     *,
     confirm: Any = None,
     prepare: Any = None,
+    post_wait_s: float | None = None,
+    on_turns: Any = None,
 ) -> Any:
     """Run a script against a chat whose turn asks for one approval."""
     assert isinstance(factory.kw.get("bind"), AsyncEngine)
@@ -57,6 +62,10 @@ async def _chat(
     if prepare is not None:
         await prepare(ws)
     turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    if post_wait_s is not None:
+        turns.cards = WebCards(factory, post_wait_s=post_wait_s)
+    if on_turns is not None:
+        on_turns(turns)
     token = await signed_in(factory, ws.person)
     answers: list[ConfirmationAnswer] = []
     owners = []
@@ -203,6 +212,129 @@ async def test_approving_carries_the_turn_on_in_a_new_reply(
     replies = [m for m in detail["messages"] if m["role"] == "assistant"]
     assert [m["content"] for m in replies] == ["I'll post it.", "Posted."]
     assert replies[0]["card"]["state"] == "approved"
+
+
+class _HeldSave:
+    """The card is shown while its save is held: another transaction owns the thread row that
+    every save of a reply takes first, until `release` is set."""
+
+    def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
+        self.factory = factory
+        self.release = asyncio.Event()
+        self.turns: Any = None
+        self.thread_ids: list[uuid.UUID] = []
+
+    async def confirm(self, hook: Any, prompt: ConfirmationPrompt, _ws: Any) -> Any:
+        locked = asyncio.Event()
+
+        async def hold() -> None:
+            async with self.factory.begin() as db:
+                await db.execute(
+                    text("SELECT id FROM web_threads WHERE id = :id FOR UPDATE"),
+                    {"id": self.thread_ids[0]},
+                )
+                locked.set()
+                await self.release.wait()
+
+        holder = asyncio.create_task(hold())
+        try:
+            await locked.wait()
+            return await hook(prompt)
+        finally:  # a failed test must not leave the row locked
+            self.release.set()
+            await holder
+
+    async def card_id(self) -> str:
+        """The card as the browser first gets it: published, its save not yet through."""
+        stream = None
+        while stream is None:
+            stream = self.turns.streams.running(self.thread_ids[0])
+            await asyncio.sleep(0)
+        async with stream._changed:  # pyright: ignore[reportPrivateUsage]
+            await stream._changed.wait_for(  # pyright: ignore[reportPrivateUsage]
+                lambda: any(e["type"] == "card" for _, e in stream._events)  # pyright: ignore[reportPrivateUsage]
+            )
+        return next(e["card"]["id"] for _, e in stream._events if e["type"] == "card")  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_press_while_the_card_is_being_saved_answers_and_streams_the_reply(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    held = _HeldSave(db_session_factory)
+
+    async def script(client: httpx.AsyncClient, sid: str, finished: asyncio.Event) -> Any:
+        held.thread_ids.append(uuid.UUID(sid))
+        first = asyncio.create_task(
+            client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": "post it"},
+            )
+        )
+        card_id = await held.card_id()
+        press = asyncio.create_task(
+            client.post(f"/api/chat/sessions/{sid}/cards/{card_id}", json={"answer": "approve"})
+        )
+        await asyncio.sleep(0.05)
+        assert not press.done(), "the press waits for the card's save"
+        held.release.set()
+        later = await press
+        await first
+        await finished.wait()
+        return later
+
+    later, answers = await _chat(
+        web_client,
+        db_session_factory,
+        tmp_path,
+        script,
+        confirm=held.confirm,
+        on_turns=lambda turns: setattr(held, "turns", turns),
+    )
+
+    assert answers == ["approved"]
+    later.raise_for_status()
+    assert sse_frames(later.text)[-1][1]["message"]["content"] == "Posted.", later.text
+
+
+async def test_a_press_that_outwaits_a_slow_save_is_refused_with_press_again_and_works_after(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    held = _HeldSave(db_session_factory)
+
+    async def script(client: httpx.AsyncClient, sid: str, finished: asyncio.Event) -> Any:
+        held.thread_ids.append(uuid.UUID(sid))
+        first = asyncio.create_task(
+            client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": "post it"},
+            )
+        )
+        card_id = await held.card_id()
+        url, body = f"/api/chat/sessions/{sid}/cards/{card_id}", {"answer": "approve"}
+        refused = await client.post(url, json=body)
+        held.release.set()
+        await first
+        again = await client.post(url, json=body)
+        await finished.wait()
+        return refused, again
+
+    (refused, again), answers = await _chat(
+        web_client,
+        db_session_factory,
+        tmp_path,
+        script,
+        confirm=held.confirm,
+        post_wait_s=0.05,
+        on_turns=lambda turns: setattr(held, "turns", turns),
+    )
+
+    assert (refused.status_code, refused.json()["detail"]) == (409, NOT_READY_MESSAGE)
+    again.raise_for_status()
+    assert answers == ["approved"], "the card stayed usable"
 
 
 async def test_always_needs_a_rule_and_stop_denies_the_card(

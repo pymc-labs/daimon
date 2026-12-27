@@ -68,6 +68,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.io import TurnEvent
 from daimon.testing import ma_agent, ma_environment, with_coordinator, with_hidden_capability
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import MARouter
 from daimon.testing.settings_mock import bare_settings
@@ -78,7 +79,8 @@ from mux.testing.drivers.anthropic.ma import (
     ma_session,
     send_events_response,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
 
@@ -466,7 +468,57 @@ async def _settle(runtime: McpRuntime) -> None:
     """Wait for this runtime's confirmation worker, if one is running."""
     worker = safety._workers.get((id(runtime), _SESSION))  # pyright: ignore[reportPrivateUsage]
     if worker is not None:
-        await asyncio.wait_for(worker.task, timeout=5)
+        await _finished(runtime, worker.task)
+
+
+async def _finished(runtime: McpRuntime, worker: asyncio.Task[bool]) -> bool:
+    """The worker's result. One that takes over 5 s fails, saying what it was waiting for."""
+    loop = asyncio.get_running_loop()
+    start = last = loop.time()
+    # In slices, so a loop that did not run shows as a slice that took far longer than 0.5 s.
+    slices: list[float] = []
+    while not worker.done() and (left := start + 5 - last) > 0:
+        await asyncio.wait({worker}, timeout=min(0.5, left))
+        now = loop.time()
+        slices.append(round(now - last, 2))
+        last = now
+    if worker.done() and last - start <= 5:
+        return worker.result()
+    engine = runtime.session_factory.kw["bind"]
+    seen = (
+        f"the confirmation worker took over 5 s; 0.5 s waits took {slices}\n"
+        f"{engine.pool.status()}\n{await _database_activity(engine)}"
+    )
+    worker.cancel()
+    # Not `wait_for`: its second cancel could land while the connection is being closed.
+    await asyncio.wait({worker}, timeout=1)
+    if worker.done():
+        try:
+            worker.result()
+        except asyncio.CancelledError as stopped:
+            # Chained: the cancelled worker's own stack, down to the call it waited in.
+            raise AssertionError(seen) from stopped
+    raise AssertionError(seen)
+
+
+async def _database_activity(engine: AsyncEngine) -> str:
+    """What the database's other connections are doing, asked on a connection of its own."""
+    own = sibling_nullpool_engine(engine)
+    try:
+        async with asyncio.timeout(2), own.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    "SELECT pid, application_name, state, wait_event_type, wait_event, "
+                    "now() - state_change AS in_state, left(query, 60) AS query "
+                    "FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                )
+            )
+            return "\n".join(map(str, rows))
+    except Exception as err:  # the driver's own errors too: the caller's message must survive
+        return f"the database did not say what it was doing: {err!r}"
+    finally:
+        await own.dispose()
 
 
 def _restart() -> None:
@@ -1679,7 +1731,7 @@ async def test_revocation_between_confirmations_leaves_the_second_unanswered(
         worker = safety.watch_turn(
             runtime, auth, _SESSION, turn_event_id=boundary, rules_channel_id=None
         )
-        assert await asyncio.wait_for(worker, timeout=5) is False
+        assert await _finished(runtime, worker) is False
     assert [c["result"] for c in fake.confirmations] == ["allow"]
 
 
@@ -1719,7 +1771,7 @@ async def test_the_worker_runs_to_the_unattended_run_limit_at_its_place(
         turn_event_id="evt_never_listed",
         rules_channel_id="C1",
     )
-    assert await asyncio.wait_for(worker, timeout=5) is False, "the worker stops at its limit"
+    assert await _finished(runtime, worker) is False, "the worker stops at its limit"
     assert read == [30 * 60.0], "the worker reads the tenant's unattended run limit"
     assert safety.why_stopped(runtime, _SESSION) == safety.RUN_LIMIT_MSG
 
@@ -1870,7 +1922,7 @@ async def test_the_worker_sleeps_on_the_event_stream_and_reads_only_on_news(
 
     fake.status = "idle"
     _pause_now(fake)
-    assert await asyncio.wait_for(worker, timeout=5) is True
+    assert await _finished(runtime, worker) is True
     assert [c["result"] for c in fake.confirmations] == ["allow"]
     assert fake.opened == 1, "one subscription served the whole turn"
 
@@ -1894,7 +1946,7 @@ async def test_the_worker_answers_a_pause_the_status_read_does_not_show(
     )
     await _reads_while_quiet(fake)
     _pause_now(fake)  # the status stays "running" through both pauses and the end
-    assert await asyncio.wait_for(worker, timeout=5) is True
+    assert await _finished(runtime, worker) is True
     assert [c["result"] for c in fake.confirmations] == ["allow", "allow"]
 
 
@@ -1913,7 +1965,7 @@ async def test_the_worker_waits_for_the_event_list_to_show_the_pause(
     fake.list_trails(3)
     fake.status = "idle"
     _pause_now(fake)
-    assert await asyncio.wait_for(worker, timeout=5) is True
+    assert await _finished(runtime, worker) is True
     assert [c["result"] for c in fake.confirmations] == ["allow"]
 
 
@@ -1934,7 +1986,7 @@ async def test_the_worker_finds_a_pause_no_stream_event_brought(
     with fake.events.unheard():
         _pause_now(fake)
     await _eventually(lambda: len(fake.confirmations) == 1)
-    assert await asyncio.wait_for(worker, timeout=5) is True
+    assert await _finished(runtime, worker) is True
     assert fake.opened == 1, "a recheck reads the state; it does not reopen the stream"
 
 
@@ -2057,7 +2109,7 @@ async def test_a_dropped_stream_is_reopened_and_the_pause_still_answered(
     # Paused while no stream delivered it: the read after the reopen finds it.
     fake.status = "idle"
     _pause_now(fake)
-    assert await asyncio.wait_for(worker, timeout=5) is True
+    assert await _finished(runtime, worker) is True
     assert [c["result"] for c in fake.confirmations] == ["allow"]
 
 
@@ -2113,7 +2165,7 @@ async def test_a_membership_check_discord_does_not_answer_is_tried_again(
         worker = safety.watch_turn(
             runtime, auth, _SESSION, turn_event_id=boundary, rules_channel_id=None
         )
-        assert await asyncio.wait_for(worker, timeout=5) is ends
+        assert await _finished(runtime, worker) is ends
     assert [c["result"] for c in fake.confirmations] == confirmed
     why = safety.why_stopped(runtime, _SESSION)
     assert (why is None) is ends
@@ -2151,7 +2203,7 @@ async def test_a_pause_another_worker_answered_first_is_not_a_failure(
         worker = safety.watch_turn(
             runtime, _auth(), _SESSION, turn_event_id=boundary, rules_channel_id=None
         )
-        assert await asyncio.wait_for(worker, timeout=5) is True
+        assert await _finished(runtime, worker) is True
     assert fake.confirmations == [], "this worker's own confirmation was refused"
 
 

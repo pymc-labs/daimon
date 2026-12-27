@@ -47,7 +47,7 @@ def reason(error: Exception) -> str:
     if isinstance(error, Refused):
         return str(error)
     if isinstance(error, UnicodeDecodeError):
-        return "the file is not UTF-8 text"
+        return "the file is not UTF-8 text; open it with a program or a Python library in bash"
     if isinstance(error, OSError) and error.errno in REASONS:
         return REASONS[error.errno]
     return FAILED
@@ -76,6 +76,14 @@ def image_type(head: bytes) -> str | None:
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
     return next((media for magic, media in IMAGE_TYPES if head.startswith(magic)), None)
+
+
+def from_work(home: Path, path: str) -> str:
+    """`path` without the workspace's own path or `~`, as a shell in the workspace reads it."""
+    for prefix in ("~/", f"{home / 'work'}/"):
+        if path.startswith(prefix):
+            return path[len(prefix) :].lstrip("/") or "."
+    return "." if path == "~" else path
 
 
 def confined(home: Path, operation: str, path: str) -> tuple[Path, Path]:
@@ -161,7 +169,11 @@ def operate(
     context: int = 0,
 ) -> dict[str, object]:
     home = home.absolute()
+    path = from_work(home, path)
     if operation in SEARCHES:
+        if operation == "glob":
+            pattern = from_work(home, pattern)
+        glob = from_work(home, glob)
         return {"output": search(home, operation, path, pattern, glob, ignore_case, context)}
     target, root = confined(home, operation, path)
     parent, name = open_parent(root, target.relative_to(root).parts, create=operation == "write")

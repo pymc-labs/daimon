@@ -1,8 +1,8 @@
-"""Chat tools for the private messages of Connections: what a person gets, turned off or on for
-themselves, and, for an admin, who gets the kinds admins pick. The rules are the core's
-(`daimon.core.connections.messages`); the tools work out who asks and word what changed.
-An unattended turn changes nobody's choice (`never_tag` says why), and an admin picks people only
-on their own press.
+"""Chat tools for the private messages about connections and publish requests: what a person
+gets, turned off or on for themselves, and, for an admin, who gets the kinds admins pick. The
+rules are the core's (`daimon.core.connections.messages`); the tools work out who asks and word
+what changed. An unattended turn changes nobody's choice (`never_tag` says why), and an admin
+picks people only on their own press.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from daimon.core.connections import messages
 from daimon.core.connections.manage_card import WHICH_ADMINS
 from daimon.core.connections.messages import AdminKind, Kind
 from daimon.core.connections.model import ADMIN_ONLY, Done, Refused
+from daimon.core.connections.people import with_asker
 from daimon.core.stores.identity import find_platform_principal
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -87,7 +88,7 @@ async def connection_messages_impl(
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
         if kind is not None and on is not None:
-            done = (await messages.turn(session, actor, kind, on=on)).text
+            done = _say(await messages.turn(session, actor, kind, on=on))
         shown = await messages.overview(session, actor)
     assert shown is not None, "checked above"
     return MessageSettings(
@@ -114,7 +115,8 @@ async def pick_message_admins_impl(
         raise ToolError(ADMIN_ONLY)
     if not people:
         raise ToolError(WHICH_ADMINS)
-    accounts = await _accounts(runtime, auth, people)
+    named = with_asker(people, actor.person.platform_user_id)
+    accounts = await _accounts(runtime, auth, named)
     async with runtime.session_factory.begin() as session:
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
@@ -144,16 +146,18 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
             Kind | None,
             Field(
                 description="share (requests to share), review (new and changed tools and "
-                "skills), ownerless (tasks with no owner), answers (answers to the person's "
-                "requests), routines (their own routines, watches and workflows)."
+                "skills), ownerless (tasks with no owner), publish (requests to publish a "
+                "workflow), answers (answers to the person's requests), routines (their own "
+                "routines, watches and workflows)."
             ),
         ] = None,
         on: Annotated[
             bool | None, Field(description="Turn this kind on or off for the person asking.")
         ] = None,
     ) -> MessageSettings:
-        """Show which private messages about connections the person gets, and for an admin who gets
-        the ones admins pick, or turn a kind off or on for the person themselves."""
+        """Show which private messages the person gets about connections and workflow publish
+        requests, and for an admin who gets the ones admins pick, or turn a kind off or on for the
+        person themselves."""
         return await connection_messages_impl(runtime, await _auth(ctx), kind=kind, on=on)
 
     @mcp.tool()
@@ -163,18 +167,21 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
             AdminKind,
             Field(
                 description="share (requests to share), review (new and changed tools and "
-                "skills), ownerless (tasks with no owner)."
+                "skills), ownerless (tasks with no owner), publish (requests to publish a "
+                "workflow)."
             ),
         ],
         people: Annotated[
-            tuple[str, ...], Field(description="The admins, named as in share_connection.")
+            tuple[str, ...],
+            Field(description='The admins, named as in share_connection, or "me".'),
         ],
         stop: Annotated[
             bool, Field(description="True for these admins to stop getting it.")
         ] = False,
     ) -> str:
-        """Choose which admins get a kind of private message about connections. Admin only. Nobody
-        gets these until picked, and an admin who turned a kind off stays without it."""
+        """Choose which admins get a kind of private message about connections or workflow publish
+        requests. Admin only. Nobody gets these until picked, and an admin who turned a kind off
+        stays without it."""
         return await pick_message_admins_impl(
             runtime, await _auth(ctx), kind=kind, people=people, stop=stop
         )

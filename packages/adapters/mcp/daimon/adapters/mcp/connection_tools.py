@@ -35,8 +35,8 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 CONNECTION_TOOLS: Final = CONNECTION_USE_TOOLS
-READS: Final = ToolAnnotations(readOnlyHint=True)
-CHANGES: Final = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+READS: Final = ToolAnnotations(read_only_hint=True)
+CHANGES: Final = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 HUB_INSTRUCTION: Final = (
     "If you have connections, what_can_i_use shows them; a connection's tool you do not see "
@@ -44,10 +44,9 @@ HUB_INSTRUCTION: Final = (
 )
 #: The line a coding tool's list ends with.
 HUB_NOTE: Final = "Daimons you can talk to are listed by list_daimons."
-NONE: Final = (
-    "No connections are available to you. Ask an admin to share one, "
-    "or ask Daimon in chat to add one."
-)
+NONE: Final = "No connections are available to you. Add one, or ask an admin to share one."
+#: The same for someone who can add none.
+NONE_TO_ADD: Final = "No connections are available to you. Ask an admin to share one."
 _FIND: Final = "find_tools searches them by what they do."
 _HOW_APP: Final = "Run a tool that reads with use_tool, and any other with make_change."
 _HOW_AGENT: Final = "Run a tool with use_tool, and one that says ask first with make_change."
@@ -206,7 +205,7 @@ class _Verbatim(ToolResult):
     _raw: CallToolResult = PrivateAttr()
 
     def __init__(self, raw: CallToolResult) -> None:
-        super().__init__(content=[TextContent(type="text", text="")])
+        super().__init__(content=[TextContent(type="text", text="")], is_error=raw.is_error)
         self._raw = raw
 
     def to_mcp_result(self) -> CallToolResult:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -319,6 +318,7 @@ __all__ = [
     "HUB_INSTRUCTION",
     "HUB_NOTE",
     "NONE",
+    "NONE_TO_ADD",
     "READS",
     "Connection",
     "Found",

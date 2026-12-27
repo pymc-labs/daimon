@@ -7,6 +7,7 @@ from functools import partial
 from typing import Any
 from xml.sax.saxutils import quoteattr
 
+import pytest
 from daimon.adapters.teams.attachments import ChannelMedia, SharedFile
 from daimon.adapters.teams.context import (
     CHANNEL_REPLIES_PER_POST,
@@ -421,6 +422,18 @@ def test_only_daimons_own_links_leave_its_replayed_answer() -> None:
     text = "\n".join(block.lines)
     assert "Files:\n\n- chart.png\n<attachments>" in text, "the agent's bullet stays, daimon's goes"
     assert 'messageid=502">Done.</message>' in text, "an old heading goes with its unlinked lines"
+
+
+@pytest.mark.parametrize("label", [r"_b\[1\]_.csv", r"\_b\[1\]\_.csv"], ids=["before", "now"])
+def test_a_saved_link_leaves_the_replayed_answer_however_its_name_was_written(label: str) -> None:
+    link = "https://contoso.sharepoint.com/sites/T/Shared%20Documents/General/_b%5B1%5D_.csv"
+    answer = _bot("503", body={"contentType": "text", "content": f"Done.\n\n- [{label}]({link})"})
+    _, files = history_media([answer], group_id="g", channel_id="c")
+    assert [f.name for f in files] == ["_b[1]_.csv"]
+    block = channel_block(
+        GraphPage(value=[answer]), skip_ids=frozenset(), bot_app_id=BOT, channel_id="c"
+    )
+    assert "- [" not in "\n".join(block.lines)
 
 
 def test_another_bots_footer_stays_in_its_text() -> None:
