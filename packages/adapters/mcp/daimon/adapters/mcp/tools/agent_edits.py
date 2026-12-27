@@ -284,6 +284,11 @@ async def _save_skill_impl(
                 raise
             applied = False
     except AgentEditError as err:
+        if err.kind == "stale":
+            raise ToolError(
+                f"{err} Nothing was changed. Call save_agent_skill_files without "
+                "content_hash to see it again."
+            ) from err
         raise ToolError(str(err)) from err
     links = await tenant_links(runtime, auth)
     return AgentSkillSaved(

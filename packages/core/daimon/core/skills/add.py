@@ -292,7 +292,7 @@ async def add_agent_skill(
         else skill_write_lock(
             sessionmaker,
             tenant_id=tenant_id,
-            skill_id=f"agent:{agent_name}/{bundle.preview.name}",
+            skill_id=f"agent:{agent.id}/{bundle.preview.name}",
         )
     )
     async with lock:

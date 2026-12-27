@@ -400,8 +400,7 @@ async def save_skill_files(
         )
         if fresh.head_version != expected_head_version:
             raise AgentEditError(
-                "This changed since it was shown, so nothing was changed. Call "
-                "save_agent_skill_files without content_hash to see it again.",
+                "This skill changed since you opened it. Reload to see the new version.",
                 kind="stale",
             )
 

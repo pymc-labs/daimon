@@ -171,7 +171,12 @@ async def save_library_files(
     that is a conflict: the editor reloads rather than overwrite it.
     """
     require_admin(actor, "The skill library")
-    async with skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id):
+    # Imports take the team gate before they inspect or publish a library skill.
+    # Keep that order here, then take the skill's gate for other library writers.
+    async with (
+        skill_lock(deps, tenant_id=actor.tenant_id, skill_id="imports"),
+        skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id),
+    ):
         name, latest = await _custom(deps, actor, skill_id, verb="edited")
         if latest != expected_version:
             raise AgentEditError(
@@ -215,7 +220,10 @@ async def restore_library_version(
 ) -> SkillRef:
     """Publish an older version's files again as the next version."""
     require_admin(actor, "The skill library")
-    async with skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id):
+    async with (
+        skill_lock(deps, tenant_id=actor.tenant_id, skill_id="imports"),
+        skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id),
+    ):
         name, _latest = await _custom(deps, actor, skill_id, verb="edited")
         old = await download_files(deps, actor=actor, skill_id=skill_id, version=version)
         return await _publish(

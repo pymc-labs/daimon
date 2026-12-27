@@ -10,7 +10,6 @@ from __future__ import annotations
 import datetime
 import time
 import uuid
-from contextlib import nullcontext
 from typing import Literal
 
 import anthropic
@@ -35,7 +34,6 @@ from daimon.adapters.mcp.tools._skill_change import (
     refuse_if_changed,
 )
 from daimon.adapters.mcp.tools.agents import (
-    _edit_deps,  # pyright: ignore[reportPrivateUsage]
     _reject_system_agent,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.github_connect import (
@@ -62,7 +60,6 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
-from daimon.core.skill_library_files import skill_lock
 from daimon.core.skill_listing import find_library_row, library_rows, reads_catalog
 from daimon.core.skills.attachments import delete_skill_unless_attached, still_attached_message
 from daimon.core.skills.discover import DiscoveredSkill
@@ -324,14 +321,7 @@ async def _sync_impl(
         if content_hash is not None:
             refuse_if_changed("sync_skills", plan, content_hash=content_hash, preview=shown)
 
-    # One import at a time per team, from the plan check to the last upload, so a second
-    # confirmation of the same plan sees the first's versions and imports nothing again.
-    lock = (
-        skill_lock(_edit_deps(runtime), tenant_id=auth.tenant_id, skill_id="imports")
-        if content_hash is not None
-        else nullcontext()
-    )
-    async with httpx.AsyncClient(timeout=30.0) as http, lock:
+    async with httpx.AsyncClient(timeout=30.0) as http:
         token = await _resolve_sync_token(
             runtime,
             auth,
@@ -344,6 +334,7 @@ async def _sync_impl(
                 runtime.client,
                 http,
                 verify=verify,
+                preview=preview,
                 url=url,
                 branch=branch,
                 path=path,

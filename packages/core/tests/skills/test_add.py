@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +43,7 @@ from daimon.core.skills.add import (
     repo_origin,
 )
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
+from daimon.core.skills.write_lock import skill_write_lock
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.testing.archives import make_tarball
@@ -356,6 +359,32 @@ async def test_a_recheck_on_the_fresh_agent_refuses_before_the_upload_and_the_at
     with pytest.raises(SkillIngestError, match="shared since"):
         await _add(fake, db_session_factory, tenant.id, recheck=refuse_second)
     assert fake.updates == [], "refused at the attach, on the agent as it is then"
+
+
+async def test_an_agent_skill_write_uses_the_agent_id_for_its_lock(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        tenant = await make_tenant(session)
+    fake = _FakeMA(agent=ma_agent(id="ag_1", name="display-name", tenant_id=tenant.id))
+    passed_lock = asyncio.Event()
+
+    async def recheck(_fresh: BetaManagedAgentsAgent) -> None:
+        passed_lock.set()
+
+    async with skill_write_lock(
+        factory, tenant_id=tenant.id, skill_id=f"agent:{fake.agent.id}/notes"
+    ):
+        writer = asyncio.create_task(
+            _add(fake, factory, tenant.id, agent_name="recorded-name", recheck=recheck)
+        )
+        with suppress(TimeoutError):
+            await asyncio.wait_for(passed_lock.wait(), 0.2)
+        passed_before_release = passed_lock.is_set()
+    result = await writer
+    assert not passed_before_release, "another name for the same agent must not bypass its lock"
+    assert passed_lock.is_set() and result.action == "created"
 
 
 async def test_an_agent_that_attaches_the_skill_during_the_add_stops_the_new_version(

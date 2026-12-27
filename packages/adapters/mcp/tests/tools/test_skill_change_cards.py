@@ -388,6 +388,68 @@ async def test_sync_skills_waits_for_the_team_s_import_lock_and_never_imports_tw
     assert len(created) == 2, "alpha and beta were written once, not twice"
 
 
+async def test_library_save_and_import_of_the_same_skill_cannot_both_publish(
+    world: World, tmp_path: Path
+) -> None:
+    repo = _Repo(tmp_path)
+    (repo.root / "beta" / "SKILL.md").unlink()
+    library_files = {"SKILL.md": "---\nname: alpha\ndescription: d\n---\nedited"}
+    async with _versions(world, latest="1"), _github(repo, world) as created:
+        _library_serves(world, after=created)
+        library_shown = (
+            await world.call(
+                world.auth,
+                "save_library_skill_files",
+                skill_id="sk_a",
+                files=library_files,
+                expected_version="1",
+            )
+        ).structured_content
+        import_shown = (await world.call(world.auth, "sync_skills", url=_URL)).structured_content
+        library_confirm = {
+            "skill_id": "sk_a",
+            "files": library_files,
+            "expected_version": "1",
+            "content_hash": library_shown["content_hash"],
+            "preview": library_shown["plan"],
+        }
+        import_confirm = _confirm(import_shown)
+        library_at_publish = asyncio.Event()
+        release_library = asyncio.Event()
+        import_at_publish = asyncio.Event()
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/v1/skills/sk_a/versions":
+                if not library_at_publish.is_set():
+                    library_at_publish.set()
+                    await release_library.wait()
+                else:
+                    import_at_publish.set()
+            return world.router.dispatch(request)
+
+        world.runtime = replace(
+            world.runtime,
+            client=build_async_anthropic(transport=httpx.MockTransport(provider), api_key="test"),
+        )
+        with world.pressed() as pressed:
+            library = asyncio.create_task(
+                world.call(pressed, "save_library_skill_files", **library_confirm)
+            )
+        await asyncio.wait_for(library_at_publish.wait(), 2)
+        with world.pressed() as pressed:
+            imported = asyncio.create_task(world.call(pressed, "sync_skills", **import_confirm))
+        try:
+            await asyncio.wait_for(import_at_publish.wait(), 0.5)
+        except TimeoutError:
+            pass
+        finally:
+            release_library.set()
+        library_result, import_result = await asyncio.wait_for(asyncio.gather(library, imported), 3)
+    assert not library_result.is_error, library_result.content
+    assert import_result.is_error and "changed since it was shown" in str(import_result.content)
+    assert created == ["/v1/skills/sk_a/versions"]
+
+
 # --- save_library_skill_files and save_agent_skill_files ---------------------------------
 
 _NOTES = {"SKILL.md": "---\nname: notes\ndescription: d\n---\nbody"}
@@ -658,6 +720,7 @@ async def test_two_confirmed_skill_saves_from_one_version_publish_once(world: Wo
         first_at_publish = asyncio.Event()
         release_first = asyncio.Event()
         second_at_publish = asyncio.Event()
+        second_checked_outer_head = asyncio.Event()
 
         def versions(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
             latest = "9" if written else "3"
@@ -679,6 +742,14 @@ async def test_two_confirmed_skill_saves_from_one_version_publish_once(world: Wo
         world.router.routes.insert(0, ("GET", re.compile(r"/v1/skills/sk_h/versions"), versions))
 
         async def provider(request: httpx.Request) -> httpx.Response:
+            if (
+                first_at_publish.is_set()
+                and request.method == "GET"
+                and request.url.path == "/v1/skills/sk_h/versions"
+            ):
+                response = world.router.dispatch(request)
+                second_checked_outer_head.set()
+                return response
             if request.method == "POST" and request.url.path == "/v1/skills/sk_h/versions":
                 if not first_at_publish.is_set():
                     first_at_publish.set()
@@ -694,15 +765,18 @@ async def test_two_confirmed_skill_saves_from_one_version_publish_once(world: Wo
         await asyncio.wait_for(first_at_publish.wait(), 2)
         with world.pressed() as pressed:
             second = asyncio.create_task(world.call(pressed, "save_agent_skill_files", **confirm))
+        await asyncio.wait_for(second_checked_outer_head.wait(), 2)
         try:
-            await asyncio.wait_for(second_at_publish.wait(), 0.5)
+            await asyncio.wait_for(second_at_publish.wait(), 0.1)
         except TimeoutError:
-            pass  # A serialized writer cannot reach the provider until the first finishes.
+            pass  # The second passed its outer check and waits before publication.
         finally:
             release_first.set()
         first_result, second_result = await asyncio.gather(first, second)
     assert not first_result.is_error, first_result.content
-    assert second_result.is_error and "changed since it was shown" in str(second_result.content)
+    assert second_result.is_error
+    assert "skill changed since you opened it" in str(second_result.content)
+    assert "without content_hash" in str(second_result.content)
     assert len(written) == 1, "the stale confirmation must not publish"
 
 

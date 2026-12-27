@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 import structlog
@@ -15,6 +15,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.skills.discover import DiscoveredSkill, discover_skills
 from daimon.core.skills.fetch import fetch_repo
 from daimon.core.skills.sync import sync_skills
+from daimon.core.skills.write_lock import skill_write_lock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -73,6 +74,7 @@ async def run_skill_sync(
     max_tarball_decompressed_bytes: int = 200 * 1024 * 1024,
     sessions: async_sessionmaker[AsyncSession],
     verify: Callable[[list[DiscoveredSkill]], Awaitable[None]] | None = None,
+    preview: bool = False,
 ) -> list[ResourceOutcome]:
     """Fetch a GitHub repo, discover SKILL.md files, and sync them to MA.
 
@@ -118,13 +120,21 @@ async def run_skill_sync(
         max_tarball_bytes=max_tarball_bytes,
         max_tarball_decompressed_bytes=max_tarball_decompressed_bytes,
     ) as found:
-        if verify is not None:
-            await verify(found)
-        return await sync_skills(
-            client,
-            found,
-            tenant_id=tenant_id,
-            seeded_skill_names=seeded_skill_names,
-            is_admin=is_admin,
-            sessions=sessions,
+        # Every import entry point takes the team gate before checking its plan or
+        # publishing. A library edit takes this gate before its per-skill gate.
+        gate = (
+            nullcontext()
+            if preview
+            else skill_write_lock(sessions, tenant_id=tenant_id, skill_id="imports")
         )
+        async with gate:
+            if verify is not None:
+                await verify(found)
+            return await sync_skills(
+                client,
+                found,
+                tenant_id=tenant_id,
+                seeded_skill_names=seeded_skill_names,
+                is_admin=is_admin,
+                sessions=sessions,
+            )
