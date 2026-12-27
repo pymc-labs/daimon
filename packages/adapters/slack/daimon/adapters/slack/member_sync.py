@@ -22,7 +22,7 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.connections import requests as connection_requests
+from daimon.core.connections import manage
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.slack_guest import user_is_guest
@@ -170,7 +170,7 @@ class SlackMemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
-                await connection_requests.forget_left(
+                await manage.forget_left(
                     session,
                     tenant_id=tenant_id,
                     platform="slack",
@@ -201,7 +201,7 @@ class SlackMemberSync:
                 workspace_name=name,
                 now=self._clock(),
             )
-            await connection_requests.forget_absent(
+            await manage.forget_absent(
                 session, tenant_id=tenant_id, platform="slack", present=members.keys()
             )
         log.info("slack.members.loaded", team_id=team_id, members=len(members))
@@ -225,7 +225,7 @@ class SlackMemberSync:
                 await members_store.delete_member(
                     session, tenant_id=tenant_id, platform_user_id=user_id, now=self._clock()
                 )
-                await connection_requests.forget_left(
+                await manage.forget_left(
                     session, tenant_id=tenant_id, platform="slack", user_ids=[user_id]
                 )
             else:

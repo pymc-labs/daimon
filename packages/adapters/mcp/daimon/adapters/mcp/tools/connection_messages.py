@@ -80,7 +80,7 @@ async def _accounts(
 async def connection_messages_impl(
     runtime: McpRuntime, auth: AuthIdentity, *, kind: Kind | None, on: bool | None
 ) -> MessageSettings:
-    _, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     if on is not None and kind is None:
         raise ToolError(_NAME_A_KIND)
     done: str | None = None
@@ -88,7 +88,7 @@ async def connection_messages_impl(
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
         if kind is not None and on is not None:
-            done = _say(await messages.turn(session, actor, kind, on=on))
+            done = _say(await messages.turn(session, deps.settings, actor, kind, on=on))
         shown = await messages.overview(session, actor)
     assert shown is not None, "checked above"
     return MessageSettings(
@@ -145,10 +145,9 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
         kind: Annotated[
             Kind | None,
             Field(
-                description="share (requests to share), review (new and changed tools and "
-                "skills), ownerless (tasks with no owner), publish (requests to publish a "
-                "workflow), answers (answers to the person's requests), routines (their own "
-                "routines, watches and workflows)."
+                description="ownerless (tasks with no owner), publish (requests to publish a "
+                "workflow), routines (their own routines, watches and workflows, with the "
+                "answers to their publish requests)."
             ),
         ] = None,
         on: Annotated[
@@ -166,8 +165,7 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
         kind: Annotated[
             AdminKind,
             Field(
-                description="share (requests to share), review (new and changed tools and "
-                "skills), ownerless (tasks with no owner), publish (requests to publish a "
+                description="ownerless (tasks with no owner) or publish (requests to publish a "
                 "workflow)."
             ),
         ],

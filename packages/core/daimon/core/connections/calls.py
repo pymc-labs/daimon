@@ -35,6 +35,7 @@ from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     SPACES_UNREAD,
     AgentTurn,
+    AgentUse,
     agent_use,
     pick,
 )
@@ -480,15 +481,26 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
     if isinstance(use, Refused):
         raise Stop("not_here", use.text)
-    found = use.find(key)
-    if isinstance(found, Reach):
-        return found
-    waits = use.named(key)
-    await note_run(sessions, caller.turn, waits if isinstance(waits, Reach) else None, key)
-    raise Stop("not_here" if isinstance(waits, Refused) else "needs_yes", found.text)
+    found = await find_here(sessions, caller.turn, use, key)
+    if isinstance(found, Refused):
+        waits = isinstance(use.named(key), Reach)
+        raise Stop("needs_yes" if waits else "not_here", found.text)
+    return found
 
 
-async def note_run(sessions: Sessions, turn: AgentTurn, waits: Reach | None, wanted: str) -> None:
+async def find_here(
+    sessions: Sessions, turn: AgentTurn, use: AgentUse, wanted: str
+) -> Reach | Refused:
+    """The connection a call of the agent names, or why it can't be used. A run that lacks its
+    owner's yes leaves a note (`_note_run`)."""
+    found = use.find(wanted)
+    if isinstance(found, Refused):
+        waits = use.named(wanted)
+        await _note_run(sessions, turn, waits if isinstance(waits, Reach) else None, wanted)
+    return found
+
+
+async def _note_run(sessions: Sessions, turn: AgentTurn, waits: Reach | None, wanted: str) -> None:
     """A run that lacks its owner's yes for the connection a call named leaves a note, so the
     owner is asked once; with nobody to run for, the admins picked for it are told. The agent
     reads the same refusal either way."""
@@ -797,9 +809,9 @@ __all__ = [
     "Result",
     "Verdict",
     "call",
+    "find_here",
     "instructions",
     "list_tools",
-    "note_run",
     "readable",
     "recent",
     "record",

@@ -4713,7 +4713,6 @@ class DaimonBot(commands.Bot):
             self.runtime.settings,
             platform="discord",
             send=send,
-            links=links,
             workflow_round=workflows,
         )
 
