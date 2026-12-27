@@ -21,7 +21,7 @@ const github: AgentGithub = {
 const config = {
   name: "Analyst", purpose: "", avatar: "", model: { id: "claude-sonnet-5-5", effort: null }, system: "", skills: [], tools: [], mcp_servers: [], places: [],
 }
-let setting = "ask"
+let setting = "on"
 const show = (details: boolean, extra: object = {}, select = () => {}, selected = "", catalog?: Catalog) => {
   const agent = { ...config, ...extra, id: "ag_w", can_view_details: details, nodes: [], owner: { id: "p_ada", name: "Ada" }, co_owners: [] } as unknown as Agent
   render(
@@ -36,7 +36,7 @@ const show = (details: boolean, extra: object = {}, select = () => {}, selected 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-  vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [{ key: "agent_connections", values: [{ value: "on", label: "On" }, { value: "ask", label: "Ask first" }, { value: "off", label: "Blocked" }] }]
+  vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [{ key: "agent_connections", values: [{ value: "on", label: "On" }, { value: "off", label: "Off" }] }]
     : path.startsWith("/api/features") ? { platform: "discord", features: [{ key: "agent_connections", value: setting, unavailable: null }] } : path.endsWith("/github") ? github : path === "/api/agents" ? [] : path.includes("/knowledge") ? { shared: false, channels: [] } : []) as never)
 })
 
@@ -74,7 +74,7 @@ describe("Canvas Access via MCP card", () => {
 })
 
 describe("Canvas Connections card", () => {
-  it.each([["on", "On"], ["ask", "Ask first"], ["off", "Blocked"]])("says %s as %s, to someone who sees setup or not", async (value, label) => {
+  it.each([["on", "On"], ["off", "Off"]])("says %s as %s, to someone who sees setup or not", async (value, label) => {
     setting = value
     show(false)
     await screen.findByText(label)
