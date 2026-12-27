@@ -79,7 +79,7 @@ def _step(world: World, account: uuid.UUID, claimed: Any) -> AuthIdentity:
 
 async def _step_auth(world: World, account: uuid.UUID) -> AuthIdentity:
     await world.grant_all()
-    run = await world.run(run_as_account_id=account)
+    run = await world.run_by(account)
     return _step(world, account, await world.claim(run.id, "a"))
 
 
@@ -174,7 +174,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     batch = _batch()
 
     await world.grant_all()
-    run = await world.run(run_as_account_id=world.owner)
+    run = await world.run_by(world.owner)
     wrote = await world.claim(run.id, "a")
     written = await _action(runtime, _step(world, world.owner, wrote), "artifact_db_write", batch)
     assert written == {"sent": True, "result": {"revision": 1, "deleted": False}}, (
@@ -192,7 +192,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     for node in (WRITE, QUERY):
         assert untrusted_output(ActionNode.model_validate(node)), "outside input, as read_window"
     unpinned = replace(world, workflow_id=flow.id)
-    again = await world.run(run_as_account_id=world.owner)
+    again = await world.run_by(world.owner)
     as_other = _step(world, other, await world.claim(again.id, "a"))
     for auth in (await _step_auth(unpinned, world.owner), as_other):
         with pytest.raises(ToolError, match="No page named"):
@@ -211,7 +211,7 @@ async def test_a_run_writes_only_while_it_runs_live_and_the_lock_has_not_ended(
     await world.grant_all()
 
     async def attempt(**kw: Any) -> dict[str, Any]:
-        run = await world.run(run_as_account_id=world.owner, **kw)
+        run = await world.run_by(world.owner, **kw)
         return await _action(
             runtime, _step(world, world.owner, await world.claim(run.id, "a")),
             "artifact_db_write", _batch(),
@@ -220,7 +220,7 @@ async def test_a_run_writes_only_while_it_runs_live_and_the_lock_has_not_ended(
     assert (await attempt())["result"]["revision"] == 1, "a live, running run writes"
     with pytest.raises(ToolError, match="No page named"):
         await attempt(mode="test")
-    run = await world.run(run_as_account_id=world.owner)
+    run = await world.run_by(world.owner)
     claimed = await world.claim(run.id, "a")
     async with world.sm.begin() as db:
         await workflow_runs.update_run(db, run.id, status="cancelled")

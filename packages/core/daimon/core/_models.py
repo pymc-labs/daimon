@@ -8374,12 +8374,12 @@ class WorkflowStepActivity(Base):
     text: Mapped[str]
     tool: Mapped[str | None]
     #: A tool call: its id in the agent's session, what it sent (cut and redacted), how it went
-    #: (NULL while it runs) and who approved it, how.
+    #: (NULL while it runs), how it was approved and by whom.
     call_id: Mapped[str | None]
     arguments: Mapped[str | None]
     outcome: Mapped[str | None]
-    approved_by_account_id: Mapped[AccountSetNull]
     approved_how: Mapped[str | None]
+    approved_by_account_id: Mapped[AccountSetNull]
 
 
 class WorkflowEventBuffer(Base):

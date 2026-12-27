@@ -51,6 +51,7 @@ async def test_workflows_migration_down_up_matches_the_models(db_session: AsyncS
             load_migration("step_files_before").upgrade()
             load_migration("publish_request_cards").upgrade()
             load_migration("workflow_version_maker").upgrade()
+            load_migration("workflow_step_calls").upgrade()
             # `usage_settled_cost` adds estimates to the recreated tables; its other columns
             # sit in tables this test keeps.
             for table in ("workflow_runs", "workflow_attempts"):
