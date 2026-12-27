@@ -311,60 +311,78 @@ def test_deployment_env_and_its_legacy_variable() -> None:
     assert deployment_value(_settings(), plans) is None
 
 
+_LEGACY_ENV_CASES = [
+    ("watches", "DAIMON_WATCHES__ENABLED", "watches", "enabled", True, "on"),
+    ("thread_naming", "DAIMON_THREAD_NAMING__ENABLED", "thread_naming", "enabled", True, "on"),
+    (
+        "private_channel_messages",
+        "DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED",
+        "private_channel_messages",
+        "enabled",
+        True,
+        "on",
+    ),
+    ("tool_safety", "DAIMON_TOOL_SAFETY__ENABLED", "tool_safety", "enabled", True, "on"),
+    (
+        "reach_budget",
+        "DAIMON_OUTBOUND__REACH_BUDGET_ENABLED",
+        "outbound",
+        "reach_budget_enabled",
+        True,
+        "on",
+    ),
+    (
+        "require_routine_destination",
+        "DAIMON_MCP__REQUIRE_ROUTINE_DESTINATION",
+        "mcp",
+        "require_routine_destination",
+        True,
+        "on",
+    ),
+    ("long_jobs_max_usd", "DAIMON_LONG_JOBS__MAX_USD", "long_jobs", "max_usd", 20, "20"),
+    (
+        "long_jobs_max_deadline",
+        "DAIMON_LONG_JOBS__MAX_DEADLINE_MINUTES",
+        "long_jobs",
+        "max_deadline_minutes",
+        70,
+        "70",
+    ),
+    ("outbound_threads", "DAIMON_OUTBOUND__MAX_THREADS", "outbound", "max_threads", 2, "2"),
+    ("outbound_places", "DAIMON_OUTBOUND__MAX_PLACES", "outbound", "max_places", 2, "2"),
+    ("outbound_people", "DAIMON_OUTBOUND__MAX_PEOPLE", "outbound", "max_people", 5, "5"),
+    ("outbound_length", "DAIMON_OUTBOUND__MAX_LENGTH", "outbound", "max_length", 1500, "1500"),
+    ("progress_plans", "DAIMON_PROGRESS_PLANS__MODE", "progress_plans", "mode", "off", "off"),
+    (
+        "participation",
+        "DAIMON_THREAD_PARTICIPATION__MODE",
+        "thread_participation",
+        "mode",
+        "off",
+        "off",
+    ),
+    ("mcp_briefing", "DAIMON_MCP_CONTEXT__ENABLED", "mcp_context", "enabled", False, "off"),
+]
+
+_SCOPED_LEGACY_ENV = {
+    "completion_pings": "DAIMON_COMPLETION_PINGS",
+    "table_rendering": "DAIMON_TABLE_RENDERING",
+    "budget_notices": "DAIMON_BUDGET_NOTICES",
+    "support_feedback": "DAIMON_SUPPORT__FEEDBACK_TO_SUPPORT",
+}
+
+
+def test_every_legacy_env_has_compatibility_row() -> None:
+    assert {row[0] for row in _LEGACY_ENV_CASES} | _SCOPED_LEGACY_ENV.keys() == {
+        key for key, spec in FEATURES.items() if spec.legacy_env
+    }
+    for key, old_name in _SCOPED_LEGACY_ENV.items():
+        assert FEATURES[key].legacy_env == (old_name,)
+
+
 @pytest.mark.parametrize(
     ("key", "old_name", "block", "field", "old_value", "new_value"),
-    [
-        ("watches", "DAIMON_WATCHES__ENABLED", "watches", "enabled", True, "on"),
-        ("thread_naming", "DAIMON_THREAD_NAMING__ENABLED", "thread_naming", "enabled", True, "on"),
-        (
-            "private_channel_messages",
-            "DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED",
-            "private_channel_messages",
-            "enabled",
-            True,
-            "on",
-        ),
-        ("tool_safety", "DAIMON_TOOL_SAFETY__ENABLED", "tool_safety", "enabled", True, "on"),
-        (
-            "reach_budget",
-            "DAIMON_OUTBOUND__REACH_BUDGET_ENABLED",
-            "outbound",
-            "reach_budget_enabled",
-            True,
-            "on",
-        ),
-        (
-            "require_routine_destination",
-            "DAIMON_MCP__REQUIRE_ROUTINE_DESTINATION",
-            "mcp",
-            "require_routine_destination",
-            True,
-            "on",
-        ),
-        ("long_jobs_max_usd", "DAIMON_LONG_JOBS__MAX_USD", "long_jobs", "max_usd", 20, "20"),
-        (
-            "long_jobs_max_deadline",
-            "DAIMON_LONG_JOBS__MAX_DEADLINE_MINUTES",
-            "long_jobs",
-            "max_deadline_minutes",
-            70,
-            "70",
-        ),
-        ("outbound_threads", "DAIMON_OUTBOUND__MAX_THREADS", "outbound", "max_threads", 2, "2"),
-        ("outbound_places", "DAIMON_OUTBOUND__MAX_PLACES", "outbound", "max_places", 2, "2"),
-        ("outbound_people", "DAIMON_OUTBOUND__MAX_PEOPLE", "outbound", "max_people", 5, "5"),
-        ("outbound_length", "DAIMON_OUTBOUND__MAX_LENGTH", "outbound", "max_length", 1500, "1500"),
-        ("progress_plans", "DAIMON_PROGRESS_PLANS__MODE", "progress_plans", "mode", "off", "off"),
-        (
-            "participation",
-            "DAIMON_THREAD_PARTICIPATION__MODE",
-            "thread_participation",
-            "mode",
-            "off",
-            "off",
-        ),
-        ("mcp_briefing", "DAIMON_MCP_CONTEXT__ENABLED", "mcp_context", "enabled", False, "off"),
-    ],
+    _LEGACY_ENV_CASES,
 )
 def test_every_old_name_matches_its_feature_tier(
     key: str, old_name: str, block: str, field: str, old_value: object, new_value: str
