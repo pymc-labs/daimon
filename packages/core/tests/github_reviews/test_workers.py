@@ -257,6 +257,41 @@ async def test_each_plain_call_has_its_own_cost_identity(committing_sessionmaker
 
 
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
+async def test_plain_call_already_ended_returns_a_free_answer(
+    committing_sessionmaker: Sessions, reason: str
+) -> None:
+    given = await order(committing_sessionmaker, files=None)
+    if reason == "stop":
+        given.stop.set()
+    else:
+        given = replace(given, deadline=datetime.now(UTC) - timedelta(seconds=1))
+    plain = FakeCompletions([])
+    answer = await NeonWorker(FakeTransport(), plain).run(given)
+    assert answer.outcome == ("stopped" if reason == "stop" else "timed_out")
+    assert answer.cost.cost_usd == 0 and not answer.cost.cost_estimated
+    assert plain.calls == []
+
+
+async def test_cancelling_plain_worker_cancels_the_provider_call(
+    committing_sessionmaker: Sessions,
+) -> None:
+    given = await order(committing_sessionmaker, files=None)
+    plain = FakeCompletions(
+        [CompletionResult(text="late", usage=CompletionUsage(input_tokens=10, output_tokens=1))]
+    )
+    plain.release = asyncio.Event()
+    work = asyncio.create_task(NeonWorker(FakeTransport(), plain).run(given))
+    await asyncio.wait_for(plain.entered.wait(), 1)
+    work.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    plain.release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(plain.results) == 1, "the provider call did not keep running"
+
+
+@pytest.mark.parametrize("reason", ["stop", "deadline"])
 async def test_plain_model_call_stops_with_its_reserve_and_no_sandbox(
     committing_sessionmaker: Sessions, reason: str
 ) -> None:

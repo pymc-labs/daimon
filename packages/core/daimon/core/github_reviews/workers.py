@@ -215,11 +215,16 @@ class NeonWorker:
 
     async def _plain(self, order: Order, started: float) -> Answer:
         """One ordinary generate-content call, with no tool or environment request."""
+        if order.stop.is_set() or datetime.now(UTC) >= order.deadline:
+            outcome: Outcome = "stopped" if order.stop.is_set() else "timed_out"
+            return Answer(
+                outcome,
+                "",
+                RunCost(step=order.step, provider="", model="", native_id="", outcome=outcome),
+            )
         completions = self.completions
         if completions is None:
             raise NotStarted("the deployment has no Gemini key")
-        if order.stop.is_set() or datetime.now(UTC) >= order.deadline:
-            raise NotStarted("the request stopped before the model call")
         price = provider_price_on(MODEL, datetime.now(UTC).date())
         assert price is not None, "the model has a price"
         max_tokens = max(1, min(65_536, int(order.max_usd * 1_000_000 / price.output)))
@@ -256,6 +261,9 @@ class NeonWorker:
         finally:
             stopped.cancel()
             await asyncio.gather(stopped, return_exceptions=True)
+            if not call.done():
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
         usage = result.usage if result is not None else None
         measurable = usage is not None and any(
             (usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens)
