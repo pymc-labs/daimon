@@ -161,7 +161,7 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
     """Waiting asks, oldest first; a stop goes before everything else."""
     rows = await session.scalars(
         select(GithubAsk)
-        .where(GithubAsk.state == "queued")
+        .where(GithubAsk.state == "queued", GithubAsk.cleanup_pending.is_(False))
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
         .limit(limit)
     )
@@ -649,9 +649,9 @@ async def put_back(
             reserved_usd=case((GithubAsk.run_id.is_not(None), GithubAsk.reserved_usd), else_=0),
             lease_owner=None,
             lease_expires_at=None,
-            environment_id=GithubAsk.environment_id
-            if keep_run
-            else case((GithubAsk.run_id.is_not(None), GithubAsk.environment_id), else_=None),
+            cleanup_pending=GithubAsk.cleanup_pending
+            | (GithubAsk.environment_id.is_not(None) & GithubAsk.run_id.is_(None)),
+            environment_id=GithubAsk.environment_id,
             run_id=GithubAsk.run_id,
             run_context=GithubAsk.run_context
             if keep_run

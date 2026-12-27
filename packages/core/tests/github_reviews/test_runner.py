@@ -47,6 +47,7 @@ from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub, comment_event
 from mux.contracts.completions import CompletionResult, CompletionUsage
+from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import select, update
@@ -1968,6 +1969,30 @@ async def test_an_explicit_create_refusal_is_free(world: World) -> None:
     assert (row.state, row.cost_usd, row.cost_estimated) == ("failed", Decimal(0), False)
     assert row.run_context is None and row.reserved_usd == 0
     assert "No review" in world.github.comments[100]
+
+
+async def test_retryable_refusal_keeps_unconfirmed_sandbox_for_cleanup(world: World) -> None:
+    world.now = datetime.now(UTC)
+    ask_id = await world.ask()
+    google = FakeTransport()
+    google.responses = [ProviderError("rate_limited", retryable=True)]
+
+    async def delete_refused(_environment: str) -> None:
+        raise ProviderError("overloaded", retryable=True)
+
+    google.delete_environment = delete_refused  # type: ignore[method-assign]
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "queued" and row.cleanup_pending
+    assert row.environment_id == "environment-1"
+    await world.drain(runner)
+    assert len(google.requests) == 1, "cleanup must finish before another create"
+    google.delete_environment = FakeTransport.delete_environment.__get__(google)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert not row.cleanup_pending and row.environment_id is None
 
 
 async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:
