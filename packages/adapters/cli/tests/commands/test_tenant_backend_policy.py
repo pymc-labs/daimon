@@ -251,6 +251,16 @@ async def test_foreign_malformed_or_authority_bearing_snapshot_is_not_trusted(po
     assert facts["reads"] == [] and await audit(policy_cli) == []
 
 
+async def test_a_snapshot_saved_by_the_previous_release_still_reverts(policy_cli):
+    _, _, _, _, _, path = policy_cli
+    snapshot = await command(policy_cli, "snapshot")
+    applied = await command(policy_cli, "apply", selfhosted_models="gw/*")
+    old = {k: v for k, v in snapshot.items() if k != "providers"}
+    path.write_text(json.dumps({**old, "enabled_backends": ["anthropic"], "explicit": True}))
+    restored = await command(policy_cli, "revert", expected_revision=applied["result"]["revision"])
+    assert restored["result"]["selfhosted_models"] == snapshot["selfhosted_models"]
+
+
 async def test_snapshot_output_is_exclusive_and_existing_snapshot_is_preserved(policy_cli):
     _, _, _, _, _, path = policy_cli
     await command(policy_cli, "snapshot")

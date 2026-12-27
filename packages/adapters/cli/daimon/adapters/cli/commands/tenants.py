@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import httpx
 import structlog
@@ -70,7 +70,7 @@ from daimon.core.stores.tenants import (
 )
 from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.core.workspace_settings import SettingRefused, parse_invokers
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -84,12 +84,28 @@ access_policy_app = typer.Typer(
 tenants_app.add_typer(access_policy_app, name="access-policy")
 
 
+_RETIRED_SNAPSHOT_KEYS = frozenset({"enabled_backends", "explicit"})
+
+
 class TenantPolicySnapshot(TenantBackendPolicy):
     """Policy data for an explicit compare-and-set; never saved authorization."""
 
     platform: str
     external_id: str
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_keys(cls, data: object) -> object:
+        """A snapshot saved by the previous release holds two keys the policy no longer has;
+        every other unknown key is still refused."""
+        if isinstance(data, dict):
+            return {
+                k: v
+                for k, v in cast("dict[str, object]", data).items()
+                if k not in _RETIRED_SNAPSHOT_KEYS
+            }
+        return data
 
 
 @tenants_app.command("backend-policy")
