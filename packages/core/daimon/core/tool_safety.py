@@ -230,7 +230,7 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
 }
 
 #: The carded tools that widen who reaches a connection or what it may do, delete one, or choose
-#: which admins are messaged about them.
+#: which admins are messaged about them and other requests.
 CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "change_connection",

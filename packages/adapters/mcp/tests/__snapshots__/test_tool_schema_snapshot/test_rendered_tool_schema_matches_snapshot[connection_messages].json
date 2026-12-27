@@ -1,7 +1,8 @@
 {
   "description": [
-    "Show which private messages about connections the person gets, and for an admin who gets",
-    "the ones admins pick, or turn a kind off or on for the person themselves."
+    "Show which private messages the person gets about connections and workflow publish",
+    "requests, and for an admin who gets the ones admins pick, or turn a kind off or on for the",
+    "person themselves."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -12,7 +13,8 @@
             "enum": [
               "share",
               "review",
-              "ownerless"
+              "ownerless",
+              "publish"
             ],
             "type": "string"
           },
@@ -28,7 +30,7 @@
           }
         ],
         "default": null,
-        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner), answers (answers to the person's requests), routines (their own routines, watches and workflows)."
+        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner), publish (requests to publish a workflow), answers (answers to the person's requests), routines (their own routines, watches and workflows)."
       },
       "on": {
         "anyOf": [
