@@ -5,6 +5,9 @@ import { readFileSync } from "node:fs";
 const CONTINUE = "Tool approval resolved; continue.";
 
 export default function (pi) {
+  // The harness ends this pipe once it has written the manifest and the system prompt, which pi
+  // reads after its extensions.
+  readFileSync(Number(process.env.DAIMON_BRIDGE_TOLD));
   const manifest = JSON.parse(readFileSync(process.env.DAIMON_BRIDGE_MANIFEST, "utf8"));
   for (const tool of manifest.tools) {
     pi.registerTool({
