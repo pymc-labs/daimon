@@ -15,12 +15,14 @@ import httpx
 import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import calls, review, standing
+from daimon.core.connections import calls, review
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_use import (
-    IN_A_RUN,
+    ASK_THEM,
     NOBODY,
+    THEY_ARE_ASKED,
     UNKNOWN,
+    WAITING,
     YOUR_OWN,
     AgentTurn,
 )
@@ -56,7 +58,7 @@ from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.stores import connection_consents, connection_run_asks, connector_tokens
+from daimon.core.stores import connection_approvals, connection_run_asks, connector_tokens
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -213,7 +215,8 @@ class Scene:
         self.adder = Person(tenant.id, adder.id, "discord", "u-1", "g-1")
         self.colleague = Person(tenant.id, colleague.id, "discord", "u-2", "g-1")
 
-    async def share_with_everyone(self) -> None:
+    async def share_with_everyone(self, *, yes: bool = True) -> None:
+        """Everyone has the connection, and with `yes` the colleague said yes to it."""
         async with self.sessions.begin() as session:
             await store.add_share(
                 session,
@@ -222,19 +225,33 @@ class Scene:
                 audience="everyone",
                 requested_by=self.adder.account_id,
             )
+        if yes:
+            await self.say_yes()
 
-    async def approve(self, tool: str, level: store.Level) -> None:
-        """An admin approves a tool, which exists once a listing has recorded it."""
+    async def say_yes(self) -> None:
+        async with self.sessions.begin() as session:
+            await connection_approvals.approve(
+                session, tenant_id=self.conn.tenant_id, account_id=self.colleague.account_id,
+                connection_id=self.conn.id,
+            )  # fmt: skip
+
+    async def pause(self) -> None:
+        async with self.sessions.begin() as session:
+            await store.set_paused(
+                session, tenant_id=self.conn.tenant_id, connection_id=self.conn.id, paused=True,
+                by=self.adder.account_id,
+            )  # fmt: skip
+
+    async def set_level(self, tool: str, level: store.Level) -> None:
+        """An admin sets what a tool may do, which exists once a listing has recorded it."""
         await list_tools(self.deps, self.adder, await self.reach(self.adder))
         async with self.sessions.begin() as session:
-            await store.set_tool(
+            await store.set_level(
                 session,
                 tenant_id=self.conn.tenant_id,
                 connection_id=self.conn.id,
                 name=tool,
                 level=level,
-                by=self.adder.account_id,
-                now=NOW,
             )
 
     async def for_agent(self) -> None:
@@ -279,7 +296,7 @@ class Scene:
             person.tenant_id, "turn", "discord", "dm", person.account_id, "u-1", None,
             attended=True,
         )  # fmt: skip
-        turn = AgentTurn(place, AGENT, person, "t", own=True, asked=True)
+        turn = AgentTurn(place, AGENT, person, asks=True, own=True, asked=True)
         return ByAgent(turn, _says(rule))
 
     def routine(self, person: Person | None) -> ByAgent:
@@ -339,7 +356,7 @@ async def test_a_call_runs_through_the_gate_and_is_recorded_without_its_argument
     scene: Scene,
 ) -> None:
     await scene.build()
-    await scene.approve("delete", "none")
+    await scene.set_level("delete", "none")
 
     ran = await call(
         scene.deps, scene.adder, "docs", "search", {"query": "secret plans"}, via="direct"
@@ -363,24 +380,25 @@ async def test_a_call_that_the_gate_refuses_never_reaches_the_server_and_is_reco
     scene: Scene,
 ) -> None:
     await scene.build()
-    await scene.share_with_everyone()
+    await scene.share_with_everyone(yes=False)
     stranger = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u-9", "g-1")
 
-    waiting = await call(scene.deps, scene.colleague, "docs", "search", {}, via="direct")
-    guessed = await call(scene.deps, scene.colleague, "docs", "nothing", {}, via="direct")
-    outsider = await call(scene.deps, stranger, "docs", "search", {}, via="direct")
-    async with scene.sessions.begin() as session:
-        await store.set_paused(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
-        )
-    paused = await call(scene.deps, scene.colleague, "docs", "search", {}, via="direct")
+    async def asks(person: Person, tool: str = "search") -> str:
+        refused = await call(scene.deps, person, "docs", tool, {}, via="direct")
+        assert isinstance(refused, Refused), refused
+        return refused.text
 
-    assert [type(r) for r in (waiting, guessed, outsider, paused)] == [Refused] * 4
-    assert "waiting for an admin" in waiting.text and "is paused" in paused.text  # type: ignore[union-attr]
-    assert "tools/call" not in scene.server.methods, "no refused call was dialled"
+    waiting = await asks(scene.colleague)
+    assert "Ask the person first" in waiting and "use_my_connections" in waiting, waiting
+    assert await asks(scene.colleague, "nothing") == waiting, "nor is a tool's name confirmed"
+    assert "shared" not in await asks(stranger), "told of nothing they do not have"
+    await scene.pause()
+    assert "is paused" in await asks(scene.colleague)
+
+    assert scene.server.methods == [], "nothing was dialled"
     # The stranger belongs to no workspace here, so only their refusal has no row to join.
     reasons = [reason for _, reason in await scene.records()]
-    assert reasons == ["no_such_tool", "paused", "tool_waiting"], f"recorded {reasons!r}"
+    assert reasons == ["needs_yes", "needs_yes", "paused"], f"recorded {reasons!r}"
 
 
 @pytest.mark.parametrize("path", ["call", "read_skill", "read_knowledge"])
@@ -399,17 +417,18 @@ async def test_every_way_to_use_a_connection_meets_the_gate_before_the_server(
                 return await read_knowledge(scene.deps, scene.colleague, "docs", "docs://faq")
 
     unshared = await use()
-    await scene.share_with_everyone()
-    async with scene.sessions.begin() as session:
-        await store.set_paused(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
-        )
+    await scene.share_with_everyone(yes=False)
+    unasked = await use()
+    await scene.say_yes()
+    await scene.pause()
     paused = await use()
 
-    assert isinstance(unshared, Refused) and isinstance(paused, Refused), (unshared, paused)
+    assert [type(r) for r in (unshared, unasked, paused)] == [Refused] * 3
     assert scene.server.methods == [], f"a refused use reached the server: {scene.server.methods}"
     label = "search" if path == "call" else path
-    assert await scene.records() == [(f"docs/{label}", "not_shared"), (f"docs/{label}", "paused")]
+    assert await scene.records() == [
+        (f"docs/{label}", reason) for reason in ("needs_yes", "not_shared", "paused")
+    ]
 
 
 async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to(
@@ -445,12 +464,12 @@ async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to
     )
 
 
-async def test_a_listing_is_cached_for_the_person_and_offers_only_approved_tools(
+async def test_a_listing_is_cached_for_the_person_and_leaves_out_what_an_admin_turned_off(
     scene: Scene,
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "full")
+    await scene.set_level("delete", "none")
     reach = await scene.reach(scene.colleague)
 
     first = await list_tools(scene.deps, scene.colleague, reach)
@@ -479,11 +498,11 @@ async def test_a_routine_uses_what_everyone_has_with_the_connection_s_own_key(
     await scene.for_agent()
     routine = scene.routine(scene.colleague)
     refused = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
-    assert refused == Refused(IN_A_RUN) and scene.server.methods == [], "its owner lacks it"
+    lacks = Refused(f"{UNKNOWN} If it is theirs and waits for their yes: {THEY_ARE_ASKED}")
+    assert refused == lacks and scene.server.methods == [], "its owner lacks it"
 
     await scene.with_shared_key()
-    await scene.approve("search", "full")
-    await scene.approve("delete", "full")
+    await scene.set_level("delete", "full")
     scene.server.keys.clear()
     read = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
     changed = await call(scene.deps, routine, "docs", "delete", {}, via="use_tool")
@@ -503,80 +522,66 @@ async def test_a_routine_uses_what_everyone_has_with_the_connection_s_own_key(
     ], "the record names the agent and whom it ran for"
 
 
-async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(scene: Scene) -> None:
-    """In their turn and in their routine, never in another person's."""
+async def test_an_own_sign_in_is_used_for_its_person_alone(scene: Scene) -> None:
+    """In their turn, in a task handed to another agent and in their routine; the sign-in is
+    their yes."""
     await scene.build(sign_in="person")
-    await scene.share_with_everyone()
+    await scene.share_with_everyone(yes=False)
     await scene.for_agent()
     await scene.sign_in_both()
-    await scene.approve("search", "full")
-    scene.server.keys.clear()
 
     async def used(agent: ByAgent) -> object:
         return await call(scene.deps, agent, "docs", "search", {}, via="use_tool")
 
     own = scene.agent(scene.colleague)
-    task = replace(own, turn=replace(own.turn, own=False, asked=False))
+    task = replace(own, turn=replace(own.turn, asks=False, own=False, asked=False))
     routine = scene.routine(scene.colleague)
-    assert await used(task) == Refused(YOUR_OWN), "another agent's task"
-    assert await used(routine) == Refused(IN_A_RUN), "nobody is there to press"
-    assert scene.server.keys == []
-    yes = routine.turn.standing[0]
-    assert yes is not None
-    async with scene.sessions.begin() as session:
-        await connection_consents.allow(session, yes, scene.conn.id)
-    assert isinstance(await used(own), dict) and isinstance(await used(routine), dict)
+    for agent in (own, task, routine):
+        assert isinstance(await used(agent), dict)
     assert set(scene.server.keys) == {"Bearer u-2"}, "their own, nobody else's"
-    others = scene.routine(scene.adder)
-    assert await used(others) == Refused(IN_A_RUN), "the yes was not theirs"
     assert await end_sign_in(scene.deps.upstream.sessions, scene.colleague, scene.conn.id)
-    ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
-    assert await used(own) == Refused(ask), "signed out"
+    waits = WAITING.format(names="docs")
+    assert await used(own) == Refused(f"{waits} {ASK_THEM}"), "signed out, so they are asked"
+    assert await used(task) == Refused(f"{waits} {YOUR_OWN}"), "nobody to ask"
 
 
-async def test_a_run_without_its_owner_s_yes_leaves_one_note_and_the_next_run_has_it(
+async def test_a_run_without_its_owner_s_yes_leaves_one_note_and_their_yes_opens_every_run(
     scene: Scene,
 ) -> None:
-    """Claim 3 and 4: the owner is asked once, not once a run; the yes opens this connection
-    for this task alone; losing the owner loses it, and the agent learns nothing of it."""
-    await scene.build(sign_in="person")
-    await scene.share_with_everyone()
+    """Claim 3 and 4: the owner is asked once, not once a run or task; losing the owner loses
+    it, and the agent learns nothing of it."""
+    await scene.build()
+    await scene.share_with_everyone(yes=False)
     await scene.for_agent()
-    await scene.sign_in_both()
-    await scene.approve("search", "full")
     routine = scene.routine(scene.colleague)
+    other_task = replace(routine, turn=replace(routine.turn, task=("routine", "r-2")))
 
     async def used(agent: ByAgent, name: str = "docs") -> object:
         return await call(scene.deps, agent, name, "search", {}, via="use_tool")
 
-    async def notes() -> list[tuple[str, str, object]]:
+    async def notes(task: str = "r-1") -> list[tuple[str, str, object]]:
         async with scene.sessions() as session:
-            found = await connection_run_asks.list_for_task(session, kind="routine", place_id="r-1")
+            found = await connection_run_asks.list_for_task(session, kind="routine", place_id=task)
         return [(row.state, row.agent_id, row.connection_id) for row in found]
 
-    assert [await used(routine), await used(routine)] == [Refused(IN_A_RUN)] * 2
-    assert await used(routine, "nothing") == Refused(IN_A_RUN), "the same for what is not there"
+    waits = Refused(f"{WAITING.format(names='docs')} {THEY_ARE_ASKED}")
+    assert [await used(routine), await used(routine), await used(other_task)] == [waits] * 3
+    assert isinstance(await used(routine, "nothing"), Refused)
     assert await notes() == [("pending", AGENT, scene.conn.id)], "one note, for this connection"
+    assert await notes("r-2") == [], "and none for another task"
+    assert scene.server.methods == []
 
-    async with scene.sessions.begin() as session:
-        await standing.allow(
-            session, tenant_id=scene.conn.tenant_id, account_id=scene.colleague.account_id,
-            agent_id=AGENT, kind="routine", place_id="r-1", connection_ids=[scene.conn.id],
-        )  # fmt: skip
-    assert isinstance(await used(routine), dict), "the next run has it"
-    assert await notes() == [("allowed", AGENT, scene.conn.id)]
-    other_task = replace(routine, turn=replace(routine.turn, task=("routine", "r-2")))
-    assert await used(other_task) == Refused(IN_A_RUN), "not another routine"
+    await scene.say_yes()
+    assert isinstance(await used(routine), dict) and isinstance(await used(other_task), dict)
 
     gone = scene.routine(None)
     assert await used(gone) == Refused(NOBODY)
-    assert [state for state, *_ in await notes()] == ["failed"], "the yes is lost with its owner"
+    assert [state for state, *_ in await notes()] == ["failed"], "the admins picked for it hear"
 
 
 async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scene) -> None:
     await scene.build()
     await scene.for_agent()
-    await scene.approve("search", "full")
 
     ran = await call(scene.deps, scene.agent(scene.adder), "docs", "search", {}, via="use_tool")
 
@@ -589,7 +594,6 @@ async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scen
 async def test_a_rule_can_hold_or_stop_a_read_and_nothing_leaves(scene: Scene) -> None:
     await scene.build()
     await scene.for_agent()
-    await scene.approve("search", "full")
     seen: list[tuple[str, str, object]] = []
 
     async def asks(reach: Reach, tool: Offered, arguments: object) -> Rule:
@@ -645,7 +649,7 @@ async def test_an_agent_has_only_the_two_tools_to_call_with(scene: Scene) -> Non
 
 async def test_a_change_that_got_no_answer_says_it_may_have_happened(scene: Scene) -> None:
     await scene.build()
-    await scene.approve("delete", "ask")
+    await scene.set_level("delete", "ask")
     scene.server.answers["tools/call"] = httpx.Response(503)
 
     unsure = await call(scene.deps, scene.adder, "docs", "delete", {}, via="make_change")
@@ -658,37 +662,30 @@ async def test_a_change_that_got_no_answer_says_it_may_have_happened(scene: Scen
     assert refused == Refused("Docs did not let you in. Ask whoever added it."), "nothing was done"
 
 
-async def test_skills_and_knowledge_follow_review_and_never_open_a_held_skill(
-    scene: Scene,
-) -> None:
+async def test_skills_and_knowledge_are_read_after_the_yes(scene: Scene) -> None:
     await scene.build()
-    await scene.share_with_everyone()
+    await scene.share_with_everyone(yes=False)
+    waits = await read_skill(scene.deps, scene.colleague, "docs", "notes")
+    assert isinstance(waits, Refused) and scene.server.methods == []
+    assert await copy_skill(scene.deps, scene.colleague, "docs", "notes") == waits
+    await scene.say_yes()
 
-    held = await read_skill(scene.deps, scene.colleague, "docs", "notes")
-    held_copy = await copy_skill(scene.deps, scene.colleague, "docs", "notes")
-    async with scene.sessions.begin() as session:
-        await store.set_skill(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
-            uri=SKILL_URI, state="approved",
-        )  # fmt: skip
-    approved = await read_skill(scene.deps, scene.colleague, "docs", "notes")
+    read = await read_skill(scene.deps, scene.colleague, "docs", "notes")
     copied = await copy_skill(scene.deps, scene.colleague, "docs", "notes")
     via_knowledge = await read_knowledge(scene.deps, scene.colleague, "docs", SKILL_URI)
     faq = await read_knowledge(scene.deps, scene.colleague, "docs", "docs://faq")
     listed = await list_knowledge(scene.deps, scene.colleague, await scene.reach(scene.colleague))
 
-    assert isinstance(held, Refused) and "waiting for an admin" in held.text
-    assert approved == SKILL_MD.decode(), "an approved skill is read"
-    assert held_copy == held, "a copy waits for review as a read does"
+    assert read == SKILL_MD.decode()
     assert isinstance(copied, ServerSkill) and copied.files["SKILL.md"] == SKILL_MD, "all of it"
     assert isinstance(via_knowledge, Refused), "a skill's file is no knowledge"
     assert faq == "Ask us anything."
     assert listed == [("FAQ", "docs://faq")], f"knowledge lists no skill files, got {listed!r}"
     assert await scene.records() == [
+        ("docs/read_knowledge", "no_such_tool"),
         ("docs/read_knowledge", "ran"),
-        ("docs/read_knowledge", "skill_waiting"),
+        *[("docs/read_skill", "needs_yes")] * 2,
         *[("docs/read_skill", "ran")] * 2,
-        *[("docs/read_skill", "skill_waiting")] * 2,
     ], "a read is recorded under its own label, never without a tool"
 
 
@@ -778,7 +775,6 @@ async def test_a_failed_use_says_what_happened_and_what_helps(
     scene: Scene, method: str, answer: httpx.Response, ends: str
 ) -> None:
     await scene.build()
-    await scene.approve("search", "full")
     scene.server.answers[method] = answer
 
     if method == "tools/call":
@@ -793,13 +789,6 @@ async def test_reading_one_file_of_a_skill_fetches_that_file_and_checks_it(scene
     await scene.build()
     ref_uri = "skill://notes/ref.md"
     scene.server.files[ref_uri] = b"Details."
-    await read_skill(scene.deps, scene.adder, "docs", "notes")  # noted, and waits for review
-    async with scene.sessions.begin() as session:
-        await store.set_skill(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
-            uri=SKILL_URI, state="approved",
-        )  # fmt: skip
-    scene.server.read.clear()
 
     one = await read_skill(scene.deps, scene.adder, "docs", "notes", "ref.md")
     unknown = await read_skill(scene.deps, scene.adder, "docs", "notes", "nope.md")

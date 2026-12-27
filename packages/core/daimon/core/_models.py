@@ -3607,8 +3607,6 @@ class TaskContinuation(Base):
     id: Mapped[UuidPk]
     tenant_id: Mapped[TenantFK]
     attended: Mapped[FalseFlag]
-    # A timer its person's own turn set: only then may it use their own sign-in.
-    own_turn: Mapped[FalseFlag]
     platform: Mapped[str]
     parent_channel_id: Mapped[str]
     thread_id: Mapped[str]

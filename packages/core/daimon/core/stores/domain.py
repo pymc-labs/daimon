@@ -501,7 +501,6 @@ class TaskContinuationRow(BaseModel):
     id: uuid.UUID
     tenant_id: uuid.UUID
     attended: bool = False
-    own_turn: bool = False
     platform: str
     thread_id: str
     parent_channel_id: str

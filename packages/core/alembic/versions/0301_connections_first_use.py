@@ -6,9 +6,10 @@ connections and those the move made). `connection_shares` loses its state: a sha
 an admin now stands, but not one the move asked for by itself, which would open an agent's server
 to people nobody chose. `connection_tools` has one row per name, with the strictest level its
 wordings had, empty for the default. `connection_consents` keeps only the channels the move wrote.
-`connections.paused_by` lets whoever paused one resume it. The requests, the skills and the
-messages about them go. Contract: the release still running reads the dropped columns and tables.
-The downgrade brings them back empty, so an admin reviews again and people are asked again.
+`connections.paused_by` lets whoever paused one resume it. The requests, the skills, the
+messages about them and a timer's note of whose turn set it go. Contract: the release still
+running reads the dropped columns and tables. The downgrade brings them back empty, so an admin
+reviews again and people are asked again.
 
 downgrade: destructive
 schema: contract
@@ -127,6 +128,7 @@ def upgrade() -> None:
     op.drop_table("connection_skills")
     op.execute("DELETE FROM message_choices WHERE kind IN ('share', 'review', 'answers')")
     _message_kinds("'ownerless', 'publish', 'routines'")
+    op.drop_column("task_continuations", "own_turn")
     op.execute(
         "UPDATE feature_values SET value = 'on' WHERE key = 'agent_connections' AND value = 'ask'"
     )
@@ -134,6 +136,10 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.add_column(
+        "task_continuations",
+        sa.Column("own_turn", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+    )
     _message_kinds(_KINDS)
     op.create_table(
         "connection_skills",
