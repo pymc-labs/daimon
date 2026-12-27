@@ -64,8 +64,10 @@ OTHER_EXPIRES: Final = timedelta(days=1)
 REVIEW_REMIND: Final = timedelta(days=1)
 REVIEW_EXPIRES: Final = timedelta(days=7)
 MAX_QUESTIONS: Final = 3
-#: A bound call's arguments in a chat ask; the inbox shows them in full.
+#: A bound call's arguments in a chat ask, and the least each cut value keeps; the inbox
+#: shows them in full.
 _ARGS_LIMIT: Final = 1500
+_VALUE_LEAST: Final = 40
 #: A For each item's one-line ask text up to this long titles its ask (the inbox cuts at 120).
 _TITLE_LIMIT: Final = 120
 #: Approver tokens checked against the person answering, not resolved to accounts.
@@ -432,13 +434,41 @@ def _json_block(value: JsonValue) -> str:
     return f"```json\n{json.dumps(value, indent=2)}\n```"
 
 
+def _cut(value: JsonValue, room: int) -> JsonValue:
+    """`value` in about `room` characters: long parts are cut and say so, names all stay."""
+    if isinstance(value, str) and len(value) > room:
+        return f"{value[:room]}... ({len(value) - room:,} more characters)"
+    if len(json.dumps(value)) <= room:
+        return value
+    if isinstance(value, dict):
+        each = max(_VALUE_LEAST, room // len(value))
+        return {k: _cut(v, each) for k, v in value.items()}
+    if isinstance(value, list):
+        fit = max(1, room // _VALUE_LEAST)
+        each = max(_VALUE_LEAST, room // min(fit, len(value)))
+        left = [f"... ({len(value) - fit:,} more)"] if len(value) > fit else []
+        return [*(_cut(v, each) for v in value[:fit]), *left]
+    return value
+
+
+def _shown_args(args: JsonValue) -> str:
+    """A call's arguments for chat. A long value never pushes another argument out of sight."""
+    text = json.dumps(args, indent=2)
+    if len(text) <= _ARGS_LIMIT:
+        return f"```\n{text}\n```"
+    text = json.dumps(_cut(args, _ARGS_LIMIT), indent=2)
+    if len(text) <= 2 * _ARGS_LIMIT:
+        return f"```\n{text}\n```\nLong values are cut here. The web inbox shows the full call."
+    names = json.dumps(_cut(", ".join(args) if isinstance(args, dict) else "", _ARGS_LIMIT))
+    return f"Too long to show here. The web inbox shows the full call. Its arguments: {names}"
+
+
 def bound_text(preview: Sequence[dict[str, JsonValue]]) -> str:
     """The bound calls for a chat ask, as the web inbox shows them: tool and arguments."""
     calls: list[str] = []
     for p in preview:
-        args = json.dumps(p["args"], indent=2)[:_ARGS_LIMIT]
         why = f"\n{p['reason']}" if p.get("reason") else ""
-        calls.append(f"{str(p['tool']).replace('/', ' ')}{why}\n```\n{args}\n```")
+        calls.append(f"{str(p['tool']).replace('/', ' ')}{why}\n{_shown_args(p['args'])}")
     return "\n".join(["Exactly what runs on approval:", *calls]) if calls else ""
 
 

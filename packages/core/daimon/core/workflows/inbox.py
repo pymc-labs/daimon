@@ -190,7 +190,7 @@ def _in_words(arguments: dict[str, Any]) -> str:
     return ", ".join(
         f"{k}: {v if isinstance(v, str | int | float) else json.dumps(v)}"
         for k, v in arguments.items()
-    )[:2000]
+    )
 
 
 async def _proposals(session: AsyncSession, wait: Wait) -> list[dict[str, Any]]:

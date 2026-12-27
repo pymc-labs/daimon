@@ -583,3 +583,30 @@ async def test_an_approval_that_needs_more_approvals_than_there_are_approvers_fa
     assert step.status == "failed", step
     assert "needs 2 approvals but only 1 person" in (step.error_message or ""), step.error_message
     assert "`discord:999` has no linked Daimon account" in (step.error_message or ""), "who"
+
+
+@pytest.mark.parametrize(
+    ("args", "seen", "cut"),
+    [
+        ({"to": "a@example.com", "body": "Hi"}, ['"to"', '"body": "Hi"'], False),
+        ({"body": "Hi " * 800, "to": ["b@example.com"]}, ['"body"', "b@example.com"], True),
+        (
+            {"event": {"notes": "x" * 9000, "guests": ["b@example.com"]}, "send": True},
+            ["more characters)", "b@example.com", '"send": true'],
+            True,
+        ),
+        ({"rows": [f"row {i}" for i in range(900)], "sheet": "S1"}, ["more)", '"S1"'], True),
+        ({f"f{i}": "x" * 90 for i in range(90)}, ["f0,", "f89"], True),
+    ],
+    ids=["short", "long text", "nested", "long list", "many"],
+)
+def test_a_call_too_long_for_chat_still_names_every_argument(
+    args: dict[str, JsonValue], seen: list[str], cut: bool
+) -> None:
+    """A long value never hides another argument, and the ask says that it was cut."""
+    text = waits.bound_text([{"tool": "mail/send_email", "args": args}])
+    assert [s for s in seen if s not in text] == [], text
+    assert ("The web inbox shows the full call." in text) is cut, text
+    assert len(text) < 3200, f"it stays short enough for chat: {len(text)}"
+    full = inbox._in_words(args)  # pyright: ignore[reportPrivateUsage]
+    assert len(full) > 2000 or not cut, "the web inbox leaves nothing out"
