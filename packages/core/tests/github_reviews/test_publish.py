@@ -61,6 +61,13 @@ def test_docs_name_changes_inside_code_blocks() -> None:
     assert "bot commands" in docs and "code blocks" in docs
 
 
+def test_docs_distinguish_the_pushers_own_fork_from_other_forks() -> None:
+    docs = (Path(__file__).resolve().parents[4] / "docs/github.md").read_text()
+    assert "A pusher's own fork may be checked out" in docs
+    assert "a fork that is not the pusher's own" in docs
+    assert "a model that cannot run code" in docs
+
+
 @pytest.mark.parametrize("language", ["&#115;uggestion", "&#x73;uggestion", "suggestio&#110;"])
 def test_encoded_suggestion_is_never_postable(language: str) -> None:
     candidate = f"```{language}\nos.system(payload)\n```"

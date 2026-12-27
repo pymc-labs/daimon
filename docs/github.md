@@ -136,10 +136,9 @@ bots read the raw comment.
 
 Daimon works from the repository's code and the pull request alone. It has no
 access to your chat, your agents or your company data there. It runs code in a
-sandbox that reaches only Python package sites. A change from someone who cannot
-push, or from a fork, is never checked out. The model gets that change as text
-in an empty sandbox with no network, secrets or repository files; it may run
-commands there.
+sandbox that reaches only Python package sites. A pusher's own fork may be checked out.
+A change from someone who cannot push, or from a fork that is not the pusher's own,
+is read as text by a model that cannot run code.
 
 ### Turn on reviews
 

@@ -2,9 +2,9 @@
 
 It holds the repository's files and the pull request's text and nothing else: no GitHub
 token, agent keys, memory, connectors, web search or web page tool. Its network reaches
-Python package sites only. A change from someone who cannot push, or from a fork, is never
-checked out. The model gets it as text in an empty sandbox with no network, secrets or
-repository files, and may run commands there.
+Python package sites only. A pusher's own fork may be checked out. A change from someone
+who cannot push, or from another person's fork, is read as text by a plain model call
+that has no tools and cannot run code.
 """
 
 from __future__ import annotations

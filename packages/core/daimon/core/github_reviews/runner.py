@@ -681,7 +681,7 @@ class ReviewRunner:
         if await self._left(ask) < _MIN_USD:
             await self._ended(ask, pr.head_sha, "over_budget")
             return
-        # A change from a fork or someone who cannot push is text, never checked out.
+        # A change from another person's fork or someone who cannot push stays text.
         trusted = pr.authors_own_code and await client.can_push(
             user_id=pr.author_id, login=pr.author_login
         )
