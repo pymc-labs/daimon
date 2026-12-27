@@ -159,7 +159,7 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     # Only the selected legs start, and the door's whatever the change.
     result = plan.plan_tests(paths)
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
-    assert [leg["suite"] for leg in legs["pytest-db"]] == ["parity"]
+    assert {leg["suite"] for leg in legs["pytest-db"]} == {"parity"}
     assert [leg["suite"] for leg in legs["pytest-db-settled"]] == ["web"]
     assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 

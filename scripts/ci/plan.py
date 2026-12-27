@@ -267,12 +267,13 @@ _CORE = (
     " tests/test_*.py tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
-#: the legs of its selected suites, so an unselected leg never starts. Add a shard here.
+#: the legs of its selected suites, so an unselected leg never starts. Add a shard here;
+#: a full run now has 50 jobs, and the organisation runs 60 at once.
 MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
-        *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
-        *_shards("mcp", 3, "packages/adapters/mcp", **{"fetch-depth": 1}),
-        *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
+        *_shards("core", 9, _CORE, **{"fetch-depth": 0}),
+        *_shards("mcp", 4, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("parity", 2, "tests/parity", **{"fetch-depth": 1}),
         # These suites have had intermittent failures in the database job.
         *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
         *_shards("slack", 1, "packages/adapters/slack", **{"fetch-depth": 1}),
