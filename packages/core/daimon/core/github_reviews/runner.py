@@ -484,6 +484,13 @@ class ReviewRunner:
                     minutes=self.settings.github_reviews.max_minutes
                 )
                 if current.state == "running" and self.clock() >= deadline:
+                    if not await store.has_recorded_run(db, ask.id, current.run_id):
+                        await store.charge_reserve(
+                            db,
+                            ask.id,
+                            owner=self.owner,
+                            markup=self.settings.billing.markup,
+                        )
                     expired_run = await store.save_delivery(
                         db,
                         ask.id,

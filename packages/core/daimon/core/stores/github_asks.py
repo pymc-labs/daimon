@@ -559,6 +559,17 @@ async def recorded_cost_for_run(session: AsyncSession, ask_id: uuid.UUID, run_id
     return Decimal(value or 0)
 
 
+async def has_recorded_run(session: AsyncSession, ask_id: uuid.UUID, run_id: str) -> bool:
+    """A measured zero is recorded too, unlike a run whose result was lost."""
+    return bool(
+        await session.scalar(
+            select(GithubAskRun.id).where(
+                GithubAskRun.ask_id == ask_id, GithubAskRun.native_id == run_id
+            )
+        )
+    )
+
+
 async def _debit(
     session: AsyncSession,
     ask: GithubAsk,

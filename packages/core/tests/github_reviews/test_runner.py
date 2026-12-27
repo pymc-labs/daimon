@@ -482,6 +482,49 @@ async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(wor
     assert "failed" in world.github.comments[100]
 
 
+async def test_expired_unrecorded_provider_run_charges_its_reserve(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]), max_minutes=1)
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            ask_id,
+            owner=runner.owner,
+            environment_id="environment",
+            run_id="run-1",
+            run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
+        )
+    world.now += timedelta(minutes=2)
+    await runner._broke(await world.row(ask_id), RuntimeError("provider read failed"))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.cost_estimated, row.reserved_usd) == (
+        "failed",
+        Decimal(5),
+        True,
+        Decimal(0),
+    )
+    async with world.sm() as db:
+        debits = (
+            await db.scalars(
+                select(TenantLedger.delta_usd).where(TenantLedger.tenant_id == world.tenant_id)
+            )
+        ).all()
+    assert Decimal("-5") in debits
+    assert "failed" in world.github.comments[100]
+
+
 async def test_resume_budget_excludes_the_current_runs_recorded_cost(world: World) -> None:
     ask_id = await world.ask()
     model = Model([review_text()])
