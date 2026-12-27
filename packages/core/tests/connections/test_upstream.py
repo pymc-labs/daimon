@@ -253,6 +253,56 @@ async def test_a_token_the_server_no_longer_accepts_asks_for_a_new_sign_in(
     assert await _open(_deps(Wire(401), db_session_factory), ana, conn) == NeedsSignIn(conn)
 
 
+async def _kept(
+    factory: async_sessionmaker[AsyncSession], person: Person, conn: ConnectionRow
+) -> bool:
+    async with factory() as session:
+        row = await token_store.get_connector_token(
+            session,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            agent_id=conn.id,
+            server_url=conn.url,
+        )
+    return row is not None
+
+
+async def test_a_token_the_server_refuses_is_forgotten_so_the_sign_in_can_be_made_again(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    ana, _ = await _people(db_session)
+    conn = await _conn(db_session, ana.tenant_id, "person")
+    await _token(db_session, ana, conn, "revoked")
+    await db_session.commit()
+    wire = Wire(401)
+    deps = _deps(wire, db_session_factory)
+
+    assert await _open(deps, ana, conn) == NeedsSignIn(conn)
+    assert not await _kept(db_session_factory, ana, conn), "the refused token is gone"
+    assert await _open(deps, ana, conn) == NeedsSignIn(conn)
+    assert wire.bearers == ["Bearer revoked"], "and nothing is sent the second time"
+
+
+async def test_a_token_made_while_the_refused_one_was_sent_is_kept(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The person signed in again between the send and the answer: that token was not refused."""
+    ana, _ = await _people(db_session)
+    conn = await _conn(db_session, ana.tenant_id, "person")
+    await _token(db_session, ana, conn, "old")
+    await db_session.commit()
+
+    class SignsInAgain(Wire):
+        async def __call__(self, request: httpx.Request) -> httpx.Response:
+            async with db_session_factory.begin() as session:
+                await _token(session, ana, conn, "new")
+            return await super().__call__(request)
+
+    deps = _deps(SignsInAgain(401), db_session_factory)
+    assert await _open(deps, ana, conn) == NeedsSignIn(conn)
+    assert await _kept(db_session_factory, ana, conn), "the new sign-in stands"
+
+
 async def test_another_workspaces_connection_is_never_dialled(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

@@ -228,6 +228,28 @@ def signed_out(conn: ConnectionRow, status: int | None) -> NeedsSignIn | Refused
     return Refused(f"{conn.name} did not let you in. Ask whoever added it.")
 
 
+async def _forget_refused_token(
+    deps: UpstreamDeps, person: Person, conn: ConnectionRow, sent: str
+) -> None:
+    """A server refused `sent`, a sign-in that has not expired: keep it no longer, or the person
+    is sent to sign in and told they have the server already, for ever. Only the token that was
+    sent goes; one made since is another sign-in."""
+    if deps.fernet is None:
+        return
+    async with deps.sessions.begin() as session:
+        row = await token_store.get_connector_token(
+            session,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            agent_id=conn.id,
+            server_url=conn.url,
+        )
+        if row is not None and decrypt_token(deps.fernet, row.access_token_encrypted) == sent:
+            await token_store.delete_connector_token(
+                session, tenant_id=person.tenant_id, token_id=row.id, read_at=row.updated_at
+            )
+
+
 async def open_upstream(
     deps: UpstreamDeps,
     user: Person | None,
@@ -276,6 +298,13 @@ async def open_upstream(
             return await stack.enter_async_context(opened)
         except McpCallError as err:
             if err.kind == "refused" and (refusal := signed_out(conn, err.status)) is not None:
+                if (
+                    isinstance(refusal, NeedsSignIn)
+                    and user is not None
+                    and isinstance(plan, _Public)
+                    and plan.token is not None
+                ):
+                    await _forget_refused_token(deps, user, conn, plan.token)
                 return refusal
             raise
     except DirectCallRefused as refusal:
