@@ -72,6 +72,8 @@ _SIDE_CALL_TIMEOUT_S = 30.0
 _LIVE_READ_TIMEOUT_S = 5.0
 _LIVE_READ_FOR_S = 60.0
 """How long a process keeps the answer it asked the harness for itself, a failure too."""
+_LIVE_PENDING_FOR_S = 5.0
+"""The same for a list whose hosts the harness is still reading."""
 
 _SUGGESTED_DEFAULTS = (
     r"/gpt-(\d+)(?:\.(\d+))?-mini$",
@@ -293,8 +295,12 @@ async def refresh_catalog(
     reached safely, fails, or serves a list it could not refresh itself.
     """
     transport = await harness_transport(sessions, setup, http, environ)
+    listed = await read_models(transport)
+    if listed.hosts_pending:
+        # Stored now, every model would read as one nobody can hold to hosts, until the next pass.
+        return 0
     rows = catalog_rows(
-        await read_models(transport),
+        listed,
         tenant_id=setup.tenant_id,
         environment_id=setup.environment_id,
         now=now,
@@ -349,6 +355,7 @@ async def refresh_due_catalogs(
 
 
 _live: dict[tuple[str, str], tuple[float, list[SelfHostedModelRow]]] = {}
+"""By harness: when the answer it gave stops serving, and the models it listed."""
 
 
 async def _catalog(
@@ -361,12 +368,15 @@ async def _catalog(
         return rows
     key = (setup.harness_origin, setup.auth_ref)
     asked = _live.get(key)
-    if asked is None or time.monotonic() - asked[0] > _LIVE_READ_FOR_S:
+    if asked is None or time.monotonic() >= asked[0]:
         live: list[SelfHostedModelRow] = []
+        keep = _LIVE_READ_FOR_S
         try:
             async with httpx.AsyncClient(timeout=_LIVE_READ_TIMEOUT_S) as http:
                 transport = await _transport(session, setup, http, os.environ)
                 listed = await read_models(transport)
+            if listed.hosts_pending:
+                keep = _LIVE_PENDING_FOR_S  # the models now; their hosts as soon as it has them
             live = list(
                 catalog_rows(
                     listed,
@@ -377,7 +387,7 @@ async def _catalog(
             )
         except CatalogRefreshFailed as failed:
             log.warning("selfhosted.catalog_refresh_failed", teams=1, reason=failed.reason)
-        asked = _live[key] = (time.monotonic(), live)
+        asked = _live[key] = (time.monotonic() + keep, live)
     stamp = {"tenant_id": setup.tenant_id, "environment_id": setup.environment_id}
     return [row.model_copy(update=stamp) for row in asked[1]] or rows
 
