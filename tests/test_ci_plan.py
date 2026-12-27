@@ -96,6 +96,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_new_sleeps.py", "repo"),
         ("scripts/never_patch.txt", "repo"),
         ("scripts/ci/tests_ran.py", "repo"),
+        ("scripts/ci/tested_tree.py", "repo"),
         ("scripts/ci/tests_changed.py", "repo"),
         ("newfile", "all"),
     ],
@@ -1076,15 +1077,19 @@ def test_door_unicode_report_counts_toward_standalone(tmp_path: Path, flat: bool
 
 
 @pytest.mark.parametrize(
-    ("with_report", "lines"),
-    [(False, ["no tests selected"]), (True, ["door: 8", "8 tests ran"])],
-    ids=["nothing-selected", "lone-door-artifact"],
+    ("with_report", "reused", "lines"),
+    [
+        (False, "", ["no tests selected"]),
+        (True, "", ["door: 8", "8 tests ran"]),
+        (False, "https://github.test/runs/7", ["tests reused from https://github.test/runs/7"]),
+    ],
+    ids=["nothing-selected", "lone-door-artifact", "reused"],
 )
 def test_tests_ran_cli_reports_totals_in_the_job_summary(
-    tmp_path: Path, with_report: bool, lines: list[str]
+    tmp_path: Path, with_report: bool, reused: str, lines: list[str]
 ) -> None:
     # The downloader writes a lone artifact directly to the target directory.
-    outputs = {"suites": "[]", "jobs": "[]"}
+    outputs = {"suites": "[]", "jobs": "[]", "reused": reused}
     if with_report:
         (tmp_path / "door.xml").write_text('<testsuite tests="9" skipped="1"/>')
         outputs = plan.plan_tests(["README.md"])

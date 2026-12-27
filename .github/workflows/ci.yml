@@ -26,11 +26,18 @@ concurrency:
 
 jobs:
   # Which jobs and suites this change needs (scripts/ci/plan.py). A pull request
-  # selects by the files it changes; main and manual runs select everything.
+  # selects by the files it changes; main and manual runs select everything. Main
+  # skips the tests that already passed on the same tree in the pull request
+  # (scripts/ci/tested_tree.py); a manual run never does.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # the pull request's run and its jobs
+      pull-requests: read
     outputs:
+      reused: ${{ steps.tested.outputs.run }}
       jobs: ${{ steps.plan.outputs.jobs }}
       suites: ${{ steps.plan.outputs.suites }}
       pytest-db: ${{ steps.plan.outputs.pytest-db }}
@@ -50,10 +57,16 @@ jobs:
           DAIMON_LINT_DENYLIST: ${{ secrets.DAIMON_LINT_DENYLIST }}
           DAIMON_LINT_DENYLIST_REQUIRED: ${{ github.event_name == 'push' && vars.DAIMON_LINT_DENYLIST_REQUIRED || '' }}
         run: bash scripts/lint_designators.sh
+      - id: tested
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/tested_tree.py
       - id: plan
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
-        run: python3 scripts/ci/plan.py tests --base "$BASE"
+          REUSED: ${{ steps.tested.outputs.run }}
+        run: python3 scripts/ci/plan.py tests --base "$BASE" --reused "$REUSED"
 
   # The delivery-flow rules (AGENTS.md, CONTRIBUTING.md), checked on the merge
   # result against its base. No path filter and no `needs`, so it always

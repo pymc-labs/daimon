@@ -7,6 +7,7 @@ names maps to "all", so a new top-level file fails safe.
 Stdlib only: it runs before any setup step.
 
     plan.py tests [--base REV]   a pull request; no REV selects every job
+    plan.py tests --reused RUN   main, when that run already passed on the same tree
     plan.py deploy [--base REV]  REV is the deployed commit; none or unreadable deploys all
     plan.py migrate [--base REV] REV is the commit whose migrations ran last; none runs them
 
@@ -48,6 +49,7 @@ FILES: dict[str, str] = {
     "scripts/check_new_sleeps.py": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
+    "scripts/ci/tested_tree.py": "repo",
     "scripts/ci/promotable.py": "repo",
     "scripts/ci/mark_promotable.sh": "repo",
     "scripts/ci/tests_changed.py": "repo",
@@ -246,6 +248,9 @@ SUITES: dict[str, tuple[str, ...]] = {
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
 ALWAYS = ("door",)
+#: What main runs even when it reuses a pull request's tests: it fills the harness build cache
+#: that every pull request reads.
+ON_MAIN = ("image-harness",)
 
 Leg = dict[str, str | int]
 
@@ -390,8 +395,8 @@ def changed_paths(base: str | None, head: str) -> list[str] | None:
     return [line for line in result.stdout.splitlines() if line]
 
 
-def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
-    suites: set[str] = set()
+def plan_tests(paths: Iterable[str] | None, always: Iterable[str] = ALWAYS) -> dict[str, str]:
+    suites = set(always)
     for path in paths or ():
         name = area(path)
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
@@ -399,7 +404,6 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
             suites.add("journeys")
     if paths is None:
         suites.update(ALL_SUITES)
-    suites.update(ALWAYS)
     jobs = sorted(job for job, owned in JOBS.items() if suites & set(owned))
     matrices = {
         job: json.dumps({"include": [leg for leg in legs if leg["suite"] in suites]})
@@ -489,9 +493,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("mode", choices=("tests", "deploy", "migrate"))
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--reused", default="")
     args = parser.parse_args(argv)
     if args.mode == "migrate":
         plan = _migrate_report(args.base, args.head)
+    elif args.reused:
+        plan = plan_tests((), ON_MAIN)
     else:
         paths = changed_paths(args.base, args.head)
         if paths is not None:

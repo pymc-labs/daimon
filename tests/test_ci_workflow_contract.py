@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from scripts import canary
-from scripts.ci import promotable
+from scripts.ci import plan, promotable
 from scripts.release import proposal
 
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -585,11 +585,13 @@ def test_a_commit_is_promotable_only_when_every_selected_test_passed(
             given[name]["result"] = result
     assert promotable.refusals(given) == refused
 
-    # A main run that selects nothing: `tests-ran` and `conventions` still decide.
-    nothing = needs([])
+    # A main run that reuses its pull request's tests: `tests-ran` and `conventions` still decide.
+    reused = needs(json.loads(plan.plan_tests((), plan.ON_MAIN)["jobs"]))
     for name in promotable.SELECTED:
-        nothing[name]["result"] = "skipped"
-    assert promotable.refusals(nothing) == []
+        reused[name]["result"] = "skipped"
+    assert promotable.refusals(reused) == []
+    reused["tests-ran"]["result"] = "failure"
+    assert promotable.refusals(reused) == ["tests-ran ended failure"]
     assert promotable.refusals(needs(selected, images="   ")) == [
         "deploy-staging returned no images"
     ]
