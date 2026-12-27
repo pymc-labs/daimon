@@ -156,9 +156,9 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         # Core's compute caller and task scripts against the session server. The image
         # build itself is a docker-build step, which a deploy does not wait for.
         "compute-session",
+        # The door package and its frozen contract gate the deploy like any leg.
         "door",
     }
-    # The door package and its frozen contract gate the deploy like any leg.
     assert {leg["suite"] for leg in _legs(jobs["pytest-light-settled"])} == {"mux"}
     # No status override: GitHub's default needs gate skips after failure/skip.
     assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))
