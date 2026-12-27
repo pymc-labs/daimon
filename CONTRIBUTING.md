@@ -174,7 +174,8 @@ placed by path hash and the shards drift out of balance.
 
 A pull request runs only the jobs its changed files need: `scripts/ci/plan.py`
 maps each path to the suites that cover it and starts only their jobs and matrix
-legs; main runs everything. The one exception is the door package's tests, which run
+legs; main runs everything, and staging takes a merge without waiting for it.
+The one exception is the door package's tests, which run
 on every pull request: they check the frozen door contract and replay its recorded
 examples. A path
 the planner does not know runs every job. A test that reads a file outside its
