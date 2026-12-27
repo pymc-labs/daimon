@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import text
@@ -67,3 +68,10 @@ async def test_pg_blocker_rejects_a_worker_that_ended_before_waiting(
     cancelled.cancel()
     with pytest.raises(AssertionError, match="worker was cancelled"):
         await wait_for_pg_blocker(sessions, blocker=1, work=cancelled, boundary="cancelled work")
+
+
+async def test_origin_lock_wait_refuses_a_missing_waiter_pid() -> None:
+    """Without the pid, the shared helper would accept any backend the blocker holds up."""
+    unused = cast(Any, None)
+    with pytest.raises(AssertionError, match="the waiting backend's pid is not known yet"):
+        await wait_for_origin_lock(unused, blocker=1, waiter=cast(Any, None))
