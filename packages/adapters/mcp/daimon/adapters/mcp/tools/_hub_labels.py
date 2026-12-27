@@ -46,4 +46,5 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "confirm_change": _CONFIRM,
     "confirm_sensitive_change": _CONFIRM,
     "allow_document_edits": _CONFIRM,
+    "use_my_connections": _CONFIRM,
 }
