@@ -228,6 +228,5 @@ def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() ->
         assert flags, f"{name} starts runs with an untrusted_inputs flag"
         assert all(isinstance(f, ast.Constant) and f.value is untrusted(kind) for f in flags), name
     assert (
-        "untrusted_inputs=edited or trigger.kind in UNTRUSTED_TRIGGERS"
-        in (root / "triggers.py").read_text()
+        "untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS" in (root / "triggers.py").read_text()
     )

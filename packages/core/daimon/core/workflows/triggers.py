@@ -110,11 +110,8 @@ async def fire_schedules(sm: Sessions, *, now: datetime, max_age: timedelta = FR
 # --- the starts loop ---
 
 
-async def _spec_for(
-    session: AsyncSession, trigger: TriggerRow, test: bool
-) -> tuple[Spec, bool] | None:
-    """The spec an event starts (draft for a test), and whether someone other than its maker
-    last set its data."""
+async def _spec_for(session: AsyncSession, trigger: TriggerRow, test: bool) -> Spec | None:
+    """The spec an event starts (draft for a test)."""
     workflow = await workflows.get_workflow(
         session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
     )
@@ -122,7 +119,7 @@ async def _spec_for(
         return None
     if test:
         try:
-            return parse_spec(workflow.draft_spec), False
+            return parse_spec(workflow.draft_spec)
         except ValidationError:
             return None
     if workflow.live_version is None:
@@ -131,8 +128,7 @@ async def _spec_for(
         session, tenant_id=trigger.tenant_id, workflow_id=workflow.id, number=workflow.live_version
     )
     assert live is not None, "the live version exists"
-    vouched = (live.published_by_account_id, live.approved_by_account_id)
-    return parse_spec(live.spec), live.maker_account_id not in vouched
+    return parse_spec(live.spec)
 
 
 def _trigger_spec(spec: Spec, key: str) -> dict[str, Any]:
@@ -216,10 +212,9 @@ async def _start_one(
     now: datetime,
 ) -> RunRow | Refusal | str | None:
     """A run, a refusal, a skip reason, or None to keep the event for later."""
-    found = await _spec_for(session, trigger, event.test)
-    if found is None:
+    spec = await _spec_for(session, trigger, event.test)
+    if spec is None:
         return Refusal("not_published", "No live version")
-    spec, edited = found
     if (flag := _FEATURE_OF.get(trigger.kind)) and not event.test:
         features = await gate.home_features(
             sm, settings, trigger.tenant_id, trigger.workflow_id, spec
@@ -295,8 +290,7 @@ async def _start_one(
             trigger_key=trigger.trigger_key,
             inputs=inputs,
             mode="test" if event.test else "live",
-            # Values someone else set reach the maker's steps as outside data.
-            untrusted_inputs=edited or trigger.kind in UNTRUSTED_TRIGGERS,
+            untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS,
             origin=_origin(payload) if trigger.kind == "mention" else None,
         ),
         now=now,
