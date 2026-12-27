@@ -44,7 +44,8 @@ _ESCAPED_PUNCTUATION = re.compile(r"\\(?=[" + re.escape(string.punctuation) + r"
 _FIXED_SAFE = "I could not show this text safely on GitHub. Ask me again."
 FINISH_STEPS: Counter[str] = Counter()
 BODY_MAX: Final = 60_000
-"""GitHub refuses a body over 65,536 characters."""
+"""Leave room for fence closure and final safety breaks below GitHub's 65,536 limit."""
+GITHUB_BODY_LIMIT: Final = 65_536
 
 
 @dataclass(frozen=True)
@@ -68,40 +69,52 @@ class ReviewRequest:
                 + contents
                 + "\n\n</details>"
             )
-        budget = BODY_MAX - len(self.mark) - 2 - reserve - len(folded)
-        text = self.text
-        if len(text) > budget:
-            cut = "\n\n(cut here: too long)"
-            text = text[: budget - len(cut)] + cut
-        if self.unread or folded:
-            text = _close_open_fence(text)
-        text += folded
-        if self.unread:
-            prefix = "\n\nChanged files I did not read: "
-            names = ""
-            included = 0
-            for path in self.unread:
-                name = clean(path, len(path) * 2 + 100)
-                candidate = names + (", " if names else "") + name
-                left = len(self.unread) - included - 1
-                suffix = f" ({left} changed files left out)" if left else ""
-                if len(text + prefix + candidate + suffix + "\n\n" + self.mark) > BODY_MAX:
-                    break
-                names, included = candidate, included + 1
-            left = len(self.unread) - included
-            if left:
-                names += f" ({left} changed files left out)"
-            text += prefix + names
+
+        def body_at(target: int) -> str:
+            budget = max(0, target - len(self.mark) - 2 - reserve - len(folded))
+            text = self.text
+            if len(text) > budget:
+                cut = "\n\n(cut here: too long)"
+                text = text[: max(0, budget - len(cut))] + cut
+            if self.unread or folded:
+                text = _close_open_fence(text)
+            text += folded
+            if self.unread:
+                prefix = "\n\nChanged files I did not read: "
+                names = ""
+                included = 0
+                for path in self.unread:
+                    name = clean(path, len(path) * 2 + 100)
+                    candidate = names + (", " if names else "") + name
+                    left = len(self.unread) - included - 1
+                    suffix = f" ({left} changed files left out)" if left else ""
+                    if len(text + prefix + candidate + suffix + "\n\n" + self.mark) > target:
+                        break
+                    names, included = candidate, included + 1
+                left = len(self.unread) - included
+                if left:
+                    names += f" ({left} changed files left out)"
+                text += prefix + names
+            return finish_text(text, "\n\n" + self.mark, expected_raw=self.expected_raw)
+
+        target = BODY_MAX
+        for _ in range(3):
+            body = body_at(target)
+            if len(body) <= GITHUB_BODY_LIMIT:
+                break
+            target = max(0, target - (len(body) - GITHUB_BODY_LIMIT) - 128)
+        else:
+            body = finish_text("", "\n\n" + self.mark, fixed_only=True)
         comments: list[dict[str, object]] = []
         for comment in self.comments:
-            body = comment["body"]
-            if not isinstance(body, str):
+            comment_body = comment["body"]
+            if not isinstance(comment_body, str):
                 raise ValueError("a line comment needs text")
-            comments.append({**comment, "body": finish_text(body, close_fence=True)})
+            comments.append({**comment, "body": finish_text(comment_body, close_fence=True)})
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
-            "body": finish_text(text, "\n\n" + self.mark, expected_raw=self.expected_raw),
+            "body": body,
             "comments": comments,
         }
 
@@ -134,7 +147,12 @@ def _break_live_forms(text: str) -> str:
 
 
 def finish_text(
-    text: str, trailer: str = "", *, close_fence: bool = False, expected_raw: int | None = None
+    text: str,
+    trailer: str = "",
+    *,
+    close_fence: bool = False,
+    expected_raw: int | None = None,
+    fixed_only: bool = False,
 ) -> str:
     """Return only text checked against GitHub's render, or our fixed safe sentence.
 
@@ -142,6 +160,9 @@ def finish_text(
     """
     trusted = trailer.strip()
     mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
+    if fixed_only:
+        FINISH_STEPS["d"] += 1
+        return _FIXED_SAFE + ("\n\n" + mark if mark else "")
     allowed = expected_raw if expected_raw is not None else int(mark is not None)
     ready = _close_open_fence(text) if trailer or close_fence else text
     broken = ready + trailer
@@ -172,6 +193,8 @@ class _Rendered(HTMLParser):
         self.bad = False
         self.raw = 0
         self.sentinel_in_code = False
+        self.pre_start: int | None = None
+        self.sentinel_start: int | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"a", "img"}:
@@ -183,17 +206,22 @@ class _Rendered(HTMLParser):
                 self.bad = True
             else:
                 start, end, column = (int(value) for value in found.groups())
+                self.pre_start = start - 1
                 self.ranges.update(range(start - 1, end - (column == 0)))
         if tag in {"pre", "code"}:
             self.code += 1
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "pre":
+            self.pre_start = None
         if tag in {"pre", "code"}:
             self.code -= 1
 
     def handle_data(self, data: str) -> None:
         if self.code:
-            self.sentinel_in_code |= _SENTINEL in data
+            if _SENTINEL in data:
+                self.sentinel_in_code = True
+                self.sentinel_start = self.pre_start
         elif _ACTIVE.search(data):
             self.bad = True
 
@@ -239,7 +267,7 @@ def _close_open_fence(text: str) -> str:
         if not probe.sentinel_in_code:
             return text
         lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
-        opening = lines[min(probe.ranges)] if probe.ranges else ""
+        opening = lines[probe.sentinel_start] if probe.sentinel_start is not None else ""
         marker = re.search(r"`{3,}|~{3,}", opening)
         if marker is not None:
             prefix = re.sub(

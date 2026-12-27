@@ -444,6 +444,38 @@ def test_unfinished_finding_fence_does_not_swallow_the_fold() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("earlier", "later", "closing"),
+    [
+        ("```py\n@first\n```", "~~~~py\n@later", "~~~~"),
+        ("    @first", "````py\n@later", "````"),
+    ],
+)
+def test_closer_uses_the_block_holding_the_trailer(earlier: str, later: str, closing: str) -> None:
+    posted = finish_text(clean(earlier + "\n\n" + later), "\n\n" + mark(ASK_ID))
+    assert earlier in posted
+    assert later + "\n" + closing in posted
+    assert_no_live_actions(posted, "later unclosed fence")
+
+
+def test_review_body_limit_applies_after_fence_closure() -> None:
+    findings = [Finding(title="f0", body="    indented")]
+    findings += [Finding(title=f"f{i}", body="``` " * 750) for i in range(1, 19)]
+    findings.append(Finding(title="last", body="```py\nx"))
+    body = str(
+        build_review(
+            Review(findings=findings),
+            anchors={},
+            sha="a" * 40,
+            ask_id=ASK_ID,
+            ran_code=True,
+            moved=False,
+        ).payload()["body"]
+    )
+    assert len(body) <= 65_536
+    assert body.endswith(mark(ASK_ID))
+
+
 def test_body_cut_inside_fold_keeps_fold_and_mark() -> None:
     review = Review(
         findings=[Finding(title="Finding first", body="x" * 3000) for _ in range(25)],
