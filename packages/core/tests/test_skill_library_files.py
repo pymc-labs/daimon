@@ -25,7 +25,7 @@ from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_account, make_tenant, make_web_person
 from daimon.testing.mcp_skills import SkillsServer, skill_md
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _TS = "2026-04-21T00:00:00Z"
 _SKILL_MD = "---\nname: notes\ndescription: Take notes.\n---\nWrite them down.\n"
@@ -164,6 +164,34 @@ async def test_a_save_against_an_older_version_is_refused_as_stale(
 
     assert refused.value.kind == "stale", "a later version is not overwritten"
     assert sorted(library.versions) == ["1", "2"], "nothing was published"
+
+
+@pytest.mark.parametrize("operation", ["save", "restore"])
+async def test_an_import_lock_word_as_skill_id_is_refused_without_hanging(
+    db_committing_engine: AsyncEngine, db_clean: None, operation: str
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory() as session:
+        _library, deps, actor = await _setup(session, factory)
+
+    async def write() -> None:
+        if operation == "save":
+            await skill_library_files.save_library_files(
+                deps,
+                actor=actor,
+                skill_id="imports",
+                files={"SKILL.md": _SKILL_MD},
+                expected_version="1",
+            )
+        else:
+            await skill_library_files.restore_library_version(
+                deps, actor=actor, skill_id="imports", version="1"
+            )
+
+    with pytest.raises(AgentEditError) as refused:
+        await asyncio.wait_for(write(), timeout=0.25)
+    assert refused.value.kind == "not_found"
+    assert str(refused.value) == "No such skill."
 
 
 async def test_a_provider_failure_is_unavailable_not_a_conflict(

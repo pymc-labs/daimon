@@ -28,16 +28,13 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_edits, skill_library_edits
-from daimon.adapters.mcp.tools.agents import (
-    _edit_deps,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.adapters.mcp.tools.skills import register_skill_tools
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.skill_library_files import skill_lock
 from daimon.core.skills.fetch import FetchResult
+from daimon.core.skills.write_lock import skill_import_lock
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -213,9 +210,12 @@ class _Repo:
         _write_skill(self.root, "alpha")
         _write_skill(self.root, "beta")
         self.cleanup = tmp_path / "cleanup"
+        self.fetched: asyncio.Event | None = None
 
     async def fetch(self, *_a: Any, **_k: Any) -> FetchResult:
         self.cleanup.mkdir(exist_ok=True)
+        if self.fetched is not None:
+            self.fetched.set()
         return FetchResult(path=self.root, cleanup_dir=self.cleanup)
 
 
@@ -372,7 +372,7 @@ async def test_sync_skills_waits_for_the_team_s_import_lock_and_never_imports_tw
 ) -> None:
     repo = _Repo(tmp_path)
     shown = await _preview(world, repo)
-    lock = skill_lock(_edit_deps(world.runtime), tenant_id=world.auth.tenant_id, skill_id="imports")
+    lock = skill_import_lock(world.runtime.session_factory, tenant_id=world.auth.tenant_id)
     async with _github(repo, world) as created:
         _library_serves(world, after=created)
         async with lock:  # another import is running
@@ -417,6 +417,8 @@ async def test_library_save_and_import_of_the_same_skill_cannot_both_publish(
         library_at_publish = asyncio.Event()
         release_library = asyncio.Event()
         import_at_publish = asyncio.Event()
+        import_fetched = asyncio.Event()
+        repo.fetched = import_fetched
 
         async def provider(request: httpx.Request) -> httpx.Response:
             if request.method == "POST" and request.url.path == "/v1/skills/sk_a/versions":
@@ -438,10 +440,11 @@ async def test_library_save_and_import_of_the_same_skill_cannot_both_publish(
         await asyncio.wait_for(library_at_publish.wait(), 2)
         with world.pressed() as pressed:
             imported = asyncio.create_task(world.call(pressed, "sync_skills", **import_confirm))
+        await asyncio.wait_for(import_fetched.wait(), 2)
         try:
-            await asyncio.wait_for(import_at_publish.wait(), 0.5)
+            await asyncio.wait_for(import_at_publish.wait(), 0.1)
         except TimeoutError:
-            pass
+            pass  # The import fetched its repo and waits before publishing.
         finally:
             release_library.set()
         library_result, import_result = await asyncio.wait_for(asyncio.gather(library, imported), 3)

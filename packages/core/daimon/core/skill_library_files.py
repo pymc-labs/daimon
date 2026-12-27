@@ -37,7 +37,7 @@ from daimon.core.skills.selfhosted import (
     add_library_version,
     library_skill_names,
 )
-from daimon.core.skills.write_lock import skill_write_lock
+from daimon.core.skills.write_lock import skill_import_lock, skill_write_lock
 from daimon.core.stores.server_skills import mirror_of_skill
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import BaseModel
@@ -174,7 +174,7 @@ async def save_library_files(
     # Imports take the team gate before they inspect or publish a library skill.
     # Keep that order here, then take the skill's gate for other library writers.
     async with (
-        skill_lock(deps, tenant_id=actor.tenant_id, skill_id="imports"),
+        skill_import_lock(deps.session_factory, tenant_id=actor.tenant_id),
         skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id),
     ):
         name, latest = await _custom(deps, actor, skill_id, verb="edited")
@@ -221,7 +221,7 @@ async def restore_library_version(
     """Publish an older version's files again as the next version."""
     require_admin(actor, "The skill library")
     async with (
-        skill_lock(deps, tenant_id=actor.tenant_id, skill_id="imports"),
+        skill_import_lock(deps.session_factory, tenant_id=actor.tenant_id),
         skill_lock(deps, tenant_id=actor.tenant_id, skill_id=skill_id),
     ):
         name, _latest = await _custom(deps, actor, skill_id, verb="edited")

@@ -15,7 +15,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.skills.discover import DiscoveredSkill, discover_skills
 from daimon.core.skills.fetch import fetch_repo
 from daimon.core.skills.sync import sync_skills
-from daimon.core.skills.write_lock import skill_write_lock
+from daimon.core.skills.write_lock import skill_import_lock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -122,11 +122,7 @@ async def run_skill_sync(
     ) as found:
         # Every import entry point takes the team gate before checking its plan or
         # publishing. A library edit takes this gate before its per-skill gate.
-        gate = (
-            nullcontext()
-            if preview
-            else skill_write_lock(sessions, tenant_id=tenant_id, skill_id="imports")
-        )
+        gate = nullcontext() if preview else skill_import_lock(sessions, tenant_id=tenant_id)
         async with gate:
             if verify is not None:
                 await verify(found)
