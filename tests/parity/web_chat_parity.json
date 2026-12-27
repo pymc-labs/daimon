@@ -64,8 +64,8 @@
   "DELETE /api/integrations/connections/{connection_id}": {
    "tool": "remove_connection"
   },
-  "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": {
-   "tool": "unshare_connection"
+  "DELETE /api/integrations/connections/{connection_id}/approval": {
+   "tool": "use_my_connections"
   },
   "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": {
    "tool": "unshare_connection"
@@ -142,9 +142,6 @@
   },
   "PATCH /api/evals/suites/{suite_id}": {
    "exempt": "evals are web-only for now"
-  },
-  "PATCH /api/integrations/connections/{connection_id}": {
-   "tool": "change_connection"
   },
   "PATCH /api/routines/{routine_id}": {
    "tool": "update_routine"
@@ -371,8 +368,8 @@
   "POST /api/integrations/connections/asked/{request_id}": {
    "tool": "add_connection"
   },
-  "POST /api/integrations/connections/requests/{request_id}/decision": {
-   "tool": "decide_connection_request"
+  "POST /api/integrations/connections/{connection_id}/approval": {
+   "tool": "use_my_connections"
   },
   "POST /api/integrations/connections/{connection_id}/pause": {
    "tool": "change_connection"
@@ -430,9 +427,6 @@
   },
   "POST /api/routines/{routine_id}/run": {
    "tool": "run_routine"
-  },
-  "POST /api/routines/{routine_id}/uses/{connection_id}/stop": {
-   "tool": "update_routine"
   },
   "POST /api/support/requests/{request_id}/decline": {
    "tool": "support_requests_settle"
@@ -501,9 +495,6 @@
   },
   "POST /api/workflows/{workflow_id}/triggers/{key}/rotate": {
    "gap": "rotating a trigger's webhook secret; no chat tool yet"
-  },
-  "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": {
-   "tool": "set_workflow_paused"
   },
   "POST /api/workflows/{workflow_id}/validate": {
    "tool": "validate_workflow"
@@ -615,8 +606,8 @@
   "PUT /api/integrations/connections/{connection_id}/outside": {
    "tool": "change_connection"
   },
-  "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": {
-   "tool": "review_connection"
+  "PUT /api/integrations/connections/{connection_id}/preapproved": {
+   "tool": "change_connection"
   },
   "PUT /api/integrations/connections/{connection_id}/tools": {
    "tool": "change_connection"

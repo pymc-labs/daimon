@@ -350,7 +350,7 @@ function ConnectionsNode() {
   const label = view?.unavailable ? "Unavailable" : schema.data?.find((s) => s.key === CONNECTIONS_KEY)?.values.find((o) => o.value === view?.value)?.label
   return (
     <Card id="connections" icon={<Cable />} title="Connections">
-      <div className="p-3 text-sm font-medium">{label ?? <span className="text-xs font-normal text-faint">{view ? "" : "Loading"}</span>}</div>
+      <div className={cn("p-3 text-sm", view?.value === "off" && !view.unavailable ? "text-faint" : "font-medium")}>{label ?? <span className="text-xs font-normal text-faint">{view ? "" : "Loading"}</span>}</div>
     </Card>
   )
 }

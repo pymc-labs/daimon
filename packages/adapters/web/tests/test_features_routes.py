@@ -17,7 +17,7 @@ from daimon.testing.factories import make_thread_session
 from httpx import Response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
+from .agent_support import OWN, agent_client, agent_people, sign_in_token
 from .conftest import WebClientFactory
 from .test_channels_routes import _channels  # pyright: ignore[reportPrivateUsage]
 
@@ -217,35 +217,23 @@ async def test_an_agent_owner_cannot_change_long_jobs_on_their_agent(
     assert (usd.status_code, on.status_code) == (403, 403), "the owner path is closed"
 
 
-async def test_an_agents_connections_setting_offers_on_only_to_a_server_admin(
+async def test_an_agents_connections_setting_is_the_owner_s_to_switch(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     agents, owner, other = await agent_people(db_session)
     url = "/api/features?agent=ag_w"
-    ask = {"key": "agent_connections", "tier": "agent", "value": "ask", "expected": "default"}
-    on = {**ask, "value": "on"}
+    off = {"key": "agent_connections", "tier": "agent", "value": "off", "expected": "default"}
     async with agent_client(
         agents, owner.tenant_id, db_session_factory, await sign_in_token(db_session_factory, owner)
     ) as client:
-        member_read = await client.get(url)
-        member_on = await client.put(url, json=on, headers=OWN)
-        member_ask = await client.put(url, json=ask, headers=OWN)
+        switched_off = await client.put(url, json=off, headers=OWN)
+        switched_on = await client.put(
+            url, json={**off, "value": "on", "expected": "off"}, headers=OWN
+        )
     async with agent_client(
         agents, owner.tenant_id, db_session_factory, await sign_in_token(db_session_factory, other)
     ) as client:
-        other_ask = await client.put(url, json={**ask, "value": "off"}, headers=OWN)
-    async with db_session_factory.begin() as db:
-        await set_role(db, owner.account_id, AccountRole.ADMIN)
-    await make_admin(db_session_factory, owner)
-    async with agent_client(
-        agents, owner.tenant_id, db_session_factory, await sign_in_token(db_session_factory, owner)
-    ) as client:
-        admin_read = await client.get(url)
-        admin_on = await client.put(url, json={**on, "expected": "ask"}, headers=OWN)
+        other_off = await client.put(url, json=off, headers=OWN)
 
-    assert member_read.status_code == 200 and member_read.json()["server_admin"] is False
-    assert member_on.status_code == 403 and "server admin" in member_on.json()["detail"]
-    assert member_ask.status_code == 200, "a member still sets Ask first or Blocked"
-    assert other_ask.status_code == 403, "an agent of someone else is not theirs to change"
-    assert admin_read.json()["server_admin"] is True
-    assert admin_on.status_code == 200, admin_on.text
+    assert (switched_off.status_code, switched_on.status_code) == (200, 200)
+    assert other_off.status_code == 403, "an agent of someone else is not theirs to change"

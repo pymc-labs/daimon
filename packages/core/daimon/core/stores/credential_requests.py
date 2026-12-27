@@ -268,6 +268,25 @@ async def expire_unclicked_credential_requests(
     return [CredentialRequestRow.model_validate(orm) for orm in rows]
 
 
+def _link_ran_out(now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """Pressed, never finished, and every sign-in link given for it past its time."""
+    flows = McpOAuthFlow.request_token == CredentialRequest.token
+    return (
+        CredentialRequest.used_at.is_not(None),
+        CredentialRequest.outcome.is_(None),
+        exists().where(flows, McpOAuthFlow.completed_at.is_(None)),
+        ~exists().where(flows, McpOAuthFlow.expires_at > now),
+    )
+
+
+async def sign_in_link_ran_out(session: AsyncSession, *, token: str, now: datetime) -> bool:
+    """Whether the person was given a sign-in link for this request that ran out unused."""
+    found = select(CredentialRequest.token).where(
+        CredentialRequest.token == token, *_link_ran_out(now)
+    )
+    return await session.scalar(found) is not None
+
+
 async def expire_lapsed_sign_in_cards(
     session: AsyncSession,
     *,
@@ -277,19 +296,14 @@ async def expire_lapsed_sign_in_cards(
     limit: int = 20,
 ) -> list[CredentialRequestRow]:
     """End the posted cards of `kinds` on `platform` whose person was given a sign-in link that
-    has run out unused: pressed, never finished, every link of it past its time. Each is
-    returned once, as expired, for its card to be drawn so."""
-    flows = McpOAuthFlow.request_token == CredentialRequest.token
+    ran out unused. Each is returned once, as expired, for its card to be drawn so."""
     due = (
         select(CredentialRequest.token)
         .where(
             CredentialRequest.platform == platform,
             CredentialRequest.kind.in_(kinds),
             CredentialRequest.posted_message_id.is_not(None),
-            CredentialRequest.used_at.is_not(None),
-            CredentialRequest.outcome.is_(None),
-            exists().where(flows, McpOAuthFlow.completed_at.is_(None)),
-            ~exists().where(flows, McpOAuthFlow.expires_at > now),
+            *_link_ran_out(now),
         )
         .order_by(CredentialRequest.expires_at.desc())
         .limit(limit)

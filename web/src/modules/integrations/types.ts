@@ -27,26 +27,25 @@ export type Minted = { token: string; id: string; scopes: string[]; expires_at: 
 export type SignIn = "none" | "key" | "person" | "signed"
 /** What a tool may do. `ask` asks a person before each use. */
 export type Level = "none" | "ask" | "full"
-export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
-/** What the Status pill says: paused, not set up any more, or ready to use; for who manages the connection also a share that waits or something new to review. */
-export type ConnectionStatus = "ready" | "needs_key" | "waiting" | "review" | "paused" | "withdrawn"
+/** What the Status pill says: paused, not set up any more, or ready to use. */
+export type ConnectionStatus = "ready" | "needs_key" | "paused" | "withdrawn"
 export type ToolKind = "read" | "change"
 
 export type Ref = { id: string; name: string }
 /** `person` or `space` names who the share is for; both are null for everyone. */
-export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null; state: "pending" | "approved" }
-/** One wording of a tool, or the server's instructions (`instructions`). `level` is null while it waits for an admin; `suggested` is then the level an approval gives it. */
+export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null }
+/** A tool, or the server's instructions (`instructions`). `default` is whether its level is what it has with nothing set. */
 export type ConnectionTool = {
-  name: string; digest: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean
+  name: string; description: string; kind: ToolKind; level: Level; default: boolean; instructions: boolean
   /** The most an admin may give it: `ask` for a tool that always asks a person. */
   highest: Level
   /** It never runs from a person's own app. */
   chat_only: boolean
 }
-export type ConnectionSkill = { uri: string; name: string; digest: string; state: "waiting" | "approved" }
+export type ConnectionSkill = { uri: string; name: string }
 
-/** One row of the list. `shares` holds approved and waiting shares; `waiting` counts what an admin still has to review. */
+/** One row of the list. `shares` is sent only to whoever manages the connection. */
 export type ConnectionRow = {
   id: string
   name: string
@@ -54,30 +53,33 @@ export type ConnectionRow = {
   host: string
   sign_in: SignIn
   paused: boolean
+  /** An admin lets everyone use it without being asked. */
+  preapproved: boolean
   status: ConnectionStatus
   shares: Share[]
   /** Only a Space can have it, never everyone or one person. */
   spaces_only: boolean
-  /** Who has it, among what the reader may know: every approved share for who manages it, else those that give it to them. */
+  /** Who has it, among what the reader may know: every share for who manages it, else those that give it to them. */
   everyone: boolean
   spaces: Ref[]
   /** Null for a server the operator set up. */
   added_by: Ref | null
   mine: boolean
+  /** The reader has yet to say yes to it. */
+  needs_yes: boolean
+  /** Who added it, while the reader has yet to say yes; else empty. */
+  shared_by: string
 }
 export type Connections = {
   connections: ConnectionRow[]
-  /** Open requests; 0 unless the reader reviews them. */
-  pending: number
   /** What to add to a coding tool to use these connections there; null where that is not set up. */
   hub_address: string | null
 }
 
-/** `GET /{id}`. Tools a person may not see are left out; the adder sees all of them while testing. */
+/** `GET /{id}`. Before the reader's yes it has no tools, skills or knowledge. */
 export type Connection = ConnectionRow & {
   /** The whole address; null unless the reader manages the connection, and for an operator's signed server. */
   url: string | null
-  skills: SkillsMode
   created_at: string
   /** The shared key is saved; never the key itself. */
   has_key: boolean
@@ -88,51 +90,29 @@ export type Connection = ConnectionRow & {
   tools: ConnectionTool[]
   skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]
-  /** `outside`: the reader may switch it for people from outside, which only an admin may and never for a connection kept to Spaces. */
-  can: { edit: boolean; resume: boolean; review: boolean; outside: boolean }
+  /** `admin`: set tool levels and whether anybody is asked first. `stop`: the reader's own yes can be taken back. `outside`: the reader may switch it for people from outside, which only an admin may and never for a connection kept to Spaces. */
+  can: { edit: boolean; resume: boolean; stop: boolean; outside: boolean; admin: boolean }
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }
 export type NewConnection = { name: string; url: string }
-export type ConnectionPatch = { skills?: SkillsMode }
 
-/** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */
+/** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled. */
 /** One answer to a request; `choice` is null where there is only one. */
 export type AskedButton = { label: string; choice: string | null }
 export type Asked = { headline: string; facts: string[]; buttons: AskedButton[]; needs: "key" | "sign_in" | null; chat: string | null }
 
-/** `seen`: the digest of each tool wording the reader was shown; an admin's first share approves only those. */
-export type ShareBody = { audience: Audience; person_id?: string; space_id?: string; seen?: string[] }
+export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
-
-export type RequestKind = "share" | "tools" | "skills"
-export type ConnectionRequest = {
-  id: string
-  kind: RequestKind
-  /** Null for a request to share an agent; `agent` names it then, and is null for the rest. */
-  connection: { id: string; name: string; host: string } | null
-  agent: Ref | null
-  /** Null when Daimon raised it: new tools and skills. */
-  requested_by: Ref | null
-  created_at: string
-  /** What is asked, in a few words: who it is shared with, tool or skill names. */
-  detail: string
-  /** The first approved share also sets the skills mode. */
-  first_share: boolean
-  /** The digest of each tool wording and skill the request names: what an approval covers. */
-  digests: string[]
-}
-/** `levels`: the level picked for each waiting tool; `seen`: the digests the admin was shown. Anything else stays waiting and the answer is "This changed. Look again." */
-export type Decision = { approve: boolean; skills?: SkillsMode; levels?: Record<string, Level>; seen?: string[] }
 
 export type ConnectionCall = { id: string; at: string; person: Ref | null; agent: { id: string; name: string; avatar: string | null } | null; tool: string; outcome: "ran" | "refused"; reason: string | null }
 
 /** `GET /api/agents/{id}/shares`: who an agent is shared with, or why it cannot be. */
 export type AgentShares = { shares: Share[]; refusal: string | null }
 
-// Messages: which private messages about connections and publish requests a person gets, and who gets the ones admins pick. `GET /messages`.
-export type MessageKind = "share" | "review" | "ownerless" | "publish" | "answers" | "routines"
+// Messages: which private messages about tasks and publish requests a person gets, and who gets the ones admins pick. `GET /messages`.
+export type MessageKind = "ownerless" | "publish" | "routines"
 export type MessageSettings = {
   /** False where the workspace allows no private messages: nothing to show. */
   available: boolean

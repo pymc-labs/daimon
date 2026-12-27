@@ -2183,6 +2183,8 @@ class WebApprovalCard(BaseModel):
     fold_details: bool = False
     footer: str | None = None
     always_allowed: bool = False
+    # What the two buttons say, yes first, where not the usual words.
+    buttons: tuple[str, str] | None = None
 
 
 class WebRefusalCard(BaseModel):
