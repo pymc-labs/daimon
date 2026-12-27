@@ -92,6 +92,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     deploy = jobs["deploy-gcp"]
     legs = _legs(jobs["pytest-db"])
+    settled_legs = _legs(jobs["pytest-db-settled"])
     discord_legs = _legs(jobs["pytest-discord"])
     for suite, count in (("core", 6), ("mcp", 2), ("discord", 2)):
         suite_legs = [leg for leg in legs + discord_legs if leg["suite"] == suite]
@@ -99,13 +100,26 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         assert shards == list(range(count)), f"{suite} must run every shard exactly once"
         assert {leg["shards"] for leg in suite_legs} == {count}
     # The sharded legs of one suite select the same paths, or a shard would skip tests.
-    for suite in {leg["suite"] for leg in legs + discord_legs}:
-        assert len({leg["paths"] for leg in legs + discord_legs if leg["suite"] == suite}) == 1
+    for suite in {leg["suite"] for leg in legs + settled_legs + discord_legs}:
+        assert (
+            len(
+                {
+                    leg["paths"]
+                    for leg in legs + settled_legs + discord_legs
+                    if leg["suite"] == suite
+                }
+            )
+            == 1
+        )
     assert {leg["suite"] for leg in legs} == {
-        "core", "mcp", "slack", "teams", "web", "parity", "simulated", "recorded",
+        "core", "mcp", "parity", "simulated", "slack", "teams",
     }  # fmt: skip
+    assert {leg["suite"] for leg in settled_legs} == {
+        "web",
+        "recorded",
+    }
     assert {leg["suite"] for leg in discord_legs} == {"discord"}
-    for name in ("pytest-db", "pytest-discord"):
+    for name in ("pytest-db", "pytest-db-settled", "pytest-discord"):
         shard_options = [
             " ".join(step["run"].split())
             for step in jobs[name]["steps"]
@@ -123,8 +137,10 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         "staging-quiet",
         "shard-check",
         "pytest-db",
+        "pytest-db-settled",
         "pytest-discord",
         "pytest-light",
+        "pytest-light-settled",
         "mux-standalone",
         "pytest-notebook-host",
         "pytest-staging-config",
@@ -134,16 +150,16 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     }
     assert {leg["suite"] for leg in _legs(jobs["pytest-light"])} == {
         "report-host",
-        "mux",
         "harness",
         "eval-sandbox",
         "harness-conformance",
         # Core's compute caller and task scripts against the session server. The image
         # build itself is a docker-build step, which a deploy does not wait for.
         "compute-session",
-        # The door package and its frozen contract: a deploy waits for them like any leg.
+        # The door package and its frozen contract gate the deploy like any leg.
         "door",
     }
+    assert {leg["suite"] for leg in _legs(jobs["pytest-light-settled"])} == {"mux"}
     # No status override: GitHub's default needs gate skips after failure/skip.
     assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))
     assert "github.event_name == 'push'" in jobs["docker-publish-candidate"]["if"]
@@ -157,9 +173,11 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
     pytest_jobs = {name: job for name, job in jobs.items() if _pytest_commands(job)}
     assert set(pytest_jobs) == {
         "pytest-db",
+        "pytest-db-settled",
         "pytest-discord",
         "pytest-staging-config",
         "pytest-light",
+        "pytest-light-settled",
         "pytest-notebook-host",
         "journeys-offline",
         "eval-sandbox-image",
@@ -256,6 +274,7 @@ def test_every_sharded_job_loads_the_plugin_the_checker_discovers() -> None:
         == with_shards
         == {
             "pytest-db",
+            "pytest-db-settled",
             "pytest-discord",
         }
     )

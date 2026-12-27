@@ -1,9 +1,10 @@
 """Prove the CI pytest shards cover each suite exactly once.
 
 Reads the legs of every job in ``.github/workflows/ci.yml`` whose pytest step
-loads the plugin (``-p daimon.testing.ci_shard``: today ``pytest-db`` and
-``pytest-discord``), from its matrix or from ``scripts/ci/plan.py`` where the plan
-fills the matrix in. For every suite it collects the matrix paths once,
+loads the plugin (``-p daimon.testing.ci_shard``: today ``pytest-db``,
+``pytest-db-settled`` and ``pytest-discord``), from its matrix or from
+``scripts/ci/plan.py`` where the plan fills the matrix in. For every suite it
+collects the matrix paths once,
 unsharded and with ``--collect-only`` (no database, nothing runs), then places
 each collected test file with ``daimon.testing.ci_shard.file_shard`` -- the
 function the plugin applies in CI, which depends only on a file's path, the
