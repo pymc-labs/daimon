@@ -194,6 +194,7 @@ async def test_ephemeral_requester_buttons_use_container_ts(
         module.cancel_request.assert_awaited_once()  # type: ignore[attr-defined]
     else:
         decisions.approve_connected_request.assert_awaited_once()  # type: ignore[attr-defined]
+        assert "✓ Added. Helper is continuing." in str(client.chat_postEphemeral.await_args.kwargs)
     # Re-posting the requester card replaces the bound timestamp.
     await module.update_requester_card(
         runtime,

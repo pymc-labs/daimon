@@ -246,6 +246,10 @@ async def test_uncached_member_decision_edits_requester_thread_card(
         interaction.edit_original_response.assert_not_awaited()
     else:
         assert _said(interaction.edit_original_response.await_args.kwargs)
+        if action == "approve":
+            assert "✓ Added. Helper is continuing." in _said(
+                interaction.edit_original_response.await_args.kwargs
+            )
 
 
 @pytest.mark.asyncio
