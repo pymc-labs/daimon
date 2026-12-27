@@ -107,7 +107,7 @@ class InteractionsWire(FakeTransport):
             if conn.end == "terminal" and self.progress.ended:
                 yield {"event_type": "interaction.completed", "event_id": "done"}
                 return
-            self.progress.quiet = True
+            self.progress.mark_quiet()
             if conn.end == "eof" or conn.end == "terminal":
                 return
             request = httpx.Request("GET", "https://contract.invalid/stream")

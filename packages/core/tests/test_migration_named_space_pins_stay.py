@@ -34,6 +34,7 @@ from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .conftest import wait_for_pg_blocker
 from .test_migration_spaces_stage_a import (
     LATER,
     MIGRATION,
@@ -333,19 +334,6 @@ async def _stage(sessions: Sessions, tenant: uuid.UUID, named: uuid.UUID) -> str
         return "pinned"
 
 
-async def _until_waiting_on(sessions: Sessions, pid: object) -> None:
-    """Return once another backend waits for `pid`'s lock (no fixed wait: it polls)."""
-    async with sessions() as watcher:
-        for _ in range(1000):
-            if await watcher.scalar(
-                text("SELECT count(*) FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))"),
-                {"p": pid},
-            ):
-                return
-            await asyncio.sleep(0.005)
-    raise AssertionError("nothing waited for the pin change")
-
-
 async def test_a_pin_change_while_staging_holds_the_room_leaves_it_and_never_waits() -> None:
     """Staging locked `ROOM` and pinned it, not yet committed; an agent pin on the room, in
     its own transaction, commits at once without touching the room. The named pin lands."""
@@ -382,8 +370,14 @@ async def test_staging_waits_for_a_pin_change_that_holds_the_room_then_sees_it()
         async with sessions() as pin:
             await pin.execute(text(PIN), {"t": tenant, "c": ROOM, "n": "late"})
             pid = await pin.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
             staging = asyncio.ensure_future(_stage(sessions, tenant, named))
-            await _until_waiting_on(sessions, pid)
+            await wait_for_pg_blocker(
+                sessions,
+                blocker=pid,
+                work=staging,
+                boundary="pin staging waiting for the room",
+            )
             await pin.commit()
         assert await staging == "refused"
 

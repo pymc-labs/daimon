@@ -40,6 +40,7 @@ from daimon.testing.db import (
 from daimon.testing.db import (
     db_schema as db_schema,
 )
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import DateTime, literal_column, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -183,3 +184,34 @@ async def wait_for_origin_lock(
     async with sessions() as db, asyncio.timeout(2):
         while not await db.scalar(statement, {"blocker": blocker, "waiter": waiter}):
             await asyncio.sleep(0)
+
+
+async def wait_for_pg_blocker[T](
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    blocker: int,
+    work: asyncio.Future[T],
+    boundary: str,
+    waiter: int | None = None,
+) -> None:
+    """See a live lock wait, or fail as soon as the worker ends without one."""
+    statement = (
+        text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
+        if waiter is not None
+        else text(
+            "SELECT count(*) FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"
+        )
+    )
+    params = {"blocker": blocker, "waiter": waiter}
+    async with hang_limit(boundary):
+        while True:
+            if work.done():
+                if work.cancelled():
+                    raise AssertionError(f"{boundary}: worker was cancelled")
+                raise AssertionError(f"{boundary}: worker ended without waiting: {work.result()!r}")
+            # pg_stat_activity is fixed at a transaction's first read. Each poll must
+            # close its transaction so a backend that connected later can appear.
+            async with sessions() as watcher:
+                if await watcher.scalar(statement, params):
+                    return
+            await asyncio.sleep(0.01)

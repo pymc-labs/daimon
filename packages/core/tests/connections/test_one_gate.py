@@ -420,7 +420,7 @@ async def _world(sessions: Sessions, where: Where) -> World:
             )
             if name != "mine":
                 await store.add_share(
-                    s, connection_id=conn.id, audience=audience,
+                    s, connection_id=conn.id, audience=audience, 
                     space_id=named_space_id(tenant.id, "north") if name == "north" else None,
                     person_id=asker if name == "named" else None, requested_by=None, **ids,
                 )  # fmt: skip
