@@ -443,6 +443,49 @@ async def test_slow_delivery_keeps_its_lease_until_the_post_finishes(
     assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
 
 
+async def test_delivery_losing_its_lease_before_a_write_posts_nothing(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    marker = f"<!-- daimon-ask:{ask_id} -->"
+    review = {"commit_id": SHA, "event": "COMMENT", "body": f"Saved.\n\n{marker}", "comments": []}
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.save_delivery(
+            db, ask_id, owner=runner.owner, kind="review",
+            payload={"primary": review, "fallback": review}, result_state="done", now=world.now,
+        )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def github(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/pulls/12/reviews" in request.url.path:
+            entered.set()
+            await release.wait()
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        runner.http = http
+        await runner.sweep()
+        await asyncio.wait_for(entered.wait(), 2)
+        async with world.sm.begin() as db:
+            await db.execute(
+                update(GithubAsk).where(GithubAsk.id == ask_id).values(lease_owner=uuid.uuid4())
+            )
+        release.set()
+        await runner.wait()
+    assert world.github.reviews == []
+
+
 async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([]), max_minutes=1)
@@ -677,7 +720,8 @@ async def test_create_mark_survives_empty_context_and_erasure(
 
 async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(world: World) -> None:
     ask_id = await world.ask()
-    owner = uuid.uuid4()
+    runner = world.runner(Model([]))
+    owner = runner.owner
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
@@ -699,13 +743,7 @@ async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(wo
             run_context={"sha": SHA, "changed": []},
         )
         assert await store.mark_create_sent(db, ask_id, owner=owner)
-        assert await store.note(
-            db,
-            ask_id,
-            owner=owner,
-            run_id="run",
-            run_context={"sha": SHA, "changed": []},
-        )
+    await runner._holds(await world.row(ask_id), "environment", "run")
     assert (await world.row(ask_id)).run_context == {"sha": SHA, "changed": []}
 
 

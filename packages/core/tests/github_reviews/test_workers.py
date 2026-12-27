@@ -227,8 +227,13 @@ async def test_outsider_text_uses_plain_model_with_no_agent_or_sandbox(
             )
         ]
     )
+    plain.release = asyncio.Event()
     given = await order(sm, files=None)
-    answer = await NeonWorker(google, completions=plain, poll_s=0.01).run(given)
+    work = asyncio.create_task(NeonWorker(google, completions=plain, poll_s=0.01).run(given))
+    await asyncio.wait_for(plain.entered.wait(), 1)
+    assert not google.environments and not google.requests and not google.uploads
+    plain.release.set()
+    answer = await asyncio.wait_for(work, 1)
     assert not google.environments and not google.requests and not google.uploads
     assert len(plain.calls) == 1
     scope, model, system, prompt, max_tokens, effort = plain.calls[0]
