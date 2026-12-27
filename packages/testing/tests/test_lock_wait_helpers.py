@@ -30,8 +30,10 @@ async def test_origin_lock_waits_for_a_late_blocked_backend(
             await blocked.execute(statement, {"key": key})
 
         worker = asyncio.create_task(take_lock())
-        # The old two-second guard expires before the second backend begins waiting.
-        timer = asyncio.get_running_loop().call_later(2.2, start.set)
+        timer = asyncio.get_running_loop().call_later(
+            2.2,  # sleep-ok: must outlast the removed two-second limit
+            start.set,
+        )
         try:
             await wait_for_origin_lock(sessions, blocker=holder_pid, waiter=blocked_pid)
             assert start.is_set()

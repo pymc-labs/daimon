@@ -180,6 +180,8 @@ def origin_clock(
 async def wait_for_origin_lock(
     sessions: async_sessionmaker[AsyncSession], *, blocker: int, waiter: int
 ) -> None:
+    # Without the waiter's pid the shared helper would accept any backend the blocker holds up.
+    assert isinstance(waiter, int), "the waiting backend's pid is not known yet"
     await wait_for_pg_blocker(
         sessions,
         blocker=blocker,
