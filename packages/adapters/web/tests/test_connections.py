@@ -3,6 +3,7 @@ decides, a refusal keeps its words, and no answer carries a saved key."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,24 +14,33 @@ from typing import Any, Literal
 import httpx
 import pytest
 from daimon.adapters.web import connections as connections_module
+from daimon.adapters.web.cards import WebCards
+from daimon.adapters.web.lifecycle import WebTurnLifecycle
+from daimon.adapters.web.stream import TurnStream
+from daimon.adapters.web.stream_events import ReplyView
+from daimon.core.authz import Subject
 from daimon.core.config import Settings
-from daimon.core.connections import calls, connect, skills_knowledge
+from daimon.core.confirmation import ConfirmationPrompt
+from daimon.core.connections import calls, skills_knowledge
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import Shown
 from daimon.core.connections.model import Person, Refused
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.posted_controls import card_for_request
+from daimon.core.posted_controls import PostedCard, card_for_request
 from daimon.core.stores import connections as store
-from daimon.core.stores import security_audit
+from daimon.core.stores import security_audit, web_chat
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.credential_requests import (
-    create_credential_request,
-    update_credential_request_message,
-)
+from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import set_dm_enabled
-from daimon.core.stores.domain import CredentialRequestRow, WebPersonRow
+from daimon.core.stores.domain import (
+    CredentialRequestRow,
+    WebApprovalCard,
+    WebMessageBlocks,
+    WebMessageRow,
+    WebPersonRow,
+)
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
@@ -40,6 +50,7 @@ from daimon.testing.connection_server import KEY as SERVER_KEY
 from daimon.testing.connection_server import ConnectionServer, public_address, ready_turns
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.first_use_contract import FIRST_USE, Pressed, a_routine_asks_its_owner
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -503,7 +514,6 @@ class _Chat:
     platform = "web"
     thread: str = field(default_factory=lambda: f"web:{uuid.uuid4()}")
     answers: list[str] = field(default_factory=list[str])
-    pressed: set[str] = field(default_factory=set[str])
 
     def sent(self) -> str:
         return "".join(self.answers)
@@ -521,13 +531,7 @@ class _Chat:
         return page.json()
 
     async def lapse(self) -> None:
-        """A chat that posted these cards is the one that ends them: mark them posted, then sweep."""
-        async with self.deps.upstream.sessions.begin() as session:
-            for token in self.pressed:
-                await update_credential_request_message(
-                    session, token=token, posted_message_id="web"
-                )
-        await connect.lapsed(self.deps, self.platform)
+        """Nothing sweeps the page: each look at it says how the request stands."""
 
     async def card(self, row: CredentialRequestRow) -> Card:
         page = await self._page(row)
@@ -547,15 +551,68 @@ class _Chat:
         address = f"{BASE}/asked/{row.idempotency_key}"
         pressed = (await self.clients[who].post(address, json=body, headers=OWN)).json()
         self.answers.append(repr(pressed))
-        self.pressed.add(row.token)
         return Told(pressed.get("detail", ""), pressed.get("link"))
 
+    async def ask(self, prompt: ConfirmationPrompt, *presses: tuple[Who, str]) -> Pressed:
+        factory, member = self.deps.upstream.sessions, self.people["member"]
+        async with factory.begin() as session:
+            thread = await web_chat.create_thread(
+                session, tenant_id=member.tenant_id,
+                person_id=uuid.UUID(member.platform_user_id or ""), agent_id="agent_1",
+                agent_name="helper", title="Bugs",
+            )  # fmt: skip
 
-@pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
-async def test_the_card_does_what_it_does_in_every_chat(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], rule: Any
-) -> None:
-    factory, server = committing_sessionmaker, ConnectionServer()
+        async def save(
+            message_id: uuid.UUID, view: ReplyView, status: Any, card: Any, *_: object
+        ) -> WebMessageRow:
+            async with factory.begin() as session:
+                row = await web_chat.upsert_assistant_message(
+                    session, tenant_id=thread.tenant_id, thread_id=thread.id,
+                    message_id=message_id, turn_id=message_id, content=view.text,
+                    blocks=WebMessageBlocks(card=card), status=status,
+                )  # fmt: skip
+            assert row is not None
+            return row
+
+        async def shown() -> WebApprovalCard:
+            async with factory() as session:
+                row = await web_chat.get_card_message(session, thread_id=thread.id, card_id=token)
+            assert row is not None and isinstance(row.blocks.card, WebApprovalCard)
+            return row.blocks.card
+
+        cards, lifecycle = WebCards(factory), WebTurnLifecycle(TurnStream(uuid.uuid4()), save)
+        subject = Subject(platform_user_id=member.platform_user_id)
+        hook = cards.hook(thread_id=thread.id, lifecycle=lambda: lifecycle, subject=subject)
+        waiting = asyncio.ensure_future(hook(prompt))
+        while (opened := cards.open_card(thread.id)) is None:
+            await asyncio.sleep(0.01)
+        token = opened
+        posted, told = await shown(), list[str]()
+        yes, _ = posted.buttons or ("Approve", "Deny")
+        for who, label in presses:
+            refused = await cards.answer(
+                thread_id=thread.id, card_id=token, choice="approve" if label == yes else "deny",
+                clicker=self.people[who].platform_user_id or "",
+            )  # fmt: skip
+            told.append(refused or "")
+        result = await asyncio.wait_for(waiting, 5)
+        return Pressed(_drawn(posted), tuple(told), _drawn(await shown()), result)
+
+    async def run_card(self, card: PostedCard, *presses: tuple[Who, str]) -> Pressed:
+        raise AssertionError("web chat sends no private messages")
+
+
+def _drawn(card: WebApprovalCard) -> Card:
+    """The card as `Cards.tsx` draws it, which `Cards.test.tsx` checks."""
+    yes, no = card.buttons or ("Approve", "Deny")
+    if card.state == "pending":
+        return Card("\n".join([card.title, card.consequence or "", *card.details]), (yes, no))
+    return Card(f"{no if card.state == 'denied' else 'Approved'} {card.title}", ())
+
+
+@asynccontextmanager
+async def _chat(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[_Chat]:
+    server = ConnectionServer()
     deps = connection_deps.build(
         sessions=factory, client=build_fake_anthropic(make_fake_ma_handler(FakeMAState())),
         fernet=make_fernet(), settings=_settings(),
@@ -570,7 +627,35 @@ async def test_the_card_does_what_it_does_in_every_chat(
             "admin": Person(owner.tenant_id, owner.account_id, "discord", str(owner.id)),
             "member": Person(owner.tenant_id, other.account_id, "discord", str(other.id)),
         }
-        await rule(_Chat({"admin": admin, "member": member}, people, deps, server))
+        async with factory.begin() as known:
+            for person in people.values():
+                await make_platform_principal(
+                    known, platform="discord", external_id=person.platform_user_id or "",
+                    tenant=await get_tenant(known, person.tenant_id),
+                    account=await get_account(known, person.account_id),
+                )  # fmt: skip
+        yield _Chat({"admin": admin, "member": member}, people, deps, server)
+
+
+@pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
+async def test_the_card_does_what_it_does_in_every_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], rule: Any
+) -> None:
+    async with _chat(committing_sessionmaker) as chat:
+        await rule(chat)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    # A routine asks its owner by private message in their chat app, never in web chat.
+    [rule for rule in FIRST_USE if rule is not a_routine_asks_its_owner],
+    ids=lambda rule: rule.__name__,
+)
+async def test_a_person_is_asked_once_before_a_shared_connection_is_used(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], rule: Any
+) -> None:
+    async with _chat(committing_sessionmaker) as chat:
+        await rule(chat)
 
 
 async def _ledger(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> uuid.UUID:

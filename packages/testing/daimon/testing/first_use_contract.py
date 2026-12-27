@@ -234,4 +234,4 @@ FIRST_USE: Final[tuple[Callable[[UseChat], Awaitable[None]], ...]] = (
     a_routine_asks_its_owner,
 )
 
-__all__ = ["FIRST_USE", "Pressed", "UseChat", "shared_by_admin"]
+__all__ = ["FIRST_USE", "Pressed", "UseChat", "a_routine_asks_its_owner", "shared_by_admin"]

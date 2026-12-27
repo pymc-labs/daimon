@@ -251,19 +251,24 @@ async def opened(
 ) -> tuple[CredentialRequestRow, PostedCard] | None:
     """The person's own request and its card as it stands now, for a page that shows it where a
     chat shows no card. `request_id` is the one in its link."""
+    now = deps.upstream.clock()
     async with deps.upstream.sessions() as session:
         row = await forms.get_credential_request_by_idempotency_key(
             session, idempotency_key=request_id
         )
-    if (
-        row is None
-        or row.kind not in CONNECT_KINDS
-        or row.tenant_id != actor.person.tenant_id
-        or row.account_id != actor.person.account_id
-    ):
-        return None
-    if row.used_at is None:
-        state = "expired" if row.expires_at <= deps.upstream.clock() else "requested"
+        if (
+            row is None
+            or row.kind not in CONNECT_KINDS
+            or row.tenant_id != actor.person.tenant_id
+            or row.account_id != actor.person.account_id
+        ):
+            return None
+        # No sweep reaches a request without a card (`lapsed`), so each look reads the clock.
+        ran_out = await forms.sign_in_link_ran_out(session, token=row.token, now=now)
+    if ran_out:
+        state = "expired"
+    elif row.used_at is None:
+        state = "expired" if row.expires_at <= now else "requested"
     else:
         state = _SETTLED.get(row.outcome, "refused")
     return row, card_for_request(row, state=state)
