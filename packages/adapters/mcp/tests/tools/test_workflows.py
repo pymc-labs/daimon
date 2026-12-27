@@ -14,7 +14,6 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
-from daimon.core._models import PlatformUserName
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -29,6 +28,7 @@ from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import get_run
 from daimon.core.stores.workflows import get_workflow, merge_state, set_status
@@ -158,13 +158,10 @@ async def test_edit_workflow_draft_when_the_revision_is_stale_names_the_current_
         )
 
 
-def _name(db: AsyncSession, tenant_id: uuid.UUID, user: str) -> None:
+async def _name(db: AsyncSession, tenant_id: uuid.UUID, user: str) -> None:
     """`user` shows by that name."""
-    db.add(
-        PlatformUserName(
-            tenant_id=tenant_id, platform="discord", platform_user_id=user, display_name=user
-        )
-    )
+    names = {user: KnownName(display_name=user)}
+    await upsert_user_names(db, tenant_id=tenant_id, platform="discord", names=names)
 
 
 async def test_an_agent_keys_publish_waits_for_a_person_who_decides_it(
@@ -177,7 +174,7 @@ async def test_an_agent_keys_publish_waits_for_a_person_who_decides_it(
     await make_platform_principal(
         db_session, platform="discord", external_id="u1", tenant=tenant, account=owner
     )
-    _name(db_session, world.tenant_id, "u1")
+    await _name(db_session, world.tenant_id, "u1")
     admin = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
         db_session, platform="discord", external_id="a1", tenant=tenant, account=admin
@@ -234,7 +231,7 @@ async def _pending_request(
         await make_platform_principal(
             db_session, platform="discord", external_id=user, tenant=tenant, account=account
         )
-    _name(db_session, world.tenant_id, "o1")
+    await _name(db_session, world.tenant_id, "o1")
     await db_session.commit()
     runtime = _runtime(world.sm)
     key = auth_identity(world.owner, world.tenant_id, role=Role.USER, platform="discord")

@@ -23,7 +23,6 @@ from daimon.adapters.scheduler.workflows import (
     WorkflowEngine,
     run_once,
 )
-from daimon.core._models import WorkflowRun, WorkflowWait
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
     REFUSE_STEP_AUTHOR,
@@ -75,7 +74,6 @@ from daimon.testing.factories import (
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import ObserverCaller, UnattendedCaller, read_document
 from pydantic import SecretStr
-from sqlalchemy import select
 from sqlalchemy import text as sql
 
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
@@ -894,11 +892,19 @@ async def test_a_schedule_asks_people_then_changes_data_with_the_publishers_yes(
         await db.execute(sql("UPDATE workflow_triggers SET next_fire_at = now()"))
     for _ in range(4):
         await run_once(flow.engine)
+
+    async def opened() -> list[workflow_waits.Wait]:
+        assert flow.run_id is not None, "the run started"
+        async with sm() as db:
+            items = await workflow_runs.list_items(db, run_id=flow.run_id)
+            return [w for s in items for w in await workflow_waits.waits_of_step(db, s.id)]
+
     async with sm() as db:
-        (run,) = await db.scalars(select(WorkflowRun).where(WorkflowRun.workflow_id == flow.id))
-        opened = select(WorkflowWait).where(WorkflowWait.run_id == run.id)
-        asked = (await db.scalars(opened)).all()
-    flow.run_id = run.id
+        started = sql("SELECT id FROM workflow_runs WHERE workflow_id = :id")
+        flow.run_id = (await db.execute(started, {"id": flow.id})).scalar_one()
+        run = await workflow_runs.get_run(db, flow.run_id, tenant_id=world.room.tenant_id)
+    asked = await opened()
+    assert run is not None
     assert (run.trigger_kind, run.run_as_account_id, len(asked)) == ("schedule", me, 2), run
     for wait in asked:
         (person,) = wait.addressees
@@ -908,8 +914,7 @@ async def test_a_schedule_asks_people_then_changes_data_with_the_publishers_yes(
         )
     for _ in range(6):
         await run_once(flow.engine)
-    async with sm() as db:
-        later = (await db.scalars(opened)).all()
+    later = await opened()
     assert got == [_OK, _OK], f"it reads and changes: {got}"
     assert await flow.step_status() == "succeeded" and len(later) == 2, "and asks nobody else"
 
