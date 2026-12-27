@@ -608,6 +608,6 @@ def test_self_hosted_ceiling_and_not_set_up_say_what_to_do() -> None:
         "backend_unsupported", _NOUNS, cause="provider_not_configured", provider="selfhosted"
     )
     assert unset == (
-        "Self-hosted models aren't set up for this server.\n\n"
-        "Ask whoever runs Daimon to run `daimon selfhosted init`."
+        "Self-hosted models aren't set up on this Daimon install yet.\n\n"
+        "Ask whoever runs Daimon to connect its self-hosted harness."
     )
