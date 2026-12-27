@@ -9,6 +9,7 @@ protocol version and the server's capabilities. Synthetic: every name and text.
 
 from __future__ import annotations
 
+import gzip
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -66,6 +67,18 @@ class ConnectionServer:
     """What the server tells of using it when it opens, as the public one does."""
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Like a real server, it compresses a body that has one when the caller accepts gzip."""
+        answer = self._answer(request)
+        if "gzip" not in request.headers.get("accept-encoding", "") or not answer.content:
+            return answer
+        headers = {k: v for k, v in answer.headers.items() if k.lower() != "content-length"}
+        return httpx.Response(
+            answer.status_code,
+            headers={**headers, "content-encoding": "gzip"},
+            content=gzip.compress(answer.content),
+        )
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         if isinstance(self.answer, Exception):
             raise self.answer
         if self.answer is not None:

@@ -634,6 +634,40 @@ async def test_a_server_that_does_not_answer_gets_no_card(
     assert isinstance(found, Refused) and says in found.text
 
 
+@pytest.mark.parametrize("wants", ["key", "person"])
+async def test_a_server_that_compresses_is_still_asked_what_sign_in_it_wants(
+    scene: Scene, wants: Wants
+) -> None:
+    """The stand-in gzips whatever the caller accepts, as real servers do."""
+    scene.server.wants = wants
+    admin = scene.who("admin")
+    step = await scene.press(admin, await scene.card(admin))
+    assert step.kind == ("form" if wants == "key" else "link"), step
+
+
+@pytest.mark.parametrize(
+    ("down", "says"),
+    [(httpx.ReadTimeout("slow"), "in time"), (httpx.ConnectError("down"), "could not be reached")],
+)
+async def test_a_sign_in_server_that_does_not_answer_is_not_taken_for_a_key(
+    scene: Scene, down: Exception, says: str
+) -> None:
+    """The server answers 401, then its sign-in metadata never arrives: say so, try again."""
+    scene.server.wants = "person"
+    original = scene.server
+
+    def wire(request: httpx.Request) -> httpx.Response:
+        if "/.well-known/" in request.url.path:
+            raise down
+        return original(request)
+
+    scene.deps = replace(
+        scene.deps, upstream=replace(scene.deps.upstream, wire=httpx.MockTransport(wire))
+    )
+    found = await scene.ask(scene.who("admin"))
+    assert isinstance(found, Refused) and says in found.text and "try again" in found.text
+
+
 async def test_five_hundred_tools_leave_the_card_short_and_none_approved(scene: Scene) -> None:
     admin = scene.who("admin")
     scene.server.tools = [tool(f"tool_{n}_with_a_long_name") for n in range(500)]

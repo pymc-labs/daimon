@@ -83,6 +83,8 @@ class _Capped(httpx.AsyncBaseTransport):
         self._wire = wire or httpx.AsyncHTTPTransport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # An encoded answer is refused unread (it could inflate past the cap), so ask for none.
+        request.headers["Accept-Encoding"] = "identity"
         answer = await self._wire.handle_async_request(request)
         try:
             body = await read_bounded_response(answer, limit=_METADATA_BYTES)
@@ -96,8 +98,9 @@ class _Capped(httpx.AsyncBaseTransport):
         await self._wire.aclose()
 
 
-async def _signs_people_in(deps: CallDeps, url: str) -> bool:
-    """Whether the server offers a sign-in Daimon can take a person through."""
+async def _signs_people_in(deps: CallDeps, url: str) -> SignIn | Refused:
+    """`person` where the server offers a sign-in Daimon can take a person through, `key` where a
+    finished discovery found none. A server that did not answer is `Refused`, not a key."""
     try:
         async with (
             asyncio.timeout(_IN_ALL_S),
@@ -111,9 +114,13 @@ async def _signs_people_in(deps: CallDeps, url: str) -> bool:
             found = await discover_authorization_server(
                 http, mcp_server_url=url, resource_metadata_url=probe.resource_metadata_url
             )
-    except (TimeoutError, httpx.HTTPError, McpOAuthDiscoveryError, McpUrlError):
-        return False
-    return (
+    except (TimeoutError, httpx.TimeoutException):
+        return Refused(_WHY_NOT["timeout"])
+    except httpx.HTTPError:
+        return Refused(_WHY_NOT["transport"])
+    except (McpOAuthDiscoveryError, McpUrlError):
+        return "key"
+    registers = (
         found.authorization_server.registration_endpoint is not None
         or match_preregistered_client(
             deps.settings.mcp_oauth.clients,
@@ -122,6 +129,7 @@ async def _signs_people_in(deps: CallDeps, url: str) -> bool:
         )
         is not None
     )
+    return "person" if registers else "key"
 
 
 async def look(deps: CallDeps, url: str) -> Looked | Refused:
@@ -132,7 +140,8 @@ async def look(deps: CallDeps, url: str) -> Looked | Refused:
     except McpCallError as err:
         if err.kind != "refused" or err.status not in (401, 403):
             return Refused(_WHY_NOT.get(err.kind, _NOT_MCP))
-    return Looked("person" if await _signs_people_in(deps, url) else "key")
+    sign_in = await _signs_people_in(deps, url)
+    return sign_in if isinstance(sign_in, Refused) else Looked(sign_in)
 
 
 __all__ = ["Looked", "listing", "look", "name_for"]
