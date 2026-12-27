@@ -787,6 +787,34 @@ async def test_a_503_create_labels_an_error_body_without_echoing_it(
 
 
 @pytest.mark.parametrize(
+    ("response", "explicit"),
+    [
+        (httpx.Response(503, json={"error": {"code": 503}}), True),
+        (httpx.Response(503), False),
+        (httpx.Response(503, text="<html>503</html>"), False),
+        (httpx.Response(503, json={}), False),
+    ],
+)
+async def test_plain_completion_labels_only_an_explicit_json_503_error(
+    response: httpx.Response, explicit: bool
+) -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        with pytest.raises(ProviderError) as raised:
+            await GeminiCompletions(client).complete(
+                Scope.platform(reason="test"), "gemini-4-neon", "", "private prompt", 500
+            )
+        assert raised.value.native_param == ("error_body" if explicit else None)
+        assert raised.value.native_message is None
+        await client.aio.aclose()
+
+
+@pytest.mark.parametrize(
     "response",
     [
         httpx.Response(400, text="raw body echoing user prompt text"),
