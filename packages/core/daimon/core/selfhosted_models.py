@@ -21,13 +21,16 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
+from daimon.core.auxiliary_calls import AuxiliaryUnavailable
 from daimon.core.channel_backend import AgentBackendRefused, backend_is_enabled
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
+from daimon.core.model_hosts import agent_host_rule, hold_model
 from daimon.core.pricing import ProviderPrice, WebSearchPrice
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_backend_policy
 from daimon.core.stores.domain import (
+    ModelHost,
     PriceSource,
     SelfHostedModelRow,
     SelfHostedSetupRow,
@@ -38,7 +41,7 @@ from mux.contracts.completions import Completions
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.contracts.profile import Effort
-from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
+from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions, wire
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
 from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import selectable_models, valid_model_id
@@ -149,6 +152,9 @@ def catalog_row(
         price_source=price.source,
         price_as_of=as_of.date(),
         fetched_at=now,
+        hosts=None
+        if entry.hosts is None
+        else tuple(ModelHost.model_validate(host.model_dump()) for host in entry.hosts),
     )
 
 
@@ -333,6 +339,8 @@ class OfferedModel:
     request_usd: Decimal
     price_source: PriceSource
     fetched_at: datetime
+    hosts: tuple[ModelHost, ...] | None = None
+    """Who runs it; None when the harness can't say or can't hold a request to them."""
 
     @property
     def searches_web(self) -> bool:
@@ -427,6 +435,7 @@ def _offered_model(row: SelfHostedModelRow) -> OfferedModel:
         request_usd=row.price_request,
         price_source=row.price_source,
         fetched_at=row.fetched_at,
+        hosts=row.hosts,
     )
 
 
@@ -487,6 +496,8 @@ class SelfhostedTurnSetup:
 
     setup: SelfHostedSetupRow
     model: OfferedModel
+    hosts: wire.HostRule | None = None
+    """What every request of the turn is held to; None for any host."""
 
 
 async def load_turn_setup(
@@ -494,10 +505,14 @@ async def load_turn_setup(
     tenant_id: uuid.UUID,
     model_id: str,
     *,
+    agent_id: str | None,
     settings: Settings | None,
     now: datetime,
 ) -> SelfhostedTurnSetup:
-    """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not."""
+    """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not.
+
+    `agent_id` is the record whose conversation the turn carries, for its host rule; None
+    only where there is no agent."""
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
     if setup is None or not harness_on(settings):
         raise AdmissionDenied(
@@ -512,7 +527,20 @@ async def load_turn_setup(
         raise AdmissionDenied(reason="backend_unsupported", cause="model_unavailable")
     if not offered(row, policy.selfhosted_models, now):
         raise AdmissionDenied(reason="provider_price_unavailable", provider=model_id)
-    return SelfhostedTurnSetup(setup=setup, model=_offered_model(row))
+    model, hosts = hold_model(
+        _offered_model(row), await agent_host_rule(session, tenant_id, agent_id)
+    )
+    return SelfhostedTurnSetup(setup=setup, model=model, hosts=hosts)
+
+
+def model_hosts_of(
+    offer: ModelOffer | None, backend: Provider, model: str | None
+) -> tuple[ModelHost, ...] | None:
+    """Who runs an offered self-hosted `model` (None: the default); None when none can be chosen."""
+    if backend != _SELFHOSTED or offer is None or (own := offer.selfhosted) is None:
+        return None
+    listed = own.get(model or own.setup.default_model)
+    return listed.hosts if listed is not None else None
 
 
 def pickable_models(offer: ModelOffer, backend: Provider) -> tuple[str, ...]:
@@ -576,22 +604,30 @@ async def load_side_calls(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     *,
+    agent_id: str | uuid.UUID | None,
     settings: Settings | None,
     http: httpx.AsyncClient,
     now: datetime,
     environ: Mapping[str, str] = os.environ,
 ) -> SelfhostedSideCalls | None:
-    """The tenant's side calls on its setup's side-call model (else its default), or None
-    when that model is not offered or the harness cannot be reached safely."""
+    """The tenant's side calls on its setup's side-call model (else its default), held to
+    the hosts of the agent whose conversation they carry, or None when that model is not
+    offered, none of those hosts runs it, or the harness cannot be reached safely."""
     from daimon.core.selfhosted_usage import SelfhostedTariff
 
     async with sessions() as session:
         offer = (await load_model_offer(session, tenant_id, settings=settings, now=now)).selfhosted
+        rule = await agent_host_rule(session, tenant_id, agent_id)
     if offer is None:
         return None
     model = offer.get(offer.setup.side_call_model or offer.setup.default_model)
     if model is None:
         log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="model")
+        return None
+    try:
+        model, hosts = hold_model(model, rule)
+    except AdmissionDenied:
+        log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="hosts")
         return None
     try:
         transport = await harness_transport(sessions, offer.setup, http, environ)
@@ -601,7 +637,7 @@ async def load_side_calls(
         )
         return None
     return SelfhostedSideCalls(
-        completions=SelfHostedCompletions(transport),
+        completions=SelfHostedCompletions(transport, hosts),
         price=SelfhostedTariff.offered(model, offer.setup).price(admitted_on=now.date()),
         infrastructure_usd=offer.setup.infrastructure_usd,
     )
@@ -617,13 +653,24 @@ async def open_side_calls(
     tenant_id: uuid.UUID,
     provider: Provider | None,
     *,
+    agent_id: str | uuid.UUID | None,
     settings: Settings | None,
 ) -> AsyncIterator[SelfhostedSideCalls | None]:
-    """`load_side_calls` for a thread on `provider`, open for the block; None off self-hosted."""
+    """`load_side_calls` for a thread on `provider`, open for the block; None off self-hosted.
+
+    Text of an agent held to hosts never goes to another provider: `AuxiliaryUnavailable`."""
     if provider != _SELFHOSTED:
+        async with sessions() as session:
+            if await agent_host_rule(session, tenant_id, agent_id) is not None:
+                raise AuxiliaryUnavailable("This agent only runs on the hosts chosen for it.")
         yield None
         return
     async with _side_call_http() as http:
         yield await load_side_calls(
-            sessions, tenant_id, settings=settings, http=http, now=datetime.now(UTC)
+            sessions,
+            tenant_id,
+            agent_id=agent_id,
+            settings=settings,
+            http=http,
+            now=datetime.now(UTC),
         )

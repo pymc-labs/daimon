@@ -182,7 +182,7 @@ def list_model_choices(
 def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[CatalogModel]:
     """The models the web editor and create form list: `list_model_choices`, with prices and
     efforts. A self-hosted model's efforts follow its catalog entry."""
-    from daimon.core.agent_catalog import CatalogModel, models_of
+    from daimon.core.agent_catalog import CatalogHost, CatalogModel, models_of
     from daimon.core.selfhosted_models import pickable_efforts
 
     listed = models_of(
@@ -205,6 +205,10 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
                 out_usd=float(m.price.output),
                 efforts=pickable_efforts(offer, SELFHOSTED, m.id),
                 web_search=m.searches_web,
+                hosts=tuple(
+                    CatalogHost(slug=h.slug, name=h.name, no_retention=h.no_retention)
+                    for h in m.hosts or ()
+                ),
             )
             for m in selfhosted.models
         ),

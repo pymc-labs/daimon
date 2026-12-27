@@ -75,6 +75,9 @@ BackendRefusalCause = Literal[
     # One of Daimon's own agents where the turn would answer on Claude, which runs only
     # Anthropic's agents: switch the agent to another provider, or clear the Claude pin.
     "record_on_claude",
+    # The agent is held to chosen hosts and none of them runs the model this turn would use,
+    # or it is another provider's: change the model or who may run it.
+    "host_rule",
     # A channel pinned to a keyed provider whose code defaults hold no channel row
     # (OpenAI's needs a native agent): the operator adds a row, or the pin is cleared.
     "channel_row_missing",

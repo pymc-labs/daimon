@@ -563,7 +563,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             return False
         if (
             kind == "column"
-            and name in {"effort", "environment"}
+            and name in {"effort", "environment", "hosts"}
             and getattr(getattr(obj, "table", None), "name", None) == "agent_backend_revision"
             and expected != HEAD
         ):

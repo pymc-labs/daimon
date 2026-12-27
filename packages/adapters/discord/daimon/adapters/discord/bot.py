@@ -6749,6 +6749,7 @@ class DaimonBot(commands.Bot):
                                     self.runtime.sessionmaker,
                                     tenant_id,
                                     backend,
+                                    agent_id=agent.id,
                                     settings=self.runtime.settings,
                                 )
                             )

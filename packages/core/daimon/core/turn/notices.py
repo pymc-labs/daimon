@@ -380,6 +380,10 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "{agent} is one of Daimon's own agents, which Claude can't run.",
         "Ask {who} to switch {agent_mid} to another provider, or to clear any Claude pin here.",
     ),
+    "host_rule": _Copy(
+        "{agent} only runs on the hosts chosen for it, and none of them runs this model now.",
+        "Pick another model, or ask {who} to change who may run it.",
+    ),
     # The provider no longer holds this thread's conversation or files (idle too long).
     "session_lost": _Copy(
         "This conversation can't be continued.",

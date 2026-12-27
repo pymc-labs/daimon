@@ -102,7 +102,12 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
-from mux.drivers.selfhosted.wire import HISTORY_UNREADABLE, WORKSPACE_TOO_LARGE, Workers
+from mux.drivers.selfhosted.wire import (
+    HISTORY_UNREADABLE,
+    WORKSPACE_TOO_LARGE,
+    HostRule,
+    Workers,
+)
 from mux.errors import (
     CERTIFICATE_UNVERIFIED,
     BindingConflict,
@@ -130,6 +135,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     model: str
     price: ProviderPrice
     infrastructure_usd: Decimal
+    #: The only hosts that may run the model (`load_turn_setup`); None for any.
+    hosts: HostRule | None
     max_tool_calls: int = 100
     deadline_s: float = 300
     tools_resolver: ToolsResolver | None = None
@@ -275,6 +282,7 @@ def driver(
         high_water=high_water if binding is not None and store is not None else None,
         turn=TurnOptions(
             effort=revision.effort,
+            hosts=runtime.hosts,
             web_search=runtime.web_search,
             read_only=runtime.read_only,
             builtins=_builtins_allowed,

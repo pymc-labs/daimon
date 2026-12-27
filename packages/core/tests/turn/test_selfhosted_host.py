@@ -271,6 +271,7 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
             session_plan=plan,
             authorization=lambda scope, kind, id_: scope in (SCOPE, OWNER_SCOPE),
             model="gpt-6-luna",
+            hosts=None,
             price=ProviderPrice(
                 provider="selfhosted",
                 model="gpt-6-luna",

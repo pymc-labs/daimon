@@ -5628,6 +5628,8 @@ class AgentBackendRevisionRecord(Base):
     effort: Mapped[str | None]
     # Set only by revisions from before 0276; the setup and catalog now pick the model.
     environment: Mapped[str | None]
+    # Who may run the agent's model, as a `HostRule`; null for any host.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class AgentOwner(Base):
@@ -6275,6 +6277,8 @@ class SelfHostedModel(Base):
     price_source: Mapped[str]
     price_as_of: Mapped[date]
     fetched_at: Mapped[datetime]
+    # Who runs it, as `ModelHost`s; null when the harness can't say or can't hold it to them.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class SelfHostedMemoryStore(Base):

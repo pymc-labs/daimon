@@ -12,7 +12,9 @@ import httpx
 import pytest
 from daimon.core._models import SelfHostedEnvironmentRecord, TenantAccessPolicyRecord
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.auxiliary_calls import AuxiliaryUnavailable
 from daimon.core.config import Settings
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.selfhosted_models import (
     CATALOG_TTL,
     REFRESH_AFTER,
@@ -22,13 +24,14 @@ from daimon.core.selfhosted_models import (
     load_model_offer,
     load_side_calls,
     load_turn_setup,
+    open_side_calls,
     pickable_models,
     refresh_catalog,
     refresh_due_catalogs,
 )
-from daimon.core.stores import selfhosted_catalog
+from daimon.core.stores import agent_backends, selfhosted_catalog
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import SelfHostedSetupRow
+from daimon.core.stores.domain import HostRule, SelfHostedSetupRow
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_tenant
 from mux.contracts.errors import UnsupportedCapability
@@ -399,13 +402,15 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
         await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
     tenant = setup.tenant_id
 
-    turn = await load_turn_setup(db_session, tenant, FLASH["id"], settings=None, now=NOW)
+    turn = await load_turn_setup(
+        db_session, tenant, FLASH["id"], agent_id=None, settings=None, now=NOW
+    )
     assert (turn.setup, turn.model.id) == (setup, FLASH["id"]), "a fresh row runs"
     stale = await _offered(db_session, setup, NOW + CATALOG_TTL * 2)
     assert stale == [], "a stale row leaves the offer"
     with pytest.raises(AdmissionDenied) as refused:
         await load_turn_setup(
-            db_session, tenant, FLASH["id"], settings=None, now=NOW + CATALOG_TTL * 2
+            db_session, tenant, FLASH["id"], agent_id=None, settings=None, now=NOW + CATALOG_TTL * 2
         )
     assert refused.value.reason == "provider_price_unavailable", "a stale row has no price"
     await db_session.execute(
@@ -415,7 +420,9 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
     )
     for missing in ("openrouter/unknown", FLASH["id"]):
         with pytest.raises(AdmissionDenied) as refused:
-            await load_turn_setup(db_session, tenant, missing, settings=None, now=NOW)
+            await load_turn_setup(
+                db_session, tenant, missing, agent_id=None, settings=None, now=NOW
+            )
         assert refused.value.cause == "model_unavailable", f"{missing} is not offered"
     off = Settings(
         database={"url": "postgresql+asyncpg://localhost/unused"},
@@ -423,7 +430,9 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
     )
     for tenant_id, settings in ((tenant, off), ((await make_tenant(db_session)).id, None)):
         with pytest.raises(AdmissionDenied) as refused:
-            await load_turn_setup(db_session, tenant_id, ASTRA["id"], settings=settings, now=NOW)
+            await load_turn_setup(
+                db_session, tenant_id, ASTRA["id"], agent_id=None, settings=settings, now=NOW
+            )
         assert refused.value.cause == "provider_not_configured", "no harness, no turn"
         assert refused.value.provider == "selfhosted", "the refusal says which provider"
 
@@ -519,7 +528,13 @@ async def test_side_calls_use_the_tenants_own_setup_harness_and_price(
     async def side_calls(tenant_id: uuid.UUID) -> SelfhostedSideCalls | None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(harness)) as http:
             calls = await load_side_calls(
-                db_session_factory, tenant_id, settings=None, http=http, now=NOW, environ=ENVIRON
+                db_session_factory,
+                tenant_id,
+                agent_id=None,
+                settings=None,
+                http=http,
+                now=NOW,
+                environ=ENVIRON,
             )
             if calls is not None:
                 with pytest.raises(UnsupportedCapability):
@@ -543,3 +558,57 @@ async def test_side_calls_use_the_tenants_own_setup_harness_and_price(
     await db_session.commit()
     assert await side_calls(mine.tenant_id) is None, "a side model not offered: no side calls"
     assert await side_calls(bare.id) is None, "no setup, no side calls"
+
+
+async def test_a_held_agents_side_calls_go_to_its_hosts_or_nowhere(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Priced at the host they run on, never sent by a harness or a provider that can't hold
+    them, and not made when no allowed host runs the side-call model."""
+    setup = await selfhosted_setup(db_session)
+    tenant = setup.tenant_id
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="sh_agent_a"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="held",
+        preview_digest="p",
+        model=FLASH["id"],
+        hosts=HostRule(no_retention=True),
+    )
+    await db_session.commit()
+
+    def health(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"protocol": "daimon-harness/0", "version": "t"})
+
+    async def side_calls(*hosts: dict[str, object]) -> SelfhostedSideCalls | None:
+        async with FakeHarness([{**FLASH, "hosts": list(hosts)}]).client() as http:
+            await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(health)) as http:
+            calls = await load_side_calls(
+                *(db_session_factory, tenant),
+                agent_id="sh_agent_a",
+                settings=None,
+                http=http,
+                now=NOW,
+                environ=ENVIRON,
+            )
+            if calls is not None:
+                with pytest.raises(UnsupportedCapability, match="hosts"):
+                    await calls.completions.complete(SCOPE, FLASH["id"], "", "hi", 8)
+            return calls
+
+    keeps = {"slug": "keeps", "name": "Keeps"}
+    private = {"slug": "none", "name": "None", "no_retention": True, "output_multiplier": "2"}
+    held = await side_calls(keeps, private)
+    assert held is not None and held.price.output == Decimal(FLASH["price"]["output"]) * 2
+    assert await side_calls(keeps) is None, "no allowed host runs it"
+    with pytest.raises(AuxiliaryUnavailable):
+        async with open_side_calls(
+            db_session_factory, tenant, None, agent_id="sh_agent_a", settings=None
+        ):
+            pass

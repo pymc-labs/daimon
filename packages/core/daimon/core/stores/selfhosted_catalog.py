@@ -131,7 +131,13 @@ async def replace_models(
         )
     )
     if rows:
-        await session.execute(insert(SelfHostedModel), [row.model_dump() for row in rows])
+        await session.execute(
+            insert(SelfHostedModel),
+            [
+                {**row.model_dump(), **row.model_dump(mode="json", include={"hosts"})}
+                for row in rows
+            ],
+        )
 
 
 async def drop_other_environments(

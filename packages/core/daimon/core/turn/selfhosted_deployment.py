@@ -116,6 +116,7 @@ async def prepare_selfhosted_turn(
             session,
             request.tenant_id,
             revision.model,
+            agent_id=request.admission.agent.id,
             settings=request.deps.settings,
             now=request.now(),
         )
@@ -902,6 +903,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         environments=environments,
         authorization=authorize,
         model=model,
+        hosts=turn.hosts,
         max_tool_calls=setup.max_tool_calls,
         deadline_s=left_s(),
     )
@@ -981,6 +983,7 @@ async def reading_runtime(
             cache_read=Decimal(0),
         ),
         infrastructure_usd=Decimal(0),
+        hosts=None,
     )
 
 

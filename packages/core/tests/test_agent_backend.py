@@ -36,6 +36,7 @@ from daimon.core.channel_backend import (
     check_backend,
     clear_channel_backend,
     compatibility_preview,
+    copy_host_rule,
     current_agent_backend,
     current_backend,
     make_backend_service,
@@ -43,10 +44,13 @@ from daimon.core.channel_backend import (
     set_channel_backend,
 )
 from daimon.core.config import TurnSettings
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.selfhosted_models import allowlist_patterns
 from daimon.core.stores import access_policy, mux_state, security_audit, thread_models
+from daimon.core.stores.domain import HostRule
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.migrations import load_migration
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef
 from mux.state.store import ConfigRevisionConflict
@@ -528,11 +532,13 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
     assert no_environment_spec is not None and no_environment_spec.loader is not None
     no_environment_module = importlib.util.module_from_spec(no_environment_spec)
     no_environment_spec.loader.exec_module(no_environment_module)
+    hosts_module = load_migration("agent_hosts")
     async with sessions.begin() as session:
         connection = await session.connection()
 
         def downgrade(sync):
             with Operations.context(MigrationContext.configure(sync)):
+                hosts_module.downgrade()
                 no_environment_module.downgrade()
                 environment_module.downgrade()
                 effort_module.downgrade()
@@ -562,6 +568,7 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
                     effort_module.upgrade()
                     environment_module.upgrade()
                     no_environment_module.upgrade()
+                    hosts_module.upgrade()
 
             await connection.run_sync(upgrade)
     async with sessions() as session:
@@ -979,9 +986,10 @@ async def _selfhosted_offer(
     environment_id: str | None = None,
     effort: tuple[str, ...] = (),
     price: Mapping[str, object] | None = None,
+    hosts: Mapping[str, object] | None = None,
 ) -> str:
     """The tenant's harness setup offering `models` (fresh, with tools, free without a `price`;
-    `effort` names the ones that take an effort); its environment."""
+    `effort` names the ones that take an effort, `hosts` lists who runs each); its environment."""
     from daimon.core._models import SelfHostedEnvironmentRecord
     from daimon.core.selfhosted_models import catalog_row
     from daimon.core.stores import selfhosted_catalog
@@ -1016,6 +1024,7 @@ async def _selfhosted_offer(
                     "name": model,
                     "supports": ["tools", "effort"] if model in effort else ["tools"],
                     "price": price or {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
+                    "hosts": (hosts or {}).get(model),
                 }
             )
             for model in models
@@ -1077,7 +1086,12 @@ async def test_selfhosted_agent_selection_comes_from_the_tenants_offer(owned):
     async with sessions() as session:
         with pytest.raises(AdmissionDenied) as denied:
             await load_turn_setup(
-                session, agent.tenant_id, "gateway/a", settings=None, now=datetime.now(UTC)
+                session,
+                agent.tenant_id,
+                "gateway/a",
+                agent_id=None,
+                settings=None,
+                now=datetime.now(UTC),
             )
     assert denied.value.cause == "model_unavailable"
 
@@ -1373,7 +1387,9 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
         await service.selection_model(tenant, "selfhosted", "other/c")
     async with sessions() as session:
         with pytest.raises(AdmissionDenied) as denied:
-            await load_turn_setup(session, tenant, "other/c", settings=None, now=datetime.now(UTC))
+            await load_turn_setup(
+                session, tenant, "other/c", agent_id=None, settings=None, now=datetime.now(UTC)
+            )
     assert denied.value.cause == "model_unavailable"
 
     async with sessions.begin() as session:
@@ -1462,3 +1478,146 @@ def test_a_model_list_naming_all_is_refused_as_plain_words(patterns: tuple[str, 
     assert allowlist_patterns(("gateway/all", "all*")) == ("gateway/all", "all*"), (
         "a name may hold it"
     )
+
+
+_CHEAP = {"slug": "cheap", "name": "Cheap"}
+_PRIVATE = {
+    "slug": "private",
+    "name": "Private",
+    "no_retention": True,
+    "input_multiplier": "2",
+    "output_multiplier": "4",
+    "context_window": 1000,
+}
+_PRICED = {
+    "input": "1",
+    "output": "1",
+    "cache_read": "0.5",
+    "source": "reported",
+    "as_of": "2026-01-01T00:00:00Z",
+}
+
+
+async def _held(owned) -> tuple[BackendAgent, HostRule]:
+    """`owned`'s agent on gateway/a, held to hosts that keep no data."""
+    service, agent, actor, sessions = owned
+    policy = await service.tenant_policy(agent.tenant_id)
+    await service.set_tenant_allowlist(
+        agent.tenant_id, ("anthropic", "openai", "selfhosted"), policy.revision, actor
+    )
+    await _selfhosted_offer(
+        sessions,
+        agent.tenant_id,
+        *("gateway/a", "gateway/b", "gateway/c", "gateway/old"),
+        effort=("gateway/a", "gateway/b"),
+        price=_PRICED,
+        hosts={
+            "gateway/a": [_CHEAP, _PRIVATE],
+            "gateway/b": [_PRIVATE],
+            "gateway/c": [_CHEAP],
+        },
+    )
+    rule = HostRule(no_retention=True)
+    # Its id is the one its record derives, as a turn names it.
+    agent_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id="sh_agent_a")
+    agent = agent.model_copy(update={"agent_id": agent_id})
+    saved = await service.set_backend(
+        agent, "selfhosted", 0, actor, model="gateway/a", settings=AgentSettings(hosts=rule)
+    )
+    assert saved.hosts == rule
+    return agent, rule
+
+
+async def test_an_agents_host_rule_outlives_every_change_but_its_own(owned):
+    """A switch, an effort and cleared settings keep it; only a rule for any host lifts it."""
+    service, _, actor, _ = owned
+    agent, rule = await _held(owned)
+
+    switched = await service.set_backend(agent, "selfhosted", 1, actor, model="gateway/b")
+    assert (switched.model, switched.hosts) == ("gateway/b", rule), "a switch keeps the rule"
+    high = AgentSettings(effort="high")
+    effort = await service.set_settings(agent, high, switched.local, actor)
+    assert (effort.effort, effort.hosts) == ("high", rule), "other settings keep the rule"
+    cleared = await service.set_settings(agent, AgentSettings(), effort.local, actor)
+    assert (cleared.effort, cleared.hosts) == (None, rule), "cleared settings keep the rule"
+
+    lifted = await service.set_settings(
+        agent, AgentSettings(hosts=HostRule()), cleared.local, actor
+    )
+    assert lifted.hosts is None, "any host is stored as no rule"
+    assert (await service.set_backend(agent, "openai", lifted.local, actor)).backend == "openai"
+
+
+async def test_an_agent_held_to_hosts_refuses_what_they_cannot_run(owned):
+    """Another provider, a model none of them runs, and one whose hosts nobody can name
+    (a gateway or a harness without the ability) are refused, and nothing changes."""
+    service, _, actor, _ = owned
+    agent, rule = await _held(owned)
+    for backend, model, reason in (
+        ("anthropic", None, "hosts_other_provider"),
+        ("openai", None, "hosts_other_provider"),
+        ("selfhosted", "gateway/c", "hosts_not_offered"),
+        ("selfhosted", "gateway/old", "hosts_unknown"),
+    ):
+        for refused_by in (
+            service.preview(agent, backend, model),
+            service.set_backend(agent, backend, 1, actor, model=model),
+        ):
+            with pytest.raises(AgentBackendRefused) as refused:
+                await refused_by
+            assert refused.value.reason == reason, f"{backend} {model}"
+        assert "host" in refusal_card(refused.value)[0], "the refusal says why"
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.clear_backend(agent, 1, actor)
+    assert refused.value.reason == "hosts_other_provider", "clearing goes back to Claude"
+    current = await service.current(agent)
+    assert current is not None and (current.local, current.hosts) == (1, rule)
+
+
+async def test_a_held_agents_turns_go_out_held(owned):
+    """Whatever model a turn runs, it is held to the allowed hosts at their dearest price
+    and limits, or refused."""
+    from daimon.core.selfhosted_models import load_turn_setup
+    from daimon.core.turn.errors import AdmissionDenied
+
+    _, _, _, sessions = owned
+    agent, _ = await _held(owned)
+    tenant, now = agent.tenant_id, datetime.now(UTC)
+
+    async def turn(model: str, agent_id: str | None):
+        async with sessions() as session:
+            return await load_turn_setup(
+                session, tenant, model, agent_id=agent_id, settings=None, now=now
+            )
+
+    held = await turn("gateway/a", "sh_agent_a")
+    assert held.hosts is not None
+    assert (held.hosts.only, held.hosts.no_retention) == (["private"], True)
+    assert (held.model.price.input, held.model.price.output) == (2, 4), "the host's own price"
+    assert held.model.context_window == held.hosts.context_window == 1000
+    assert (await turn("gateway/a", None)).hosts is None, "no agent, no rule"
+    for model in ("gateway/c", "gateway/old"):
+        with pytest.raises(AdmissionDenied) as denied:
+            await turn(model, "sh_agent_a")
+        assert denied.value.cause == "host_rule", model
+
+
+async def test_a_copy_of_a_held_agent_is_held_too(owned):
+    """The copy starts on its source's model and rule, whatever it was born on."""
+    service, _, actor, sessions = owned
+    agent, rule = await _held(owned)
+    async with sessions.begin() as session:
+        await copy_host_rule(
+            session,
+            tenant_id=agent.tenant_id,
+            source_id="sh_agent_a",
+            copy_id="sh_agent_copy",
+            copy_name="copy",
+        )
+    copy_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id="sh_agent_copy")
+    copied = agent.model_copy(update={"name": "copy", "agent_id": copy_id})
+    current = await service.current(copied)
+    assert current is not None
+    assert (current.backend, current.model, current.hosts) == ("selfhosted", "gateway/a", rule)
+    same = await service.set_backend(copied, "selfhosted", current.local, actor, model="gateway/a")
+    assert same.hosts == rule, "starting it on the source's model keeps the rule"

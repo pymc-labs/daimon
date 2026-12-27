@@ -143,6 +143,7 @@ from daimon.core.membership_subject import (
     resolve_subject,
     resolve_subject_authority,
 )
+from daimon.core.model_hosts import agent_host_rule
 from daimon.core.outside_access import (
     KEEP_GITHUB,
     GithubAccess,
@@ -239,7 +240,13 @@ from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend,
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
-from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles import (
+    DAIMON_RECORD_PROVIDERS,
+    INLINE_REUSE,
+    MANAGED_AGENTS,
+    PERSISTENT_WORKSPACE,
+    open_models,
+)
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
 from mux.state.store import StateStore
@@ -2391,6 +2398,12 @@ async def _admit_gates(
         == effective_model(backend_revision.backend, chosen.model)
     )
     async with deps.sessionmaker() as session:
+        # A self-hosted turn is held to the agent's hosts as it is prepared (`load_turn_setup`);
+        # one on any other provider can't be.
+        if (backend_revision is None or not open_models(backend_revision.backend)) and (
+            await agent_host_rule(session, tenant_id, agent.id) is not None
+        ):
+            raise AdmissionDenied(reason="backend_unsupported", cause="host_rule")
         thread_model = await apply_thread_model(
             session,
             agent=agent,

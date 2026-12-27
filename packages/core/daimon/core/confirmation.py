@@ -42,9 +42,11 @@ from daimon.core.agent_configuration import (
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
+from daimon.core.model_hosts import hosts_words
 from daimon.core.outbound.reach import ReachPlan, card_title
 from daimon.core.own_tools import PUBLISHED_PARTS
 from daimon.core.server_skills.gate import may_run
+from daimon.core.stores.domain import HostRule
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
@@ -1209,12 +1211,13 @@ def stated_settings(
     required_capabilities: tuple[Capability, ...] | None,
     effort: Effort | None = None,
     profile: str | None = None,
+    hosts: HostRule | None = None,
 ) -> AgentSettings | None:
     """The settings a request states, or None to keep the agent's own."""
     from daimon.core.channel_backend import AgentSettings
     from mux.contracts.config import CapabilityRequirement
 
-    if thread_mode is None and required_capabilities is None and effort is None:
+    if thread_mode is None and required_capabilities is None and effort is None and hosts is None:
         return None
     required = CapabilityRequirement(level="required")
     return AgentSettings(
@@ -1222,6 +1225,7 @@ def stated_settings(
         requires={cap: required for cap in required_capabilities or ()} or None,
         thread_mode=thread_mode,
         effort=effort,
+        hosts=hosts,
     )
 
 
@@ -1293,6 +1297,8 @@ def settings_line(settings: Mapping[str, object]) -> str:
         parts.append("requires " + ", ".join(sorted(names)))
     if settings.get("effort"):
         parts.append(f"{settings['effort']} effort")
+    if settings.get("hosts"):
+        parts.append(hosts_words(HostRule.model_validate(settings["hosts"])))
     if settings.get("profile"):
         parts.append(f"profile {settings['profile']}")
     return "; ".join(parts) or "the model provider's defaults"

@@ -65,7 +65,9 @@ async def harness_price(
     admitted now, so each row keeps the cost it settled at."""
     now = datetime.now(UTC)
     try:
-        turn = await load_turn_setup(session, tenant_id, model, settings=settings, now=now)
+        turn = await load_turn_setup(
+            session, tenant_id, model, agent_id=None, settings=settings, now=now
+        )
     except AdmissionDenied:
         return None
     return SelfhostedTariff.offered(turn.model, turn.setup).price(now.date())
@@ -118,7 +120,8 @@ class HarnessArms:
                 environments=cast(Environments, _Record(environment)),
                 authorization=lambda scope, kind, id_: scope.tenant_id == tenant
                 and (kind == "session" or id_ in owned),
-                model=model, price=price, infrastructure_usd=Decimal(0), finalize=client.aclose,
+                model=model, price=price, infrastructure_usd=Decimal(0), hosts=None,
+                finalize=client.aclose,
                 deadline_s=max(1.0, (request.deadline - request.now()).total_seconds()),
             )  # fmt: skip
 

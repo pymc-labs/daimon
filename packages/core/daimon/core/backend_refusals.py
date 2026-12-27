@@ -53,6 +53,20 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
     "model_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "profile_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "effort_not_offered": ("That model has no effort setting. Leave it on the default.", None),
+    "hosts_other_provider": (
+        "This agent only runs on the hosts chosen for it, so it can't use that provider."
+        " To switch, let any host run it first.",
+        None,
+    ),
+    "hosts_unknown": (
+        "Who runs that model can't be chosen here. Pick another model, or let any host run it.",
+        "pick_another_model",
+    ),
+    "hosts_not_offered": (
+        "None of the hosts allowed for this agent runs that model."
+        " Pick another model, or change who may run it.",
+        "pick_another_model",
+    ),
     "channel_pin_lacks_capability": (
         "This channel's pinned provider can't run that here.",
         "switch_back_to_claude",

@@ -144,7 +144,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 _NO_ANSWER,
                 "Switch it to another provider." if admin else ask,
             )
-        case "session_lost" | "model_unavailable":
+        case "session_lost" | "model_unavailable" | "host_rule":
             return _shared(err)
         case None:
             return _refusal(f"{named} can't run this chat here.", _NO_ANSWER, ask, way_back)
