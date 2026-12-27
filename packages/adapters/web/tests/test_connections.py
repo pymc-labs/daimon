@@ -171,29 +171,43 @@ async def test_the_feature_gates_an_admin_too(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory, on=False) as (admin, _, _admin):
-        refused = await admin.get(f"{BASE}/requests")
+        refused = await admin.get(f"{BASE}/calls")
     assert refused.status_code == 403, "managing integrations does not open Connections"
 
 
-async def test_a_members_share_waits_for_an_admin_and_an_admins_applies(
+async def test_a_share_applies_at_once_and_each_person_says_yes_once(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, member, _):
         conn = await _add(member)
-        asked = await member.post(
-            f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN
-        )
-        waiting = (await admin.get(f"{BASE}/requests")).json()
-        approved = await admin.post(
-            f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN
-        )
-        listed = (await admin.get(BASE)).json()
-    assert asked.status_code == 202 and asked.json()["state"] == "pending", asked.text
-    assert [(r["kind"], r["connection"]["name"], r["detail"]) for r in waiting] == [
-        ("share", "Docs", "Everyone")
-    ], "the admin sees the request"
-    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
-    assert listed["pending"] == 0, "the admin's own share settled the request"
+        path = f"{BASE}/{conn['id']}"
+        shared = await member.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
+        before = (await admin.get(path)).json()
+        adder = (await member.get(path)).json()
+        said = await admin.post(f"{path}/approval", headers=OWN)
+        after = (await admin.get(path)).json()
+        stopped = await admin.delete(f"{path}/approval", headers=OWN)
+        back = (await admin.get(path)).json()
+    assert shared.status_code == 200 and shared.json()["audience"] == "everyone", shared.text
+    assert (before["needs_yes"], before["shared_by"]) == (True, before["added_by"]["name"])
+    assert adder["needs_yes"] is False, "who added it is never asked"
+    assert (said.status_code, said.json()["needs_yes"], after["can"]["stop"]) == (200, False, True)
+    assert (stopped.status_code, back["needs_yes"]) == (200, True)
+
+
+async def test_an_admin_lets_everyone_use_a_connection_without_being_asked(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(member)
+        path = f"{BASE}/{conn['id']}"
+        await member.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
+        refused = await member.put(f"{path}/preapproved", json={"preapproved": True}, headers=OWN)
+        set_on = await admin.put(f"{path}/preapproved", json={"preapproved": True}, headers=OWN)
+        shown = (await admin.get(path)).json()
+    assert refused.status_code == 403, "only an admin pre-approves"
+    assert set_on.status_code == 200 and set_on.json()["preapproved"] is True
+    assert (shown["needs_yes"], shown["can"]["admin"]) == (False, True)
 
 
 async def test_only_an_admin_sets_a_tool_s_level(
@@ -205,38 +219,36 @@ async def test_only_an_admin_sets_a_tool_s_level(
             await store.note_tools(
                 session, tenant_id=owner.tenant_id, connection_id=uuid.UUID(conn["id"]),
                 listed=[
-                    store.ToolNote("get_page", "d1", "read", {"description": "Read a page"}),
-                    store.ToolNote("delete_page", "d2", "change", {}),
+                    store.ToolNote("get_page", "read", {"description": "Read a page"}),
+                    store.ToolNote("delete_page", "change", {}),
                 ],
             )  # fmt: skip
         path = f"{BASE}/{conn['id']}"
 
-        async def tools() -> dict[str, tuple[str, str | None, str | None]]:
-            shown = (await member.get(path)).json()["tools"]
-            return {t["name"]: (t["kind"], t["level"], t["suggested"]) for t in shown}
+        async def tools() -> dict[str, tuple[str, str, bool]]:
+            shown = (await admin.get(path)).json()["tools"]
+            return {t["name"]: (t["kind"], t["level"], t["default"]) for t in shown}
 
-        waiting = await tools()
+        by_default = await tools()
         for level in ("none", "ask", "full"):
             refused = await member.put(
                 f"{path}/tools", json={"levels": {"get_page": level}}, headers=OWN
             )
             assert refused.status_code == 403, f"{level}: who added it is no admin"
-        assert await tools() == waiting
+        assert await tools() == by_default
         for name, level in (("get_page", "ask"), ("delete_page", "full"), ("get_page", "none")):
-            saved = await admin.put(
-                f"{path}/tools", json={"levels": {name: level}, "seen": ["d1", "d2"]}, headers=OWN
-            )
-            assert (saved.status_code, saved.json()[0]["level"]) == (200, level), saved.text
+            saved = await admin.put(f"{path}/tools", json={"levels": {name: level}}, headers=OWN)
+            assert saved.status_code == 200, saved.text
         odd = await admin.put(
-            f"{path}/tools", json={"levels": {"get_page": "allowed"}, "seen": ["d1"]}, headers=OWN
+            f"{path}/tools", json={"levels": {"get_page": "allowed"}}, headers=OWN
         )
         after = await tools()
-    assert waiting == {
-        "get_page": ("read", None, "full"),
-        "delete_page": ("change", None, "ask"),
-    }, "each waits, with the level an approval gives it"
+    assert by_default == {
+        "get_page": ("read", "full", True),
+        "delete_page": ("change", "ask", True),
+    }, "a tool has a level from the start, and says it is the default"
     assert odd.status_code == 422, odd.text
-    assert after == {"get_page": ("read", "none", None), "delete_page": ("change", "full", None)}
+    assert after == {"get_page": ("read", "none", False), "delete_page": ("change", "full", False)}
 
 
 async def test_a_member_cannot_read_a_connection_they_neither_added_nor_reach(
@@ -288,7 +300,7 @@ async def test_a_write_is_recorded(
     rows = [(e.tool_name, e.outcome, e.reason) for e in reversed(events)]
     assert rows == [
         ("panel:connection_change", "allowed", "add:done"),
-        ("panel:connection_change", "allowed", "share:waiting"),
+        ("panel:connection_change", "allowed", "share:done"),
     ], rows
 
 

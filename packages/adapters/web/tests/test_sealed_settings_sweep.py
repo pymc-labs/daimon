@@ -160,12 +160,6 @@ _HOOK = (
 _PAGE = "an artifact page, not a channel or an agent's settings"
 EXEMPT: dict[str, str] = {
     "POST /auth/logout": ("signs the caller out"),
-    "POST /api/routines/{routine_id}/uses/{connection_id}/stop": (
-        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
-    ),
-    "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": (
-        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
-    ),
     "POST /auth/{provider_id}/connect": ("links the caller's own sign-in"),
     "DELETE /api/me/accounts/{key}": ("a person's own data, not a channel or an agent's settings"),
     "POST /api/workspaces/switch": ("switches the caller's own workspace"),
@@ -314,13 +308,11 @@ EXEMPT: dict[str, str] = {
     "POST /api/integrations/connections/asked/{request_id}": (
         "the reader's own request, whose agent and channel the chat fixed when it asked"
     ),
-    "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
     "PUT /api/integrations/connections/messages/{kind}": (
         "the reader's own choice of the private messages they get"
     ),
     "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
     "DELETE /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
-    "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/key": _CONNECTION,
     "POST /api/integrations/connections/{connection_id}/pause": _CONNECTION,
@@ -330,11 +322,14 @@ EXEMPT: dict[str, str] = {
     "POST /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/outside": _CONNECTION,
-    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": (
-        "the reader's own yes to one agent, taken back"
+    "POST /api/integrations/connections/{connection_id}/approval": (
+        "the reader's own yes to a connection, given"
     ),
+    "DELETE /api/integrations/connections/{connection_id}/approval": (
+        "the reader's own yes to a connection, taken back"
+    ),
+    "PUT /api/integrations/connections/{connection_id}/preapproved": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/tools": _CONNECTION,
-    "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": _CONNECTION,
     "POST /api/invites/{token}/accept": ("a person accepts their own invite"),
     "PATCH /api/admin/people/{person_id}": ("workspace level: no channel and no agent (people)"),
     "POST /api/admin/people/{person_id}/link": (
