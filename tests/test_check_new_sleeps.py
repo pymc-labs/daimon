@@ -164,7 +164,7 @@ def test_changed_wait_limit_is_new(repo: Path) -> None:
 
 
 def test_reindented_existing_wait_is_not_blamed_for_duplicate(repo: Path) -> None:
-    old = HEADER + "    if True:\n        time.sleep(1)\n"
+    old = HEADER + "    time.sleep(1)\n"
     commit(repo, {TEST: old})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     new = HEADER + "    time.sleep(1)\n    if True:\n        time.sleep(1)\n"
@@ -311,6 +311,63 @@ def test_helper_called_outside_stopped_clock_is_reported(repo: Path) -> None:
     assert result.returncode == 1, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        (
+            "async def test_first():\n"
+            "    async def slow():\n        await asyncio.sleep(5)\n"
+            "    with stopped_clock():\n        await slow()\n"
+            "async def test_second():\n"
+            "    async def slow():\n        await asyncio.sleep(5)\n"
+            "    await slow()\n"
+        ),
+        (
+            "async def fetch():\n    await asyncio.sleep(5)\n"
+            "class Obj:\n"
+            "    async def fetch(self):\n        await asyncio.sleep(5)\n"
+            "async def test_clock():\n"
+            "    with stopped_clock():\n        await fetch()\n"
+            "    await Obj().fetch()\n"
+        ),
+        (
+            "async def slow():\n    await asyncio.sleep(5)\n"
+            "async def test_clock():\n"
+            "    with stopped_clock():\n        await slow()\n"
+            "    run_callback(slow)\n"
+        ),
+        (
+            "async def slow():\n    await asyncio.sleep(5)\n"
+            "async def test_clock(monkeypatch):\n"
+            "    with stopped_clock():\n        await slow()\n"
+            "    monkeypatch.setattr(target, 'slow', slow)\n"
+        ),
+    ],
+)
+def test_uncertain_helper_references_are_reported(repo: Path, body: str) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(
+        repo,
+        {TEST: "import asyncio\nfrom daimon.testing.stopped_clock import stopped_clock\n" + body},
+    )
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+
+
+def test_collected_test_is_not_a_private_helper(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "import asyncio\nfrom daimon.testing.stopped_clock import stopped_clock\n"
+        "async def test_slow():\n    await asyncio.sleep(5)\n"
+        "async def test_clock():\n"
+        "    with stopped_clock():\n        await test_slow()\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
 def test_stopped_clock_fixture_exempts_test_body(repo: Path) -> None:
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     body = (
@@ -327,6 +384,93 @@ def test_stopped_clock_fixture_exempts_test_body(repo: Path) -> None:
     commit(repo, {TEST: body})
     result = check(repo, base, blocking=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        (
+            "@pytest.fixture\n"
+            "def clock():\n"
+            "    with stopped_clock():\n"
+            "        def nested():\n            yield\n"
+            "    return nested()\n"
+            "async def test_clock(clock):\n    await asyncio.sleep(5)\n"
+        ),
+        (
+            "@pytest.fixture\n"
+            "def clock(choice):\n"
+            "    if choice:\n"
+            "        with stopped_clock():\n            yield\n"
+            "    else:\n        yield\n"
+            "async def test_clock(clock):\n    await asyncio.sleep(5)\n"
+        ),
+        (
+            "class First:\n"
+            "    @pytest.fixture\n"
+            "    def clock(self):\n"
+            "        with stopped_clock():\n            yield\n"
+            "class TestSecond:\n"
+            "    async def test_clock(self, clock):\n        await asyncio.sleep(5)\n"
+        ),
+    ],
+)
+def test_uncertain_fixture_context_is_reported(repo: Path, body: str) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(
+        repo,
+        {
+            TEST: "import asyncio\nimport pytest\nfrom daimon.testing.stopped_clock import stopped_clock\n"
+            + body
+        },
+    )
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+
+
+def test_class_fixture_overrides_module_clock_fixture(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "import asyncio\nimport pytest\n"
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "@pytest.fixture\ndef clock():\n    with stopped_clock():\n        yield\n"
+        "class TestDifferentClock:\n"
+        "    @pytest.fixture\n    def clock(self):\n        yield\n"
+        "    async def test_wait(self, clock):\n        await asyncio.sleep(5)\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+
+
+@pytest.mark.parametrize("parameter", ["*, clock", "clock, /"])
+def test_stopped_clock_fixture_parameter_kinds(repo: Path, parameter: str) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "import asyncio\nimport pytest\n"
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "@pytest.fixture\ndef clock():\n    with stopped_clock():\n        yield\n"
+        f"async def test_clock({parameter}):\n    await asyncio.sleep(5)\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_wait_in_default_argument_is_reported(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: "import time\ndef test_clock(value=time.sleep(1)):\n    pass\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
+def test_wait_in_decorator_is_reported(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: "import time\n@mark(time.sleep(1))\ndef test_clock():\n    pass\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
 
 
 def test_synchronous_sleep_inside_stopped_clock_is_still_real(repo: Path) -> None:

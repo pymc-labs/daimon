@@ -17,6 +17,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from check_test_patches import dotted, imports
 
@@ -47,9 +48,10 @@ class Finding:
     path: str
     line: int
     end_line: int
-    source: str
     kind: str
     match: str
+    scope: tuple[str, ...]
+    indent: int
 
 
 def git(root: Path, *args: str) -> str:
@@ -85,7 +87,7 @@ def is_test(path: str) -> bool:
 
 def number(node: ast.expr) -> int | float | None:
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-        return node.value
+        return cast(int | float, node.value)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         value = number(node.operand)
         if value is not None:
@@ -106,8 +108,12 @@ def scan(path: str, source: str) -> list[Finding]:
         return []  # Python syntax is checked separately by ruff.
     lines = source.splitlines()
     bindings = imports(tree, "", False)
-    owned: list[tuple[Finding, str | None]] = []
-    usages: dict[str, list[tuple[str | None, bool]]] = {}
+    function_type = (ast.FunctionDef, ast.AsyncFunctionDef)
+    scope_type = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    owned: list[tuple[Finding, ast.FunctionDef | ast.AsyncFunctionDef | None]] = []
+    usages: dict[
+        ast.FunctionDef | ast.AsyncFunctionDef, list[tuple[ast.AST | None, bool, bool]]
+    ] = {}
 
     def resolved(node: ast.expr) -> str:
         raw = dotted(node)
@@ -115,11 +121,50 @@ def scan(path: str, source: str) -> list[Finding]:
         bound = bindings.get(first, "")
         return f"{bound}.{rest}" if bound and rest else bound
 
-    functions = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    class Bindings(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.names: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None] = {}
+
+        def bind(self, name: str, node: ast.FunctionDef | ast.AsyncFunctionDef | None) -> None:
+            if name in self.names:
+                self.names[name] = None
+            else:
+                self.names[name] = node
+
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.bind(node.name, node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.visit_FunctionDef(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.bind(node.name, None)
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                self.bind(node.id, None)
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for alias in node.names:
+                self.bind(alias.asname or alias.name.partition(".")[0], None)
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            for alias in node.names:
+                self.bind(alias.asname or alias.name, None)
+
+    scope_bindings: dict[ast.AST, dict[str, ast.FunctionDef | ast.AsyncFunctionDef | None]] = {}
+    for scope in (node for node in ast.walk(tree) if isinstance(node, scope_type)):
+        collector = Bindings()
+        if isinstance(scope, function_type):
+            for parameter in (*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs):
+                collector.bind(parameter.arg, None)
+            if scope.args.vararg:
+                collector.bind(scope.args.vararg.arg, None)
+            if scope.args.kwarg:
+                collector.bind(scope.args.kwarg.arg, None)
+        for statement in scope.body:
+            collector.visit(statement)
+        scope_bindings[scope] = collector.names
 
     def clock_context(node: ast.With | ast.AsyncWith) -> bool:
         return any(
@@ -139,45 +184,142 @@ def scan(path: str, source: str) -> list[Finding]:
         class YieldsUnderClock(ast.NodeVisitor):
             def __init__(self) -> None:
                 self.stopped = False
-                self.found = False
+                self.yields = 0
+                self.unsafe = False
 
-            def visit_With(self, context: ast.With | ast.AsyncWith) -> None:
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                pass
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self.visit_FunctionDef(node)
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                pass
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                pass
+
+            def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+                for item in node.items:
+                    self.visit(item.context_expr)
+                    if item.optional_vars:
+                        self.visit(item.optional_vars)
                 before = self.stopped
-                self.stopped |= clock_context(context)
-                for statement in context.body:
+                self.stopped |= clock_context(node)
+                for statement in node.body:
                     self.visit(statement)
                 self.stopped = before
 
-            visit_AsyncWith = visit_With
+            def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+                self.visit_With(node)
 
-            def visit_Yield(self, value: ast.Yield | ast.YieldFrom) -> None:
-                self.found |= self.stopped
+            def visit_Yield(self, node: ast.Yield | ast.YieldFrom) -> None:
+                self.yields += 1
+                self.unsafe |= not self.stopped
 
-            visit_YieldFrom = visit_Yield
+            def visit_YieldFrom(self, node: ast.YieldFrom) -> None:
+                self.visit_Yield(node)
+
+            def visit_Return(self, node: ast.Return) -> None:
+                self.unsafe = True
 
         visitor = YieldsUnderClock()
         for statement in node.body:
             visitor.visit(statement)
-        return visitor.found
+        return visitor.yields > 0 and not visitor.unsafe
 
-    clock_fixtures = {name for name, node in functions.items() if stopped_fixture(node)}
+    clock_fixtures = {
+        node for node in ast.walk(tree) if isinstance(node, function_type) and stopped_fixture(node)
+    }
 
     class Calls(ast.NodeVisitor):
         def __init__(self) -> None:
             self.clock_stopped = False
-            self.owner: str | None = None
+            self.scopes: list[ast.AST] = [tree]
+            self.awaited_call: ast.Call | None = None
+
+        def owner(self) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+            return next(
+                (scope for scope in reversed(self.scopes) if isinstance(scope, function_type)), None
+            )
+
+        def helper(self, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+            for scope in reversed(self.scopes):
+                if isinstance(scope, ast.ClassDef) and self.owner() is not None:
+                    continue  # Method bodies do not close over their class namespace.
+                names = scope_bindings[scope]
+                if name in names:
+                    candidate = names[name]
+                    if (
+                        isinstance(scope, ast.ClassDef)
+                        or candidate is None
+                        or candidate.name.startswith("test_")
+                        or candidate.decorator_list
+                    ):
+                        return None
+                    return candidate
+            return None
+
+        def fixture_for(self, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+            parent = self.scopes[-1]
+            for scope in (parent, tree) if parent is not tree else (tree,):
+                names = scope_bindings[scope]
+                if name in names:
+                    return names[name]
+            return None
 
         def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            before_owner, before_clock = self.owner, self.clock_stopped
-            self.owner = node.name
-            self.clock_stopped = node.name.startswith("test_") and bool(
-                {arg.arg for arg in node.args.args} & clock_fixtures
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            self.visit(node.args)
+            if node.returns:
+                self.visit(node.returns)
+            before_clock = self.clock_stopped
+            parameters = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            self.clock_stopped = (
+                node.name.startswith("test_")
+                and isinstance(self.scopes[-1], (ast.Module, ast.ClassDef))
+                and any(
+                    self.fixture_for(parameter.arg) in clock_fixtures for parameter in parameters
+                )
             )
+            self.scopes.append(node)
             for statement in node.body:
                 self.visit(statement)
-            self.owner, self.clock_stopped = before_owner, before_clock
+            self.scopes.pop()
+            self.clock_stopped = before_clock
 
-        visit_AsyncFunctionDef = visit_FunctionDef
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.visit_FunctionDef(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            for base in node.bases:
+                self.visit(base)
+            for keyword in node.keywords:
+                self.visit(keyword.value)
+            self.scopes.append(node)
+            for statement in node.body:
+                self.visit(statement)
+            self.scopes.pop()
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            self.visit(node.args)
+            before = self.clock_stopped
+            self.clock_stopped = False
+            self.visit(node.body)
+            self.clock_stopped = before
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, ast.Load) and (helper := self.helper(node.id)) is not None:
+                usages.setdefault(helper, []).append((None, False, False))
+
+        def visit_Await(self, node: ast.Await) -> None:
+            before = self.awaited_call
+            self.awaited_call = node.value if isinstance(node.value, ast.Call) else None
+            self.visit(node.value)
+            self.awaited_call = before
 
         def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
@@ -190,27 +332,41 @@ def scan(path: str, source: str) -> list[Finding]:
                 self.visit(statement)
             self.clock_stopped = before
 
-        visit_AsyncWith = visit_With
+        def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+            self.visit_With(node)
 
-        def visit_Call(self, call: ast.Call) -> None:
-            name = resolved(call.func)
-            if isinstance(call.func, ast.Name) and call.func.id in functions:
-                usages.setdefault(call.func.id, []).append((self.owner, self.clock_stopped))
+        def visit_Call(self, node: ast.Call) -> None:
+            name = resolved(node.func)
+            if (
+                isinstance(node.func, ast.Name)
+                and (helper := self.helper(node.func.id)) is not None
+            ):
+                directly_run = (
+                    not isinstance(helper, ast.AsyncFunctionDef) or self.awaited_call is node
+                )
+                usages.setdefault(helper, []).append(
+                    (self.owner(), directly_run, self.clock_stopped)
+                )
+            else:
+                self.visit(node.func)
             if (not self.clock_stopped or name == "time.sleep") and name in _SLEEPS:
-                delay = argument(call, 0, ("delay", "seconds"))
+                delay = argument(node, 0, ("delay", "seconds"))
                 if delay is not None and not (
                     isinstance(delay, ast.Constant)
                     and type(delay.value) in (int, float)
                     and delay.value == 0
                 ):
-                    self.add(call, name, delay)
+                    self.add(node, name, delay)
             elif not self.clock_stopped and name in _LIMITS:
                 position, keywords = _LIMITS[name]
-                limit = argument(call, position, keywords)
+                limit = argument(node, position, keywords)
                 value = number(limit) if limit is not None else None
-                if value is not None and 0 < value < 10:
-                    self.add(call, name, limit)
-            self.generic_visit(call)
+                if limit is not None and value is not None and 0 < value < 10:
+                    self.add(node, name, limit)
+            for value in node.args:
+                self.visit(value)
+            for keyword in node.keywords:
+                self.visit(keyword.value)
 
         def add(self, call: ast.Call, name: str, timing: ast.expr) -> None:
             if not any(_OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]):
@@ -219,22 +375,33 @@ def scan(path: str, source: str) -> list[Finding]:
                         Finding(
                             path,
                             call.lineno,
-                            call.end_lineno,
-                            ast.unparse(call),
+                            call.end_lineno or call.lineno,
                             name,
                             ast.unparse(timing),
+                            tuple(
+                                scope.name
+                                for scope in self.scopes
+                                if isinstance(
+                                    scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                                )
+                            ),
+                            len(lines[call.lineno - 1]) - len(lines[call.lineno - 1].lstrip()),
                         ),
-                        self.owner,
+                        self.owner(),
                     )
                 )
 
     Calls().visit(tree)
-    exempt_helpers: set[str] = set()
+    exempt_helpers: set[ast.FunctionDef | ast.AsyncFunctionDef] = set()
     while True:
         newly_exempt = {
-            name
-            for name, sites in usages.items()
-            if sites and all(stopped or owner in exempt_helpers for owner, stopped in sites)
+            helper
+            for helper, sites in usages.items()
+            if sites
+            and all(
+                direct and (stopped or (owner in exempt_helpers and owner is not helper))
+                for owner, direct, stopped in sites
+            )
         } - exempt_helpers
         if not newly_exempt:
             break
@@ -299,20 +466,60 @@ def added(root: Path, base: str, head: str) -> list[Finding]:
         ).splitlines()
         if is_test(path)
     ]
-    old = Counter(
-        (item.match, item.kind) for path in paths for item in scan(path, read(root, base, path))
-    )
+    old_by_path = {path: scan(path, read(root, base, path)) for path in paths}
+    old = Counter((item.match, item.kind) for items in old_by_path.values() for item in items)
     ranges = added_ranges(root, base, head, paths)
+    new_by_path = {path: scan(path, read(root, head, path)) for path in paths}
+    paired: set[Finding] = set()
+    forced: list[Finding] = []
+    for path in paths:
+        calls = [(item, added_line(item, ranges.get(path, []))) for item in new_by_path[path]]
+        for previous in old_by_path[path]:
+            key = (previous.match, previous.kind)
+            if old[key] == 0:
+                continue
+            moved = next(
+                (
+                    item
+                    for item, line in calls
+                    if line is not None
+                    and item not in paired
+                    and (item.match, item.kind, item.scope) == (*key, previous.scope)
+                    and item.indent > previous.indent
+                ),
+                None,
+            )
+            if moved is None:
+                continue
+            duplicate = next(
+                (
+                    item
+                    for item, line in calls
+                    if line is None
+                    and item not in paired
+                    and (item.match, item.kind, item.scope) == (*key, previous.scope)
+                    and item.indent == previous.indent
+                    and item.line < moved.line
+                ),
+                None,
+            )
+            if duplicate is not None:
+                # Git may align the new duplicate with the old line, then blame the reindent.
+                old[key] -= 1
+                paired.update((moved, duplicate))
+                forced.append(duplicate)
     changed: list[tuple[Finding, int]] = []
     for path in paths:
-        for item in scan(path, read(root, head, path)):
+        for item in new_by_path[path]:
+            if item in paired:
+                continue
             line = added_line(item, ranges.get(path, []))
             if line is None:
                 if old[(item.match, item.kind)] > 0:
                     old[(item.match, item.kind)] -= 1
             else:
                 changed.append((item, line))
-    found: list[Finding] = []
+    found = forced.copy()
     for item, line in changed:
         key = (item.match, item.kind)
         if old[key] > 0:
