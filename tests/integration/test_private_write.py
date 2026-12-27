@@ -91,6 +91,7 @@ from daimon.core.turn_origin import turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -316,7 +317,7 @@ async def _card_turn(
     world.own_connector_call = True
     world.next_stream = _asks(world, tool, arguments, times=times)
     message = http.says("Save this change", 730000000000000090 + suffix)
-    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+    async with hang_limit("the private write approval"), asyncio.TaskGroup() as tasks:
         turn = tasks.create_task(cog.on_message(message))
         ready = tasks.create_task((shown or http.enabled).wait())
         await asyncio.wait({turn, ready}, return_when=asyncio.FIRST_COMPLETED)

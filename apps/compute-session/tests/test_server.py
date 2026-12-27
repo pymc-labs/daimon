@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import os
 import signal
@@ -17,6 +16,7 @@ import uvicorn
 from compute_session import __main__ as entry
 from compute_session import server, tools
 from compute_session.server import create_app
+from daimon.testing.hang_limit import hang_limit
 from pydantic import JsonValue
 
 from .conftest import HEADERS, TOKEN, URL, Call
@@ -287,7 +287,7 @@ async def test_run_bash_reports_an_end_by_signal_as_a_shell_does(
 
 
 async def test_run_bash_stops_a_command_and_its_children_at_the_timeout() -> None:
-    async with asyncio.timeout(30):
+    async with hang_limit("the compute command to finish"):
         result = await tools.run_bash("sleep 60 & echo $!; wait", timeout_s=0.2)
     assert isinstance(result["stdout"], str)
     child = int(result["stdout"])
@@ -306,7 +306,7 @@ async def test_run_bash_stops_a_command_and_its_children_at_the_timeout() -> Non
 
 async def test_run_bash_returns_when_the_shell_ends_not_when_its_output_closes(tool: Call) -> None:
     """A child left running with the output pipe open must not hold the call until the timeout."""
-    async with asyncio.timeout(30):
+    async with hang_limit("the compute command to finish"):
         result = await tool("run_bash", {"command": "sleep 30 & echo $!", "timeout_s": 20})
     assert isinstance(result["stdout"], str)
     child = int(result["stdout"])

@@ -9,6 +9,7 @@ from threading import Event
 
 import httpx
 import pytest
+from daimon.testing.hang_limit import hang_limit
 from daimon_harness.errors import HarnessError
 from daimon_harness.journal import ConflictError, Journal
 from daimon_harness.runtime import TurnContext
@@ -253,7 +254,10 @@ async def test_slow_sqlite_does_not_block_event_loop(tmp_path: Path) -> None:
         assert release.wait(30), "the event loop did not run while I/O was blocked"
 
     try:
-        async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        async with (
+            hang_limit("the journal write to enter blocked I/O"),
+            asyncio.TaskGroup() as tasks,
+        ):
             waiting = tasks.create_task(supervisor.io(blocked_io))
             try:
                 await entered.wait()
