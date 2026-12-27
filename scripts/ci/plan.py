@@ -255,12 +255,12 @@ MATRICES: dict[str, list[Leg]] = {
         *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
         # This suite has had intermittent failures in the database job.
         *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
+        *_shards("slack", 1, "packages/adapters/slack", **{"fetch-depth": 1}),
     ],
     "pytest-db-settled": [
         *(
             leg
             for suite, paths in (
-                ("slack", "packages/adapters/slack"),
                 ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
@@ -276,9 +276,9 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "eval-sandbox", "paths": "apps/eval-sandbox"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
+        {"suite": "door", "paths": "packages/door"},
     ],
     "pytest-light-settled": [
-        {"suite": "door", "paths": "packages/door"},
         {"suite": "mux", "paths": "packages/mux"},
     ],
 }

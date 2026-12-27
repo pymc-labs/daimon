@@ -122,20 +122,20 @@ def test_unknown_base_or_root_file_runs_everything() -> None:
 
 
 def test_prose_runs_only_the_door() -> None:
-    assert _tests(["README.md", "CHANGELOG.md"]) == ({"door"}, {"pytest-light-settled"})
+    assert _tests(["README.md", "CHANGELOG.md"]) == ({"door"}, {"pytest-light"})
 
 
 def test_a_docs_page_runs_the_tests_that_read_the_docs() -> None:
     suites, jobs = _tests(["docs/self-hosting.md"])
     assert suites == {"core", "parity", "door"}, "the docs knowledge and parity tests"
-    assert jobs == {"pytest-db", "pytest-light-settled"}
+    assert jobs == {"pytest-db", "pytest-light"}
 
 
 def test_delete_place_names_runs_both_readers() -> None:
     paths = ["web/src/mock/fixtures/delete-place-names.json"]
     suites, jobs = _tests(paths)
     assert suites == {"spa", "web", "door"}
-    assert jobs == {"web", "pytest-db-settled", "pytest-light-settled"}
+    assert jobs == {"web", "pytest-db-settled", "pytest-light"}
     legs = json.loads(plan.plan_tests(paths)["pytest-db-settled"])["include"]
     assert [leg["suite"] for leg in legs] == ["web"]
 
@@ -148,7 +148,7 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
         "lint",
         "pytest-db",
         "pytest-db-settled",
-        "pytest-light-settled",
+        "pytest-light",
         "shard-check",
         "docker-build",
         "image-smoke",
@@ -158,13 +158,13 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
     assert [leg["suite"] for leg in legs["pytest-db"]] == ["parity"]
     assert [leg["suite"] for leg in legs["pytest-db-settled"]] == ["web"]
-    assert legs["pytest-light-settled"] == [{"suite": "door", "paths": "packages/door"}]
+    assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 
 
 def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
     suites, jobs = _tests([".github/workflows/deploy.yml", "tests/test_ci_plan.py"])
     assert suites == {"core", "lint", "shard-check", "door"}
-    assert jobs == {"lint", "pytest-db", "pytest-light-settled", "shard-check"}
+    assert jobs == {"lint", "pytest-db", "pytest-light", "shard-check"}
     legs = json.loads(plan.plan_tests([".github/workflows/deploy.yml"])["pytest-db"])["include"]
     assert {leg["suite"] for leg in legs} == {"core"}
 
@@ -206,11 +206,11 @@ def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
     _, jobs = _tests(["packages/adapters/slack/daimon/adapters/slack/app.py"])
     assert "migration-upgrade" not in jobs
     _, jobs = _tests(["scripts/ci/migration_upgrade.py"])
-    assert jobs == {"lint", "migration-upgrade", "pytest-light-settled"}
+    assert jobs == {"lint", "migration-upgrade", "pytest-light"}
     _, jobs = _tests(["tests/simulated/test_discord.py"])
     assert "image-smoke" in jobs
     _, jobs = _tests(["scripts/ci/image_tls_check.py"])
-    assert jobs == {"lint", "docker-build", "image-smoke", "pytest-db", "pytest-light-settled"}, (
+    assert jobs == {"lint", "docker-build", "image-smoke", "pytest-db", "pytest-light"}, (
         "the check's own test"
     )
 
@@ -1035,8 +1035,8 @@ def _junit(root: Path, reports: dict[str, tuple[int, int]]) -> Path:
         (["README.md"], {}, {"door": (9, 9)}, ["door was selected and ran no test"]),
         (["README.md"], {}, {"door": (1, 2)}, ["door was selected and ran no test"]),
         (["README.md"], {}, {}, ["door was selected and ran no test"]),
-        (["README.md"], {"pytest-light-settled": "cancelled"}, {"door": (9, 0)},
-         ["pytest-light-settled was selected and ended cancelled"]),
+        (["README.md"], {"pytest-light": "cancelled"}, {"door": (9, 0)},
+         ["pytest-light was selected and ended cancelled"]),
         (["README.md"], {"pytest-db": "skipped"}, {"door": (9, 0)}, []),
         (["README.md"], {"changes": "failure"}, {},
          ["changes ended failure, so nobody knows which tests were needed"]),
@@ -1121,7 +1121,7 @@ def test_tests_ran_cli_reports_totals_in_the_job_summary(
     summary.write_text("Earlier summary\n")
     needs = {
         "changes": {"result": "success", "outputs": outputs},
-        "pytest-light-settled": {"result": "success" if with_report else "skipped"},
+        "pytest-light": {"result": "success" if with_report else "skipped"},
     }
     result = subprocess.run(
         [sys.executable, str(_ROOT / "scripts/ci/tests_ran.py"), str(tmp_path)],
@@ -1152,11 +1152,11 @@ def test_tests_ran_cli_reports_bad_xml_alongside_other_findings(tmp_path: Path, 
         "changes": {
             "result": "success",
             "outputs": {
-                "jobs": '["pytest-light-settled", "pytest-db"]',
+                "jobs": '["pytest-light", "pytest-db"]',
                 "suites": '["door", "core"]',
             },
         },
-        "pytest-light-settled": {"result": "success"},
+        "pytest-light": {"result": "success"},
         "pytest-db": {"result": "skipped"},
     }
     result = subprocess.run(
