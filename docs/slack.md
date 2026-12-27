@@ -126,7 +126,7 @@ files of 20 MiB each, and a caption is required.
 A `.md` or `.zip` attached in a message can become a skill through
 `add_skill`, after the person approves a confirmation card. The card appears
 only when
-[`DAIMON_TOOL_SAFETY__ENABLED`](configuration.md#daimon_tool_safety__enabled)
+[`DAIMON_FEATURES__TOOL_SAFETY`](features.md#tool-safety)
 is on. Otherwise use the setup panel's **Add skill** form, which accepts pasted
 text only.
 

@@ -152,7 +152,7 @@ class TurnDeps:
     # `DAIMON_PROVIDER_DAILY_CEILING_USD__*`: each provider's daily spend across every
     # tenant. None (a bundle built by hand) checks nothing.
     provider_ceiling: ProviderCeiling | None = None
-    # `DAIMON_MCP_CONTEXT__ENABLED`: asks the agent's MCP servers about each chat
+    # `DAIMON_FEATURES__MCP_BRIEFING`: asks the agent's MCP servers about each chat
     # message (`daimon.core.turn.mcp_context`). None asks nothing.
     turn_context: TurnContextFetch | None = None
     # The same for connections named for an agent. None asks none.
