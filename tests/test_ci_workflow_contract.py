@@ -532,7 +532,7 @@ def test_staging_deploys_at_the_merge_and_only_tested_images_reach_production() 
     assert mark["if"] == (
         f"always() && {main} && needs.deploy-staging.outputs.superseded != 'true'"
     )
-    assert mark["environment"] == "staging"
+    assert mark["environment"] == {"name": "staging", "deployment": False}
     # The refusal comes first; a failed step stops the job before the tags.
     runs = [step.get("run") for step in mark["steps"]]
     decide = runs.index("python3 scripts/ci/promotable.py")

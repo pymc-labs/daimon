@@ -1194,7 +1194,9 @@ jobs:
     if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != '' && needs.deploy-staging.outputs.superseded != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: staging  # Google accepts only a job of this environment as staging's deployer
+    environment:  # Google accepts only a job of this environment as staging's deployer
+      name: staging
+      deployment: false  # it deploys nothing, so GitHub lists no deployment
     permissions:
       contents: read
       id-token: write
