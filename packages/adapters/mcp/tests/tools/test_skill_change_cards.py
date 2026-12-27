@@ -1461,7 +1461,6 @@ _NOT_READ = {
     "agent_chat.register_agent_chat_tools",
     "agent_company_data.register_agent_company_data_tools",
     "artifacts.register_hub_artifact_tools",
-    "evals.register_eval_tools",
     "hub.register_hub_tools",
     "media.register_upload_tool",
     "repo_memory.register_repo_memory_tools",
