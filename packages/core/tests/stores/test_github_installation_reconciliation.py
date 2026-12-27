@@ -10,10 +10,11 @@ from daimon.core._models import GitHubAppInstallation, GitHubInstallationReconci
 from daimon.core.stores import github_app_installations as installation_store
 from daimon.core.stores import github_installation_reconciliation as store
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
-from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from ..conftest import wait_for_pg_blocker
 
 
 async def test_github_app_refresh_intersects_confirmation_and_tracks_lifecycle(
@@ -309,6 +310,7 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
         )
     assert job is not None
     installation_locked, worker_started = asyncio.Event(), asyncio.Event()
+    worker_pid: list[int] = []
 
     async def confirm() -> None:
         async with sessions.begin() as session:
@@ -321,24 +323,17 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
                 repository_selection="selected",
                 suspended_at=None,
             )
-            installation_locked.set()
             pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            installation_locked.set()
             await worker_started.wait()
-            async with sessions() as watcher:
-
-                async def worker_is_blocked() -> bool:
-                    return bool(
-                        await watcher.scalar(
-                            text(
-                                "SELECT count(*) FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))"
-                            ),
-                            {"p": pid},
-                        )
-                    )
-
-                assert await eventually(worker_is_blocked), (
-                    "reconciliation never waited for confirmation"
-                )
+            await wait_for_pg_blocker(
+                sessions,
+                blocker=pid,
+                waiter=worker_pid[0],
+                work=worker,
+                boundary="reconciliation waiting for confirmation",
+            )
             assert await store.enqueue(
                 session,
                 installation_id=installation_id,
@@ -351,6 +346,9 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
     async def reconcile() -> bool:
         await installation_locked.wait()
         async with sessions.begin() as session:
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            worker_pid.append(pid)
             worker_started.set()
             return await store.finish(
                 session,
@@ -362,7 +360,10 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
             )
 
     async with hang_limit("installation confirmation and reconciliation"):
-        confirmed, finished = await asyncio.gather(confirm(), reconcile())
+        async with asyncio.TaskGroup() as tasks:
+            worker = tasks.create_task(reconcile())
+            confirmation = tasks.create_task(confirm())
+        confirmed, finished = confirmation.result(), worker.result()
     assert confirmed is None and not finished
     async with sessions() as session:
         current = await store.get(session, installation_id=installation_id)
