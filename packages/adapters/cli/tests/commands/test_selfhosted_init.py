@@ -311,7 +311,10 @@ def test_init_names_its_team_when_it_logs_the_models_it_skips(cli_db, harness):
         for line in _plain(result.stderr).splitlines()
         if "selfhosted.catalog_items_skipped" in line
     ]
-    assert "[info" in skipped and f"tenant_id={tenant}" in skipped
+    assert re.search(
+        rf"\[info\s*\]\s+selfhosted\.catalog_items_skipped\b.*\btenant_id={re.escape(str(tenant))}(?:\s|$)",
+        skipped,
+    ), skipped
 
 
 def test_init_says_that_the_harness_certificate_does_not_verify(cli_db, monkeypatch):

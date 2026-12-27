@@ -435,7 +435,8 @@ async def test_delivery_posts_abort_notice_once_per_thread_and_logs_once_per_wor
     assert [
         event["event"]
         for event in logs
-        if event["event"].startswith("slack.output_delivery.") and event["log_level"] == "warning"
+        # The shared sweep logs its own abort warning in this test; every other warning counts.
+        if event["log_level"] == "warning" and event["event"] != "output_delivery.aborted"
     ] == ["slack.output_delivery.unavailable"]
 
 
