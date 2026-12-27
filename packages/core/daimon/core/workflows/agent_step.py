@@ -145,7 +145,7 @@ from daimon.core.workflows.step_calls import (
     outcome_of,
 )
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
-from daimon.core.workflows.taint import SkillPin
+from daimon.core.workflows.taint import SkillPin, named_tools
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -963,8 +963,7 @@ async def running_step_limits(
     test = work.run.mode == "test"
     async with sm() as s:
         said = (await waits.yeses(s, work.step.id)).tools
-    listed = node.tools if isinstance(node.tools, list) else []
-    approved = said | {tool for tool in listed if preapproved(node, tool)}
+    approved = said | {tool for tool in named_tools(node) if preapproved(node, tool)}
     policy = step_policy(settings.tool_safety, node.writes, scopes, test=test, more=said)
     tools = tools_of(node, other_tools_of(work.spec, node))
     return StepLimits(work, policy, tools, frozenset() if test else approved)

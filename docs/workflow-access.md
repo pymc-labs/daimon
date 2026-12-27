@@ -29,8 +29,9 @@ next step once the workflow is paused, archived or deleted, or its publisher lea
 
 An Agent step's `tools` lists the tools it may use, as `server/tool`, and its `writes` says
 which of them may change things. Publishing approves each listed tool that `writes` allows,
-so a call to it asks nobody, even at Ask first. It still does not run at No access, on a
-paused connection, or once whoever published lost access. A test run changes nothing.
+so a call to it asks nobody, even at Ask first. A step without `tools` has each tool approved
+that `writes` allows by name. An approved tool still does not run at No access, on a paused
+connection, or once whoever published lost access. A test run changes nothing.
 
 `other_tools` says what a call to any other tool does, Daimon's own tools included. Set it on
 a step, or for every step under `defaults`:

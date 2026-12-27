@@ -8,13 +8,14 @@ from typing import Any, get_args
 
 import pytest
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows.spec import Spec, Trigger, WriteScope, parse_spec
+from daimon.core.workflows.spec import AgentNode, Spec, Trigger, WriteScope, parse_spec
 from daimon.core.workflows.taint import untrusted
 from daimon.core.workflows.unattended import (
     Call,
     Writes,
     decide_unattended_call,
     exposed_at_run,
+    preapproved,
     scope_allows,
     waiver_at_run,
     write_rule,
@@ -230,3 +231,22 @@ def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() ->
     assert (
         "untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS" in (root / "triggers.py").read_text()
     )
+
+
+@pytest.mark.parametrize(
+    ("step", "approved"),
+    [
+        ({"writes": {"crm/set": "allow"}}, True),
+        ({"writes": {"crm/set": "allow"}, "tools": ["crm/get"]}, False),
+        ({"writes": "allow", "tools": ["crm/set"]}, True),
+        ({"writes": {"*": "allow"}, "tools": ["crm/set"]}, True),
+        ({"writes": "allow"}, False),
+        ({"writes": {"*": "allow"}}, False),
+        ({"writes": {"crm/set": "ask"}}, False),
+    ],
+)
+def test_publishing_approves_only_a_tool_the_step_names(
+    step: dict[str, Any], approved: bool
+) -> None:
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | step)
+    assert preapproved(node, "crm/set") is approved

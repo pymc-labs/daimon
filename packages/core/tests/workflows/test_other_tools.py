@@ -294,6 +294,62 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     assert after.draft_updated_by_account_id == other, "and who made them"
 
 
+async def test_always_allow_holds_on_the_next_run_of_a_step_without_a_list(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent's own rule asks about each change; the step's rule for this tool answers it."""
+    asks_first = ToolVerdict(outcome="ask", effect="write", reason="agent_rule_ask")
+
+    async def rule_asks(call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=False, deny_message="asks", verdict=asks_first)
+
+    monkeypatch.setitem(globals(), "_allowed", rule_asks)
+    monkeypatch.setattr(always_allow, "tenant_agents", lambda *_: agents_with({"helper": [_WRITE]}))
+    node = {"kind": "agent", "agent": "helper", "instructions": "x", "other_tools": "ask"}
+    world = await make_world(db_session, {"a": node | {"next": "f"}, "f": {"kind": "finish"}}, "a")
+    await world.grant_all()
+    got: list[bool] = []
+
+    async def tries(lane: Lane, work: StepWork, message: str) -> None:
+        got.extend(r.allow for r in await _tries(lane, _call(id=len(got))))
+
+    async def always(work: StepWork, tools: Any, by: uuid.UUID) -> str:
+        client = AsyncAnthropic(api_key="test")
+        return await always_allow.always_allow(world.sm, world.settings, client, work, tools, by)
+
+    run = await world.run()
+    lane = Lane(world, [tries, completes(None)])
+    await _drive(world, run.id, lane)
+    async with world.sm() as s:
+        [wait] = await workflow_waits.waits_of_step(s, (await world.steps(run.id))["a"].id)
+    await _answers(world, wait, waits.ALWAYS)
+    await _drive(world, run.id, lane, always=always)
+
+    async with world.sm() as s:
+        flow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None and flow.live_version is not None
+        live = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=flow.live_version
+        )
+        grants = await workflow_runs.live_grants(
+            s, workflow_id=world.workflow_id, version=flow.live_version
+        )
+    assert live is not None and live.spec["nodes"]["a"]["writes"] == {_WRITE: "allow"}
+    given = [(g.kind, g.node_id, g.approved_by_account_id) for g in grants]
+    assert ("unattended_write", "a", world.owner) in given, "publishing it approved the change"
+
+    async def runs_on(lane: Lane, work: StepWork, message: str) -> None:
+        await tries(lane, work, message)
+        await completes(None)(lane, work, message)
+
+    later = await world.run()
+    await _drive(world, later.id, Lane(world, [runs_on]))
+    assert got == [False, True], "nobody is asked again"
+    assert (await _record(world, later.id))[0][2:] == ("done", "publish", str(world.owner))
+
+
 async def test_a_lost_session_never_starts_again_after_a_change(db_session: AsyncSession) -> None:
     """A new conversation knows nothing of a change it may have made, so a person decides."""
     rules = {"tools": ["crm/search", "crm/set"], "writes": {"crm/set": "allow"}}

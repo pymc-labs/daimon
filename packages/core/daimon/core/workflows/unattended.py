@@ -141,9 +141,11 @@ def unset_rule(writes: StepWrites, tool: str) -> bool:
 
 
 def preapproved(node: AgentNode, tool: str) -> bool:
-    """Whether publishing approved this tool for the step: listed, with its writes allowed."""
-    listed = isinstance(node.tools, list) and tool in node.tools
-    return listed and write_rule(node.writes, tool) == "allow"
+    """Whether publishing approved this tool for the step: listed, with its writes allowed. A
+    step with no `tools` list approves only what its `writes` names, never by `*` or a word."""
+    if isinstance(node.tools, list):
+        return tool in node.tools and write_rule(node.writes, tool) == "allow"
+    return isinstance(node.writes, Mapping) and node.writes.get(tool) == "allow"
 
 
 def asks_now(node: AgentNode) -> bool:

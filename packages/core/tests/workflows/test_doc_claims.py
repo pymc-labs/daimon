@@ -818,7 +818,9 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "An Agent step's `tools` lists the tools it may use": _OTHER_STOP,
     "Publishing approves each": (_APPROVED, _AUDIT),
-    "It still does not run at No access": (
+    "A step without `tools` has each tool approved": _W
+    + "test_unattended.py::test_publishing_approves_only_a_tool_the_step_names",
+    "An approved tool still does not run at No access": (
         _APPROVED,
         _DATA + "test_running_step_loses_the_data_server_at_once",
     ),
