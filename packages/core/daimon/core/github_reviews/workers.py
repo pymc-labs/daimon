@@ -27,6 +27,7 @@ from mux.contracts.completions import CompletionResult, Completions
 from mux.contracts.ids import Scope
 from mux.drivers.gemini import OUTCOMES, EnvironmentTransport, Transport
 from mux.errors import ProviderError
+from mux.profiles import INLINE_REUSE
 from pydantic import JsonValue
 
 log = structlog.get_logger(__name__)
@@ -296,7 +297,7 @@ class NeonWorker:
             result.text if result is not None and outcome == "done" else "",
             RunCost(
                 step=order.step,
-                provider="gemini",
+                provider=INLINE_REUSE.provider,
                 model=MODEL,
                 native_id=call_id,
                 outcome=outcome,
@@ -511,7 +512,7 @@ class NeonWorker:
         outcome = why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
         cost = RunCost(
             step=order.step,
-            provider="gemini",
+            provider=INLINE_REUSE.provider,
             model=MODEL,
             native_id=run_id,
             outcome=outcome,

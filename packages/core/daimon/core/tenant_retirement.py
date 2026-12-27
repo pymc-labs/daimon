@@ -57,6 +57,7 @@ from daimon.core.stores.tenants import delete_retired_tenant
 from mux.contracts.ids import Scope
 from mux.drivers.gemini import Transport, configured_transport
 from mux.errors import ProviderError
+from mux.profiles import INLINE_REUSE
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import Table
 from sqlalchemy.exc import DBAPIError
@@ -435,7 +436,7 @@ def deleters(
         environment, run_id = resource["environment"], resource["run"]
         transport = review_transport
         if transport is None:
-            key = os.environ.get(DEFAULT_KEY_ENV["gemini"], "").strip()
+            key = os.environ.get(DEFAULT_KEY_ENV[INLINE_REUSE.provider], "").strip()
             if not key:
                 raise ProviderError("upstream", retryable=True, native_code="missing_key")
             transport = configured_transport(api_key=key)
