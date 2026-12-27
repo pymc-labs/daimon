@@ -254,8 +254,8 @@ def test_jobs_match_ci_yml() -> None:
         "journeys-offline",
         "tests-ran",
         "settled-tests",
-        "staging-quiet",
-        "deploy-gcp",
+        "deploy-staging",
+        "mark-promotable",
     }
     assert set(jobs) == set(plan.JOBS) | selected
 
@@ -525,6 +525,8 @@ def test_deploy_without_a_base_refreshes_everything() -> None:
     assert set(full.values()) == {"true"}
     assert plan.plan_deploy(["Dockerfile"]) == full
     assert plan.plan_deploy([".github/workflows/deploy.yml"]) == full
+    workflow = (_ROOT / ".github/workflows/deploy.yml").read_text()
+    assert set(re.findall(r"steps\.plan\.outputs\.(\w+)", workflow)) == {*full, "base"}
 
 
 @pytest.mark.parametrize(
@@ -942,7 +944,6 @@ def test_the_final_check_waits_for_every_job_that_reports_tests() -> None:
     }
     assert set(jobs["tests-ran"]["needs"]) == {"changes"} | reporting
     assert jobs["tests-ran"]["if"] == "${{ !cancelled() }}"
-    assert "tests-ran" not in jobs["deploy-gcp"]["needs"]
 
 
 def test_junit_uploads_require_a_fresh_report_on_reruns() -> None:

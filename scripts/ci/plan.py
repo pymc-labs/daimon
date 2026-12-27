@@ -48,6 +48,8 @@ FILES: dict[str, str] = {
     "scripts/check_new_sleeps.py": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
+    "scripts/ci/promotable.py": "repo",
+    "scripts/ci/mark_promotable.sh": "repo",
     "scripts/ci/tests_changed.py": "repo",
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",

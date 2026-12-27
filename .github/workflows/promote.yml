@@ -11,8 +11,8 @@ run-name: Promote ${{ inputs.sha }}
 # a checkout can read what production runs from the run list.
 #
 # Promotion is ARTIFACT-level: the validate job resolves the digests staging
-# tagged with the full SHA, a tag only main CI's staging deploy writes, and only
-# after every gate passed (deploy.yml, "Mark tested staging images promotable").
+# tagged with the full SHA, a tag only main CI writes, and only after the staging
+# deploy and every test passed (ci.yml, "Mark tested staging images promotable").
 # The production deploy copies exactly those images into its own registry.
 # `rebuild` builds from source at the SHA instead, as promotes did before; docker
 # builds are not reproducible, so that path ships bytes that never soaked.

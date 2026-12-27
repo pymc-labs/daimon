@@ -2,6 +2,7 @@
 
 import glob
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -14,6 +15,8 @@ import pytest
 import yaml
 
 from scripts import canary
+from scripts.ci import promotable
+from scripts.release import proposal
 
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 _ROOT = _WORKFLOWS.parents[1]
@@ -89,9 +92,8 @@ def test_ci_pytest_commands_collect_top_level_tests() -> None:
     assert expected <= selected, f"CI omits: {sorted(expected - selected)}"
 
 
-def test_shards_are_all_deploy_prerequisites() -> None:
+def test_every_suite_runs_all_its_shards() -> None:
     jobs = _workflow("ci.yml")["jobs"]
-    deploy = jobs["deploy-gcp"]
     legs = _legs(jobs["pytest-db"])
     settled_legs = _legs(jobs["pytest-db-settled"])
     discord_legs = _legs(jobs["pytest-discord"])
@@ -132,36 +134,18 @@ def test_shards_are_all_deploy_prerequisites() -> None:
         assert "--ci-shard-count=${{ matrix.shards }}" in shard_options[0]
         assert "--ci-shard-by=file" in shard_options[0]
         assert "--ci-shard-suite=${{ matrix.suite }}" in shard_options[0]
-    assert set(deploy["needs"]) == {
-        "lint",
-        "conventions",
-        "staging-quiet",
-        "shard-check",
-        "pytest-db",
-        "pytest-db-settled",
-        "pytest-discord",
-        "pytest-light",
-        "pytest-light-settled",
-        "mux-standalone",
-        "pytest-notebook-host",
-        "pytest-staging-config",
-        # A red offline journey (J1-J10) blocks the staging deploy.
-        "journeys-offline",
-    }
     assert {leg["suite"] for leg in _legs(jobs["pytest-light"])} == {
         "report-host",
         "harness",
         "eval-sandbox",
         "harness-conformance",
         # Core's compute caller and task scripts against the session server. The image
-        # build itself is a docker-build step, which a deploy does not wait for.
+        # build itself is a docker-build step.
         "compute-session",
-        # The door package and its frozen contract gate the deploy like any leg.
+        # The door package and its frozen contract gate production like any leg.
         "door",
     }
     assert {leg["suite"] for leg in _legs(jobs["pytest-light-settled"])} == {"mux"}
-    # No status override: GitHub's default needs gate skips after failure/skip.
-    assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))
     assert "vars.GCP_WIF_PROVIDER == ''" in jobs["docker-build"]["if"]
 
 
@@ -416,7 +400,6 @@ def test_a_deploy_touches_and_records_things_in_order() -> None:
         *_RECORDS,
         # The harness VM records itself, and does not hold the others back.
         "Wait for the harness VM",
-        "Mark tested staging images promotable",
         "Write the daimon build cache",
     ]
     assert [name for name in names if name in order] == order
@@ -448,7 +431,6 @@ def test_what_runs_in_a_deploy_depends_on_what_it_changes() -> None:
     forget = "Forget the deployed commit until this deploy passes"
     assert conditions[forget] == "inputs.environment == 'staging'"
     assert conditions["Copy the soaked images"] == "inputs.source_registry != ''"
-    assert conditions["Mark tested staging images promotable"] == "inputs.selective"
     for step in _deploy_steps():
         if not step.get("uses", "").startswith("docker/build-push-action@"):
             continue
@@ -528,6 +510,94 @@ def test_every_promote_ends_with_a_production_canary_judged_by_the_reply() -> No
     assert '--wait-for-deploys "$DEPLOY_REPO"' in run["run"]
 
 
+def test_staging_deploys_at_the_merge_and_only_tested_images_reach_production() -> None:
+    jobs = _workflow("ci.yml")["jobs"]
+    deploy, mark = jobs["deploy-staging"], jobs["mark-promotable"]
+    main = "github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''"
+    assert deploy["if"] == main
+    assert "needs" not in deploy, "a merge does not wait for the tests"
+    # Every waiting merge gets its turn: GitHub keeps only the newest one by default.
+    assert deploy["concurrency"] == {"group": "staging-deploys", "queue": "max"}
+    assert deploy["with"] == {
+        "environment": "staging",
+        "sha": "${{ github.sha }}",
+        "selective": True,
+    }
+
+    assert set(mark["needs"]) == {"deploy-staging", *promotable.ALWAYS, *promotable.SELECTED}
+    assert mark["if"] == (
+        f"always() && {main} && needs.deploy-staging.outputs.superseded != 'true'"
+    )
+    assert mark["environment"] == "staging"
+    # The refusal comes first; a failed step stops the job before the tags.
+    runs = [step.get("run") for step in mark["steps"]]
+    decide = runs.index("python3 scripts/ci/promotable.py")
+    assert mark["steps"][decide]["env"] == {"NEEDS": "${{ toJSON(needs) }}"}
+    tag = next(step for step in mark["steps"] if step.get("name") == proposal.PROMOTABLE_STEP)
+    assert mark["steps"].index(tag) > decide
+    assert not any("if" in step or "continue-on-error" in step for step in mark["steps"])
+    # promote.yml reads daimon's tag as "all are there", so it is the last one written.
+    images = _workflow("deploy.yml")["jobs"]["deploy"]["outputs"]["images"]
+    assert re.findall(r"images\.outputs\.(\w+)", images) == [
+        "notebook", "report", "harness", "daimon",
+    ]  # fmt: skip
+    for workflow in _WORKFLOWS.glob("*.yml"):
+        if workflow.name != "ci.yml":
+            assert "mark_promotable" not in workflow.read_text(), workflow.name
+
+
+@pytest.mark.parametrize(
+    ("change", "refused"),
+    [
+        ({}, []),
+        ({"lint": "failure"}, ["lint ended failure"]),
+        ({"pytest-db": "cancelled"}, ["pytest-db ended cancelled"]),
+        ({"pytest-db": "skipped"}, ["pytest-db ended skipped"]),
+        ({"pytest-db": None}, ["pytest-db ended missing"]),
+        # Not selected: it may be skipped, but not fail.
+        ({"mux-standalone": "skipped"}, []),
+        ({"mux-standalone": "failure"}, ["mux-standalone ended failure"]),
+        ({"mux-standalone": None}, ["mux-standalone ended missing"]),
+        ({"tests-ran": "skipped"}, ["tests-ran ended skipped"]),
+        ({"conventions": "failure"}, ["conventions ended failure"]),
+        ({"deploy-staging": "failure"}, ["deploy-staging ended failure"]),
+    ],
+)
+def test_a_commit_is_promotable_only_when_every_selected_test_passed(
+    change: dict[str, str | None], refused: list[str]
+) -> None:
+    selected = sorted(set(promotable.SELECTED) - {"mux-standalone", "journeys-offline"})
+
+    def needs(jobs: list[str], images: str = "a@sha256:1") -> dict[str, Any]:
+        found: dict[str, Any] = {
+            name: {"result": "success", "outputs": {}}
+            for name in ("deploy-staging", *promotable.ALWAYS, *promotable.SELECTED)
+        }
+        found["changes"]["outputs"] = {"jobs": json.dumps(jobs)}
+        found["deploy-staging"]["outputs"] = {"images": images}
+        return found
+
+    given = needs(selected)
+    for name, result in change.items():
+        if result is None:
+            del given[name]
+        else:
+            given[name]["result"] = result
+    assert promotable.refusals(given) == refused
+
+    # A main run that selects nothing: `tests-ran` and `conventions` still decide.
+    nothing = needs([])
+    for name in promotable.SELECTED:
+        nothing[name]["result"] = "skipped"
+    assert promotable.refusals(nothing) == []
+    assert promotable.refusals(needs(selected, images="   ")) == [
+        "deploy-staging returned no images"
+    ]
+    unplanned = needs([])
+    unplanned["changes"] = {"result": "failure", "outputs": {}}
+    assert promotable.refusals(unplanned) == ["changes gave no list of jobs"]
+
+
 def test_only_migrations_that_ran_are_recorded_and_promote_can_find_them() -> None:
     steps = _deploy_steps()
     (migrate,) = [s for s in steps if "gcloud run jobs execute" in str(s.get("run"))]
@@ -543,7 +613,7 @@ def test_only_migrations_that_ran_are_recorded_and_promote_can_find_them() -> No
 
 
 def test_canary_deploy_job_names_match_the_workflows() -> None:
-    ci_name = _workflow("ci.yml")["jobs"]["deploy-gcp"]["name"]
+    ci_name = _workflow("ci.yml")["jobs"]["deploy-staging"]["name"]
     manual_name = _workflow("deploy.yml")["jobs"]["deploy"]["name"]
     environment = "${{ inputs.environment }}"
     assert ci_name == manual_name.replace(environment, "staging") == canary.STAGING_DEPLOY
@@ -640,10 +710,9 @@ def test_deploys_leave_turn_switches_to_the_environment_config() -> None:
     assert "DAIMON_TURN__" not in (_WORKFLOWS / "deploy.yml").read_text()
 
 
-def test_staging_configuration_matrix_blocks_deploy_and_runs_real_paths() -> None:
+def test_staging_configuration_matrix_runs_real_paths() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     job = jobs["pytest-staging-config"]
-    assert "pytest-staging-config" in jobs["deploy-gcp"]["needs"]
     assert not job.get("continue-on-error")
     legs = job["strategy"]["matrix"]["include"]
     assert legs == [
@@ -685,7 +754,7 @@ def test_journeys_run_with_backends_on_and_off() -> None:
     }
 
 
-def test_guard_jobs_run_the_checks_in_parallel_and_stay_out_of_the_deploy_gate() -> None:
+def test_guard_jobs_run_the_checks_in_parallel() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     runs = lambda job: " ".join(s.get("run", "") for s in jobs[job]["steps"])  # noqa: E731
     assert "scripts/ci/image_tls_check.py" in runs("image-smoke")
@@ -702,7 +771,6 @@ def test_guard_jobs_run_the_checks_in_parallel_and_stay_out_of_the_deploy_gate()
     for name in ("image-smoke", "migration-upgrade"):
         assert jobs[name]["needs"] == "changes"
         assert jobs[name]["timeout-minutes"] <= 15
-        assert name not in jobs["deploy-gcp"]["needs"]
 
 
 def test_the_tls_check_retries_a_blip_and_fails_a_stale_store(
@@ -735,22 +803,6 @@ def test_the_tls_check_retries_a_blip_and_fails_a_stale_store(
     with pytest.raises(SystemExit) as stale:
         runpy.run_path(script, run_name="__main__")
     assert stale.value.code == 1, "a store that never handshakes still fails"
-
-
-def test_staging_deploys_wait_out_a_quiet_window() -> None:
-    """A burst of merges deploys once: deploy-gcp waits for a job that sleeps from push time."""
-    jobs = _workflow("ci.yml")["jobs"]
-    quiet, deploy = jobs["staging-quiet"], jobs["deploy-gcp"]
-    assert quiet["if"] == deploy["if"], "the window runs exactly when the deploy does"
-    assert "needs" not in quiet, "it must start with the push, in parallel with the tests"
-    assert "staging-quiet" in deploy["needs"], "the deploy must wait for the window"
-    assert quiet["timeout-minutes"] <= 35, "the wait is bounded"
-    assert "cancel-in-progress" not in quiet.get("concurrency", {}), (
-        "cancelling turns older runs cancelled"
-    )
-    script = quiet["steps"][0]["run"]
-    assert "vars.STAGING_QUIET_MINUTES" in quiet["steps"][0]["env"]["QUIET"]
-    assert "${QUIET:-5}" in script, "the default window is 5 minutes"
 
 
 def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:

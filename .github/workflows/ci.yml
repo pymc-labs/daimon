@@ -384,7 +384,8 @@ jobs:
 
   # The offline journey end-to-ends (TARGET-V2 J1-J10): each is a user's plain ask
   # driven through the real production path with fake providers. A dedicated, named
-  # job so a broken journey is visible as such, on both backend configurations, and blocks the staging deploy (it is in deploy-gcp's `needs`).
+  # job so a broken journey is visible as such, on both backend configurations, and
+  # blocks production (mark-promotable needs it).
   # Files are found by name, test_j<N>_<what>.py anywhere under packages/ or tests/
   # (the journey end-to-ends, test_j<N>_..._e2e.py, and journey guards such as J1's
   # test_j1_switch_card_guard.py), so a new journey file joins without editing this
@@ -1143,44 +1144,24 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
-  # Debounce for staging deploys. It starts with the push, in parallel with the
-  # tests, and deploy-gcp waits for it, so a SHA deploys once its CI passes and
-  # this floor (STAGING_QUIET_MINUTES: default 5, 0 = none, max 30) has elapsed;
-  # the effective window is whichever is longer. deploy.yml's superseded check
-  # then skips every SHA main moved past meanwhile, so a burst of merges deploys
-  # once, from its last commit. Never cancel-in-progress here: a cancelled job
-  # would turn the older main runs "cancelled".
-  staging-quiet:
-    name: Staging quiet window
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - name: wait
-        env:
-          QUIET: ${{ vars.STAGING_QUIET_MINUTES }}
-        run: |
-          minutes="${QUIET:-5}"
-          if ! [[ "$minutes" =~ ^[0-9]+$ ]] || [ "$((10#$minutes))" -gt 30 ]; then
-            echo "::error::STAGING_QUIET_MINUTES must be a whole number from 0 to 30, got '$minutes'."
-            exit 1
-          fi
-          echo "Waiting $minutes minute(s) so a burst of merges deploys once."
-          sleep "$((10#$minutes * 60))"
-
-  deploy-gcp:
+  # A push to main deploys STAGING at once: it does not wait for the tests, so a merge
+  # that breaks staging is fixed forward. Production deploys only through promote.yml
+  # (workflow_dispatch behind the production reviewer gate), and needs the tests green
+  # (mark-promotable below).
+  deploy-staging:
     name: Deploy to GCP (staging)
-    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline]
     # vars.GCP_WIF_PROVIDER doubles as the deploy switch: repository variables
     # don't propagate to forks/clones, so a repo with no GCP config skips this
     # job cleanly (green CI) instead of failing at the auth step. Operators
     # enable push-to-main deploys by setting GCP_WIF_PROVIDER, GCP_DEPLOY_SA,
     # and GCP_PROJECT_ID in repo settings — no workflow edit needed. Partial
     # config (provider set, SA/project missing) fails loudly by design.
-    #
-    # A push to main deploys STAGING. Production deploys only through
-    # promote.yml (workflow_dispatch behind the production reviewer gate).
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
+    # Merges take turns, none is cancelled; deploy.yml skips each that main has moved past,
+    # so a burst deploys its first and its last commit.
+    concurrency:
+      group: staging-deploys
+      queue: max
     permissions:
       contents: read
       id-token: write
@@ -1189,3 +1170,37 @@ jobs:
       environment: staging
       sha: ${{ github.sha }}
       selective: true
+
+  # Gives the images that this run deployed and tested the full-SHA tags that promote.yml
+  # trusts. Nothing else writes them.
+  mark-promotable:
+    needs: [deploy-staging, changes, conventions, tests-ran, lint, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, pytest-notebook-host, pytest-staging-config, mux-standalone, journeys-offline, image-smoke, migration-upgrade]
+    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != '' && needs.deploy-staging.outputs.superseded != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging  # Google accepts only a job of this environment as staging's deployer
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: The deploy and every selected test passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci/promotable.py
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          skip_install: true
+      # The release proposal (scripts/release/proposal.py) finds this step by its name.
+      - name: Mark tested staging images promotable
+        env:
+          SHA: ${{ github.sha }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          REPO: ${{ vars.GCP_AR_REPO }}
+          IMAGES: ${{ needs.deploy-staging.outputs.images }}
+        run: xargs scripts/ci/mark_promotable.sh <<< "$IMAGES"
