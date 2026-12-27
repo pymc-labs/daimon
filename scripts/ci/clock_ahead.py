@@ -31,6 +31,8 @@ class MixedClockCase:
 # Python issues a short-lived credential under the shifted clock; another clock checks it today.
 # Signatures are failure text observed in run 52156241954, never test IDs alone.
 # The forwarder discards the TLS error, so any clone failure at that step gives the same text.
+# Azurite gives every signed-link authentication failure the same reason phrase, and the test
+# does not print the response body, so an expired link at that step gives the same text too.
 NOT_JUDGED_MIXED_CLOCK: dict[str, MixedClockCase] = {
     (
         "apps.harness.tests.test_repository_git::"
