@@ -271,12 +271,19 @@ def _broken_fences(text: str) -> str:
     return re.sub(r"(`{3,}|~{3,})", lambda m: m[0][0] + _BREAK + m[0][1:], text)
 
 
+def _probe_sentinel(text: str) -> str:
+    sentinel = _SENTINEL
+    suffix = 0
+    while sentinel in text:
+        suffix += 1
+        sentinel = f"{_SENTINEL}_{suffix}"
+    return sentinel
+
+
 def _close_open_fence(text: str) -> str:
     """Ask GitHub's parser whether an appended paragraph stays inside code."""
     try:
-        sentinel = _SENTINEL
-        while sentinel in text:
-            sentinel += "_"
+        sentinel = _probe_sentinel(text)
         _, probe = _parsed(text + "\n\n" + sentinel, sentinel=sentinel)
         if not probe.sentinel_in_code:
             return text

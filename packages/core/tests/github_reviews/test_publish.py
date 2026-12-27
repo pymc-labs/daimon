@@ -26,6 +26,8 @@ from daimon.core.github_reviews.publish import (
     BODY_MAX,
     LIVE_FORMS,
     ReviewRequest,
+    _close_open_fence,
+    _probe_sentinel,
     build_answer,
     build_review,
     clean,
@@ -642,6 +644,21 @@ def test_quoted_probe_sentinel_does_not_break_closed_code() -> None:
     )
     assert code in body
     assert_no_live_actions(body, "quoted sentinel")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a" * 29_973 + "DAIMON_END_OF_POST_9f4b1d6e" + "_" * 30_000,
+        "DAIMON_END_OF_POST_9f4b1d6e" + "_" * 59_973,
+    ],
+    ids=["sentinel-in-middle", "sentinel-at-start"],
+)
+def test_hostile_sentinel_prefix_finishes_promptly(raw: str) -> None:
+    began = time.perf_counter()
+    assert _close_open_fence(raw) == raw
+    assert time.perf_counter() - began < 0.5
+    assert len(_probe_sentinel(raw)) < 64
 
 
 def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
