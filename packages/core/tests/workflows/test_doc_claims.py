@@ -466,7 +466,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "keeps the earlier publisher and their approvals": (_PC + _DATA_EDIT, _PC + _ONLY_DATA),
     "An editor can so change the data": _PC + _DATA_EDIT,
     "A run keeps its version until it ends": _KEEPS,
-    "cuts a running step off from company data and Daimon's tools": _KEEPS,
+    "cuts a running Agent step off from company data and Daimon's tools": _KEEPS,
     "A run in progress otherwise goes on": _GOES_ON,
     "It stops at its next Agent or Action step once its publisher leaves": (
         _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left"
