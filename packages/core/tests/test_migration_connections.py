@@ -144,7 +144,7 @@ async def test_a_downgrade_waits_until_moved_servers_are_back_on_their_agents(
 
 async def _insert(session: AsyncSession, table: str, *rows: dict[str, object]) -> None:
     for row in rows:
-        names = ", ".join(row)
+        names = ", ".join(f'"{n}"' for n in row)
         values = ", ".join(
             f"CAST(:{n} AS jsonb)" if n in ("payload", "snapshot") else f":{n}" for n in row
         )
@@ -226,8 +226,21 @@ async def test_the_first_use_keeps_yeses_shares_and_levels_and_sends_nothing(
         "connection_skills",
         {**t, "connection_id": added, "uri": "skill://a", "name": "A", "digest": "a"},
     )
+    await _insert(
+        db_session,
+        "message_choices",
+        {**t, "account_id": ana, "kind": "answers", "off": True},
+        {**t, "account_id": ana, "kind": "publish", "off": False},
+        {**t, "account_id": ben, "kind": "answers", "off": False},
+        {**t, "account_id": ben, "kind": "review", "off": True},
+    )
 
     await connection.run_sync(_run("upgrade", "connections_first_use"))
+    choices = 'SELECT account_id, kind, "off" FROM message_choices'
+    assert set(await _rows(db_session, choices)) == {
+        (ana, "publish", False),
+        (ana, "routines", True),
+    }, "who turned answers off still gets none"
     approvals = "SELECT connection_id, account_id FROM connection_approvals"
     assert set(await _rows(db_session, approvals)) == {(added, ana), (added, ben), (moved, ana)}
     assert (

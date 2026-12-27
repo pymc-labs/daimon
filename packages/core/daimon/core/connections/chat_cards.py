@@ -219,12 +219,12 @@ async def press(
         return Refused(GONE)
     if (ask.tenant_id, ask.account_id) != (person.tenant_id, person.account_id):
         return Refused(NOT_YOURS)
-    if ask.state == "allowed":
-        return outcome_card(conn.name, allowed=True)
-    if action == "later":
+    if action == "later" and ask.state != "allowed":
         async with sm.begin() as session:
             await asks.decline(session, ask.id)
         return outcome_card(conn.name, allowed=False)
+    if action == "later":
+        return outcome_card(conn.name, allowed=True)
     done = await approval.approve(sm, person, conn.id, now=deps.clock())
     return done if isinstance(done, Refused) else outcome_card(conn.name, allowed=True)
 

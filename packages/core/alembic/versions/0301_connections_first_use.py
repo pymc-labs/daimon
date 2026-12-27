@@ -126,6 +126,12 @@ def upgrade() -> None:
 
     op.drop_table("connection_requests")
     op.drop_table("connection_skills")
+    # Answers about publishing are of the kind `routines` now: who turned them off gets none.
+    op.execute(
+        "INSERT INTO message_choices (account_id, kind, tenant_id, off) "
+        "SELECT account_id, 'routines', tenant_id, true FROM message_choices "
+        "WHERE kind = 'answers' AND off ON CONFLICT (account_id, kind) DO UPDATE SET off = true"
+    )
     op.execute("DELETE FROM message_choices WHERE kind IN ('share', 'review', 'answers')")
     _message_kinds("'ownerless', 'publish', 'routines'")
     op.drop_column("task_continuations", "own_turn")

@@ -298,8 +298,8 @@ class World:
             )  # fmt: skip
 
     async def allow(self, *keys: str) -> None:
-        """The asker's yes to each connection of `keys`, or to each that somebody else added."""
-        for key in keys or ("all", "named", "mail"):
+        """The asker's yes to each connection of `keys`, or to each they have."""
+        for key in keys or self.ids:
             done = await approve(
                 self.sessions, self.person, self.ids[key], now=datetime.now(UTC)
             )  # fmt: skip

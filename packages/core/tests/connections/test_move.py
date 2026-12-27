@@ -24,14 +24,14 @@ from daimon.core.config import McpIdentitySettings, McpSettings, TeamsSettings
 from daimon.core.connections import calls, chat_cards, declared, move, move_sweep, moved, review
 from daimon.core.connections.agent_use import owner_turn
 from daimon.core.connections.deps import build
-from daimon.core.connections.model import Person, Refused
+from daimon.core.connections.model import Person, Reach, Refused
+from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import relay_url
-from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.mux_backend import resource_scope
 from daimon.core.posted_controls import PostedCard
 from daimon.core.specs import AgentSpec
@@ -39,9 +39,7 @@ from daimon.core.stores import (
     agent_backends,
     agent_owners,
     agent_tool_rules,
-    connection_consents,
     connection_moves,
-    connection_requests,
     connector_tokens,
     credential_requests,
     mcp_oauth_flows,
@@ -64,7 +62,7 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_readers import HOME, Rooms
 from daimon.testing.shared_helpers import settings as make_settings
-from daimon.testing.stored_rows import list_for_place, mark_flow_completed, upsert_credential
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.contracts.resources import MCPConnection, ToolSpec
@@ -346,11 +344,11 @@ class Install:
             rows = await store.list_tools(session, tenant_id=self.tenant_id, connection_id=conn.id)
         return {row.name: row.level for row in rows}
 
-    async def shared(self, conn: ConnectionRow) -> set[tuple[str, uuid.UUID | None]]:
-        """Its shares: the state, and the person or None for everyone here."""
+    async def shared(self, conn: ConnectionRow) -> set[uuid.UUID | None]:
+        """Its shares: the person, or None for everyone here."""
         async with self.sessions() as session:
             shares = await store.list_shares(session, tenant_id=self.tenant_id)
-        return {(s.state, s.person_id) for s in shares if s.connection_id == conn.id}
+        return {s.person_id for s in shares if s.connection_id == conn.id}
 
     def servers(self, agent_id: str = AGENT_ID) -> list[object]:
         agent = self.state.agents[agent_id]
@@ -385,7 +383,7 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
     assert conn.key_ciphertext is not None
     assert decrypt_token(FERNET, conn.key_ciphertext) == "s3cret", "the key is kept"
     assert (conn.sign_in, conn.key, conn.outside) == ("key", "docs", False)
-    assert await install.shared(conn) == {("approved", None)}, "everyone here could ask the agent"
+    assert await install.shared(conn) == {None}, "everyone here could ask the agent"
     assert await install.levels(conn) == {"search": "full", "delete": "ask", "wipe": "none"}, (
         "each tool does what it did"
     )
@@ -394,9 +392,7 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
         "a turn or an approval card in progress keeps its session's own servers and sign-ins"
     )
     assert install.asked_with[-1] == "Bearer s3cret"
-    async with install.sessions() as session:
-        asked = await connection_requests.list_open(session, tenant_id=install.tenant_id)
-    assert not asked, "no admin has to review what the agent already had"
+    assert conn.preapproved, "nobody is asked for what they already had"
 
     [undone] = await move.undo(install.deps, install.tenant_id)
     assert (undone.back, undone.left, undone.new_keys) == (("docs",), (), ())
@@ -411,7 +407,7 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
     await install.start_move()
     await install.sweep()
     assert [c.id for c in await install.held()] == [conn.id], "the same connection again"
-    assert await install.shared(conn) == {("approved", None)}
+    assert await install.shared(conn) == {None}
     assert install.servers() == []
 
 
@@ -449,17 +445,16 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
     [conn] = await install.held()
     ids = {"tenant_id": install.tenant_id, "connection_id": conn.id}
     async with install.sessions.begin() as session:
-        for person, asked, decided in ((ana, ana, None), (ben, None, ana)):
+        for person in (ana, ben):
             await store.add_share(
                 session,
                 **ids,
                 audience="person",
                 person_id=person.account_id,
-                requested_by=asked and asked.account_id,
-                decided_by=decided and decided.account_id,
+                requested_by=ana.account_id,
             )
         await store.set_outside(session, **ids, outside=True)
-    theirs = {("approved", ana.account_id), ("approved", ben.account_id)}
+    theirs = {ana.account_id, ben.account_id}
 
     updates = 0
 
@@ -473,7 +468,7 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
         False,
         True,
     ]
-    assert await install.shared(conn) == {("approved", None), *theirs}, "one agent still needs it"
+    assert await install.shared(conn) == {None, *theirs}, "one agent still needs it"
     install.on_update = lambda: None
     for agent_id in agents:  # somebody added it by hand meanwhile
         install.agent(agent_id)
@@ -544,7 +539,6 @@ async def test_undo_of_an_agent_that_is_gone_ends_what_the_move_shared(
             audience="person",
             person_id=ben.account_id,
             requested_by=ben.account_id,
-            decided_by=None,
         )
     del install.state.agents[gone_id]
 
@@ -562,8 +556,8 @@ async def test_undo_of_an_agent_that_is_gone_ends_what_the_move_shared(
     assert all(r.undone_at is not None for r in rows), "nothing is left to put back"
     assert not holders[gone_id], "nobody's sign-in goes to an agent that is gone"
     assert holders[kept], "the agent that is there has the sign-in"
-    assert await install.shared(conn) == {("approved", ben.account_id)}, (
-        "the move's shares end with the last agent; a share a person asked for stays"
+    assert await install.shared(conn) == {ben.account_id}, (
+        "the move's shares end with the last agent; a person's share stays"
     )
     assert await move.undo(install.deps, install.tenant_id) == [], "nothing is left to undo"
 
@@ -592,20 +586,7 @@ async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider:
         {shared.id: "docs"},
     ], "the agent's word is their own where they signed in, else the shared one"
     assert "Bearer 101 access" in install.asked_with, "their sign-in still works"
-    async with install.sessions() as session:
-        yes = [
-            await connection_consents.held(
-                session,
-                connection_consents.private_key(
-                    tenant_id=install.tenant_id, account_id=person.account_id, agent_id=AGENT_ID
-                ),
-                now=install.now,
-            )
-            for person in (ana, ben)
-        ]
-    assert [set(each) for each in yes] == [{own.id}, set()], (
-        "in private chats it goes on with no question, for who signed in themselves"
-    )
+    assert shared.preapproved and own.preapproved, "it goes on with no question"
 
     await move.undo(install.deps, install.tenant_id)
     async with install.sessions() as session:
@@ -623,7 +604,7 @@ async def test_the_dry_run_says_who_signs_in_again_and_the_move_messages_nobody(
     await install.signed_in(ana)
     await install.signed_in(ben)
     async with install.sessions.begin() as session:
-        routine = await make_routine(
+        await make_routine(
             session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id="101"
         )
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
@@ -634,8 +615,6 @@ async def test_the_dry_run_says_who_signs_in_again_and_the_move_messages_nobody(
     assert conn.sign_in == "person", "each person signs in themselves, as before"
     async with install.sessions() as session:
         assert await session.scalar(select(Routine.owner_notice)) is None
-        yes = await list_for_place(session, kind="routine", place_id=str(routine.id))
-    assert [each.account_id for each in yes] == [ana.account_id], "it goes on once she signs in"
 
 
 async def test_who_manages_it(install: Install) -> None:
@@ -700,7 +679,7 @@ async def test_a_server_that_gives_no_tools(install: Install, trouble: str) -> N
         assert (await install.levels(conn))["search"] == "full", "within the week"
 
 
-async def test_after_a_week_an_admin_reviews_the_tools(install: Install) -> None:
+async def test_after_a_week_the_tools_take_the_defaults(install: Install) -> None:
     install.agent(tools={"wipe": OFF})
     install.down = True
     await install.sweep()
@@ -709,10 +688,10 @@ async def test_after_a_week_an_admin_reviews_the_tools(install: Install) -> None
     async with install.sessions.begin() as session:
         listed = [{"name": tool} for tool in install.tools]
         await review.note_listing(session, conn, listed, now=install.now)
-    assert await install.levels(conn) == {"search": None, "delete": None, "wipe": "none"}
+    assert await install.levels(conn) == {"search": None, "delete": "ask", "wipe": "none"}
 
 
-async def test_a_server_found_later_waits_for_an_admin(install: Install) -> None:
+async def test_a_server_found_later_takes_the_defaults(install: Install) -> None:
     await install.sweep()  # closes the workspace
     install.agent()
     agent = await install.turn()
@@ -935,10 +914,9 @@ async def test_a_relayed_turn_keeps_its_servers_until_it_ends(install: Install, 
 
 
 async def test_runs_keep_the_server_and_the_dry_run_says_which_do_not(install: Install) -> None:
-    ana, _ = install.people
     install.agent()
     async with install.sessions.begin() as session:
-        kept = await make_routine(
+        await make_routine(
             session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id="101"
         )
         await make_routine(session, tenant=install.tenant, agent_id=AGENT_ID)
@@ -948,16 +926,12 @@ async def test_runs_keep_the_server_and_the_dry_run_says_which_do_not(install: I
     await install.sweep()
 
     [conn] = await install.held()
-    async with install.sessions() as session:
-        yes = await list_for_place(session, kind="routine", place_id=str(kept.id))
-    assert [(each.account_id, each.connection_id) for each in yes] == [(ana.account_id, conn.id)], (
-        "it runs on with no press"
-    )
+    assert conn.preapproved, "the other runs on with no press"
 
 
 async def test_the_move_and_its_undo_message_nobody_then_or_later(install: Install) -> None:
     """Ana's routine runs on a server only Ben signed in to; both servers list tools after the
-    days for it, one with skills; and an admin is there to be told."""
+    days for it; and an admin is there to be told."""
     ana, ben = install.people
     sent: list[str] = []
 
@@ -965,13 +939,10 @@ async def test_the_move_and_its_undo_message_nobody_then_or_later(install: Insta
         sent.append(f"{user}: {card.headline}")
         return card
 
-    async def links(*_: object) -> None:
-        return None
-
     async def deliver() -> list[str]:
-        await chat_cards.follow_connection_requests(
+        await chat_cards.follow(
             install.deps.changes, install.deps.settings,
-            platform="discord", send=send, links=links, now=install.now,
+            platform="discord", send=send, now=install.now,
         )  # fmt: skip
         return sent
 
@@ -982,7 +953,12 @@ async def test_the_move_and_its_undo_message_nobody_then_or_later(install: Insta
         )  # fmt: skip
         async with install.sessions() as session:
             caller = calls.ByAgent(await owner_turn(session, place, AGENT_ID), AsyncMock())
-        work = AsyncMock(return_value=None)
+
+        async def work(reach: Reach) -> None:
+            plan = await plan_upstream(install.deps.upstream, person, reach.connection)
+            if isinstance(plan, NeedsSignIn | Refused):
+                raise calls.unreached(plan)
+
         done = await calls.used(install.deps, caller, conn.key, "search", work)
         return not isinstance(done, Refused)
 
@@ -1012,16 +988,10 @@ async def test_the_move_and_its_undo_message_nobody_then_or_later(install: Insta
     install.now = NOW + timedelta(days=8)
     [docs], [wiki] = await install.held(), await install.held("agent_2")
     async with install.sessions.begin() as session:
-        skill = SkillEntry(uri="skill://a", name="a", frontmatter={}, files=())
-        await review.note_skills(session, wiki, [skill])
         for conn in (docs, wiki):
             await review.note_listing(session, conn, [{"name": "search"}], now=install.now)
     assert [await run(ana, theirs.id, docs), await run(ben, bens.id, docs)] == [False, True]
     assert await deliver() == []
-    async with install.sessions() as session:
-        waiting = await connection_requests.list_open(session, tenant_id=install.tenant_id)
-    assert sorted(each.kind for each in waiting) == ["skills", "tools", "tools"], "in the list"
-
     await move.undo(install.deps, install.tenant_id)
     assert not await run(ben, bens.id, docs), "his agent has the server itself again"
     await run(ana, theirs.id, docs)
@@ -1080,19 +1050,16 @@ async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(
     assert len(install.servers("agent_2")) == 1, "it was not listed, so it had nothing from it"
     ledger, pack = await install.held("agent_1")
     assert (pack.signed_server, ledger.signed_server) == ("pack", "ledger")
-    assert await install.shared(pack) == {("approved", None)}
+    assert await install.shared(pack) == {None}
     assert await install.shared(ledger) == set(), "its Spaces say who reaches it"
     assert install.asked_with == [], "the sweep has no key to ask them with"
     async with install.sessions.begin() as session:
         shares = await store.list_shares(session, tenant_id=install.tenant_id)
-        yes = await connection_consents.list_people(session, tenant_id=install.tenant_id)
-        covered = set(await session.scalars(text("SELECT connection_id FROM connection_consents")))
         listed = [{"name": name} for name in ("summary", "book", "wipe")]
         for conn in (pack, ledger):
             await review.note_listing(session, conn, listed, now=install.now)
     assert {share.connection_id for share in shares} == {pack.id}, "nobody gains the other pack"
-    assert yes == {install.people[0].account_id}, "the routine that reads them goes on"
-    assert covered == {pack.id, ledger.id}, "each of them"
+    assert pack.preapproved and ledger.preapproved, "nobody is asked, nor a routine's owner"
     assert await install.levels(pack) == {"summary": "ask", "book": "ask", "wipe": "none"}
     assert (await install.levels(ledger))["summary"] == "full", "a read of the declaration"
 

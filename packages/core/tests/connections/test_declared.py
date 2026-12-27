@@ -16,7 +16,7 @@ from daimon.core._models import FeatureValue, Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import declared, requests
+from daimon.core.connections import declared, manage
 from daimon.core.connections.access import list_shares, reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn
@@ -160,10 +160,10 @@ async def place(world: World) -> Place:
 
 
 async def _shared_with_north(place: Place) -> ConnectionRow:
-    """The data server's connection, shared with `north`, its two tools noted and waiting."""
+    """The data server's connection, shared with `north`, its two tools noted."""
     await declared.refresh(place.deps.sessions, place.deps.identity)
     conn = (await place.rows())["ledger"]
-    done = await requests.share(
+    done = await manage.share(
         place.deps, place.admin, conn.id, audience="space", space_id=place.north()
     )
     assert isinstance(done, Done), done
@@ -263,29 +263,22 @@ async def test_a_data_server_is_reached_by_the_members_of_the_spaces_that_list_i
     assert conn.added_by is None
 
 
-async def test_its_tools_wait_for_an_admin_and_one_that_asks_a_person_stays_so(
-    place: Place,
-) -> None:
+async def test_a_tool_that_must_ask_a_person_is_never_let_in_further(place: Place) -> None:
     conn = await _shared_with_north(place)
     ids = {"tenant_id": place.tenant_id, "connection_id": conn.id}
 
     async def code(tool: str) -> str:
         async with place.deps.sessions() as session:
             rows = await store.list_tools(session, **ids)
-        reach = Reach(conn, tester=False)
-        found = tool_standing(reach, TOOLS, declared.within(place.deps.identity, conn, rows), tool)
-        return decide_call(reach, found, "direct", app=False).code
+        found = tool_standing(TOOLS, declared.within(place.deps.identity, conn, rows), tool)
+        return decide_call(Reach(conn), found, "use_tool", app=False).code
 
-    assert await code("summary") == await code("book") == "tool_waiting"
-    over = await requests.review(place.deps, place.admin, conn.id, tools={"book": "full"})
+    assert (await code("summary"), await code("book")) == ("ran", "needs_make_change")
+    over = await manage.set_tools(place.deps, place.admin, conn.id, {"book": "full"})
     assert isinstance(over, Refused) and "book always asks a person first" in over.text, over
     async with place.deps.sessions.begin() as session:
-        await store.set_tool(
-            session, **ids, name="book", level="full", by=place.admin.person.account_id, now=NOW
-        )
-        rows = await store.list_tools(session, **ids)
-    levels = {t.name: t.level for t in declared.within(place.deps.identity, conn, rows)}
-    assert levels == {"summary": None, "book": "ask"}, "a level from before the setting is capped"
+        await store.set_level(session, **ids, name="book", level="full")
+    assert await code("book") == "needs_make_change", "a level from before the setting is capped"
 
 
 @pytest.mark.parametrize(
@@ -310,7 +303,7 @@ async def test_a_change_that_cannot_run_here_is_refused_and_not_asked(
     }
     settings = make_settings().model_copy(update={"mcp_identity": _settings(ledger)})
     at = replace(ROOM if room else DM, **ids, person=place.member.account_id)
-    turn = AgentTurn(at, agent, place.member, conversation="t", asked=True, own=True)
+    turn = AgentTurn(at, agent, place.member, asks=True, own=True)
     assert turn.where == where
     assert not_here(settings.mcp_identity, conn, "summary", turn.where) is None
     refused = not_here(settings.mcp_identity, conn, "revise", turn.where)
@@ -366,11 +359,11 @@ async def test_a_declaration_taken_away_ends_its_reach_and_one_put_back_opens_no
     place: Place, settings: McpIdentitySettings
 ) -> None:
     conn = await _shared_with_north(place)
-    await requests.review(place.deps, place.admin, conn.id, tools={"summary": "full"})
+    await manage.set_tools(place.deps, place.admin, conn.id, {"summary": "full"})
     async with place.deps.sessions() as session:
         before = await store.list_tools(session, tenant_id=place.tenant_id, connection_id=conn.id)
     assert (await place.reached(place.member)) == ["ledger"]
-    still = await requests.remove(place.deps, place.admin, conn.id)
+    still = await manage.remove(place.deps, place.admin, conn.id)
     assert isinstance(still, Refused) and "whoever runs Daimon" in still.text, "it would come back"
 
     await declared.refresh(place.deps.sessions, settings)
@@ -382,7 +375,7 @@ async def test_a_declaration_taken_away_ends_its_reach_and_one_put_back_opens_no
     ]  # fmt: skip
     assert entry.status == "withdrawn", "admins read that it is not set up any more"
     assert await place.entries() == {"north": ("ledger",), "south": ()}, "who had it stays"
-    more = await requests.share(place.deps, place.admin, conn.id, audience="space",
+    more = await manage.share(place.deps, place.admin, conn.id, audience="space",
                                 space_id=named_space_id(place.tenant_id, "south"))  # fmt: skip
     assert isinstance(more, Refused), more
 
@@ -396,7 +389,7 @@ async def test_a_declaration_taken_away_ends_its_reach_and_one_put_back_opens_no
     assert after == before, "each tool as it was"
 
     await declared.refresh(place.deps.sessions, settings)
-    assert isinstance(await requests.remove(place.deps, place.admin, conn.id), Done)
+    assert isinstance(await manage.remove(place.deps, place.admin, conn.id), Done)
     assert "ledger" not in await place.rows()
 
 
@@ -435,14 +428,14 @@ async def test_a_person_s_connection_with_that_key_gets_another_and_its_rules_go
 async def test_a_data_server_is_shared_with_a_space_and_nobody_else(place: Place) -> None:
     await declared.refresh(place.deps.sessions, place.deps.identity)
     conn = (await place.rows())["ledger"]
-    only = Refused(requests.SPACES_ONLY)
-    share = requests.share
+    only = Refused(manage.SPACES_ONLY)
+    share = manage.share
     assert await share(place.deps, place.admin, conn.id, audience="everyone") == only
     named = await share(
         place.deps, place.admin, conn.id, audience="person", person_id=place.outsider.account_id
     )
     assert named == only
-    assert await requests.set_outside(place.deps, place.admin, conn.id, outside=True) == only
+    assert await manage.set_outside(place.deps, place.admin, conn.id, outside=True) == only
     assert await place.entries() == {"north": (), "south": ()}
 
 
@@ -460,15 +453,15 @@ async def _apply(place: Place, session: AsyncSession, *, read_first: bool) -> No
     )
 
 
-async def _stop_or_share(place: Place, *, share: bool) -> requests.Outcome:
+async def _stop_or_share(place: Place, *, share: bool) -> manage.Outcome:
     conn = (await place.rows())["ledger"]
     if share:
-        return await requests.share(
+        return await manage.share(
             place.deps, place.admin, conn.id, audience="space", space_id=place.north()
         )
     async with place.deps.sessions() as session:
         (entry,) = await list_shares(session, tenant_id=place.tenant_id)
-    return await requests.unshare(place.deps, place.admin, entry.id)
+    return await manage.unshare(place.deps, place.admin, entry.id)
 
 
 @pytest.mark.parametrize("share", [True, False])
@@ -541,8 +534,8 @@ async def test_stop_says_when_settings_for_the_space_go_with_it(place: Place) ->
 
 
 async def test_an_upgrade_with_the_settings_of_today_opens_nothing(place: Place) -> None:
-    """A data server the Spaces file lists already shows to that Space's members, and none of its
-    tools runs before an admin reviews it. A pack that is no connection yet makes no row."""
+    """A data server the Spaces file lists already shows to that Space's members and to nobody
+    else. A pack that is no connection yet makes no row."""
     listed = from_yaml_spaces({"north": {"member_roles": [TEAM], "mcp_servers": ["ledger"]}})
     async with place.deps.sessions.begin() as session:
         await set_access_policy(
@@ -552,7 +545,8 @@ async def test_an_upgrade_with_the_settings_of_today_opens_nothing(place: Place)
     await declared.refresh(place.deps.sessions, _settings(LEDGER, old_pack))
 
     conn = (await place.rows())["ledger"]
-    assert set(await place.rows()) == {"ledger"} and not conn.reviewed
+    assert set(await place.rows()) == {"ledger"}
+    assert conn.preapproved, "the operator set it up, so nobody is asked"
     assert await place.reached(place.member) == ["ledger"]
     assert await place.reached(place.outsider) == []
 

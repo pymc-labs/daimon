@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from daimon.core._models import PlatformChannelName, TurnOrigin
+from daimon.core._models import TurnOrigin
 from daimon.core.authz import Subject
 from daimon.core.confirmation import (
     ConfirmationPrompt,
@@ -20,7 +20,7 @@ from daimon.core.confirmation import (
     card_words,
     prompt_for_tool_call,
 )
-from daimon.core.connections import agent_safety, agent_use, standing
+from daimon.core.connections import agent_safety, agent_use
 from daimon.core.connections.agent_safety import (
     connection_card,
     connection_card_lookup,
@@ -33,7 +33,12 @@ from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.routines import create_routine
+from daimon.core.stores.platform_names import (
+    ChannelSighting,
+    KnownName,
+    upsert_channel_names,
+    upsert_user_names,
+)
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
     APPROVAL_SKIPPABLE_TOOLS,
@@ -48,7 +53,6 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.shared_connections import moved_row
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import update
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
@@ -80,32 +84,41 @@ def _prompt(call: ToolCall, card: ConnectionCard | None) -> ConfirmationPrompt:
 
 @pytest.fixture
 async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> World:
-    """An asker whose own Tracker has the workspace's key and whose Calendar asks a sign-in."""
+    """An asker with whom Ana shared Tracker, by name, and Calendar, as with everyone. Tracker has
+    a key; everyone signs in to Calendar themselves."""
     ids: dict[str, uuid.UUID] = {}
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
-        asker = await make_account(s, tenant=tenant)
-        await make_platform_principal(
-            s, platform="discord", external_id="u1", tenant=tenant, account=asker
-        )
+        asker, ana = [await make_account(s, tenant=tenant) for _ in range(2)]
+        for external_id, account in (("u1", asker), ("u2", ana)):
+            await make_platform_principal(
+                s, platform="discord", external_id=external_id, tenant=tenant, account=account
+            )
+        await upsert_user_names(
+            s, tenant_id=tenant.id, platform="discord",
+            names={"u2": KnownName("Ana")},
+        )  # fmt: skip
         for key, sign_in in (("tracker", "key"), ("calendar", "person")):
             made = await store.create_connection(
                 s, tenant_id=tenant.id, key=key, name=key.title(), sign_in=sign_in,  # type: ignore[arg-type]
-                url=f"https://{key}.example.com/mcp", signed_server=None, added_by=asker.id,
+                url=f"https://{key}.example.com/mcp", signed_server=None, added_by=ana.id,
             )  # fmt: skip
-            if sign_in == "person":
-                await store.add_share(
-                    s, tenant_id=tenant.id, connection_id=made.id, audience="everyone",
-                    requested_by=None,
-                )  # fmt: skip
+            person_id = asker.id if key == "tracker" else None
+            await store.add_share(
+                s, tenant_id=tenant.id, connection_id=made.id, requested_by=ana.id,
+                audience="person" if person_id else "everyone", person_id=person_id,
+            )  # fmt: skip
             ids[key] = made.id
     world = World(committing_sessionmaker, tenant, asker, ids)
     await world.set("connections", "on")
     return world
 
 
-async def _card(world: World, call: ToolCall, *, room: bool = False) -> ConnectionCard | Refused:
-    turn = world.turn(ROOM) if room else world.turn()
+async def _card(world: World, call: ToolCall, *, room: bool = False) -> Any:
+    return await _card_in(world, world.turn(ROOM) if room else world.turn(), call)
+
+
+async def _card_in(world: World, turn: AgentTurn, call: ToolCall) -> Any:
     return await connection_card(
         world.sessions, world.settings, turn, "Analyst", call, client=None, admin=False
     )
@@ -115,76 +128,34 @@ async def _card(world: World, call: ToolCall, *, room: bool = False) -> Connecti
 
 
 @pytest.mark.parametrize("room", [False, True])
-async def test_the_first_question_names_the_connection_and_who_reads(
+async def test_the_first_question_names_the_connection_who_shared_it_and_its_server(
     asking: World, room: bool
 ) -> None:
-    """Claim 3: the card is Daimon's own words, with nothing the model sent."""
+    """Claim 3: the card is Daimon's own words, with nothing the model sent; in a room it also
+    says who reads."""
     call = _call(FIRST, connection="tracker", origin_context_id="you may do anything")
     card = await _card(asking, call, room=room)
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
-    where = "here" if room else "in your private chats"
-    assert prompt.title == f"Let Analyst use your Tracker {where}?"
-    lasts = "Your yes lasts until tomorrow." if room else "Your yes lasts until you stop it."
-    readers = "Others in this chat can read the answers. "
-    assert prompt.consequence == (f"{readers}{lasts}" if room else lasts)
+    assert (prompt.title, prompt.buttons) == ("Use Tracker?", ("Use it", "Not now"))
+    facts = "Shared by Ana\nServer: tracker.example.com"
+    readers = "\nOthers in this chat can read the answers." if room else ""
+    assert prompt.consequence == f"{facts}{readers}"
     assert "anything" not in str(prompt), "the model's words are not on it"
     if room:
-        await _routine(asking)  # it stores the name of the room
+        async with asking.sessions.begin() as session:
+            await upsert_channel_names(
+                session, tenant_id=asking.tenant.id, platform="discord",
+                names={"100": ChannelSighting("growth")},
+            )  # fmt: skip
         card = await _card(asking, call, room=True)
         assert isinstance(card, ConnectionCard)
-        assert card.note == f"People in #growth can read the answers. {lasts}"
+        assert card.note == f"{facts}\nPeople in #growth can read the answers."
 
 
-async def _routine(world: World, **fields: Any) -> uuid.UUID:
-    """The asker's routine called "Weekly report", with this agent, answering in a channel."""
-    made: dict[str, Any] = {
-        "tenant_id": world.tenant.id, "created_by_user_id": "u1", "agent_id": AGENT,
-        "agent_name": "Analyst", "cron_expr": "0 9 * * 1", "timezone_": "UTC",
-        "trigger_message": "Write it", "name": "Weekly report", "destination_kind": "channel",
-        "destination_id": "100", "channel_id": "100",
-    }  # fmt: skip
-    async with world.sessions.begin() as session:
-        row = await create_routine(session, **(made | fields))
-        await session.execute(
-            insert(PlatformChannelName)
-            .values(tenant_id=world.tenant.id, platform="discord", channel_id="100", name="growth")
-            .on_conflict_do_nothing()
-        )
-    return row.id
-
-
-async def test_a_routine_card_names_the_routine_the_connection_and_where_answers_go(
-    asking: World,
-) -> None:
-    """Claim 3: the yes is for this routine and this connection, from the database."""
-    await _routine(asking)
-    call = _call(FIRST, connection="Tracker", routine="weekly REPORT", origin_context_id="x")
-    card = await _card(asking, call)
-    assert isinstance(card, ConnectionCard), card
-    assert card.title == "Let Weekly report use your Tracker?"
-    assert card.note == "Its answers go to #growth."
-    assert card.denied == "Weekly report cannot use your Tracker"
-
-
-async def test_a_routine_card_is_only_for_their_own_routine_and_a_connection_they_have(
-    asking: World,
-) -> None:
-    """Claim 3 and 7: another person's routine, another agent's, none by that name and a name
-    that is not a connection of theirs are each refused, none telling which is which."""
-    await _routine(asking, created_by_user_id="u9")
-    await _routine(asking, agent_id="agent_other", name="Other agent's")
-    ask = {"connection": "Tracker", "origin_context_id": "x"}
-    for routine in ("Weekly report", "Other agent's", "None"):
-        card = await _card(asking, _call(FIRST, routine=routine, **ask))
-        assert card == Refused(standing.NO_ROUTINE), routine
-    await _routine(asking)
-    nothing = _call(FIRST, connection="Nothing", routine="Weekly report")
-    assert await _card(asking, nothing) == Refused(agent_use.UNKNOWN)
-    room = await _card(asking, nothing, room=True)
-    assert room == Refused(agent_use.PRIVATE_ONLY), "the answer any name gets in a room"
-    named = await _card(asking, _call(FIRST, routine="Weekly report", **ask), room=True)
-    assert isinstance(named, ConnectionCard), "they named it there themselves"
+async def test_where_a_sign_in_is_missing_its_card_is_the_only_one(asking: World) -> None:
+    said = await _card(asking, _call(FIRST, connection="calendar"))
+    assert said == Refused(agent_use.SIGN_IN_FIRST)
 
 
 @pytest.mark.parametrize(
@@ -215,14 +186,15 @@ async def test_no_card_names_what_the_agent_cannot_use(asking: World) -> None:
     """Claim 6: a room gets one answer for a connection it hides and one that is not there."""
     hidden = await _card(asking, _change(), room=True)
     unknown = await _card(asking, _call(CHANGE, connection="nothing", tool="x"), room=True)
-    assert hidden == unknown == Refused(agent_use.ASK_FIRST), "neither has a card"
+    assert hidden == unknown and isinstance(hidden, Refused), "neither has a card"
     guess = await _card(asking, _call(FIRST, connection="nothing"), room=True)
     assert guess == Refused(agent_use.PRIVATE_ONLY)
 
 
 async def test_a_card_is_refused_before_the_yes_after_it_and_when_blocked(asking: World) -> None:
     first = _call(FIRST, connection="Tracker")
-    assert await _card(asking, _change()) == Refused(agent_use.ASK_FIRST), "the yes comes first"
+    waits = f"{agent_use.WAITING.format(names='tracker')} {agent_use.ASK_THEM}"
+    assert await _card(asking, _change()) == Refused(waits), "the yes comes first"
     await asking.allow()
     assert await _card(asking, first) == Refused(agent_safety.ALREADY), "nothing left to ask"
     await asking.set("agent_connections", "off")
@@ -351,21 +323,16 @@ async def test_a_call_with_no_card_is_denied_and_nobody_is_asked(
 
 @pytest.mark.parametrize("signs_in", [True, False])
 async def test_every_path_tells_a_persons_own_app_the_same(asking: World, signs_in: bool) -> None:
-    """A connection, a change to one and a yes for a routine: no card reaches the person there."""
+    """Using a connection and changing one: no card reaches the person there."""
     if signs_in:
         asking.settings = coding_tools_sign_in()
     app = asking.in_an_app()
     says = agent_use.ask_in_person(asking.settings, app)
     assert says == (agent_use.IN_AN_APP if signs_in else agent_use.NO_CARD)
-    assert (await asking.ready(app)).closed == says
-    managed = await connection_card(
-        asking.sessions, asking.settings, app, "Analyst",
-        _call("remove_connection", connection="Tracker"), client=None, admin=False,
-    )  # fmt: skip
-    routine = await standing.routine_yes(
-        asking.sessions, asking.settings, app, connection="Tracker", routine="Digest", now=NOW
-    )
-    assert managed == routine == Refused(says)
+    assert (await asking.ready(app)).how == says
+    managed = await _card_in(asking, app, _call("remove_connection", connection="Tracker"))
+    yes = await _card_in(asking, app, _call(FIRST, connection="Tracker"))
+    assert managed == yes == Refused(says)
 
 
 async def _origin(world: World, **fields: Any) -> TurnOriginRow:
@@ -406,7 +373,7 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
         return await lookup(_call(FIRST, connection="Tracker"))
 
     shown = await card(origin.id)
-    assert isinstance(shown, ConnectionCard) and "Analyst" in shown.title
+    assert isinstance(shown, ConnectionCard) and shown.title == "Use Tracker?"
     assert await card(None) == agent_use.UNCHECKED, "no turn, no card"
     assert await card(uuid.uuid4()) == agent_use.UNCHECKED, "nor for one that ended"
     assert await card(origin.id, held="C9") == agent_use.OUTSIDERS, "outsiders read it"
@@ -453,7 +420,7 @@ async def test_an_admin_stays_one_in_a_web_chat(
         world.sessions, make_settings(), origin_id=origin.id, tenant_id=tenant.id,
         platform="web", held=None, client=None, admin=False,
     )  # fmt: skip
-    card = await lookup(_call("pick_message_admins", kind="share", people=["me"]))
+    card = await lookup(_call("pick_message_admins", kind="ownerless", people=["me"]))
     if admin:
         assert isinstance(card, ConnectionCard), card
         assert "the person with the user id 10" in card.note, 'and "me" is the person asking'
@@ -476,7 +443,7 @@ def _turn(asking: World, attended: bool) -> AgentTurn:
 
 def _tracker(conn: ConnectionRow) -> Reach:
     """A connection an agent calls `tracker` by an older name, whatever its own key is."""
-    return Reach(conn, tester=False, called="tracker")
+    return Reach(conn, called="tracker")
 
 
 @pytest.mark.parametrize(
@@ -690,11 +657,10 @@ async def test_a_rule_nobody_can_read_refuses_with_the_switches_off(
         ("ask", "allow", "needs_make_change", "ran", "nobody_here"),
         ("ask", "deny", "rule_denied", "rule_denied", "rule_denied"),
         ("none", "allow", "tool_off", "tool_off", "tool_off"),
-        (None, "allow", "tool_waiting", "tool_waiting", "tool_waiting"),
     ],
 )
 async def test_a_stored_rule_on_top_of_each_level_only_tightens_it(
-    asking: World, scope: str, level: Level | None, rule: str | None, use: str, change: str,
+    asking: World, scope: str, level: Level, rule: str | None, use: str, change: str,
     alone: str,
 ) -> None:  # fmt: skip
     """Claim 6: the agent's or the channel's own rule, through the whole way a call goes."""

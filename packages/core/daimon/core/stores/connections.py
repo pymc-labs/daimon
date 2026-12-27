@@ -318,7 +318,9 @@ async def set_outside(
     admin's request does, and the move writes it for less. Off ends the channel yeses with no
     person."""
     if not outside:
-        await connection_consents.end_for_outside(session, connection_id=connection_id)
+        await connection_consents.end_for_connection(
+            session, connection_id=connection_id, outside=True
+        )
     return await _update_connection(session, tenant_id, connection_id, outside=outside)
 
 

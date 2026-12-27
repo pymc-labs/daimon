@@ -94,6 +94,20 @@ async def get_ask(session: AsyncSession, ask_id: uuid.UUID) -> RunAskRow | None:
     return None if row is None else RunAskRow.model_validate(row)
 
 
+async def tenant_of(session: AsyncSession, card_id: uuid.UUID) -> uuid.UUID | None:
+    """The workspace of a press in a private message: the ask's, or the one that "Stop these"
+    names itself."""
+    for table, column in (
+        (ConnectionRunAsk, ConnectionRunAsk.tenant_id),
+        (Tenant, Tenant.id),
+    ):
+        if (
+            tenant_id := await session.scalar(select(column).where(table.id == card_id))
+        ) is not None:
+            return tenant_id
+    return None
+
+
 async def list_for_task(session: AsyncSession, *, kind: TaskKind, place_id: str) -> list[RunAskRow]:
     rows = await session.scalars(
         select(ConnectionRunAsk)
@@ -177,5 +191,6 @@ __all__ = [
     "list_for_task",
     "open_ask",
     "sent",
+    "tenant_of",
     "unclaim",
 ]

@@ -741,7 +741,7 @@ async def for_yes(
     """`named_for_yes` for the card that asks for the yes alone, in a turn of the person's own.
     Where they sign in first, the sign-in card is the only one: the sign-in is the yes."""
     if not turn.own:
-        return Refused(use.how)
+        return Refused(use.closed or use.how)
     found = named_for_yes(use, wanted)
     if found in use.elsewhere:
         return Refused(use.away or use.unknown)

@@ -551,7 +551,7 @@ async def test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_
         "Ask a1 what to change, then publish again.",
     )
     assert await chat.follow() == 0, "told once"
-    assert card.buttons[-1].custom_id == f"cnr:{world.tenant_id}:stop-answers", card.buttons
+    assert card.buttons[-1].custom_id == f"cnr:{world.tenant_id}:stop-routines", card.buttons
     assert card.buttons[-1].label == "Stop these"
     shown = await service.get(env, world.workflow_id)
     decided = shown.decided_request
@@ -568,13 +568,13 @@ async def test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_
     assert told == views.TOLD_LATER, "no DM reaches them: the workflow shows it"
 
 
-async def test_a_member_who_turned_answers_off_hears_nothing_by_dm_and_is_told_so(
+async def test_a_member_who_turned_their_messages_off_hears_nothing_by_dm_and_is_told_so(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session)
     world = chat.world
     await message_choices.change(
-        db_session, tenant_id=world.tenant_id, account_id=world.owner, kind="answers", off=True
+        db_session, tenant_id=world.tenant_id, account_id=world.owner, kind="routines", off=True
     )
     await db_session.commit()
     env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)

@@ -12,6 +12,7 @@ from daimon.core.connections import review
 from daimon.core.connections.model import Reach
 from daimon.core.evals.agents import server_lookup
 from daimon.core.mcp_connection_names import definition_may_hold
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as store
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -50,44 +51,50 @@ def test_definition_may_hold_when_built_in_or_the_operators(url: str, may: bool)
     assert definition_may_hold(url, settings) is may, url
 
 
-async def test_who_tries_a_connection_out_alone_has_its_waiting_tools_as_in_chat(
+async def test_a_connection_offers_the_tools_it_has_in_chat_once_its_person_said_yes(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """The workflow editor, watches and polls read `allows`; chat runs what `offered` lists."""
     listed = [
         {"name": "search", "annotations": {"readOnlyHint": True}},
         {"name": "save", "annotations": {}},
+        {"name": "drop", "annotations": {}},
     ]
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
-        adder = await make_account(session, tenant=tenant)
-        await make_platform_principal(
-            session, platform=tenant.platform, external_id="u1", tenant=tenant, account=adder
-        )
+        adder, other = [await make_account(session, tenant=tenant) for _ in range(2)]
+        for who, account in (("u1", adder), ("u2", other)):
+            await make_platform_principal(
+                session, platform=tenant.platform, external_id=who, tenant=tenant, account=account
+            )
         conn = await store.create_connection(
             session, tenant_id=tenant.id, key="docs", name="Docs", sign_in="none",
             url="https://docs.example.com/mcp", signed_server=None, added_by=adder.id,
         )  # fmt: skip
         await review.note_listing(session, conn, listed)
-        rows = await store.list_tools(session, tenant_id=tenant.id, connection_id=conn.id)
-
-    async def allowed() -> set[str]:
-        (docs,) = await reached_by(
-            committing_sessionmaker, tenant_id=tenant.id, account_id=adder.id
-        )
-        return {name for name in ("search", "save", "unlisted") if docs.allows(name)}
-
-    in_chat = review.offered(Reach(conn, tester=True), listed, rows, app=False)
-    assert await allowed() == {tool.name for tool in in_chat} == {"search", "save"}
-    async with committing_sessionmaker.begin() as session:
         await store.add_share(
             session, tenant_id=tenant.id, connection_id=conn.id, audience="everyone",
             requested_by=adder.id,
         )  # fmt: skip
-    assert await allowed() == {"search", "save"}, "shared, but its tools not reviewed"
+        await store.set_level(
+            session, tenant_id=tenant.id, connection_id=conn.id, name="drop", level="none"
+        )
+        rows = await store.list_tools(session, tenant_id=tenant.id, connection_id=conn.id)
+
+    async def allowed(account_id: uuid.UUID) -> set[str]:
+        (docs,) = await reached_by(
+            committing_sessionmaker, tenant_id=tenant.id, account_id=account_id
+        )
+        return {name for name in ("search", "save", "drop", "unlisted") if docs.allows(name)}
+
+    in_chat = {tool.name for tool in review.offered(Reach(conn), listed, rows, app=False)}
+    assert await allowed(adder.id) == in_chat == {"search", "save"}
+    assert await allowed(other.id) == set(), "not before their yes"
     async with committing_sessionmaker.begin() as session:
-        await store.mark_reviewed(session, tenant_id=tenant.id, connection_id=conn.id)
-    assert await allowed() == set(), "once reviewed an admin decides"
+        await connection_approvals.approve(
+            session, tenant_id=tenant.id, account_id=other.id, connection_id=conn.id
+        )
+    assert await allowed(other.id) == in_chat
 
 
 async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
@@ -112,14 +119,11 @@ async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
             session, made[0], [{"name": name} for name in ("search", "save", "drop", "old")]
         )
         await store.add_share(
-            session, **ids, audience="person", person_id=adder.id, 
+            session, **ids, audience="person", person_id=adder.id,
             requested_by=adder.id,
         )  # fmt: skip
         for name, level in (("search", "full"), ("save", "ask"), ("drop", "none")):
-            await store.set_tool(
-                session, **ids, name=name, level=level, by=adder.id,
-                now=made[0].created_at,
-            )  # fmt: skip
+            await store.set_level(session, **ids, name=name, level=level)
     agent = ma_agent(
         id=AGENT,
         tenant_id=tenant.id,
@@ -157,7 +161,7 @@ async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
     assert docs.allows("search"), "an approved read"
     assert docs.allows("save"), "and a change that asks first"
     assert not docs.allows("drop"), "but none with no access"
-    assert not docs.allows("old") and not docs.allows("new"), "nothing unreviewed"
+    assert docs.allows("old") and not docs.allows("new"), "nothing it does not list"
     for account in (stranger.id, None):
         assert await reached(account) == [], "who reaches none has only the definition's"
 

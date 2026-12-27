@@ -1,6 +1,6 @@
 """A run uses a connection that whoever it runs as has, as it uses a server in the agent's
-definition, and only as the connection itself allows: a pause, a review and the call record hold
-there too."""
+definition, and only as the connection itself allows: a pause, a tool that is off, a missing
+yes and the call record hold there too."""
 
 from __future__ import annotations
 
@@ -11,7 +11,14 @@ from typing import Any
 
 import pytest
 from daimon.core.authz import Subject
-from daimon.core.stores import agent_tool_rules, connection_moves, workflow_proposals, workflows
+from daimon.core.stores import (
+    agent_tool_rules,
+    connection_approvals,
+    connection_moves,
+    connection_run_asks,
+    workflow_proposals,
+    workflows,
+)
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
@@ -131,25 +138,49 @@ async def test_an_action_goes_on_under_the_name_the_agent_had_for_the_server(
 
 
 @pytest.mark.parametrize(
-    ("closed", "reason", "says"),
-    [
-        ("pause", "paused", "is paused"),
-        ("reword", "tool_waiting", "waiting for an admin"),
-    ],
+    ("level", "reason", "says"),
+    [(None, "paused", "is paused"), ("none", "tool_off", "admin")],
 )
 async def test_an_action_is_refused_as_the_connection_refuses_and_nothing_goes_out(
-    db_session: AsyncSession, closed: str, reason: str, says: str
+    db_session: AsyncSession, level: Any, reason: str, says: str
 ) -> None:
     world, docs, tools = await _scene(
         db_session, _action("docs/post", {"text": "hi"}), changes="full"
     )
-    await getattr(docs, closed)()
+    await (docs.pause() if level is None else docs.set_level("post", level))
 
     step = await _act(world, tools)
 
     assert step["status"] == "failed" and says in step["error_message"], step
     assert docs.server.calls == []
     assert await docs.records() == [("docs/post", reason)]
+
+
+async def test_a_run_asks_whoever_it_runs_for_once_and_goes_on_after_their_yes(
+    db_session: AsyncSession,
+) -> None:
+    """Publishing is no yes, and neither is the grant for the tool."""
+    world, docs, tools = await _scene(
+        db_session, _action("docs/search", {"q": "x"}), preapproved=False
+    )
+
+    async def asked() -> list[tuple[uuid.UUID | None, str]]:
+        async with world.sm() as session:
+            rows = await connection_run_asks.list_for_task(
+                session, kind="workflow", place_id=str(world.workflow_id)
+            )
+        return [(row.account_id, row.state) for row in rows]
+
+    for _ in range(2):
+        step = await _act(world, tools)
+        assert step["status"] == "failed" and docs.server.calls == [], step
+        assert await asked() == [(world.owner, "pending")]
+    async with world.sm.begin() as session:
+        await connection_approvals.approve(
+            session, tenant_id=world.tenant_id, account_id=world.owner, connection_id=docs.conn.id
+        )
+    assert (await _act(world, tools))["status"] == "succeeded"
+    assert await asked() == [(world.owner, "allowed")]
 
 
 @pytest.mark.parametrize("rule", [None, "ask"])
@@ -414,7 +445,7 @@ async def test_a_change_through_a_connection_is_proposed_as_that_tool(
         ("docs/missing", {}, ["unknown_tool"]),
     ],
 )
-async def test_publishing_checks_an_action_against_the_tools_an_admin_approved(
+async def test_publishing_checks_an_action_against_the_tools_it_can_use(
     db_session: AsyncSession, tool_id: str, args: dict[str, Any], codes: list[str]
 ) -> None:
     nodes = _action(tool_id, args)

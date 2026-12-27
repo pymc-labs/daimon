@@ -62,13 +62,15 @@ async def end_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id
         await session.execute(delete(table).filter_by(tenant_id=tenant_id, agent_id=agent_id))
 
 
-async def end_for_outside(session: AsyncSession, *, connection_id: uuid.UUID) -> None:
-    """The connection's outside switch is off: the channels with no person go."""
-    await session.execute(
-        delete(ConnectionConsent).where(
-            ConnectionConsent.connection_id == connection_id, ConnectionConsent.account_id.is_(None)
-        )
-    )
+async def end_for_connection(
+    session: AsyncSession, *, connection_id: uuid.UUID, outside: bool = False
+) -> None:
+    """The move is undone, or with `outside` the switch for people from outside is off: then only
+    the channels with no person go."""
+    stmt = delete(ConnectionConsent).where(ConnectionConsent.connection_id == connection_id)
+    if outside:
+        stmt = stmt.where(ConnectionConsent.account_id.is_(None))
+    await session.execute(stmt)
 
 
 async def list_people(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[uuid.UUID]:

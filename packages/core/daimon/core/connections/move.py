@@ -813,6 +813,7 @@ async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id:
     for share in await store.list_shares(session, tenant_id=tenant_id):
         if share.connection_id == connection_id and not share.requested_by:
             await store.drop_share(session, tenant_id=tenant_id, share_id=share.id)
+    await connection_consents.end_for_connection(session, connection_id=connection_id)
     await store.set_outside(
         session, tenant_id=tenant_id, connection_id=connection_id, outside=False
     )

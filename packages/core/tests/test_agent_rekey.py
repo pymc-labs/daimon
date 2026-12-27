@@ -152,7 +152,7 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     assert owner == account.id, "owner follows"
 
 
-async def test_a_standing_yes_follows_the_agent_it_was_given_to(
+async def test_what_the_move_kept_and_what_a_run_asked_follow_the_agent(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -162,27 +162,22 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
         url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
     )  # fmt: skip
     for agent_id in ("agent_old", "agent_other"):
-        for place, kind in (("routine-1", "routine"), ("", "private")):
-            await connection_consents.allow(
-                db_session, ConsentKey(tenant.id, person.id, agent_id, "", place, kind), docs.id
-            )
-        await connection_run_asks.open_ask(
-            db_session, tenant_id=tenant.id, account_id=person.id, agent_id=agent_id,
-            kind="routine", place_id="routine-1", connection_id=docs.id,
-        )  # fmt: skip
+        await connection_consents.allow(
+            db_session, ConsentKey(tenant.id, person.id, agent_id, "discord", "c-1"), docs.id
+        )
+    await connection_run_asks.open_ask(
+        db_session, tenant_id=tenant.id, account_id=person.id, agent_id="agent_old",
+        kind="routine", place_id="routine-1", connection_id=docs.id,
+    )  # fmt: skip
     await db_session.commit()
 
     async with db_session_factory() as session, session.begin():
         await rekey_agent(session, tenant_id=tenant.id, old_id="agent_old", new_id="dm_x")
 
     async with db_session_factory() as session:
-        yeses = await session.execute(select(ConnectionConsent.agent_id, ConnectionConsent.kind))
-        held = sorted(tuple(row) for row in yeses)
+        held = set(await session.scalars(select(ConnectionConsent.agent_id)))
         asked = set(await session.scalars(select(ConnectionRunAsk.agent_id)))
-    assert held == [
-        (agent, kind) for agent in ("agent_other", "dm_x") for kind in ("private", "routine")
-    ], "a yes of each kind follows"
-    assert asked == {"dm_x", "agent_other"}, "and so does what its page shows"
+    assert (held, asked) == ({"dm_x", "agent_other"}, {"dm_x"})
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(
