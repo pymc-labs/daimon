@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -88,8 +89,8 @@ from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import FERNET, Hub, Server
 from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
@@ -1692,6 +1693,45 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
     assert "Ask that agent" in await refusal("agent_other")
     await scene.share()
     assert await refusal() != connection_use.NOT_SHARED, "the server has no such skill"
+
+
+async def test_a_private_job_cannot_copy_an_off_list_connection_skill(scene: Scene) -> None:
+    """The direct helper refuses before looking up a connection, even without the MCP gate."""
+    await scene.share()
+    await scene.allow()
+    conn = await scene.connection()
+    assert conn.signed_server is None, "the shared connection is outside a private job's list"
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+
+    engine = cast(AsyncEngine, scene.sessions.kw["bind"])
+    looked_up: list[str] = []
+
+    def observe(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _many: bool,
+    ) -> None:
+        if re.search(r"\b(?:FROM|JOIN)\s+connections\b", statement, re.IGNORECASE):
+            looked_up.append(statement)
+
+    async with _routine_run(scene, routine) as run:
+        before = len(scene.server.called)
+        event.listen(engine.sync_engine, "before_cursor_execute", observe)
+        try:
+            with pytest.raises(ToolError, match="This is a private job"):
+                await connection_use.copy_connection_skill(
+                    scene.turns.runtime, run, agent_id=AGENT,
+                    connection="tracker", skill="notes",
+                )  # fmt: skip
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", observe)
+        assert looked_up == [], "the refused call never looked up a connection"
+        assert len(scene.server.called) == before, "the connection server was never called"
 
 
 async def test_a_connections_error_answer_stays_an_error_in_the_result_daimon_audits() -> None:

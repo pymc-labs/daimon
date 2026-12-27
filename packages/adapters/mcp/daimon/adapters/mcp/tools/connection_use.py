@@ -174,6 +174,8 @@ async def copy_connection_skill(
     fewer than everyone here, or read with their account: everyone who talks to the agent reads
     it."""
     deps, asking = await _asks(runtime, auth)
+    if asking.turn.place.private_job:
+        raise ToolError(ONLY_TO_OWNER)
     if asking.turn.agent_id != agent_id:
         raise ToolError(ANOTHER_AGENT)
     reach = (await _use(deps, asking)).find(connection)
