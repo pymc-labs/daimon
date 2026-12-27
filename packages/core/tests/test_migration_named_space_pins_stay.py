@@ -30,6 +30,7 @@ from daimon.testing.db import (
     _require_test_dsn,  # pyright: ignore[reportPrivateUsage]
     build_test_engine,
 )
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -334,16 +335,20 @@ async def _stage(sessions: Sessions, tenant: uuid.UUID, named: uuid.UUID) -> str
 
 
 async def _until_waiting_on(sessions: Sessions, pid: object) -> None:
-    """Return once another backend waits for `pid`'s lock (no fixed wait: it polls)."""
+    """Return once another backend waits for `pid`'s lock."""
     async with sessions() as watcher:
-        for _ in range(1000):
-            if await watcher.scalar(
-                text("SELECT count(*) FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))"),
-                {"p": pid},
-            ):
-                return
-            await asyncio.sleep(0.005)
-    raise AssertionError("nothing waited for the pin change")
+
+        async def blocked() -> bool:
+            return bool(
+                await watcher.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))"
+                    ),
+                    {"p": pid},
+                )
+            )
+
+        assert await eventually(blocked), "nothing waited for the pin change"
 
 
 async def test_a_pin_change_while_staging_holds_the_room_leaves_it_and_never_waits() -> None:
