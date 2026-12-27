@@ -247,7 +247,7 @@ _DETAIL: dict[str, str] = {
     "step.failed": "Failed",
     "step.cancelled": "Cancelled",
     "write.created": "Made",
-    "write.waived": "Sent without review under the untrusted input waiver",
+    "write.waived": "Sent without review: outside input was approved for this step",
     "write.sent": "Sent a change to company data",
     "write.failed": "The change was not made",
     "step.unknown": "Outcome unknown",
@@ -348,7 +348,7 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
         case "wait.posted":
             return f"Posted: {obj(data.get('sent')).get('where') or 'in chat'}"
         case "write.waived" if data.get("maybe_sent"):
-            return "May have been sent without review under the untrusted input waiver"
+            return "May have been sent without review: outside input was approved for this step"
         case "delivery.queued":
             return _DELIVERY.get(str(data.get("kind")), "Delivery queued")
         case "delivery.refused" | "delivery.skipped" if words := note_words(data.get("note")):
@@ -895,16 +895,8 @@ async def _spec_of(
     return cache[key]
 
 
-def _triggered_by(run: RunRow) -> uuid.UUID | None:
-    raw = run.triggered_by.get("account_id")
-    try:
-        return uuid.UUID(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-
-
 def started_by_me(run: RunRow, account_id: uuid.UUID) -> bool:
-    return _triggered_by(run) == account_id or run.run_as_account_id == account_id
+    return run.started_by == account_id or run.run_as_account_id == account_id
 
 
 async def summaries(
@@ -915,7 +907,7 @@ async def summaries(
         return []
     current = await reads.current_steps(session, [r.id for r in runs])
     cache: dict[tuple[uuid.UUID, int], dict[str, Any]] = {}
-    people = await people_of(session, runs[0].tenant_id, [_triggered_by(r) for r in runs])
+    people = await people_of(session, runs[0].tenant_id, [r.started_by for r in runs])
     pending = await waits_store.pending_people(
         session, [r.id for r in runs if r.status == "waiting"]
     )
@@ -946,8 +938,8 @@ async def summaries(
                 step_title=title_of(node_of(at), spec) if at else None,
                 workflow={"id": str(run.workflow_id), "name": names_of.get(run.workflow_id, "")},
                 waiting_reason=run.waiting_reason,
-                triggered_by=person(people, _triggered_by(run))
-                if run.trigger_kind == "manual" and _triggered_by(run)
+                triggered_by=person(people, run.started_by)
+                if run.trigger_kind in ("manual", "mention") and run.started_by
                 else None,
                 redriven=run.redrive_count > 0,
                 waiting_on=len(pending[run.id]) if pending.get(run.id) else None,

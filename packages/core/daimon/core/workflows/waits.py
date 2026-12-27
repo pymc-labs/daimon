@@ -122,14 +122,6 @@ def replies(node: AnyNode | None, kind: str) -> bool:
     return kind == "approval" and isinstance(node, ApprovalNode) and bool(node.otherwise)
 
 
-def _triggered_by(run: RunRow) -> uuid.UUID | None:
-    raw = run.triggered_by.get("account_id")
-    try:
-        return uuid.UUID(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-
-
 def kind_of(wait: Wait) -> str:
     """A wait's kind for answering: `proposals` is an agent step's review of its writes."""
     return PROPOSALS if (wait.shown or {}).get("kind") == PROPOSALS else wait.kind
@@ -175,7 +167,7 @@ async def _sees_run(session: AsyncSession, who: Who, run: RunRow) -> bool:
     if workflow is None:
         return False
     access = await workflows.list_access(session, tenant_id=run.tenant_id, workflow_id=workflow.id)
-    own = _triggered_by(run) == who.account_id or run.run_as_account_id == who.account_id
+    own = run.started_by == who.account_id or run.run_as_account_id == who.account_id
     return rights_of(workflow, access, who).sees_run(own=own)
 
 
@@ -239,7 +231,7 @@ async def approvers_of(
         elif token == "editors":
             accounts += [workflow.owner_account_id, *holders(access, "editor")]
         elif token == "triggered_by":
-            if (starter := _triggered_by(work.run)) is None:
+            if (starter := work.run.started_by) is None:
                 dropped.append("this run was not started by a person")
             accounts.append(starter)
         elif token.startswith("person:"):
@@ -565,7 +557,7 @@ async def ask(
     workflow = await workflows.get_workflow(
         session, tenant_id=g.run.tenant_id, workflow_id=g.run.workflow_id
     )
-    askee = _triggered_by(g.run) or (workflow.owner_account_id if workflow else None)
+    askee = g.run.started_by or (workflow.owner_account_id if workflow else None)
     deliver = g.node.ask_in or "dm"
     if g.node.memory == "personal":
         # The question can carry the run-as person's memory, so only they see it.
@@ -882,7 +874,8 @@ async def decide_wait(
             approval is not None
             and not approval.allow_self_approval
             and run.mode != "test"
-            and _triggered_by(run) == who.account_id
+            and run.trigger_kind != "call"  # started by the run that calls it
+            and run.started_by == who.account_id
         ):
             raise NotYours("You started this run, so someone else must approve it.")
         edits = answer.route == ANSWER or (

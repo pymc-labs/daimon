@@ -1,6 +1,6 @@
-"""The web inbox: approvals and questions waiting on this person, and publish requests for
-admins. Deciding a wait goes through `waits.decide_wait`; a publish request through
-`service.decide_publish_request`."""
+"""The web inbox: approvals and questions waiting on this person, and the publish requests
+they may decide (`service.request_of`). Deciding a wait goes through `waits.decide_wait`; a
+publish request through `service.decide_publish_request`."""
 
 from __future__ import annotations
 
@@ -352,11 +352,14 @@ async def _names(
 
 
 async def _requests(session: AsyncSession, env: Env, since: datetime) -> list[PublishRequestRow]:
-    if not env.who.admin:
-        return []
     return await publish_requests.inbox_requests(
-        session, tenant_id=env.who.tenant_id, decided_since=since
+        session, tenant_id=env.who.tenant_id, decider=_decider(env), decided_since=since
     )
+
+
+def _decider(env: Env) -> uuid.UUID | None:
+    """Whose publish requests to read: an admin's are all of them."""
+    return None if env.who.admin else env.who.account_id
 
 
 def _item(detail: InboxDetail) -> InboxItem:
@@ -367,7 +370,7 @@ async def items_page(
     env: Env, *, limit: int = 100, before: Cursor | None = None, open_only: bool = False
 ) -> Page[InboxItem]:
     """The approvals and questions this person may answer, newest first, and the publish
-    requests an admin may decide (with the first page only: they are few)."""
+    requests they may decide (with the first page only: they are few)."""
     since = None if open_only else env.now - KEPT
     async with env.sm() as session:
         scope, _ = await service.run_scope(session, env)
@@ -397,8 +400,8 @@ async def items_page(
 
 
 async def open_count(env: Env) -> int:
-    """How many items wait on this person: the open asks they may answer and, for an
-    admin, the pending publish requests. The sidebar badge shows it."""
+    """How many items wait on this person: the open asks they may answer and the publish
+    requests they may decide. The sidebar badge shows it."""
     async with env.sm() as session:
         scope, _ = await service.run_scope(session, env)
         asks = (
@@ -413,10 +416,8 @@ async def open_count(env: Env) -> int:
                 scope=scope,
             )
         )
-        pending = (
-            await publish_requests.count_pending(session, tenant_id=env.who.tenant_id)
-            if env.who.admin
-            else 0
+        pending = await publish_requests.count_pending(
+            session, tenant_id=env.who.tenant_id, decider=_decider(env)
         )
     return asks + pending
 
@@ -432,10 +433,8 @@ async def _detail(session: AsyncSession, env: Env, item_id: uuid.UUID) -> InboxD
         names = await _names(session, env, [wait], [])
         if (detail := await _wait_detail(seen, env, wait, names)) is not None:
             return detail.model_copy(update={"sent": await _sent(session, wait)})
-    elif env.who.admin and (
-        request := await publish_requests.get_request(
-            session, tenant_id=env.who.tenant_id, request_id=item_id
-        )
+    elif request := await publish_requests.get_request(
+        session, tenant_id=env.who.tenant_id, request_id=item_id, decider=_decider(env)
     ):
         names = await _names(session, env, [], [request])
         if (detail := await _request_detail(seen, request, names)) is not None:

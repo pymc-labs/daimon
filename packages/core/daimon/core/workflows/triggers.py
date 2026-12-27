@@ -112,8 +112,9 @@ async def fire_schedules(sm: Sessions, *, now: datetime, max_age: timedelta = FR
 
 async def _spec_for(
     session: AsyncSession, trigger: TriggerRow, test: bool
-) -> tuple[Spec, uuid.UUID | None] | None:
-    """The spec an event starts (draft for a test) and who the live run runs as."""
+) -> tuple[Spec, bool] | None:
+    """The spec an event starts (draft for a test), and whether someone other than its maker
+    last set its data."""
     workflow = await workflows.get_workflow(
         session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
     )
@@ -121,7 +122,7 @@ async def _spec_for(
         return None
     if test:
         try:
-            return parse_spec(workflow.draft_spec), trigger.listener
+            return parse_spec(workflow.draft_spec), False
         except ValidationError:
             return None
     if workflow.live_version is None:
@@ -130,7 +131,8 @@ async def _spec_for(
         session, tenant_id=trigger.tenant_id, workflow_id=workflow.id, number=workflow.live_version
     )
     assert live is not None, "the live version exists"
-    return parse_spec(live.spec), live.published_by_account_id
+    vouched = (live.published_by_account_id, live.approved_by_account_id)
+    return parse_spec(live.spec), live.maker_account_id not in vouched
 
 
 def _trigger_spec(spec: Spec, key: str) -> dict[str, Any]:
@@ -217,7 +219,7 @@ async def _start_one(
     found = await _spec_for(session, trigger, event.test)
     if found is None:
         return Refusal("not_published", "No live version")
-    spec, run_as = found
+    spec, edited = found
     if (flag := _FEATURE_OF.get(trigger.kind)) and not event.test:
         features = await gate.home_features(
             sm, settings, trigger.tenant_id, trigger.workflow_id, spec
@@ -231,8 +233,7 @@ async def _start_one(
     depth = 0
     payload: dict[str, JsonValue] = event.payload or {}
     if trigger.kind == "mention":
-        # The author, who `claim_mention` checked may run it; the chat message it came from.
-        run_as = uuid.UUID(str(payload["run_as"])) if payload.get("run_as") else run_as
+        # The chat message it came from; `claim_mention` checked its author may run it.
         context: dict[str, JsonValue] = {
             "message": payload.get("message"),
             "thread": payload.get("thread"),
@@ -278,8 +279,8 @@ async def _start_one(
         "trigger_id": str(trigger.id),
         "event_id": str(event.id),
     }
-    if trigger.kind == "mention" and run_as is not None:
-        triggered_by["account_id"] = str(run_as)  # the author, who may approve as the starter
+    if trigger.kind == "mention" and (author := payload.get("run_as")):
+        triggered_by["account_id"] = str(author)  # who may approve as the starter
     if trigger.kind == "event":
         triggered_by["depth"] = depth
     return await runs.start_run(
@@ -288,13 +289,14 @@ async def _start_one(
         tenant_id=trigger.tenant_id,
         start=runs.Start(
             workflow_id=trigger.workflow_id,
-            run_as_account_id=run_as,
+            run_as_account_id=trigger.listener if event.test else None,
             triggered_by=triggered_by,
             trigger_kind=trigger.kind,
             trigger_key=trigger.trigger_key,
             inputs=inputs,
             mode="test" if event.test else "live",
-            untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS,
+            # Values someone else set reach the maker's steps as outside data.
+            untrusted_inputs=edited or trigger.kind in UNTRUSTED_TRIGGERS,
             origin=_origin(payload) if trigger.kind == "mention" else None,
         ),
         now=now,
@@ -433,10 +435,11 @@ async def start_called(
     )
     if called is None or call is None or target is None:
         return Refusal("not_callable", "That workflow is not published with a call trigger.")
-    # A called run runs as the parent run's person, who must be allowed to run the child.
-    run_as = parent.run_as_account_id
+    # The person the parent runs as must be allowed to run the child, which acts as its own
+    # maker (a test's as its tester). Whoever started the parent started the child too.
+    caller = parent.run_as_account_id
     async with sm() as session:
-        allowed = run_as is not None and await may_run(session, target, run_as)
+        allowed = caller is not None and await may_run(session, target, caller)
     if not allowed:
         return Refusal(
             "run_as_not_allowed", "The person this run runs as cannot run that workflow."
@@ -447,13 +450,14 @@ async def start_called(
         tenant_id=parent.tenant_id,
         start=runs.Start(
             workflow_id=workflow_id,
-            run_as_account_id=run_as,
-            triggered_by={"kind": "call", "run_id": str(parent.id), "depth": depth},
+            run_as_account_id=caller,
+            triggered_by={"kind": "call", "run_id": str(parent.id), "depth": depth}
+            | ({"account_id": str(parent.started_by)} if parent.started_by else {}),
             trigger_kind="call",
             trigger_key=call.id,
             inputs=inputs,
             mode=parent.mode,
-            untrusted_inputs=parent.untrusted_inputs,
+            untrusted_inputs=parent.untrusted_inputs or called.maker_account_id != caller,
             parent_run_id=parent.id,
             parent_step_id=parent_step_id,
             version=number,

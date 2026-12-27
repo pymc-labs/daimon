@@ -339,9 +339,8 @@ async def test_a_workflow_on_a_multi_week_or_one_time_schedule_does_not_move_bac
         await convert.to_routine(env, flow)
 
 
-async def test_manual_run_runs_as_presser(db_session: AsyncSession) -> None:
-    """A moved routine run by hand runs as whoever pressed it, as any workflow's does; where
-    it works then checks that person (place admission)."""
+async def test_a_run_by_hand_runs_as_the_publisher(db_session: AsyncSession) -> None:
+    """A moved routine run by hand runs as its owner, as when its schedule starts it."""
     env = await _env(db_session)
     tid = env.who.tenant_id
     flow = await convert.from_routine(env, await _routine(db_session, env))
@@ -365,7 +364,7 @@ async def test_manual_run_runs_as_presser(db_session: AsyncSession) -> None:
         ran_as = await db_session.scalar(
             select(WorkflowRun.run_as_account_id).where(WorkflowRun.id == run)
         )
-        assert ran_as == person, "the presser, not the routine's owner"
+        assert ran_as == owner, f"started by {person}"
         await db_session.execute(delete(WorkflowRun).where(WorkflowRun.id == run))
         await db_session.commit()
 

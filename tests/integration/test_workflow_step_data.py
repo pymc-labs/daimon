@@ -28,7 +28,7 @@ from daimon.core.caller_proof import (
     REFUSE_STEP_WRITE,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
-from daimon.core.connections import agent_safety, moved, standing
+from daimon.core.connections import agent_safety, moved
 from daimon.core.connections.decide import NOT_IN_WRITES_TO
 from daimon.core.connections.declared import declared_policy
 from daimon.core.door_registration import eligible_door_registrations
@@ -259,7 +259,17 @@ async def _flow(
             name="Weekly",
             spec=spec,
             home_channel_id=None,
+            visibility="shared",
         )
+        if by != owner:
+            await workflows.set_access(
+                db,
+                tenant_id=tenant_id,
+                workflow_id=flow.id,
+                role="editor",
+                granted_by=by,
+                account_id=owner,
+            )
         await workflows.publish_version(
             db,
             tenant_id=tenant_id,
@@ -269,15 +279,6 @@ async def _flow(
             source="web",
             published_by=by,
             agent_tools=tools,
-        )
-        await standing.allow(  # as publishing does for the connections the steps name
-            db,
-            tenant_id=tenant_id,
-            account_id=owner,
-            agent_id=agent,
-            kind="workflow",
-            place_id=str(flow.id),
-            connection_ids=[world.connected.id],
         )
         parsed = parse_spec(spec)
         policy = await declared_policy(db, settings, tenant_id)
@@ -631,7 +632,6 @@ async def _agent_asks(flow: Flow) -> None:
     "change",
     [
         _step_ends,
-        _edited,
         _deleted,
         _left_space,
         _cannot_read_room,
@@ -656,6 +656,20 @@ async def test_running_step_loses_the_data_server_at_once(
 
     assert got[0] == _OK, f"it wrote before the change: {got}"
     assert not got[1][0] and not got[2][0], f"neither a read nor a write goes out after: {got}"
+
+
+async def test_a_running_step_goes_on_after_a_newer_version(world: World) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        await _edited(flow)
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got == [_OK, _OK], f"its run keeps the version it started with: {got}"
 
 
 async def _a_space_guest_reads_room(flow: Flow) -> None:
@@ -1015,8 +1029,16 @@ async def test_a_loop_that_returns_to_a_step_sends_its_change_again(world: World
     assert flow.sent == [("move_item", _RUN)] * 2, "each visit sends it"
 
 
-@pytest.mark.parametrize("mode", ["live", "test"])
-@pytest.mark.parametrize("author", ["member", "outsider", "unknown", "since replaced"])
+@pytest.mark.parametrize(
+    ("author", "mode"),
+    [
+        ("member", "test"),
+        ("outsider", "test"),
+        ("unknown", "test"),
+        ("since replaced", "test"),
+        ("outsider", "live"),  # A live run acts as its author, so it never gets as far.
+    ],
+)
 async def test_a_step_reads_only_what_its_author_may_read_too(
     world: World, author: str, mode: str
 ) -> None:
@@ -1045,7 +1067,7 @@ async def test_a_step_reads_only_what_its_author_may_read_too(
     await flow.start(mode=mode)
 
     wanted = _OK if author == "member" else (False, REFUSE_STEP_AUTHOR)
-    assert got == [wanted], f"the {author}'s own access decides: {got}"
+    assert got == ([wanted] if mode == "test" else []), f"the {author}'s own access decides: {got}"
 
 
 async def test_a_version_published_without_the_data_server_never_gets_it(world: World) -> None:

@@ -69,7 +69,7 @@ def _ids(card: PostedCard) -> list[str]:
     return [b.custom_id or b.label for b in card.buttons]
 
 
-async def test_the_draft_card_shows_the_limits_an_admin_approves(db_session: AsyncSession) -> None:
+async def test_the_draft_card_shows_what_publishing_approves(db_session: AsyncSession) -> None:
     world, _ = await _world(db_session)
     env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
     draft = await service.get_draft(env, world.workflow_id)
@@ -80,7 +80,7 @@ async def test_the_draft_card_shows_the_limits_an_admin_approves(db_session: Asy
     )
     assert f"Writes only within: {limits}" in card.facts
     assert any(f.startswith("Writes only within: xx") and f.endswith("…") for f in card.facts)
-    assert "An admin approves before it goes live: writes only to set places." in card.facts
+    assert "Publishing approves: writes only to set places." in card.facts
     waivers = [
         Grant(kind="untrusted_waiver", detail="Reviewed weekly."),
         Grant(kind="untrusted_waiver", node="think", detail="Reviewed."),
@@ -89,15 +89,10 @@ async def test_the_draft_card_shows_the_limits_an_admin_approves(db_session: Asy
         world.workflow_id, draft.model_copy(update={"new_grants": waivers}), None
     )
     assert (
-        "An admin approves before it goes live: every step trusting outside input, "
-        "a step that trusts outside input."
+        "Publishing approves: every step trusting outside input, a step that trusts outside input."
     ) in card.facts, "the workflow's waiver reads apart from a step's"
-    mine = chat_cards.draft_card(
-        world.workflow_id, draft.model_copy(update={"new_grants": waivers}), None, admin=True
-    )
-    assert any(f.startswith("Publishing approves: every step") for f in mine.facts), mine.facts
-    assert "Trusts outside input because: Reviewed weekly." in mine.facts, "the reason in view"
-    assert "Fix before publishing: " in mine.facts[-1], "the problem itself, not a count"
+    assert "Trusts outside input because: Reviewed weekly." in card.facts, "the reason in view"
+    assert "Fix before publishing: " in card.facts[-1], "the problem itself, not a count"
 
 
 @pytest.mark.parametrize(
@@ -388,7 +383,8 @@ async def test_running_a_paused_workflow_from_its_card_says_to_resume_it(
 
 
 class _Asking:
-    """A member (u1) whose Publish needs an admin (a1), and the chat the cards go through."""
+    """A workflow's owner (u1) whose agent asks to publish, an admin (a1), and the chat the
+    cards go through."""
 
     def __init__(self, world: World, admin: uuid.UUID) -> None:
         self.world, self.admin = world, admin
@@ -409,13 +405,17 @@ class _Asking:
             comment=comment,
         )
 
-    async def publish(self) -> Any:
-        env = Env(
-            self.world.sm, self.world.settings, Who(self.world.tenant_id, self.world.owner), NOW
-        )
-        draft = await service.get_draft(env, self.world.workflow_id)
-        card = chat_cards.draft_card(self.world.workflow_id, draft, None)
-        return await self.press("u1", _ids(card)[-1], PLACE)
+    async def ask(self) -> publish_asks.Asked:
+        who = Who(self.world.tenant_id, self.world.owner, external=True)
+        env = Env(self.world.sm, self.world.settings, who, NOW)
+        asked = await publish_asks.publish_or_ask(env, self.world.workflow_id, "", source="chat")
+        assert isinstance(asked, publish_asks.Asked), "an agent never publishes"
+        return asked
+
+    def to(self, user: str) -> tuple[ChatPlace, PostedCard]:
+        """The last card `user` got, and where."""
+        n = max(n for n, (u, _) in enumerate(self.sent, 1) if u == user)
+        return ChatPlace("discord", "dm", f"m{n}"), self.sent[n - 1][1]
 
     async def follow(self) -> int:
         async def send(_: uuid.UUID, user: str, card: PostedCard) -> ChatPlace:
@@ -448,6 +448,22 @@ async def _link(db_session: AsyncSession, world: World, user: str, account: uuid
         db_session.add(row)
 
 
+async def _shared_with(db_session: AsyncSession, world: World, role: Any) -> uuid.UUID:
+    """A new account with `role` on the shared workflow."""
+    account = Account(tenant_id=world.tenant_id)
+    db_session.add(account)
+    await db_session.flush()
+    await workflows.update_settings(
+        db_session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, visibility="shared"
+    )
+    await workflows.set_access(
+        db_session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, role=role,
+        granted_by=world.owner, account_id=account.id,
+    )  # fmt: skip
+    await db_session.commit()
+    return account.id
+
+
 async def _pick(
     db_session: AsyncSession, world: World, account: uuid.UUID, *, off: bool = False
 ) -> None:
@@ -464,8 +480,7 @@ async def _pick(
 
 
 async def _asking(db_session: AsyncSession, *, picked: bool = True) -> _Asking:
-    """A member (u1) and an admin (a1), who an admin picked for publish requests unless `picked`
-    is False."""
+    """`_Asking`, its admin picked for publish requests unless `picked` is False."""
     hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", spec_fields=hook)
     admin = Account(tenant_id=world.tenant_id, role="admin")
@@ -480,72 +495,54 @@ async def _asking(db_session: AsyncSession, *, picked: bool = True) -> _Asking:
     return _Asking(world, admin.id)
 
 
-async def test_a_members_publish_reaches_an_admin_in_chat_and_both_cards_hear_the_outcome(
+async def test_an_agents_publish_reaches_its_person_and_the_picked_admin(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session)
-    asked = await chat.publish()
-    assert asked.card is not None and asked.card.headline == "⏳ T: waiting for a1 to approve"
-    assert asked.card.facts == ("This card shows their answer.",), asked.card.facts
-    assert await chat.follow() == 1 and [u for u, _ in chat.sent] == ["a1"], "the admin only"
-    card = chat.sent[0][1]
-    assert card.headline == "🔐 u1 asks to publish T"
-    assert "Approving allows: an unsigned webhook." in card.facts, card.facts
-    assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"]
-    assert card.buttons[-1].custom_id == f"cnr:{chat.world.tenant_id}:stop-publish", card.buttons
-    dm = ChatPlace("discord", "dm", "m1")
-    done = await chat.press("a1", _ids(card)[-2], dm)
+    asked = await chat.ask()
+    assert asked == publish_asks.Asked("T: waiting for u1 or a1 to approve", views.TOLD_BY_DM)
+    assert await chat.follow() == 2 and [u for u, _ in chat.sent] == ["u1", "a1"]
+    tenant = chat.world.tenant_id
+    for user, stop in (("u1", "routines"), ("a1", "publish")):
+        _, card = chat.to(user)
+        assert card.headline == "🔐 u1's agent asks to publish T"
+        assert "Approving allows: an unsigned webhook." in card.facts, card.facts
+        assert chat_cards.RUNS_AS_APPROVER in card.facts, card.facts
+        assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"]
+        assert card.buttons[-1].custom_id == f"cnr:{tenant}:stop-{stop}", card.buttons
+    dm, card = chat.to("u1")
+    done = await chat.press("u1", _ids(card)[-2], dm)
     assert done.card is not None and done.card.headline == "✅ T: version 2 is live", done
-    assert await chat.follow() == 2 and {place for place, _ in chat.edited} == {dm, PLACE}
-    assert {c.facts for _, c in chat.edited} == {("Approved by a1.",)}
-    assert [u for u, _ in chat.sent] == ["a1"], "the member's card told them: no DM too"
+    assert await chat.follow() == 2 and {p for p, _ in chat.edited} == {dm, chat.to("a1")[0]}
+    assert {c.facts for _, c in chat.edited} == {("Approved by u1.",)}
+    assert len(chat.sent) == 2, "they decided it themself: no answer to send them"
     assert await chat.follow() == 0, "each card hears once"
 
 
-async def test_only_the_requester_reads_what_to_do_after_a_decline(
+async def test_the_answer_to_an_agents_publish_reaches_its_person_with_the_comment(
     db_session: AsyncSession,
 ) -> None:
-    """Decline opens its optional comment box; sent empty, it declines without one."""
+    """Decline opens its optional comment box; the person whose agent asked gets the answer,
+    and what to do next, by private message, once."""
     chat = await _asking(db_session)
-    await chat.publish()
+    world = chat.world
+    await chat.ask()
+    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    pending = (await service.get(env, world.workflow_id)).pending_request
+    assert pending is not None and pending.told == views.TOLD_BY_DM, pending
     await chat.follow()
-    decline, dm = _ids(chat.sent[0][1])[0], ChatPlace("discord", "dm", "m1")
+    dm, asked = chat.to("a1")
+    decline = _ids(asked)[0]
     opened = await chat.press("a1", decline, dm)
     assert opened.form is not None and opened.form.submit_id == decline, opened
     assert [f.label for f in opened.form.fields] == ["What to change"], opened.form
     assert not opened.form.fields[0].required, "the comment is optional"
-    await chat.press("a1", decline, dm, comment=" ")
-    await chat.follow()
-    facts = {place: card.facts for place, card in chat.edited}
-    assert facts[ChatPlace("discord", "dm", "m1")] == ("Declined by a1.",), "the admin's card"
-    assert facts[PLACE] == ("Declined by a1.", "Ask a1 what to change, then publish again.")
-    async with chat.world.sm() as session:
-        (row,) = await publish_requests.inbox_requests(
-            session, tenant_id=chat.world.tenant_id, decided_since=NOW - timedelta(days=1)
-        )
-    by_cli = chat_cards.outcome_card(row, CLI_OPERATOR, None, requester=True)
-    assert by_cli.facts[-1] == "Ask an admin what to change, then publish again.", by_cli
-
-
-async def test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm(
-    db_session: AsyncSession,
-) -> None:
-    """Filed over MCP or the web, the request says where its answer shows; the member then
-    gets it, with the admin's comment, in a private message, once."""
-    chat = await _asking(db_session)
-    world = chat.world
-    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
-    asked = await publish_asks.publish_or_ask(env, world.workflow_id, "", source="chat")
-    assert asked == publish_asks.Asked("T: waiting for a1 to approve", views.TOLD_BY_DM), asked
-    pending = (await service.get(env, world.workflow_id)).pending_request
-    assert pending is not None and pending.told == views.TOLD_BY_DM, pending
-    await chat.follow()
-    decline = _ids(chat.sent[0][1])[0]
     comment = "Sign the webhook first."
-    await chat.press("a1", decline, ChatPlace("discord", "dm", "m1"), comment=comment)
-    assert await chat.follow() == 2, "the admin's card edited, the member's DM sent"
-    user, card = chat.sent[-1]
-    assert user == "u1" and card.headline == "🚫 T: not published", chat.sent
+    await chat.press("a1", decline, dm, comment=comment)
+    assert await chat.follow() == 3, "both cards edited, the answer sent"
+    assert {c.facts for _, c in chat.edited} == {("Declined by a1.", f"“{comment}”")}
+    _, card = chat.to("u1")
+    assert card.headline == "🚫 T: not published", chat.sent
     assert card.facts == (
         "Declined by a1.",
         f"“{comment}”",
@@ -553,10 +550,8 @@ async def test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_
     )
     assert await chat.follow() == 0, "told once"
     assert card.buttons[-1].custom_id == f"cnr:{world.tenant_id}:stop-routines", card.buttons
-    assert card.buttons[-1].label == "Stop these"
-    shown = await service.get(env, world.workflow_id)
-    decided = shown.decided_request
-    assert decided is not None and decided.status == "rejected", shown
+    decided = (await service.get(env, world.workflow_id)).decided_request
+    assert decided is not None and decided.status == "rejected", decided
     assert (decided.decided_by and decided.decided_by.name, decided.comment) == ("a1", comment)
     async with world.sm.begin() as session:
         await set_dm_enabled(session, tenant_id=world.tenant_id, enabled=False)
@@ -567,9 +562,11 @@ async def test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_
         assert request is not None
         told = await views.told_where(session, {}, request)
     assert told == views.TOLD_LATER, "no DM reaches them: the workflow shows it"
+    by_cli = chat_cards.outcome_card(request, CLI_OPERATOR, None, requester=True)
+    assert by_cli.facts[-1] == "Ask an admin what to change, then publish again.", by_cli
 
 
-async def test_a_member_who_turned_their_messages_off_hears_nothing_by_dm_and_is_told_so(
+async def test_a_person_who_turned_their_messages_off_gets_no_card_and_no_answer(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session)
@@ -578,60 +575,34 @@ async def test_a_member_who_turned_their_messages_off_hears_nothing_by_dm_and_is
         db_session, tenant_id=world.tenant_id, account_id=world.owner, kind="routines", off=True
     )
     await db_session.commit()
-    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
-    asked = await publish_asks.publish_or_ask(env, world.workflow_id, "", source="chat")
+    asked = await chat.ask()
     assert asked == publish_asks.Asked("T: waiting for a1 to approve", views.TOLD_LATER), asked
     await chat.follow()
-    decline = _ids(chat.sent[0][1])[0]
-    await chat.press("a1", decline, ChatPlace("discord", "dm", "m1"), comment="No")
+    dm, card = chat.to("a1")
+    await chat.press("a1", _ids(card)[0], dm, comment="No")
     assert await chat.follow() == 1, "only the admin's card is edited"
-    assert [u for u, _ in chat.sent] == ["a1"], "the member got no private message"
+    assert [u for u, _ in chat.sent] == ["a1"], "the person got no private message"
 
 
-async def test_nobody_is_messaged_until_an_admin_picks_and_the_member_is_told_where_it_waits(
+async def test_an_admin_gets_publish_requests_only_once_picked_and_until_they_stop_them(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session, picked=False)
-    asked = await chat.publish()
-    assert asked.card is not None
-    assert asked.card.headline == "⏳ T: waiting for an admin to approve it in the web app's inbox"
-    assert await chat.follow() == 0 and not chat.sent, "no admin is picked, so none is messaged"
     world = chat.world
+    await message_choices.change(
+        db_session, tenant_id=world.tenant_id, account_id=world.owner, kind="routines", off=True
+    )
+    await db_session.commit()
+    nobody = "T: waiting for its owner or an admin to approve it in the web app's inbox"
+    assert (await chat.ask()).waiting == nobody
+    assert await chat.follow() == 0 and not chat.sent, "nobody is messaged"
     env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
     pending = (await service.get(env, world.workflow_id)).pending_request
     assert pending is not None, "the request waits in the inbox"
-
-
-async def test_an_admin_who_turned_publish_requests_off_gets_none_and_is_not_named(
-    db_session: AsyncSession,
-) -> None:
-    chat = await _asking(db_session, picked=False)
-    await _pick(db_session, chat.world, chat.admin, off=True)
-    asked = await chat.publish()
-    assert asked.card is not None and "a1" not in asked.card.headline, asked.card.headline
-    assert "the web app's inbox" in asked.card.headline
-    assert await chat.follow() == 0 and not chat.sent
-
-
-async def test_an_admin_picked_after_a_request_was_filed_is_not_sent_it(
-    db_session: AsyncSession,
-) -> None:
-    chat = await _asking(db_session, picked=False)
-    await chat.publish()
-    await _pick(db_session, chat.world, chat.admin)
+    await _pick(db_session, world, chat.admin)
     assert await chat.follow() == 0 and not chat.sent, "a pick sends nothing older"
-    await chat.publish()
-    assert await chat.follow() == 2, "the first request is replaced; the new one is sent"
-    assert [u for u, _ in chat.sent] == ["a1"]
-
-
-async def test_stop_these_on_a_publish_card_turns_publish_requests_off_for_that_admin(
-    db_session: AsyncSession,
-) -> None:
-    chat = await _asking(db_session)
-    world = chat.world
-    await chat.publish()
-    await chat.follow()
+    await chat.ask()
+    assert await chat.follow() == 1 and [u for u, _ in chat.sent] == ["a1"]
     stop = chat.sent[0][1].buttons[-1].custom_id or ""
     assert connection_cards.parse_custom_id(stop) == (world.tenant_id, "stop-publish")
     deps = connection_deps.build(
@@ -644,39 +615,41 @@ async def test_stop_these_on_a_publish_card_turns_publish_requests_off_for_that_
     assert pressed.text.startswith("You won't get these any more"), pressed.text
     async with world.sm() as session:
         assert await message_choices.is_off(session, account_id=chat.admin, kind="publish")
-    asked = await chat.publish()
-    assert asked.card is not None and "the web app's inbox" in asked.card.headline
-    sent = len(chat.sent)
+    assert (await chat.ask()).waiting == nobody
     await chat.follow()
-    assert len(chat.sent) == sent, "the next request is not sent to them"
+    assert len(chat.sent) == 1, "the next request is not sent to them"
 
 
 async def test_a_replaced_request_says_so_on_its_cards_and_takes_no_press(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session)
-    await chat.publish()
+    await chat.ask()
     await chat.follow()
-    await chat.publish()
-    assert await chat.follow() == 3, "the old cards edited, the new request's card sent"
+    dm, card = chat.to("a1")
+    await chat.ask()
+    assert await chat.follow() == 4, "the old cards edited, the new request's cards sent"
     replaced = "🔁 T: a newer request replaced this one"
     assert [c.headline for _, c in chat.edited] == [replaced, replaced], chat.edited
-    assert "declined" not in str(chat.edited).lower(), "the member is not told it was declined"
-    old = await chat.press("a1", _ids(chat.sent[0][1])[-2], ChatPlace("discord", "dm", "m1"))
+    assert [u for u, _ in chat.sent] == ["u1", "a1"] * 2, "nobody is told it was declined"
+    old = await chat.press("a1", _ids(card)[-2], dm)
     assert old.say == "A newer request replaced this one.", old
 
 
-async def test_decline_opens_its_box_for_a_pending_request_only_and_without_an_admin_check(
+async def test_decline_opens_its_box_for_a_pending_request_only_and_checks_who_on_submit(
     db_session: AsyncSession,
 ) -> None:
     chat = await _asking(db_session)
-    await chat.publish()
+    await _link(db_session, chat.world, "e1", await _shared_with(db_session, chat.world, "editor"))
+    await db_session.commit()
+    await chat.ask()
     await chat.follow()
-    decline, dm = _ids(chat.sent[0][1])[0], ChatPlace("discord", "dm", "m1")
-    member = await chat.press("u1", decline, dm)
-    assert member.form is not None, "the box opens for anyone: standing is read on submit"
-    refused = await chat.press("u1", decline, dm, comment="", admin=False)
-    assert refused.say == "Only an admin can approve this. Ask an admin.", refused
+    dm, card = chat.to("a1")
+    decline = _ids(card)[0]
+    editor = await chat.press("e1", decline, dm)
+    assert editor.form is not None, "the box opens for anyone: standing is read on submit"
+    refused = await chat.press("e1", decline, dm, comment="")
+    assert refused.say == "Only the workflow's owner or an admin can decide this. Ask u1.", refused
     await chat.press("a1", decline, dm, comment="No", admin=True)
     stale = await chat.press("a1", decline, dm)
     assert stale.form is None and stale.card is not None, stale
@@ -687,21 +660,20 @@ async def test_decline_opens_its_box_for_a_pending_request_only_and_without_an_a
 
 async def test_an_approval_keeps_no_comment_text(db_session: AsyncSession) -> None:
     chat = await _asking(db_session)
-    await chat.publish()
+    await chat.ask()
     await chat.follow()
-    approve = _ids(chat.sent[0][1])[-2]
-    place = ChatPlace("discord", "dm", "m1")
-    await chat.press("a1", approve, place, comment="What to change", admin=True)
+    dm, card = chat.to("a1")
+    await chat.press("a1", _ids(card)[-2], dm, comment="What to change", admin=True)
     async with chat.world.sm() as session:
-        (row,) = await publish_requests.inbox_requests(
-            session, tenant_id=chat.world.tenant_id, decided_since=NOW - timedelta(days=1)
+        row = await publish_requests.latest_request(
+            session, tenant_id=chat.world.tenant_id, workflow_id=chat.world.workflow_id
         )
-    assert row.status == "approved" and row.comment is None, row
+    assert row is not None and row.status == "approved" and row.comment is None, row
 
 
 async def test_a_failed_round_leaves_the_request_for_the_next(db_session: AsyncSession) -> None:
     chat = await _asking(db_session)
-    await chat.publish()
+    await chat.ask()
 
     async def broken(*_: object) -> None:
         raise RuntimeError("links")
@@ -709,10 +681,10 @@ async def test_a_failed_round_leaves_the_request_for_the_next(db_session: AsyncS
     chat.links = broken
     assert await chat.follow() == 0 and not chat.sent, "the round failed"
     chat.links = NO_LINKS
-    assert await chat.follow() == 1, "the next round sends the card"
+    assert await chat.follow() == 2, "the next round sends the cards"
 
 
-async def test_cards_go_to_who_may_decide_and_a_press_reads_admin_standing_live(
+async def test_admin_cards_go_to_who_is_one_and_a_press_reads_admin_standing_live(
     db_session: AsyncSession,
 ) -> None:
     """A suspended admin gets no card; a web-granted owner linked in chat does. A press
@@ -738,17 +710,68 @@ async def test_cards_go_to_who_may_decide_and_a_press_reads_admin_standing_live(
         role="owner",
         granted_by_account_id=None,
     )
+    await _shared_with(db_session, world, "viewer")
     await db_session.commit()
     for account in (suspended.id, owner.id):
         await _pick(db_session, world, account)
-    await chat.publish()
+    await chat.ask()
     await chat.follow()
-    assert sorted(u for u, _ in chat.sent) == ["a1", "o1"], chat.sent
-    approve = _ids(chat.sent[0][1])[-2]
-    refused = await chat.press("a1", approve, ChatPlace("discord", "dm", "m1"), admin=False)
-    assert refused.say == "Only an admin can approve this. Ask an admin.", refused
-    done = await chat.press("a1", approve, ChatPlace("discord", "dm", "m1"), admin=True)
+    assert sorted(u for u, _ in chat.sent) == ["a1", "o1", "u1"], chat.sent
+    dm, card = chat.to("a1")
+    approve = _ids(card)[-2]
+    refused = await chat.press("a1", approve, dm, admin=False)
+    assert refused.say == "Only the workflow's owner or an admin can decide this. Ask u1.", refused
+    done = await chat.press("a1", approve, dm, admin=True)
     assert done.card is not None and done.card.headline.startswith("✅"), done
+
+
+@pytest.mark.parametrize("role", ["editor", "admin"])
+async def test_an_approved_request_runs_as_who_approved_it_never_as_the_owner(
+    db_session: AsyncSession, role: str
+) -> None:
+    """An editor's agent asks: the editor or an admin may approve, as themself. The owner's
+    access is used only by what the owner publishes or approves."""
+    world = (await _asking(db_session)).world
+    await _shared_with(db_session, world, "viewer")
+    editor = await _shared_with(db_session, world, "editor")
+    await _link(db_session, world, "e1", editor)
+    await db_session.commit()
+    env = Env(world.sm, world.settings, Who(world.tenant_id, editor, external=True), NOW)
+    draft = await service.get_draft(env, world.workflow_id)
+    hook = {"triggers": [{"id": "other", "kind": "webhook"}]}
+    await service.save_draft(
+        env, world.workflow_id, base_revision=draft.revision, spec=draft.spec | hook
+    )
+    await service.request_publish(env, world.workflow_id, "")
+    async with world.sm() as session:
+        request = await publish_requests.pending_request(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert request is not None
+    with pytest.raises(service.Forbidden, match="needs a person"):
+        await service.decide_publish_request(env, request.id, approve=True, comment=None)
+    decider = editor
+    if role == "admin":
+        admin = Account(tenant_id=world.tenant_id, role="admin")
+        db_session.add(admin)
+        await db_session.flush()
+        await _link(db_session, world, "a2", admin.id)
+        await db_session.commit()
+        decider = admin.id
+    who = Who(world.tenant_id, decider, admin=role == "admin")
+    person = Env(world.sm, world.settings, who, NOW)
+    done = await service.decide_publish_request(person, request.id, approve=True, comment=None)
+    async with world.sm() as session:
+        live = await workflows.get_version(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+            number=done.version or 0,
+        )  # fmt: skip
+        grants = await workflow_runs.live_grants(
+            session, workflow_id=world.workflow_id, version=done.version or 0
+        )
+    assert live is not None and live.maker_account_id == decider
+    assert (live.published_by_account_id, live.approved_by_account_id) == (editor, decider)
+    assert {g.approved_by_account_id for g in grants} == {decider}, grants
 
 
 def test_a_schedule_reads_in_words_where_its_time_zone_is_known() -> None:

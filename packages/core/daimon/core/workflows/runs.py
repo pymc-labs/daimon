@@ -119,6 +119,7 @@ class Start:
     inputs it reuses. Test runs use the draft, with `pinned` outputs reused for nodes."""
 
     workflow_id: uuid.UUID
+    #: Whom a test run acts as. A live one acts as its version's maker.
     run_as_account_id: uuid.UUID | None
     triggered_by: dict[str, Any]
     trigger_kind: str = "manual"
@@ -162,6 +163,8 @@ class StepWork:
     place: Place | None = None
     #: The version's agents' tools as published, for the exposure check.
     catalog: Catalog | None = None
+    #: Its maker approved untrusted data reaching what it writes.
+    outside_approved: bool = False
 
 
 #: The ids of a step's agent and environment.
@@ -286,6 +289,8 @@ class Loaded:
     dm_policies: Mapping[uuid.UUID, DirectMessagePolicy] = field(
         default_factory=dict[uuid.UUID, DirectMessagePolicy]
     )
+    #: The steps whose writes untrusted data may reach (`untrusted_waiver` grants).
+    outside: frozenset[str] = frozenset()
 
     def views(self) -> list[StepView]:
         return [_view(s) for s in self.steps]
@@ -383,7 +388,14 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
     policy = await declared_policy(session, settings, run.tenant_id)
     catalog = catalog_of(policy, agent_tools, pins or None)
-    return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
+    held = (
+        await workflow_runs.live_grants(session, workflow_id=run.workflow_id, version=run.version)
+        if run.mode == "live"
+        else []
+    )
+    outside = frozenset(g.node_id for g in held if g.kind == "untrusted_waiver" and g.node_id)
+    dms = settings.direct_message_policies
+    return Loaded(run, workflow, spec, steps, facts, catalog, dms, outside)
 
 
 def lane_of(work: StepWork) -> str:
@@ -496,6 +508,7 @@ async def running_agent_work(
         {},
         loaded.place(),
         loaded.catalog,
+        step.node_id in loaded.outside,
     )
     return work, attempt.id
 
@@ -1239,20 +1252,27 @@ async def start_run(
             if row is None:
                 return Refusal("not_found", f"Version {version} of this workflow is gone.")
             spec_document, skills = row.spec, row.skills or {}
+            if start.mode == "live":
+                start = replace(start, run_as_account_id=row.maker_account_id)
+        starter = start.triggered_by.get("account_id")
+        presser = uuid.UUID(starter) if isinstance(starter, str) else None
         source_steps = await workflow_runs.list_steps(session, source.id) if source else []
         if (
             source is not None
-            and source.run_as_account_id != start.run_as_account_id
+            and source.run_as_account_id != presser
             and (await run_spec(session, source)).sealed
         ):
             return Refusal("sealed", "Only the person a sealed run ran as can rerun it.")
-        if source is not None and await hides_output(session, source, start.run_as_account_id):
+        if source is not None and await hides_output(session, source, presser):
             # Another person's fork reuses none of the run-as person's private results.
             hidden = secret_steps(await run_spec(session, source))
             source_steps = [s for s in source_steps if s.node_id not in hidden]
         spec = parse_spec(spec_document)
+        by_hand = start.trigger_kind in ("manual", "mention")
         if spec.sealed and (
-            start.run_as_account_id is None or start.run_as_account_id != workflow.owner_account_id
+            start.run_as_account_id is None
+            or start.run_as_account_id != workflow.owner_account_id
+            or (by_hand and presser != workflow.owner_account_id)
         ):
             # Its runs show only to the person they run as: never another's access.
             return Refusal("sealed", "A sealed workflow runs only as its owner.")
@@ -1576,6 +1596,7 @@ async def execute(
             | item_context(loaded.spec, claimed.step),
             loaded.place(),
             loaded.catalog,
+            claimed.step.node_id in loaded.outside,
         )
         try:
             outcome = await executor(work)

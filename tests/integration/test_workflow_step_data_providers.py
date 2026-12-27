@@ -246,7 +246,7 @@ async def test_a_step_reads_only_what_its_author_may_read_too(world: World) -> N
         got.append(await flow.call())
 
     flow = await _hosted_flow(world, "gemini", calls, author="")  # who is no member here
-    await flow.start()
+    await flow.start(mode="test")
 
     assert got == [(False, REFUSE_STEP_AUTHOR)] and flow.sent == []
 

@@ -325,15 +325,7 @@ async def test_a_test_run_asks_only_its_tester_who_answers_alone(db_session: Asy
     nodes = {"ok": {"kind": "approval", "min_approvals": 2, "next": "f"}, **FINISH}
     world = await make_world(db_session, nodes, "ok")
     tester = await _person(db_session, world)
-    async with world.sm.begin() as s:
-        await workflows.set_access(
-            s,
-            tenant_id=world.tenant_id,
-            workflow_id=world.workflow_id,
-            role="editor",
-            granted_by=world.owner,
-            account_id=tester,
-        )
+    await world.add_editor(tester)
     run = await world.run(
         mode="test",
         run_as_account_id=tester,

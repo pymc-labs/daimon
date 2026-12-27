@@ -272,7 +272,7 @@ class McpToolClient:
     ) -> JsonValue:
         """`tool` of the person's connection `name`, by the connection's own rules and the agent's
         for it. A change that asks a person first runs where one approved it (`asked`), or where
-        an admin granted the write when the workflow was published."""
+        its maker granted the write by publishing the workflow."""
         safety = self.settings.tool_safety
         granted = classify_tool(safety, server_name=name, tool_name=tool) == "write"
         let = safety.model_copy(update={"unattended_writes": (ANY_KEY,) if granted else ()})

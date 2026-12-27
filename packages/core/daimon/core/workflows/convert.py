@@ -262,7 +262,7 @@ async def to_routine(env: Env, workflow_id: uuid.UUID) -> uuid.UUID:
             made_in=dict(workflow.made_in) if workflow.made_in else None,
             converted_from=dict(workflow.converted_from),
             spec=live.spec,
-            published_by=live.published_by_account_id,
+            maker=live.maker_account_id,
             next_fire_at=trigger.next_fire_at,
             last_fired_slot=trigger.last_fired_slot,
             seeded_after=trigger.seeded_after,

@@ -94,7 +94,7 @@ async def running_step(
     db: AsyncSession, settings: Settings, credential: SessionCredential
 ) -> RunningStep | None:
     """None when the credential names no step running now under an active grant, or its
-    workflow no longer publishes that version (`bound_step`)."""
+    workflow is paused or gone (`bound_step`)."""
     if credential.workflow_execution is None:
         return None
     tenant_id, (run_id, execution_id) = credential.tenant_id, credential.workflow_execution
@@ -146,7 +146,7 @@ async def _author(
         )
         account = None
         if version is not None and tested in (None, version.spec):
-            account = version.published_by_account_id
+            account = version.maker_account_id
     tenant = await get_tenant(db, tenant_id)
     if account is None or tenant is None:
         return account, None
