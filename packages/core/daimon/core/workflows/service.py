@@ -445,7 +445,7 @@ async def publish_checks(
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
         warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
-        warnings += await _data_warnings(session, homed, spec, catalog)
+        warnings += await _access_warnings(session, homed, spec, catalog, by)
         home = place.workflow.home_channel_id
         if (
             block := await spend_block(
@@ -601,10 +601,16 @@ async def _admission_refusals(
     return found
 
 
-async def _data_warnings(
-    session: AsyncSession, workflow: WorkflowRow, spec: Spec, catalog: Catalog
+async def _access_warnings(
+    session: AsyncSession, workflow: WorkflowRow, spec: Spec, catalog: Catalog, by: uuid.UUID
 ) -> list[Refusal]:
-    """A shared workflow's step that uses company data shows it to all who can open its runs."""
+    """Who else reaches the publisher's access: people named to run the workflow use it, and
+    all who can open its runs see what a company data step read. Admins always can, unsaid."""
+    access = await store.list_access(session, tenant_id=workflow.tenant_id, workflow_id=workflow.id)
+    shared = workflow.visibility == "shared"
+    runs = workflow.owner_account_id not in (None, by) or (
+        shared and any(r.role != "viewer" and r.account_id != by for r in access)
+    )
     known = data_tools(catalog).keys()
     steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
     using = [
@@ -612,13 +618,11 @@ async def _data_warnings(
         for k, n in steps.items()
         if isinstance(n, AgentNode) and not known.isdisjoint(named_tools(n))
     ]
-    if not using or not (
-        workflow.visibility == "shared"
-        or await store.list_access(session, tenant_id=workflow.tenant_id, workflow_id=workflow.id)
-    ):
-        return []
-    message = "Everyone who can open this workflow can see the company data this step reads."
-    return [Refusal("data_shown", message, k) for k in using]
+    if using and shared:
+        message = "Everyone who can open this workflow can see the company data this step reads"
+        message += ", and anyone who can run it uses your access." if runs else "."
+        return [Refusal("data_shown", message, k) for k in using]
+    return [Refusal("runs_as_you", "Anyone who can run it uses your access.")] if runs else []
 
 
 async def _lost_warnings(

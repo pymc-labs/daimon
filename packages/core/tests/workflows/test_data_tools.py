@@ -214,9 +214,10 @@ async def test_publishing_refuses_a_data_tool_that_could_not_run(
         ("shared", ["records/get_item"], True),
         ("given access", ["records/get_item"], True),
         ("shared", [], False),
+        ("given access", [], True),
     ],
 )
-async def test_publishing_a_shared_workflow_warns_who_sees_company_data(
+async def test_publishing_warns_once_who_sees_company_data_and_who_uses_your_access(
     db_session: AsyncSession, seen_by: str, tools: list[str], warned: bool, each: bool
 ) -> None:
     step = _agent(tools=tools)
@@ -224,7 +225,7 @@ async def test_publishing_a_shared_workflow_warns_who_sees_company_data(
         do = {k: v for k, v in step.items() if k != "next"}
         step = {"kind": "for_each", "items": "${{ [1] }}", "do": do, "next": "f"}
     world, env = await _world(db_session, step)
-    if seen_by == "shared":
+    if seen_by != "owner":
         await service.patch(env, world.workflow_id, service.Patch(visibility="shared"))
     if seen_by == "given access":
         tenant = await get_tenant(db_session, world.tenant_id)
@@ -233,7 +234,10 @@ async def test_publishing_a_shared_workflow_warns_who_sees_company_data(
         await db_session.commit()
         await service.patch(env, world.workflow_id, service.Patch(editors=[str(editor.id)]))
     found = (await _validated(env, world)).warnings
-    assert any(p.code == "data_shown" for p in found) is warned, f"{seen_by}: {found}"
+    shown = [p.message for p in found if p.code in ("data_shown", "runs_as_you")]
+    assert len(shown) == warned, f"{seen_by}: {found}"
+    uses = [m for m in shown if "anyone who can run it uses your access" in m.lower()]
+    assert len(uses) == (seen_by == "given access"), f"{seen_by}: {shown}"
 
 
 async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:

@@ -76,7 +76,9 @@ _DATA_HOSTED = (
     _DATA_PUBLISH + "test_a_step_on_another_provider_publishes_with_data_tools",
 )
 _DATA_AUTHOR = _DATA + "test_a_step_reads_only_what_its_author_may_read_too"
-_DATA_SEEN = _DATA_PUBLISH + "test_publishing_a_shared_workflow_warns_who_sees_company_data"
+_DATA_SEEN = (
+    _DATA_PUBLISH + "test_publishing_warns_once_who_sees_company_data_and_who_uses_your_access"
+)
 _DATA_AGAIN = _DATA + "test_a_step_sends_the_same_change_again_only_after_a_certain_failure"
 _DATA_RETRY = _DATA + "test_a_step_that_changed_data_never_starts_again_by_itself"
 _SKILLS = (
