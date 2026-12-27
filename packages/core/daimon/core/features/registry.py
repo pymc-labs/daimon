@@ -1588,7 +1588,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "github_reviews",
         "Pull request reviews",
         "People who can push may ask for a review or answer on a pull request. Off stops new asks "
-        "and queued asks. A server admin must choose the paying team and allowed GitHub "
+        "and queued asks. Whoever runs Daimon must set the paying team and allowed GitHub "
         "accounts first.",
         page="github.md#review-pull-requests",
         tiers=("deployment", "workspace"),

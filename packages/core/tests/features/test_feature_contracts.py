@@ -84,6 +84,7 @@ def test_github_reviews_exist_only_in_the_paying_workspace() -> None:
     assert resolve_one(spec, settings, FeaturePlace(paying, "github"), []).on
     assert resolve_one(spec, settings, FeaturePlace(other, "github"), []).unavailable
     assert resolve_one(spec, _settings(), FeaturePlace(paying, "github"), []).unavailable
+    assert "Whoever runs Daimon must set the paying team" in spec.doc
 
 
 @pytest.mark.parametrize("spec", FEATURES.values(), ids=list(FEATURES))
