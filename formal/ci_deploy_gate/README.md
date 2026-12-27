@@ -8,7 +8,7 @@ went live, acquire the canonical full-SHA tag that `promote.yml` accepts?
 | `PassTests` / `FailTests` | The tests resolve: every job in the `needs` of `mark-promotable`. A failed or cancelled job, or one skipped although `changes` selected it, is a fail. On main, `tests-ran` may stand on a pull request's run of the same tree; the model does not tell the two apart. |
 | `StartDeploy` | `ci.yml` `deploy-staging` starts at the merge with no `needs`; `deploy.yml` builds the image itself. |
 | `Supersede` | `deploy.yml` finds main past the commit and skips every later step; the job ends green with `superseded=true` and no images. |
-| `FinishDeploy` / `FailDeploy` | `deploy.yml` migrations, hand-over, health, smoke, settle and defaults gates finish or fail. |
+| `FinishDeploy` / `FailDeploy` | `deploy.yml` migrations, hand-over, health, smoke and defaults gates finish or fail. |
 | `TagCanonical` | `ci.yml` `mark-promotable` runs `promotable.py`, then `scripts/ci/mark_promotable.sh` writes the three full-SHA tags, daimon last. `promote.yml` resolves all three. |
 
 The invariant requires a promotable tag only after passed tests and a deploy
