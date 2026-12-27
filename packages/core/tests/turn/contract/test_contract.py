@@ -19,6 +19,7 @@ from daimon.core.turn import gemini as gemini_turn
 from daimon.core.turn.io import MuxTurnIO
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.coordination import wait_parked
 from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import events as selfhosted_events
@@ -68,6 +69,20 @@ async def completes(backend: Backend, monkeypatch: pytest.MonkeyPatch, script: S
     # Recovery never delivers the question twice.
     assert result.sends == 1
     return result
+
+
+async def _status_after_quiet(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, script: Script
+) -> Result:
+    if backend.name != "gemini":
+        return await backend.run(monkeypatch, script)
+    quiet_entered = asyncio.Event()
+    script.quiet_entered = quiet_entered
+    with stopped_clock() as clock:
+        turn = asyncio.create_task(backend.run(monkeypatch, script))
+        await clock.finish(wait_parked(quiet_entered, turn, "Gemini quiet stream"))
+        await clock.advance(0.025)
+        return await clock.finish(turn)
 
 
 async def test_answers_in_one_stream(backend: Backend, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,23 +236,9 @@ async def test_missing_session_propagates_continuity_loss(
     monkeypatch: pytest.MonkeyPatch, provider: str, error: type[Exception]
 ) -> None:
     monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
-    quiet_entered = asyncio.Event() if provider == "gemini" else None
-    script = Script(
-        connections=[Conn(1, "hold")],
-        status_refusal=404,
-        deadline_s=2,
-        quiet_entered=quiet_entered,
-    )
-    if quiet_entered is None:
-        with pytest.raises(error):
-            await BACKENDS[provider].run(monkeypatch, script)
-    else:
-        with stopped_clock() as clock:
-            turn = asyncio.create_task(BACKENDS[provider].run(monkeypatch, script))
-            await clock.finish(quiet_entered.wait())
-            await clock.advance(0.025)
-            with pytest.raises(error):
-                await clock.finish(turn)
+    script = Script(connections=[Conn(1, "hold")], status_refusal=404, deadline_s=2)
+    with pytest.raises(error):
+        await _status_after_quiet(BACKENDS[provider], monkeypatch, script)
 
 
 async def test_replay_fails_once_on_reconnect(
