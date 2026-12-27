@@ -78,6 +78,7 @@ from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.thread_models import agent_effort
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
@@ -284,14 +285,11 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
             effort=backend.effort,
         )
     choice = model_choice_id(agent.model)
-    effort = (agent.model.model_extra or {}).get("effort")
     return ModelChoice(
         id=agent.model.id,
         backend=DEFAULT_BACKEND,
         speed="fast" if choice.endswith("-fast") or agent.model.speed == "fast" else "standard",
-        effort=_EFFORTS.get(effort, _DEFAULT_EFFORT)
-        if isinstance(effort, str)
-        else _DEFAULT_EFFORT,
+        effort=_EFFORTS.get(agent_effort(agent) or "", _DEFAULT_EFFORT),
     )
 
 

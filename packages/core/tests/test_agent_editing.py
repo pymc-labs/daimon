@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsModelConfig
 from anthropic.types.beta.agent_create_params import Tool
 from daimon.core import agent_editing, agent_lifecycle, channel_backend
 from daimon.core._models import AgentBackendRevisionRecord, SelfHostedAgentRecord
@@ -397,6 +398,7 @@ def _router(
     *,
     version: int = 3,
     servers: list[dict[str, str]] | None = None,
+    model: BetaManagedAgentsModelConfig | None = None,
     **meta: str,
 ) -> MARouter:
     agent = ma_agent(
@@ -408,6 +410,8 @@ def _router(
         tools=[_TOOLSET],
         mcp_servers=servers or [],
     )
+    if model is not None:
+        agent = agent.model_copy(update={"model": model})
 
     def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         body = json_body(req)
@@ -470,6 +474,26 @@ async def test_update_agent_by_owner_writes_the_replaced_lists(
     assert updated.version == 4, "the service returns the agent MA wrote"
     assert updates[0]["description"] == "Writes reports", "the description is written"
     assert updates[0]["skills"] == [], "replace writes the empty skill list as given"
+
+
+async def test_a_new_model_keeps_the_agents_effort(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Sent without one, Sonnet 5.6 would run at its own default, medium."""
+    actor = await _actor(db_session, owner=True)
+    updates: list[dict[str, Any]] = []
+    model = BetaManagedAgentsModelConfig.model_validate(
+        {"id": "claude-sonnet-5-5", "speed": "standard", "effort": {"type": "high"}}
+    )
+    deps = _deps(_router(actor.tenant_id, updates, model=model), db_session_factory)
+    await agent_editing.update_agent(
+        deps,
+        actor=actor,
+        ma_agent_id="ag_x",
+        patch=AgentPatch(model="claude-sonnet-5-6"),
+        expected_version=3,
+    )
+    assert updates[0]["model"] == {"id": "claude-sonnet-5-6", "effort": "high"}
 
 
 async def test_an_owners_edit_ends_the_private_yes_others_gave_the_agent(

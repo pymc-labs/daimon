@@ -40,6 +40,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_url_image_source import (
     BetaManagedAgentsURLImageSource,
 )
 from daimon.core.errors import TurnError
+from daimon.core.turn.notices import model_blocked_copy
 from daimon.core.turn.reducers import apply
 from daimon.core.turn.state import (
     TextBlock,
@@ -50,6 +51,7 @@ from daimon.core.turn.state import (
     extract_sealed_responses,
 )
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.turn_fakes import DATA_RETENTION_REFUSAL, data_retention_refusal
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 
 from .conftest import (
@@ -497,6 +499,14 @@ def test_apply_wraps_overloaded_error_into_turn_error_with_cause() -> None:
     assert state.error.kind == "upstream"
     assert state.error.cause is not None
     assert getattr(state.error.cause, "type", None) == "model_overloaded_error"
+
+
+def test_a_model_the_account_may_not_use_reads_the_same_when_the_session_reports_it() -> None:
+    refused = apply(TurnState(), make_session_error(event_id="e_1", message=DATA_RETENTION_REFUSAL))
+    other = apply(TurnState(), make_session_error(event_id="e_1", message="429"))
+    assert model_blocked_copy(refused.error) == model_blocked_copy(data_retention_refusal())
+    assert model_blocked_copy(refused.error) is not None
+    assert model_blocked_copy(other.error) is None
 
 
 # --- unhandled types fall through to dedup-only ---

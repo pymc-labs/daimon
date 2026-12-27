@@ -221,6 +221,8 @@ async def _compose(
     write: bool,
 ) -> OwnerNotice:
     links = await routine_links(sm, settings, row, platform)
+    async with sm() as session:  # `row` is as claimed, from before this run failed
+        failed = await get_routine(session, row.id, tenant_id=row.tenant_id)
     facts = owner_notice_facts(
         row,
         reason,
@@ -229,6 +231,7 @@ async def _compose(
         channel_told=channel_told,
         now=datetime.now(UTC),
         link=links.routine(row.id) if links is not None else None,
+        error=failed.last_error if failed is not None else None,
     )
     title, body = owner_notice_card(facts)
     text: str | None = None

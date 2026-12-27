@@ -92,6 +92,7 @@ from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.thread_models import keep_effort
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
@@ -495,6 +496,8 @@ async def write_agent_patch(
                 kind="stale",
             )
         body: dict[str, Any] = dict(scalar_patch)
+        if patch.model is not None:
+            body["model"] = keep_effort(fresh, patch.model)
         if patch.skills is not None:
             body["skills"] = (
                 list(patch.skills) if replace else merge_skills_with_ma(patch.skills, fresh)
