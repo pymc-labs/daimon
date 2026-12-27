@@ -6,12 +6,14 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
+from daimon.testing.hang_limit import hang_limit
 from daimon_harness.codex_adapter import CODEX_VERSION, CodexConnection, CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
@@ -613,8 +615,9 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
     supervisor = app.state.supervisor
     try:
         await supervisor.submit(request)
-        await asyncio.wait_for(stopping.wait(), 5)
-        started = asyncio.get_running_loop().time()
+        async with hang_limit("controller shutdown to begin"):
+            await stopping.wait()
+        assert all(p.returncode is None for p in processes)
         if interrupt == "cancel":
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url="http://test"
@@ -624,14 +627,14 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
                     headers={"Authorization": "Bearer test-token"},
                 )
                 assert response.json() == {"cancelled": True}
-        await asyncio.wait_for(supervisor.tasks[request.turn_id], 3)
-        assert asyncio.get_running_loop().time() - started < (1 if interrupt == "cancel" else 3)
+        async with hang_limit("the interrupted turn to finish"):
+            await supervisor.tasks[request.turn_id]
         events = supervisor.journal.events(request.session_id)
         assert events[-1].type == "turn_ended"
         assert events[-1].data["outcome"] == "interrupted"
         assert sum(e.type == "usage" for e in events) == 1
         assert sum(e.type == "turn_ended" for e in events) == 1
-        assert all(p.returncode is not None for p in processes)
+        assert all(p.returncode == -signal.SIGKILL for p in processes)
     finally:
         await supervisor.close()
 
