@@ -309,7 +309,8 @@ jobs:
               provenance: false
               sbom: false
               cache-from: type=gha,scope=report-host
-          # ci.yml's harness-image job writes this cache.
+          # Main's harness-image job writes this cache. A main run that reuses a pull
+          # request's results skips it; the libraries are then installed again here.
           - name: Build + push harness image
             id: build_harness
             if: steps.harness.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'

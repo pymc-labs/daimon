@@ -1016,7 +1016,9 @@ jobs:
           context: .
           file: apps/harness/Dockerfile
           cache-from: type=gha,scope=harness
-          cache-to: type=gha,mode=max,scope=harness
+          # Only main writes a build cache: no other branch can read a pull request's, and
+          # its size would push the deploy's out of the repository's quota.
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=harness' || '' }}
           load: true
           tags: daimon-harness:test
       - name: data stack and service imports
@@ -1091,7 +1093,7 @@ jobs:
           context: .
           file: apps/eval-sandbox/Dockerfile
           cache-from: type=gha,scope=eval-sandbox
-          cache-to: type=gha,mode=max,scope=eval-sandbox
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=eval-sandbox' || '' }}
           load: true
           tags: daimon-eval-sandbox:test
       - name: tools and executors

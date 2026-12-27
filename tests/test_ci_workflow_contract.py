@@ -294,6 +294,20 @@ def test_main_pushes_and_deploys_are_never_cancelled() -> None:
     )
 
 
+def test_a_pull_request_never_writes_a_build_cache() -> None:
+    """All branches share one quota, and the next deploy needs main's entries still in it."""
+    writes = [
+        line.strip()
+        for path in _WORKFLOWS.glob("*.yml")
+        if "pull_request" in _workflow(path.name)[True]
+        for line in path.read_text().splitlines()
+        if "cache-to:" in line
+    ]
+    assert writes
+    for line in writes:
+        assert line.startswith("cache-to: ${{ github.event_name != 'pull_request' && "), line
+
+
 def _each(steps: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """The steps in order, a `parallel` group's in its place."""
     for step in steps:
