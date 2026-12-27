@@ -16,6 +16,7 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolVerdict
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.workflows import always_allow, inbox, run_views, runs, waits
@@ -28,7 +29,7 @@ from daimon.testing.factories import make_account
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .test_agent_step import Lane, completes
+from .test_agent_step import Lane, completes, raises
 
 _WRITE = "crm/update_deal"
 
@@ -291,6 +292,30 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     assert edited_step["tools"] == ["crm/search", _WRITE], "the draft has it too"
     assert edited_step["instructions"] == "New words", "and keeps its own edits"
     assert after.draft_updated_by_account_id == other, "and who made them"
+
+
+async def test_a_lost_session_never_starts_again_after_a_change(db_session: AsyncSession) -> None:
+    """A new conversation knows nothing of a change it may have made, so a person decides."""
+    rules = {"tools": ["crm/search", "crm/set"], "writes": {"crm/set": "allow"}}
+    world = await make_world(db_session, _nodes(other_tools="ask", **rules), "a")
+    await world.grant_all()
+    run = await world.run()
+
+    async def changes_then_asks(lane: Lane, work: StepWork, message: str) -> None:
+        change = runs.StepChange(work.run.id, work.step.id, "a", lane.attempt, "crm/set", "d1")
+        assert await runs.send_change(world.sm, change, now=NOW) is None
+        await _tries(lane, _call(id=1))
+
+    lost = raises(AdmissionDenied(reason="backend_unsupported", cause="session_lost"))
+    lane = Lane(world, [changes_then_asks, lost, completes(None)])
+    await _drive(world, run.id, lane)
+    async with world.sm() as s:
+        [wait] = await workflow_waits.waits_of_step(s, (await world.steps(run.id))["a"].id)
+    await _answers(world, wait, waits.REJECT)
+    await _drive(world, run.id, lane)
+    after = (await world.steps(run.id))["a"]
+    assert (after.status, len(lane.messages)) == ("unknown", 2), "the brief is not sent again"
+    assert after.error_message == runs.MAY_HAVE_CHANGED
 
 
 async def test_a_run_shows_what_each_call_sent_and_who_approved_it(

@@ -122,6 +122,7 @@ from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.preflight import Refusal, check
 from daimon.core.workflows.runs import (
     ENGINE,
+    MAY_HAVE_CHANGED,
     Park,
     Sessions,
     StepWork,
@@ -129,6 +130,7 @@ from daimon.core.workflows.runs import (
     key_of,
     lane_of,
     maker_of,
+    maybe_changed,
     over_step_budget,
     running_agent_node,
     running_agent_work,
@@ -1215,6 +1217,10 @@ class AgentStepExecutor:
             ):
                 # The provider dropped the lane's conversation while it waited (A18): its
                 # lane is closed, so start afresh from the brief and the latest answer.
+                # A new conversation knows nothing of a change, so a person decides.
+                async with self.sm() as s:
+                    if await maybe_changed(s, work.step, attempt.id):
+                        return engine.Unknown(MAY_HAVE_CHANGED)
                 again = brief if message == brief else f"{brief}\n\n{message}"
                 step = replace(step, resume=False)
                 reply = await self._drive(work, lane, place, again, None, step, policy)

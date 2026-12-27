@@ -103,7 +103,7 @@ _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 QUEUE_LIMIT: Final = 100
 #: How many runs deep a chain of event or call starts may go.
 MAX_CHAIN_DEPTH: Final = workflow_runs.MAX_CHAIN_DEPTH
-_MAY_HAVE_CHANGED: Final = (
+MAY_HAVE_CHANGED: Final = (
     "This step sent a change to company data and then stopped. Check what changed before you "
     "run it again."
 )
@@ -1731,7 +1731,7 @@ async def settle(
         delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if delay is not None and attempts and await maybe_changed(session, step, attempts[-1].id):
             # A new attempt knows nothing of the change, so a person decides.
-            outcome, delay = engine.Unknown(_MAY_HAVE_CHANGED), None
+            outcome, delay = engine.Unknown(MAY_HAVE_CHANGED), None
         failed = isinstance(outcome, engine.Failed)
         await workflow_runs.finish_attempt(
             session,
@@ -1829,7 +1829,7 @@ async def _park(
             )
             if changed:
                 loaded = await _load(session, settings, run, now)
-                await _resolve(session, loaded, step, engine.Unknown(_MAY_HAVE_CHANGED), now=now)
+                await _resolve(session, loaded, step, engine.Unknown(MAY_HAVE_CHANGED), now=now)
                 return
         events: list[Event] = []
         if park.wait is None:
