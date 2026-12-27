@@ -214,7 +214,7 @@ async def test_metered_turn_retains_failure_when_usage_read_is_also_denied(
         connections=[Conn(1, "hold")], status_refusal=status, metered=True, deadline_s=2
     )
     with capture_logs() as logs:
-        result = await BACKENDS[provider].run(monkeypatch, script)
+        result = await _status_after_quiet(BACKENDS[provider], monkeypatch, script)
     assert result.state.termination == TerminationReason.UPSTREAM
     assert len(result.lifecycle.terminal_failures) == 1
     assert result.facts["status_failed"] == result.facts["usage_failed"] == 1
