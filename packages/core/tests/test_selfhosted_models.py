@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.core import selfhosted_models
 from daimon.core._models import SelfHostedEnvironmentRecord, TenantAccessPolicyRecord
 from daimon.core.auxiliary_calls import AuxiliaryUnavailable
 from daimon.core.config import Settings
@@ -159,15 +160,28 @@ def test_an_unpriced_cache_read_is_stored_at_the_input_rate() -> None:
 class FakeHarness:
     """`GET /v0/models` for one origin; records what it was asked."""
 
-    def __init__(self, models: list[dict[str, Any]], *, status: int = 200, stale: bool = False):
+    def __init__(
+        self,
+        models: list[dict[str, Any]],
+        *,
+        status: int = 200,
+        stale: bool = False,
+        hosts_pending: bool = False,
+    ):
         self.models, self.status, self.stale = models, status, stale
+        self.hosts_pending = hosts_pending
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.status != 200:
             return httpx.Response(self.status, json={"detail": "upstream failed"})
-        body = {"models": self.models, "fetched_at": NOW.isoformat(), "stale": self.stale}
+        body = {
+            "models": self.models,
+            "fetched_at": NOW.isoformat(),
+            "stale": self.stale,
+            "hosts_pending": self.hosts_pending,
+        }
         return httpx.Response(200, content=json.dumps(body))
 
     def client(self) -> httpx.AsyncClient:
@@ -249,6 +263,67 @@ async def test_one_refresh_serves_every_team_on_a_harness_and_no_other_harness(
     ), "the size tier reaches the price"
     assert await _offered(db_session, theirs, NOW) == [ASTRA["id"]], "their catalog is untouched"
     assert await _offered(db_session, peer, NOW) == await _offered(db_session, mine, NOW) != []
+
+
+async def test_a_list_whose_hosts_are_still_being_read_is_not_stored(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Stored, each model would read as one that no host can be chosen for until the next pass."""
+    setup = await selfhosted_setup(db_session)
+    for pending, expected in ((True, 0), (False, 1)):
+        async with FakeHarness([FLASH], hosts_pending=pending).client() as http:
+            stored = await refresh_catalog(
+                db_session_factory, setup, http=http, environ=ENVIRON, now=NOW
+            )
+        assert stored == expected
+        assert len(await selfhosted_catalog.load_models(db_session, setup)) == expected
+
+
+async def test_models_are_offered_at_once_and_their_hosts_follow(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing stored, a harness still reading hosts lists its models now. An agent held to
+    hosts is refused while they are unknown, then runs once the harness has them."""
+    setup = await selfhosted_setup(db_session)
+    tenant = setup.tenant_id
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="sh_agent_a"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="held",
+        preview_digest="p",
+        model=FLASH["id"],
+        hosts=HostRule(no_retention=True),
+    )
+    await db_session.commit()
+    harness = FakeHarness([FLASH], hosts_pending=True)
+    client = httpx.AsyncClient
+
+    def harness_client(**_: object) -> httpx.AsyncClient:
+        return client(transport=httpx.MockTransport(harness))
+
+    monkeypatch.setattr(httpx, "AsyncClient", harness_client)
+    monkeypatch.setenv(TOKEN_VAR, "harness-token")
+    monkeypatch.setattr(selfhosted_models, "_live", {})
+    monkeypatch.setattr(selfhosted_models, "_LIVE_PENDING_FOR_S", 0.0)
+
+    assert await _offered(db_session, setup, NOW) == [FLASH["id"]]
+    with pytest.raises(AdmissionDenied) as refused:
+        await load_turn_setup(
+            db_session, tenant, FLASH["id"], agent_id="sh_agent_a", settings=None, now=NOW
+        )
+    assert refused.value.cause == "host_rule", "held to hosts, and nobody can say who runs it"
+
+    harness.hosts_pending = False
+    harness.models = [{**FLASH, "hosts": [{"slug": "none", "name": "None", "no_retention": True}]}]
+    turn = await load_turn_setup(
+        db_session, tenant, FLASH["id"], agent_id="sh_agent_a", settings=None, now=NOW
+    )
+    assert turn.hosts is not None and turn.hosts.only == ["none"]
 
 
 @pytest.mark.parametrize(

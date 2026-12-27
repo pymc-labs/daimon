@@ -478,9 +478,17 @@ class Pool:
         if self.spares and not any(path.exists() for path in self.directories(key)):
             # A started one first; a request waits for one still starting on its lock.
             home = min(self.spares, key=lambda k: self.conversation(k).lock.locked())
-            for homes in self.config.homes:
-                _write(homes / key, home)
             self.spares.remove(home)
+            written: list[Path] = []
+            try:
+                for homes in self.config.homes:
+                    _write(homes / key, home)
+                    written.append(homes / key)
+            except BaseException:  # no half-written record, and the spare is still nobody's
+                for path in written:
+                    path.unlink(missing_ok=True)
+                self.spares.add(home)
+                raise
             logger.info("pool.spare_taken key=%s home=%s", key, home)
         self.homes[key] = home
         return home
@@ -1063,6 +1071,7 @@ class Pool:
                     emit,
                     query=request.url.query,
                     headers={n: v for n in LOOP_HEADERS if (v := request.headers.get(n))},
+                    conversation=key,  # the relay hashes it; nothing the container sends is used
                     request_id=request_id,
                 )
             )

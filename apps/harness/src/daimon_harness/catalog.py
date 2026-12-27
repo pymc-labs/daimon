@@ -287,6 +287,7 @@ def model_hosts(
     provider: Provider, entry: ModelEntry, endpoints: list[Item], private: list[Item], now: datetime
 ) -> list[ModelHost]:
     """The hosts that run `entry` with tools, each at its dearest rate and smallest limits.
+    A host with an endpoint that has no price, or none that can be bounded, is not offered.
 
     A request naming a host never reaches its faster or cheaper service tiers, so those do not
     count. `private` is the gateway's list of what keeps no data; it also names hosts that keep
@@ -295,6 +296,7 @@ def model_hosts(
     kept = {host_slug(e) for e in private if e.get("safety_retention") is not False}
     clean = {host_slug(e) for e in private} - kept
     found: dict[str, ModelHost] = {}
+    unbounded: set[str] = set()
     for item in endpoints:
         slug, name = host_slug(item), item.get("provider_name")
         price = gateway_price(provider, as_item(item.get("pricing")), now)
@@ -302,15 +304,19 @@ def model_hosts(
             not slug
             or item.get("service_tier") is not None
             or "tools" not in (string_list(item.get("supported_parameters")) or [])
-            or price is None
             or entry.price is None
         ):
             continue
         rates = (
-            multiplier(price.input, entry.price.input),
-            multiplier(price.output, entry.price.output),
+            (
+                multiplier(price.input, entry.price.input),
+                multiplier(price.output, entry.price.output),
+            )
+            if price is not None
+            else (None, None)
         )
         if rates[0] is None or rates[1] is None:
+            unbounded.add(slug)  # a request to the host may reach it, so no cap holds
             continue
         known = found.get(slug)
         windows = (known.context_window if known else None, item.get("context_length"))
@@ -324,7 +330,9 @@ def model_hosts(
             context_window=min(filter(None, map(positive_int, windows)), default=None),
             max_output_tokens=min(filter(None, map(positive_int, outputs)), default=None),
         )
-    return sorted(found.values(), key=lambda host: host.name.casefold())
+    return sorted(
+        (h for h in found.values() if h.slug not in unbounded), key=lambda h: h.name.casefold()
+    )
 
 
 def quiet_effort(item: Item) -> str | None:
@@ -381,6 +389,10 @@ class Catalog:
     )  # provider id -> (last try, succeeded)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     background: asyncio.Task[None] | None = None
+    saving: asyncio.Lock = field(default_factory=asyncio.Lock)
+    unhosted: dict[str, Provider] = field(default_factory=dict)
+    """The gateways listed since their hosts were last read, by id."""
+    hosting: asyncio.Task[None] | None = None  # `add_hosts`, until `unhosted` is empty
 
     def __post_init__(self) -> None:
         try:
@@ -419,18 +431,32 @@ class Catalog:
             fetched_at=now,
             models=models,
             quiet=quiet_efforts(provider, payload),
-            hosts=await self.read_hosts(provider, models, now) if provider.host_choice else {},
+            hosts=self.known_hosts(provider, models),
         )
 
-    async def read_hosts(
-        self, provider: Provider, models: list[ModelEntry], now: datetime
-    ) -> dict[str, HostList]:
+    def known_hosts(self, provider: Provider, models: list[ModelEntry]) -> dict[str, HostList]:
+        """The host lists already read for `models`, so a new list is served at once and `add_hosts`
+        reads the rest."""
+        previous = self.snapshots.get(provider.id) if provider.host_choice else None
+        known = previous.hosts if previous is not None else {}
+        return {entry.id: known[entry.id] for entry in models if entry.id in known}
+
+    async def add_hosts(self) -> None:
+        """Read who runs the models of each gateway just listed, and serve them from then on.
+        A gateway listed again meanwhile is back in `unhosted`, so its newer list is read too."""
+        while self.unhosted:
+            _, provider = self.unhosted.popitem()
+            snapshot = self.snapshots[provider.id]
+            hosts = await self.read_hosts(provider, snapshot)
+            if self.snapshots[provider.id] is snapshot:
+                self.snapshots[provider.id] = snapshot.model_copy(update={"hosts": hosts})
+                await self.persist()
+
+    async def read_hosts(self, provider: Provider, snapshot: CachedProvider) -> dict[str, HostList]:
         """Who runs each model that takes tools, over what was known. These lists are public,
         so they are asked without the key; one that fails never fails the model list."""
-        previous = self.snapshots.get(provider.id)
-        known = previous.hosts if previous is not None else {}
-        found = {entry.id: known[entry.id] for entry in models if entry.id in known}
-        entries = [entry for entry in models if "tools" in entry.supports]
+        now, found = self.clock(), dict(snapshot.hosts)
+        entries = [entry for entry in snapshot.models if "tools" in entry.supports]
         if not entries:
             return found
         base, gate = provider.base_url.rstrip("/"), asyncio.Semaphore(HOST_READS)
@@ -485,7 +511,11 @@ class Catalog:
                 continue
             self.snapshots[provider.id] = result
             self.attempts[provider.id] = (now, True)
-        await asyncio.to_thread(self.save)
+            if provider.host_choice:
+                self.unhosted[provider.id] = provider
+        await self.persist()
+        if self.unhosted and (self.hosting is None or self.hosting.done()):
+            self.hosting = asyncio.create_task(self.add_hosts())
 
     def quiet_effort(self, model: str) -> str | None:
         """See `quiet_effort`; None for a model nothing is known about."""
@@ -495,6 +525,11 @@ class Catalog:
             return provider.quiet_efforts[upstream]
         snapshot = self.snapshots.get(provider_id)
         return snapshot.quiet.get(model) if snapshot is not None else None
+
+    async def persist(self) -> None:
+        """Save, one at a time: a refresh and a host read both write the one file."""
+        async with self.saving:
+            await asyncio.to_thread(self.save)
 
     def save(self) -> None:
         data = CacheFile(providers=self.snapshots).model_dump_json()
@@ -532,14 +567,21 @@ class Catalog:
             [*listed, *(with_hosts(snapshot, m) for snapshot in found for m in snapshot.models)],
             key=lambda m: m.id,
         )
+        gateways = {p.id for p in discovering if p.host_choice}
         return ModelsResponse(
             models=models,
             fetched_at=min((s.fetched_at for s in found), default=self.clock()),
             stale=any(not self.attempts.get(p.id, (None, False))[1] for p in discovering),
+            hosts_pending=self.hosting is not None
+            and not self.hosting.done()
+            and any(
+                m.provider in gateways and "tools" in m.supports and m.hosts is None for m in models
+            ),
         )
 
     async def close(self) -> None:
-        if self.background is not None and not self.background.done():
-            self.background.cancel()
-            await asyncio.gather(self.background, return_exceptions=True)
+        for task in (self.background, self.hosting):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         await self.client.aclose()
