@@ -10,9 +10,10 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account, PlatformPrincipal, PlatformUserName, WorkflowVersion
-from daimon.core.config import McpIdentitySettings, WebSettings
+from daimon.core.config import WebSettings
 from daimon.core.connections import chat_cards as connection_cards
-from daimon.core.connections.model import Actor, Deps, Person, Refused
+from daimon.core.connections import deps as connection_deps
+from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.posted_controls import PostedCard, card_text
 from daimon.core.stores import message_choices, workflow_runs, workflows
@@ -31,7 +32,7 @@ from daimon.core.workflows.service import Env
 from daimon.core.workflows.views import CLI_OPERATOR, Grant
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_web_person
-from daimon.testing.workflows import NOW, World, ma_agents_with, make_world
+from daimon.testing.workflows import NOW, World, ma_agents_with, make_settings, make_world
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -633,14 +634,10 @@ async def test_stop_these_on_a_publish_card_turns_publish_requests_off_for_that_
     await chat.follow()
     stop = chat.sent[0][1].buttons[-1].custom_id or ""
     assert connection_cards.parse_custom_id(stop) == (world.tenant_id, "stop-publish")
-    deps = Deps(
-        sessions=world.sm,
-        client=build_fake_anthropic(MARouter().dispatch),
-        fernet=None,
-        identity=McpIdentitySettings(),
-        public_url=None,
-        clock=lambda: NOW,
-    )
+    deps = connection_deps.build(
+        sessions=world.sm, client=build_fake_anthropic(MARouter().dispatch), fernet=None,
+        settings=make_settings(), clock=lambda: NOW,
+    )  # fmt: skip
     admin = Actor(Person(world.tenant_id, chat.admin, "discord", "a1", None), admin=True)
     pressed = await connection_cards.press(deps, None, admin, stop)
     assert isinstance(pressed, Refused) and pressed.notice, pressed
