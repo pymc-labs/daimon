@@ -153,7 +153,8 @@ def room_names(
 ) -> dict[uuid.UUID, str]:
     """Each connection by its name, numbered only among these and `taken`. Where people from
     outside read, a key like `crm-2` would tell of a `crm` that is hidden there."""
-    used, names = set(taken), {}
+    used = set(taken)
+    names: dict[uuid.UUID, str] = {}
     for conn in connections:
         names[conn.id] = free_key(conn.name, used)
         used.add(names[conn.id])
