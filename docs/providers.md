@@ -167,7 +167,8 @@ OpenAI and Gemini memory shows as needing setup.
   `ask` and channel tool rules, and its [connections'](connections.md) first
   question and changes, use the same card, and a built-in tool a channel or thread switches off
   leaves the reply. Turn the card off with the `host_call_gate` feature; OpenAI and Gemini then refuse those calls.
-  Self-hosted still asks.
+  Self-hosted still asks, except for a [signed server's](outside-people.md#signed-servers-on-other-providers)
+  calls, which need this card there too.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one
