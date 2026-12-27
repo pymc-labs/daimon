@@ -4,13 +4,18 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Every test once a night, also when main reused its results all day: it finds what depends
+  # on the date, on a moving base image or on a suite the plan did not select. It deploys
+  # nothing. GitHub mails a failure to whoever last changed the cron line.
+  schedule:
+    - cron: "41 17 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels that PR's superseded run. Pushes to main
-# and manual runs get a group of their own (the run id), so they are never
+# A new push to a pull request cancels that PR's superseded run. Pushes to main,
+# nightly and manual runs get a group of their own (the run id), so they are never
 # cancelled and never queue behind each other: main's run is the one that
 # deploys staging.
 concurrency:
@@ -26,9 +31,9 @@ concurrency:
 
 jobs:
   # Which jobs and suites this change needs (scripts/ci/plan.py). A pull request
-  # selects by the files it changes; main and manual runs select everything. Main
-  # skips the tests that already passed on the same tree in the pull request
-  # (scripts/ci/tested_tree.py); a manual run never does.
+  # selects by the files it changes; main, nightly and manual runs select everything.
+  # A push to main skips the tests that already passed on the same tree in the pull
+  # request (scripts/ci/tested_tree.py).
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5

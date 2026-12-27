@@ -174,13 +174,15 @@ placed by path hash and the shards drift out of balance.
 
 A pull request runs only the jobs its changed files need: `scripts/ci/plan.py`
 maps each path to the suites that cover it and starts only their jobs and matrix
-legs; main runs everything, and staging takes a merge without waiting for it.
-The one exception is the door package's tests, which run
-on every pull request: they check the frozen door contract and replay its recorded
-examples. A path
-the planner does not know runs every job. A test that reads a file outside its
+legs. The one exception is the door package's tests, which run on every
+pull request: they check the frozen door contract and replay its recorded examples.
+A path the planner does not know runs every job. A test that reads a file outside its
 own package, such as a manifest under `docs/`, needs that file in the planner's
 `FILES`; `tests/test_ci_plan.py` flags the reads it can find.
+
+A merge skips the tests that its pull request already passed on the same files
+(`scripts/ci/tested_tree.py`) and runs everything otherwise; main also runs
+everything once a night. Staging takes a merge without waiting for its tests.
 
 The pre-commit hooks from the setup above run the quick linters and the generator
 checks on `git commit`, and pyright and import-linter, which read the whole project
