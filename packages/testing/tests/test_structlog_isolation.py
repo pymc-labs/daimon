@@ -89,7 +89,7 @@ def test_tests_do_not_patch_lazy_logger_methods() -> None:
         path
         for root in _TEST_ROOTS
         for path in (_ROOT / root).rglob("*.py")
-        if not {".venv", "node_modules"} & set(path.parts)
+        if {"tests", "qa"} & set(path.parts) and not {".venv", "node_modules"} & set(path.parts)
     )
     for path in sorted(paths):
         source = path.read_text()
