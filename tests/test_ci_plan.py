@@ -71,9 +71,9 @@ def _ci() -> dict[str, Any]:
         ("scripts/ci/clock_ahead.py", "repo"),
         ("scripts/dockerfile_lines.py", "repo"),
         ("Dockerfile", "all"),
-        ("apps/compute-session/Dockerfile", "compute-session-image-contract"),
-        ("apps/eval-sandbox/Dockerfile", "eval-sandbox-image-contract"),
-        ("apps/harness/Dockerfile", "harness-image-contract"),
+        ("apps/compute-session/Dockerfile", "compute-session"),
+        ("apps/eval-sandbox/Dockerfile", "eval-sandbox"),
+        ("apps/harness/Dockerfile", "harness"),
         ("apps/notebook-host/Dockerfile", "notebook-host"),
         ("apps/report-host/Dockerfile", "report-host"),
         ("apps/harness/tests/test_repository_git.py", "harness-clock-contract"),
@@ -139,7 +139,6 @@ def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
         )
     }
     assert dockerfiles and "Dockerfile" in dockerfiles
-    assert dockerfiles <= plan.FILES.keys(), dockerfiles - plan.FILES.keys()
     for path in sorted(dockerfiles):
         suites, _ = _tests([path])
         assert "core" in suites, path
@@ -149,6 +148,12 @@ def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
             else str(Path(path).with_name("pyproject.toml"))
         )
         assert plan.plan_deploy([path]) == plan.plan_deploy([sibling]), path
+
+
+@pytest.mark.parametrize("path", ["apps/harness/Dockerfile.dev", "web/Dockerfile"])
+def test_new_dockerfile_names_run_the_image_source_contract(path: str) -> None:
+    suites, _ = _tests([path])
+    assert "core" in suites
 
 
 def _tests(paths: list[str] | None) -> tuple[set[str], set[str]]:

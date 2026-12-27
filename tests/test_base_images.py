@@ -17,6 +17,9 @@ UV_PIN = re.compile(
     r":(?P<version>[0-9]+(?:\.[0-9]+){2})@sha256:(?P<digest>[0-9a-f]{64})(?=[\s,]|$)",
     re.IGNORECASE,
 )
+FROM_LINE = re.compile(r"^\s*(?:ONBUILD\s+)?FROM\s+(.+)$", re.IGNORECASE)
+FROM_VALUE = re.compile(r"\bfrom\s*=\s*(\"[^\"]+\"|'[^']+'|[^,\s]+)", re.IGNORECASE)
+STAGE_NAME = re.compile(r"\bAS\s+(\S+)", re.IGNORECASE)
 
 
 def _dockerfiles(root: Path = ROOT) -> tuple[Path, ...]:
@@ -43,40 +46,27 @@ def _is_stage(source: str, stages: set[str]) -> bool:
     return any(re.fullmatch(pattern, stage) for stage in stages)
 
 
-def _image_sources(path: Path) -> list[tuple[int, str]]:
+def _image_sources(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     stages: set[str] = set()
     images: list[tuple[int, str]] = []
-    for number, line in logical_lines(path):
-        parts = line.split()
-        if not parts:
-            continue
-        instruction = parts[0].upper()
+    for number, line in lines:
         sources: list[str] = []
         stage: str | None = None
-        if instruction == "FROM":
-            args = parts[1:]
+        if from_line := FROM_LINE.match(line):
+            args = from_line[1].split()
             while args and args[0].startswith("--"):
                 args = args[1:]
-            if not args:
-                continue
-            sources.append(args[0])
-            if len(args) >= 3 and args[1].upper() == "AS":
-                stage = args[2]
-        elif instruction == "COPY":
-            sources.extend(
-                part.partition("=")[2] for part in parts[1:] if part.startswith("--from=")
-            )
-        elif instruction == "RUN":
-            for mount in re.findall(r"--mount=([^\s]+)", line, flags=re.IGNORECASE):
-                sources.extend(
-                    field.partition("=")[2]
-                    for field in mount.split(",")
-                    if field.startswith("from=")
-                )
+            if args:
+                sources.append(args[0])
+                if name := STAGE_NAME.search(from_line[1]):
+                    stage = name[1]
+        sources.extend(match[1].strip("\"'") for match in FROM_VALUE.finditer(line))
         images.extend(
             (number, source)
             for source in sources
-            if source != "scratch" and not _is_stage(source, stages)
+            if source.lower() != "scratch"
+            and not source.isdecimal()
+            and not _is_stage(source, stages)
         )
         if stage is not None:
             stages.add(stage)
@@ -87,18 +77,18 @@ def _problems(paths: tuple[Path, ...]) -> list[str]:
     problems: list[str] = []
     uv_images: list[tuple[Path, int, str, str]] = []
     for path in paths:
-        for number, source in _image_sources(path):
+        lines = logical_lines(path)
+        for number, source in _image_sources(lines):
             where = f"{path}:{number}:"
             if not IMAGE_DIGEST.search(source):
                 problems.append(f"{where} image source has no digest: {source}")
-        source_text = path.read_text()
-        for mention in UV_MENTION.finditer(source_text):
-            number = source_text.count("\n", 0, mention.start()) + 1
-            pin = UV_PIN.match(source_text, mention.end())
-            if pin is None:
-                problems.append(f"{path}:{number}: uv must have tag and digest")
-            else:
-                uv_images.append((path, number, pin["version"], pin["digest"].lower()))
+        for number, line in lines:
+            for mention in UV_MENTION.finditer(line):
+                pin = UV_PIN.match(line, mention.end())
+                if pin is None:
+                    problems.append(f"{path}:{number}: uv must have tag and digest")
+                else:
+                    uv_images.append((path, number, pin["version"], pin["digest"].lower()))
     if not uv_images:
         problems.append(f"{paths[0]}:1: no tagged uv image found")
     else:
@@ -161,6 +151,15 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
         ("COPY \\\n# skipped comment\n  --from=alpine:3 /x /x", "alpine:3"),
         ("# skipped comment \\\nCOPY --from=alpine:3 /x /x", "alpine:3"),
         ("COPY \\   \n  --from=alpine:3 /x /x", "alpine:3"),
+        ("FROM\\\n  python:3.12-slim", "python:3.12-slim"),
+        ("FROM --platform=$BUILDPLATFORM\\\n  python:3.12-slim", "python:3.12-slim"),
+        ("COPY --chmod=755\\\n  --from=alpine:3 /x /x", "alpine:3"),
+        ("ONBUILD COPY --from=alpine:3 /x /x", "alpine:3"),
+        ("ONBUILD RUN --mount=type=bind,from=alpine:3,source=/x,target=/x echo ok", "alpine:3"),
+        (
+            'RUN --mount=type=bind,source="/a b",from=alpine:3,target=/x echo ok',
+            "alpine:3",
+        ),
         (
             "COPY --from=mirror.gcr.io/astral-sh/uv:0.14.0@sha256:" + "a" * 64 + " /uv /uv",
             "uv versions differ",
@@ -198,7 +197,17 @@ def test_pinned_platform_stage_and_mount_stage_are_local(tmp_path: Path) -> None
     dockerfile.write_text(
         "FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:" + "a" * 64 + " AS builder\n"
         "COPY --from=builder /x /x\n"
+        "COPY --from=0 /x /x\n"
         "RUN --mount=type=bind,from=builder,source=/x,target=/x echo ok\n"
         "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
+    )
+    assert not (problems := _problems((dockerfile,))), problems
+
+
+def test_comment_naming_uv_image_is_not_an_image_reference(tmp_path: Path) -> None:
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
+        "# ghcr.io/astral-sh/uv:0.14.0 is a comment\n"
     )
     assert not (problems := _problems((dockerfile,))), problems

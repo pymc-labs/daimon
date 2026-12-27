@@ -17,10 +17,9 @@ def logical_lines(path: Path) -> list[tuple[int, str]]:
             continue
         if not continuing:
             start = number
-        content = line.lstrip() if continuing else line
-        content = content.rstrip()
+        content = line.rstrip()
         if content.endswith("\\"):
-            pending += content[:-1]
+            pending += content[:-1] + " "
             continuing = True
             continue
         lines.append((start, pending + content))
