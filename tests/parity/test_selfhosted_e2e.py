@@ -112,10 +112,13 @@ async def test_a_reply_reaches_the_conversation(e2e: E2E) -> None:
     e2e.pi.script(replying("Hello there"))
     e2e.gateway.script([say("Hello there", usage=Usage(input_tokens=100, output_tokens=20))])
 
-    reply = await e2e.reply("Say hello")
+    with capture_logs() as logs:
+        reply = await e2e.reply("Say hello")
 
     assert reply.outcome.state.error is None
     assert "Hello there" in reply.text
+    (stages,) = [log["stage_ms"] for log in logs if log["event"] == "turn.selfhosted_timing"]
+    assert list(stages) == ["prepare", "send", "model_start", "first_text", "end", "close"]
     prompts = [sent["message"] for sent in e2e.pi.records("command") if sent["type"] == "prompt"]
     assert len(prompts) == 1 and prompts[0].endswith("Say hello")
     assert len(e2e.gateway.requests) == 1

@@ -69,13 +69,14 @@ def test_the_list_says_what_a_call_asking_for_no_thinking_sends() -> None:
     provider = load_registry({"OPENROUTER_API_KEY": "k"}, NOW).providers["openrouter"]
     mandatory = {"mandatory": True, "supported_efforts": ["max", "high", "low"]}
     rows: list[JsonValue] = [
-        {"id": "a/default-on", "reasoning": {"mandatory": False, "default_enabled": True}},
+        {"id": "a/optional", "reasoning": {"mandatory": False, "default_enabled": True}},
         {"id": "a/mandatory", "reasoning": mandatory},
         {"id": "a/off", "reasoning": {"mandatory": False, "default_enabled": False}},
         {"id": "a/silent"},
     ]
     assert quiet_efforts(provider, {"data": rows}) == {
-        "openrouter/a/default-on": "none",
+        "openrouter/a/optional": "none",
+        "openrouter/a/off": "none",
         "openrouter/a/mandatory": "low",
     }
 

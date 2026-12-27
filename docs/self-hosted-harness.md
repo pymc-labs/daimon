@@ -148,6 +148,7 @@ These variables of the `harness` service tune it; set one in
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy, a new reply waits up to 15 seconds for one, then says to try again in a minute. One still busy 15 minutes past its turns' deadlines counts as idle. |
+| `HARNESS_POOL_SPARE` | 1 | Containers kept started for the next new conversations, so a first answer does not wait for one. Each holds nobody's data and counts as running, but gives way to a conversation. At least one place always stays without one. 0 turns this off. |
 | `HARNESS_POOL_IDLE_S` | 900 | Seconds without a turn before a container is removed. The conversation resumes on its next message. |
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | 2048, 1, 512 | The limits of each container. |
 | `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |

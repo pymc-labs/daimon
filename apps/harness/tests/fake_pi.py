@@ -111,6 +111,8 @@ def main():
         "bridge": os.environ["DAIMON_BRIDGE_MANIFEST"],
         "system": option("--system-prompt"),
     }
+    with open(int(os.environ["DAIMON_BRIDGE_TOLD"])) as told:
+        told.read()  # as the bridge does: the harness writes two of the files while pi starts
     for name, path in files.items():
         if os.path.exists(path):
             with open(path) as file:

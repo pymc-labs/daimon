@@ -259,10 +259,10 @@ def parse_models(provider: Provider, payload: JsonValue, now: datetime) -> list[
 
 def quiet_effort(item: Item) -> str | None:
     """The effort a call that asks for none sends, by the list's `reasoning`: "none" where
-    thinking is on by default, the lowest effort where it cannot be turned off."""
+    thinking can be turned off, the lowest effort where it cannot."""
     reasoning = as_item(item.get("reasoning"))
     if reasoning.get("mandatory") is not True:
-        return "none" if reasoning.get("default_enabled") is True else None
+        return "none" if reasoning else None
     supported = string_list(reasoning.get("supported_efforts")) or []
     return next((effort for effort in EFFORTS if effort in supported), None)
 
@@ -361,8 +361,13 @@ class Catalog:
         await asyncio.to_thread(self.save)
 
     def quiet_effort(self, model: str) -> str | None:
-        """See `quiet_effort`; None for a model the list said nothing about."""
-        return next((s.quiet[model] for s in self.snapshots.values() if model in s.quiet), None)
+        """See `quiet_effort`; None for a model nothing is known about."""
+        provider_id, _, upstream = model.partition("/")
+        provider = self.registry.providers.get(provider_id)
+        if provider is not None and upstream in provider.quiet_efforts:
+            return provider.quiet_efforts[upstream]
+        snapshot = self.snapshots.get(provider_id)
+        return snapshot.quiet.get(model) if snapshot is not None else None
 
     def save(self) -> None:
         data = CacheFile(providers=self.snapshots).model_dump_json()

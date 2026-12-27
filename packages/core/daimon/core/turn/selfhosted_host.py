@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from posixpath import normpath
+from time import perf_counter
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -79,6 +80,7 @@ from daimon.core.turn.selfhosted_state import (
     invocation_baseline,
     skipped_skill_notice,
 )
+from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
@@ -639,6 +641,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         raise AdmissionDenied(reason="backend_unsupported") from error
     from daimon.core.turn.runtimes import ScopedTurnRuntimes, prepare_channel_runtime
 
+    started, stage_ms = perf_counter(), dict[str, float]()
+    mark = stage_timer(stage_ms)
     # The tenant's setup and offered model, read before the runtime is built.
     request = await prepare_channel_runtime(request)
     if isinstance(request.deps.turn_runtimes, ScopedTurnRuntimes):
@@ -699,6 +703,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         runtime = replace(runtime, read_only=True, keys_file=None)
     else:
         runtime = replace(runtime, keys_file=await _keys_file(request))
+    mark("plan")
     store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
     if origin == "agent":
         # A generic write drops the agent's or the conversation's association and conflicts.
@@ -886,6 +891,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             updatable=UPDATABLE_FIELDS,
         )
     )
+    mark("binding")
     if binding is None:
         carried = await carry_on_adoption(
             request,
@@ -938,6 +944,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    mark("session")
     if current.settles_release is not None:
         await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
     if reused and not space_label.changed:
@@ -972,6 +979,14 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             agent_id=current.agent.id,
         )
 
+    mark("finish")
+    log.info(
+        "turn.selfhosted_prepare_timing",
+        session_id=ref.id,
+        reused=reused,
+        total_ms=elapsed_ms(started),
+        stage_ms=stage_ms,
+    )
     return PreparedTurn(
         admission=current,
         ma_session_id=ref.id,
