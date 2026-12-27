@@ -144,7 +144,7 @@ class HarnessWire:
             if conn.end in ("read_error", "protocol_error"):
                 self.drop = conn.end
             if conn.end != "terminal":
-                self.progress.quiet = True
+                self.progress.mark_quiet()
         after = int(
             request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
         )

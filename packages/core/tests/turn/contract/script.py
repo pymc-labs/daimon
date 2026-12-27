@@ -8,6 +8,7 @@ interaction reads, or the self-hosted harness journal. The shared cases in
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -63,6 +64,8 @@ class Script:
     """The service says running forever and never ends the turn."""
     deadline_s: float = 10.0
     """The turn's ceiling. Stuck cases shorten it."""
+    quiet_entered: asyncio.Event | None = None
+    """A test may wait until a held stream has become quiet before advancing its clock."""
     after_restart: bool = False
     """The session already holds an earlier, finished turn whose answer was
     `EARLIER`, and the host IO is new (a restarted host has no in-memory cursor)."""

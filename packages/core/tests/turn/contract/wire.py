@@ -24,7 +24,7 @@ class ScriptedBody(httpx.AsyncByteStream):
             yield chunk
         await asyncio.sleep(0)
         if self.end.end != "terminal":
-            self.progress.quiet = True
+            self.progress.mark_quiet()
         if self.end.end in ("terminal", "eof"):
             return
         request = httpx.Request("GET", "https://contract.invalid/stream")
@@ -60,6 +60,7 @@ class Progress:
         self.opens = 0
         self.quiet = False
         """A connection has ended without the turn's end: reads now may fail."""
+
         self.phase: Literal["status", "replay", "replay_usage"] | None = None
         """The host read in flight, set by `drive` around the IO method."""
         self.polled = False
@@ -71,6 +72,11 @@ class Progress:
         self.interrupts = 0
         self.order: list[str] = []
         """`interrupt` and `finalized`, in the order they happened."""
+
+    def mark_quiet(self) -> None:
+        self.quiet = True
+        if self.script.quiet_entered is not None:
+            self.script.quiet_entered.set()
 
     def produce(self, count: int) -> list[dict[str, object]]:
         start = len(self.records)
