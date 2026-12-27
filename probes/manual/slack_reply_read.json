@@ -1,0 +1,6 @@
+{
+  "a reply read through its thread is the thread's first message then the reply": true,
+  "a reply that is gone leaves the thread's first message alone": true,
+  "a reply asked for by its own time comes back alone": true,
+  "a time that belongs to no thread is": "thread_not_found"
+}
