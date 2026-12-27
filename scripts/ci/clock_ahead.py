@@ -144,7 +144,8 @@ def report_timestamp(report: Path) -> datetime:
 def compare(real: Path, ahead: Path, suite: str) -> int:
     days = days_ahead()
     observed_shift = report_timestamp(ahead) - report_timestamp(real)
-    clock_ok = abs(observed_shift - timedelta(days=days)) <= timedelta(hours=12)
+    # The shifted run starts after the real one, so the gap is the asked days plus that run's time.
+    clock_ok = -timedelta(minutes=5) <= observed_shift - timedelta(days=days) <= timedelta(hours=1)
     today = failed_cases(real)
     future = failed_cases(ahead)
     shifted_only = future.keys() - today.keys()
@@ -168,7 +169,7 @@ def compare(real: Path, ahead: Path, suite: str) -> int:
         "",
     ]
     if not clock_ok:
-        lines += ["Clock shift outside 12-hour tolerance.", ""]
+        lines += ["Clock shift outside the allowed window (5 minutes under to 1 hour over).", ""]
     if new:
         lines += ["Tests that pass today and fail with the clock ahead:", ""]
         lines += [f"- `{test_id}`" for test_id in new]

@@ -232,7 +232,7 @@ def test_comparison_uses_real_pytest_junit_reports(
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.setenv("CLOCK_AHEAD_DAYS", "30")
     assert compare(reports[0], reports[0], "sample") == 1
-    assert "Clock shift outside 12-hour tolerance" in summary.read_text()
+    assert "Clock shift outside the allowed window" in summary.read_text()
     _shift_junit_timestamp(reports[1], 30)
     assert compare(reports[0], reports[1], "sample") == 1
     assert "test_cases::test_future" in summary.read_text()
@@ -242,9 +242,15 @@ def test_comparison_uses_real_pytest_junit_reports(
     assert compare(reports[0], shifted_real, "sample") == 0
     monkeypatch.setenv("CLOCK_AHEAD_DAYS", "7")
     assert compare(reports[0], shifted_real, "sample") == 1
+    # One day asked, reports half a day apart: a clock that never moved must not pass.
+    monkeypatch.setenv("CLOCK_AHEAD_DAYS", "1")
+    half_day = tmp_path / "half-day.xml"
+    half_day.write_bytes(reports[0].read_bytes())
+    _shift_junit_timestamp(half_day, 0.5)
+    assert compare(reports[0], half_day, "sample") == 1
 
 
-def _shift_junit_timestamp(report: Path, days: int) -> None:
+def _shift_junit_timestamp(report: Path, days: float) -> None:
     tree = ElementTree.parse(report)
     suite = next(tree.getroot().iter("testsuite"))
     timestamp = suite.get("timestamp")
