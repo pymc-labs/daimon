@@ -1997,14 +1997,17 @@ class TeamsApp:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if reraise and isinstance(exc, (*_BIND_REFUSALS, TurnNotStarted, AdmissionDenied)):
-                    raise  # Already told the person; the dispatcher settles it.
-                # The card exists: collapse it rather than post a second message.
-                log.error(
-                    "teams.turn.failed", conversation_id=inbound.conversation_id, exc_info=exc
-                )
-                capture_exception_with_scope(exc)
-                finish_with_error(exc)
+                # A refusal the dispatcher settles is no failure of ours.
+                if not reraise or not isinstance(
+                    exc, (*_BIND_REFUSALS, TurnNotStarted, AdmissionDenied)
+                ):
+                    log.error(
+                        "teams.turn.failed", conversation_id=inbound.conversation_id, exc_info=exc
+                    )
+                    capture_exception_with_scope(exc)
+                    finish_with_error(exc)
+                # The card exists: collapse it rather than post a second message. A no-op on
+                # one that already told the person.
                 await holder[-1].close_with_notice(failure_notice(exc))
                 await holder[-1].release_controls()  # An answer that landed keeps its own.
                 if reraise:

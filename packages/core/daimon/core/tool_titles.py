@@ -95,7 +95,7 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "cancel_turn": "Stop an answer",
     "cancel_workflow_run": "Stop a workflow run",
     "change_connection": "Change a connection",
-    "connection_messages": "Choose which connection messages you get",
+    "connection_messages": "Choose which private messages you get",
     "change_issue_state": "Update an issue",
     "change_setting": "Change a setting",
     "change_workspace_settings": "Change your team's settings",

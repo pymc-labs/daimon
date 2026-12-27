@@ -44,15 +44,16 @@ ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
 
 
-#: The private messages Connections sends (`messages`): to the admins picked for the kind, and
-#: to the person they are about.
-AdminKind = Literal["share", "review", "ownerless"]
+#: The private messages Daimon sends about connections and workflow publish requests (`messages`):
+#: to the admins picked for the kind, and to the person they are about.
+AdminKind = Literal["share", "review", "ownerless", "publish"]
 PersonalKind = Literal["answers", "routines"]
 MessageKind = AdminKind | PersonalKind
 MESSAGE_LABELS: Final[dict[MessageKind, str]] = {
     "share": "Share requests",
     "review": "New and changed tools",
     "ownerless": "Tasks with no owner",
+    "publish": "Publish requests",
     "answers": "Answers to your requests",
     "routines": "Your routines, watches and workflows",
 }
