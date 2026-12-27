@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 import pytest
+import structlog
 import yarl
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.blockkit import ERROR_COLOR
@@ -41,6 +42,8 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.testing.builders import new_thread_session
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from slack_sdk.errors import SlackRequestError
+from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -651,41 +654,139 @@ async def test_a_finished_answer_takes_the_place_of_a_working_card(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
-@pytest.mark.parametrize("state", ["archived", "retired", "unlisted"])
-async def test_an_archived_workspace_gets_no_new_post_from_a_recovered_answer(
+@pytest.mark.parametrize(
+    ("state", "new_post"),
+    [
+        ("archived", False),
+        ("archived_listed", False),
+        ("retired_only", False),
+        ("live_unlisted", True),
+    ],
+)
+async def test_recovered_overflow_follows_workspace_liveness(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     state: str,
+    new_post: bool,
 ) -> None:
     fernet_key = Fernet.generate_key().decode()
-    team_id = "T_ARCHIVED_ANSWER"
+    team_id = "T0ABC"
     await _seed_orphan(db_session_factory, fernet_key, team_id=team_id, message_id="2222.3")
-    await set_provision_status(
-        db_session_factory,
-        tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
-        archive=True,
-    )
-    if state == "retired":
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    if state.startswith("archived"):
+        await set_provision_status(db_session_factory, tenant_id=tenant_id, archive=True)
+    if state == "retired_only":
         async with db_session_factory.begin() as session:
             await session.execute(
-                text("UPDATE tenants SET retired_at = archived_at WHERE id = :id"),
-                {"id": derive_tenant_uuid(platform="slack", workspace_id=team_id)},
+                text("UPDATE tenants SET archived_at = NULL, retired_at = now() WHERE id = :id"),
+                {"id": tenant_id},
             )
     _with_card(fake_slack_web_client.mock, "2222.3", working=True)
     provider, _ = _answered_session("sesn_test", answer="Recovered answer " * 2000)
     runtime = build_slack_runtime(
         fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
     )
-    if state == "unlisted":
-        runtime.settings.allowed_workspaces = AllowedWorkspacesSettings(slack=("T0ABC",))
+    if state == "archived_listed":
+        runtime.settings.allowed_workspaces = AllowedWorkspacesSettings(slack=(team_id,))
+    if state == "live_unlisted":
+        runtime.settings.allowed_workspaces = AllowedWorkspacesSettings(slack=("T0XYZ",))
 
     await retire_orphaned_turns(runtime, now=_NOW)
 
-    assert not fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
+    posts = fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
+    assert bool(posts) is new_post
     updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
     assert len(updates) == 1
-    assert "could not be fully delivered" in updates[0].kwargs["json"]["text"]
+    body = updates[0].kwargs["json"]
+    if new_post:
+        assert not body.get("attachments")
+    else:
+        assert body["attachments"][0]["color"] == ERROR_COLOR
+        assert (
+            "could not be fully delivered.\nAsk an admin or an owner."
+            in body["attachments"][0]["fallback"]
+        )
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_archiving_during_recovered_overflow_keeps_the_first_answer_chunk(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    team_id = "T0MID"
+    await _seed_orphan(db_session_factory, fernet_key, team_id=team_id, message_id="2222.4")
+    _with_card(fake_slack_web_client.mock, "2222.4", working=True)
+    provider, _ = _answered_session("sesn_test", answer="Recovered answer " * 2000)
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+    original_post = AsyncWebClient.chat_postMessage
+    posted = 0
+
+    async def archive_after_first_post(self: AsyncWebClient, **kwargs: Any) -> Any:
+        nonlocal posted
+        result = await original_post(self, **kwargs)
+        posted += 1
+        if posted == 1:
+            await set_provision_status(
+                db_session_factory,
+                tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+                archive=True,
+            )
+        return result
+
+    monkeypatch.setattr(AsyncWebClient, "chat_postMessage", archive_after_first_post)
+
+    await retire_orphaned_turns(runtime, now=_NOW)
+
+    assert posted == 1
+    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert len(updates) == 1, "the first answer chunk must stay on the original card"
+    assert "Recovered answer" in updates[0].kwargs["json"]["text"]
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_an_unavailable_card_edit_after_archiving_is_logged_as_overflow_failure(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fernet_key = Fernet.generate_key().decode()
+    team_id = "T0EDIT"
+    await _seed_orphan(db_session_factory, fernet_key, team_id=team_id, message_id="2222.5")
+    _with_card(fake_slack_web_client.mock, "2222.5", working=True)
+    provider, _ = _answered_session("sesn_test", answer="Recovered answer " * 2000)
+    runtime = build_slack_runtime(
+        fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
+    )
+    original_update = AsyncWebClient.chat_update
+    updated = 0
+
+    async def archive_then_refuse(self: AsyncWebClient, **kwargs: Any) -> Any:
+        nonlocal updated
+        updated += 1
+        if updated > 1:
+            raise SlackRequestError("the card is unavailable")
+        result = await original_update(self, **kwargs)
+        await set_provision_status(
+            db_session_factory,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            archive=True,
+        )
+        return result
+
+    monkeypatch.setattr(AsyncWebClient, "chat_update", archive_then_refuse)
+
+    with structlog.testing.capture_logs() as logs:
+        await retire_orphaned_turns(runtime, now=_NOW)
+
+    assert updated > 1
+    assert "slack.turn.orphan_overflow_failed" in [entry["event"] for entry in logs]
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 

@@ -53,6 +53,7 @@ from anthropic import AsyncAnthropic
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.blockkit import (
     INTERRUPTED_NOTICE,
+    error_blocks_from_text,
     notice_update_fields,
     to_interrupted_blocks,
 )
@@ -99,7 +100,6 @@ from daimon.core.turn.orphan_card import (
     decide_orphan_card,
     read_orphan_turn,
 )
-from daimon.core.workspace_admission import AllowedWorkspaces
 from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
@@ -731,10 +731,7 @@ async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessi
 
 
 _NOT_ASKED = OrphanTurn(finished=False, known=False)
-_INCOMPLETE_RECOVERY = (
-    "The answer could not be fully delivered because this workspace is unavailable. "
-    "Ask an admin or an owner."
-)
+_INCOMPLETE_RECOVERY = "The answer could not be fully delivered.\nAsk an admin or an owner."
 
 
 class _Sweep:
@@ -894,11 +891,21 @@ async def _put_answer_on_card(
     deliveries = await render_slack_tables(text, enabled=False, ping_people=False)
     if not text.strip() or not deliveries:
         return False
-    first, block = deliveries[0]
     if len(deliveries) > 1 and not await _may_post_recovered_overflow(runtime, row):
-        first = _INCOMPLETE_RECOVERY
-        block = {"type": "markdown", "text": first}
-        deliveries = [(first, block)]
+        await _retrying(
+            sweep,
+            partial(  # pyright: ignore[reportUnknownVariableType]
+                client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                channel=channel,
+                ts=card_ts,
+                **notice_update_fields(
+                    _INCOMPLETE_RECOVERY,
+                    blocks=error_blocks_from_text(_INCOMPLETE_RECOVERY),
+                ),
+            ),
+        )
+        return True
+    first, block = deliveries[0]
     await _retrying(
         sweep,
         partial(  # pyright: ignore[reportUnknownVariableType]
@@ -909,20 +916,24 @@ async def _put_answer_on_card(
             text=notification_text(first),
         ),
     )
+    posted = 0
     for chunk, overflow in deliveries[1:]:
-        if not await _may_post_recovered_overflow(runtime, row):
-            await _retrying(
-                sweep,
-                partial(  # pyright: ignore[reportUnknownVariableType]
-                    client.chat_update,  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel,
-                    ts=card_ts,
-                    blocks=[{"type": "markdown", "text": _INCOMPLETE_RECOVERY}],
-                    text=_INCOMPLETE_RECOVERY,
-                ),
-            )
-            break
         try:
+            if not await _may_post_recovered_overflow(runtime, row):
+                if posted == 0:
+                    await _retrying(
+                        sweep,
+                        partial(  # pyright: ignore[reportUnknownVariableType]
+                            client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                            channel=channel,
+                            ts=card_ts,
+                            **notice_update_fields(
+                                _INCOMPLETE_RECOVERY,
+                                blocks=error_blocks_from_text(_INCOMPLETE_RECOVERY),
+                            ),
+                        ),
+                    )
+                break
             await _retrying(
                 sweep,
                 partial(  # pyright: ignore[reportUnknownVariableType]
@@ -933,6 +944,7 @@ async def _put_answer_on_card(
                     text=notification_text(chunk),
                 ),
             )
+            posted += 1
         except (*_SLACK_UPDATE_ERRORS, asyncio.CancelledError) as err:
             log.warning("slack.turn.orphan_overflow_failed", thread_id=thread_ts, error=repr(err))
             if isinstance(err, asyncio.CancelledError):
@@ -948,8 +960,4 @@ async def _may_post_recovered_overflow(runtime: SlackRuntime, row: ThreadSession
     except SQLAlchemyError:
         log.warning("slack.turn.orphan_tenant_unreadable", tenant_id=str(row.tenant_id))
         return False
-    if tenant is None or tenant.archived_at is not None or tenant.retired_at is not None:
-        return False
-    return not AllowedWorkspaces.of(runtime.settings).refuses_row(
-        "slack", tenant.external_id, tenant
-    )
+    return tenant is not None and tenant.archived_at is None and tenant.retired_at is None

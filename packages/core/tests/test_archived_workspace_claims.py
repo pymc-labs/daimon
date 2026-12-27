@@ -470,10 +470,11 @@ def test_orphan_recovery_exemption_guards_slack_overflow_posts() -> None:
     assert delivery.index(
         "if not await _may_post_recovered_overflow(runtime, row):"
     ) < delivery.index("client.chat_postMessage")
-    assert (
-        "AllowedWorkspaces.of(runtime.settings).refuses_row"
-        in functions["_may_post_recovered_overflow"]
-    )
+    liveness = functions["_may_post_recovered_overflow"]
+    assert "get_tenant_liveness(" in liveness
+    assert "tenant.archived_at is None" in liveness
+    assert "tenant.retired_at is None" in liveness
+    assert "refuses_row" not in liveness
 
 
 def test_other_orphan_recovery_paths_only_edit_existing_cards() -> None:
@@ -492,6 +493,7 @@ def test_other_orphan_recovery_paths_only_edit_existing_cards() -> None:
     discord_recovery = ast.get_source_segment(discord_source, recovery) or ""
     assert "edit_recovered_card(" in discord_recovery
     assert "transport.edit(" in discord_recovery
+    assert "_allow_replacement=False" in discord_recovery
     assert ".send(" not in discord_recovery
 
     teams_source = (adapters / "teams/daimon/adapters/teams/boot_sweep.py").read_text()
@@ -503,6 +505,17 @@ def test_other_orphan_recovery_paths_only_edit_existing_cards() -> None:
     edit = teams_functions["_interrupt_card"]
     assert teams_source.count("sender.send(") == edit.count("sender.send(") == 1
     assert edit.index("notice.id = message_id") < edit.index("sender.send(")
+
+    expiry_source = (
+        adapters / "discord/daimon/adapters/discord/posted_controls/edit.py"
+    ).read_text()
+    expiry = next(
+        node
+        for node in ast.parse(expiry_source).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "edit_posted_card"
+    )
+    expiry_edit = ast.get_source_segment(expiry_source, expiry) or ""
+    assert '_allow_replacement=state != "expired"' in expiry_edit
 
 
 def test_a_query_that_reads_across_workspaces_is_filtered_or_exempt_with_a_reason() -> None:

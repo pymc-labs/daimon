@@ -93,8 +93,10 @@ async def test_edit_targets_the_rows_own_message_with_a_layout_view() -> None:
     assert RECEIVED_FOOTER in _text(kwargs["view"]), "the received card says the value arrived"
 
 
+@pytest.mark.parametrize("state", ["received", "expired"])
 async def test_webhook_card_uses_resolved_channel_not_partial_messageable(
     monkeypatch: pytest.MonkeyPatch,
+    state: CardState,
 ) -> None:
     client = _client()
     fetched = MagicMock(spec=discord.Message)
@@ -120,10 +122,11 @@ async def test_webhook_card_uses_resolved_channel_not_partial_messageable(
     monkeypatch.setattr(DiscordPostTransport, "__init__", capture_init)
     edit = AsyncMock()
     monkeypatch.setattr(DiscordPostTransport, "edit", edit)
-    await edit_posted_card(client, row=_row(), state="received")
+    await edit_posted_card(client, row=_row(), state=state)
     edit.assert_awaited_once()
     assert used_channels == [channel]
     assert edit.call_args.args[0] is fetched
+    assert edit.call_args.kwargs["_allow_replacement"] is (state != "expired")
 
 
 async def test_edit_suppresses_every_mention() -> None:
