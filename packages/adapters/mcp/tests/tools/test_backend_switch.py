@@ -658,6 +658,51 @@ async def test_a_switch_states_an_effort_and_a_later_settings_change_keeps_it(ac
     assert "Nothing changed" in str(refused.value), "a Gemini agent takes no effort"
 
 
+async def test_a_person_names_who_may_run_the_model_in_chat(active_chat):
+    """The names become the agent's rule, and a provider with no such hosts is refused."""
+    from daimon.core.authz import Subject
+    from daimon.core.channel_backend import BackendActor, load_backend_agent
+    from daimon.core.stores.domain import HostRule
+    from daimon.testing.selfhosted_offer import offer_hosted_models
+
+    runtime, auth, origin, service, _trace, payload, _, _, agent, _ = active_chat
+    _without_own_tools(payload)
+    async with runtime.session_factory.begin() as session:
+        acme = {"slug": "acme-ai", "name": "Acme", "no_retention": True}
+        await offer_hosted_models(session, auth.tenant_id, {"gateway/a": [acme]})
+    policy = await service.tenant_policy(auth.tenant_id)
+    admin = BackendActor(auth.tenant_id, auth.account_id, Subject(is_admin=True))
+    await service.set_tenant_allowlist(
+        auth.tenant_id, ("anthropic", "openai", "selfhosted"), policy.revision, admin
+    )
+
+    async def ask(target, **stated):
+        agent()
+        return await _request_agent_backend_switch_impl(
+            runtime,
+            auth,
+            agent_name="Researcher",
+            target_backend=target,
+            origin_context_id=str(origin.id),
+            **stated,
+        )
+
+    done = await ask("selfhosted", expected_revision=0, hosts=("acme",), hosts_keep_no_data=True)
+    assert "Who may run it: only Acme, while they keep no data." in done.summary
+    agent()
+    source = await load_backend_agent(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, agent_name="Researcher"
+    )
+    current = await service.current(source)
+    assert current.hosts == HostRule(no_retention=True, only=("acme-ai",))
+    again = await ask("selfhosted", hosts=("acme",))
+    assert "Nothing changed" in again.summary, "the same rule writes nothing"
+    with pytest.raises(ToolError, match=r"Pick from: Acme"):
+        await ask("selfhosted", hosts=("nobody",))
+    with pytest.raises(ToolError, match="only runs on the hosts chosen for it"):
+        await ask("openai", expected_revision=current.local)
+
+
 @pytest.mark.parametrize(
     ("backend", "model"),
     [("gemini", "gemini-3.8-pro"), ("gemini", "gemini-4-argon"), ("openai", "x")],

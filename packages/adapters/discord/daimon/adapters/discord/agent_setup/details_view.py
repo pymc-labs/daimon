@@ -71,6 +71,7 @@ from daimon.core.model_switch import (
     panel_edit_deps,
     pick_or_refusal,
     set_effort,
+    set_hosts,
 )
 from daimon.core.models_catalog import option_value
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
@@ -515,6 +516,25 @@ class DetailsView(PanelViewBase):
                 effort_row.add_item(effort_select)
                 container.add_item(discord.ui.TextDisplay("**Effort**"))
                 container.add_item(effort_row)
+            if picker.hosts:
+                host_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                host_select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
+                    placeholder="Choose who may run it",
+                    options=[
+                        discord.SelectOption(
+                            label=option.label, value=option.value, default=option.chosen
+                        )
+                        for option in picker.hosts
+                    ],
+                )
+                host_select.callback = functools.partial(  # type: ignore[method-assign]
+                    self._on_host_select, select=host_select
+                )
+                host_row.add_item(host_select)
+                container.add_item(
+                    discord.ui.TextDisplay(f"**Who may run it:** {picker.hosts_now}")
+                )
+                container.add_item(host_row)
 
         nav_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
         back_button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
@@ -681,6 +701,31 @@ class DetailsView(PanelViewBase):
             await self.swap_to(interaction, self._details_view(refusal=done))
             return
         await self._backend_audit(interaction, outcome="allowed", reason="effort_set")
+        await self._reload_after_switch(interaction)
+
+    async def _on_host_select(
+        self,
+        interaction: discord.Interaction,
+        *,
+        select: discord.ui.Select[discord.ui.LayoutView],
+    ) -> None:
+        if not await self._model_allowed(interaction):
+            return
+        await interaction.response.defer()
+        service, edit, actor, admin = await self._model_deps(interaction)
+        refusal = await set_hosts(
+            service,
+            edit,
+            actor=actor,
+            agent_name=self.details.name,
+            value=select.values[0],
+            admin=admin,
+        )
+        if refusal is not None:
+            await self._backend_audit(interaction, outcome="denied", reason=refusal.reason)
+            await self.swap_to(interaction, self._details_view(refusal=refusal))
+            return
+        await self._backend_audit(interaction, outcome="allowed", reason="hosts_set")
         await self._reload_after_switch(interaction)
 
     async def _on_review_again(self, interaction: discord.Interaction) -> None:

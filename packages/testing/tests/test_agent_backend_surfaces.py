@@ -10,7 +10,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
@@ -47,6 +47,7 @@ from daimon.core.config import Settings, TurnSettings
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.model_hosts import host_options, hosts_words
 from daimon.core.model_switch import (
     ModelPicker,
     SwitchRefusal,
@@ -59,7 +60,13 @@ from daimon.core.pricing import ProviderPrice
 from daimon.core.scope import DeploymentDefault
 from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
 from daimon.core.stores import security_audit
-from daimon.core.stores.domain import Role, SelfHostedSetupRow, TenantBackendPolicy
+from daimon.core.stores.domain import (
+    HostRule,
+    ModelHost,
+    Role,
+    SelfHostedSetupRow,
+    TenantBackendPolicy,
+)
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import (
     make_account,
@@ -173,6 +180,7 @@ def seam(monkeypatch):
     )
     service.selection_model = cb.AgentBackendService.selection_model.__get__(service)
     service.read_selection = cb.AgentBackendService.read_selection.__get__(service)
+    service.hosts = cb.AgentBackendService.hosts.__get__(service)
     service.refused = None
 
     async def change(actual, target, local, actor, *, model=None, settings=None):
@@ -1189,3 +1197,30 @@ def test_a_refusal_offers_its_one_way_out_on_every_panel(seam, action, label):
         if isinstance(c, discord.ui.Button)
     ]
     assert label in teams and label in slack and label in discord_labels
+
+
+def test_each_panel_offers_who_may_run_the_model_with_the_current_rule_chosen(seam):
+    rule = HostRule(no_retention=True)
+    known = (ModelHost(slug="acme-ai", name="Acme", no_retention=True),)
+    picker = replace(_picker(), hosts=host_options(known, rule), hosts_now=hosts_words(rule, known))
+    view = discord_view(seam, picker=picker)
+    select = [i for i in view.walk_children() if isinstance(i, discord.ui.Select)][-1]
+    assert [o.label for o in select.options if o.default] == ["Only hosts that keep no data"]
+    slack = json.dumps(
+        sv.build_details_view(
+            details(),
+            meta=slack_meta(),
+            is_admin=True,
+            coding_tools_available=False,
+            channel_id="C1",
+            attribution=None,
+            model_picker=picker,
+        )
+    )
+    card = tc.details_card(
+        details(), here="chat", page=0, coding_tools=False, is_admin=True, model_picker=picker
+    ).model_dump_json()
+    for option in picker.hosts:
+        assert option.value in [o.value for o in select.options], "on Discord"
+        assert option.value in slack and option.value in card, "on Slack and Teams"
+    assert sv.ACTION_HOST_SELECT in slack and '"hosts_set"' in card

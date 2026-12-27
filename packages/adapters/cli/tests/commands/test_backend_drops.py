@@ -22,6 +22,7 @@ from daimon.core.channel_backend import (
 from daimon.core.config import Settings
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import security_audit
+from daimon.core.stores.domain import HostRule
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.testing.builders import admit_chat
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
@@ -29,6 +30,7 @@ from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.pytest_plugin import db_preflight as db_preflight
+from daimon.testing.selfhosted_offer import offer_hosted_models
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from rich.console import Console
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -99,14 +101,14 @@ async def operator(db_preflight, db_nullpool_engine, db_clean, request):
         yield rt, tenant, agent, environment, requests
 
 
-async def run(operator, **options):
+async def run(operator, backend="openai", **options):
     rt, *_ = operator
     output = StringIO()
     await agents_backend_change(
         rt=rt,
         console=Console(file=output, width=240),
         name="Research",
-        backend="openai",
+        backend=backend,
         yes=True,
         as_json=False,
         **options,
@@ -1204,3 +1206,30 @@ async def test_the_operator_adds_shows_and_removes_a_co_owner(operator):
         "remove_co_owner",
         "remove_co_owner",
     ]
+
+
+async def test_hosts_named_on_the_command_line_hold_the_agent(operator):
+    """The names become the agent's rule, a plain switch keeps it, and 'any' lifts it."""
+    rt, tenant, *_ = operator
+    acme = {"slug": "acme-ai", "name": "Acme", "no_retention": True}
+    async with rt.sessionmaker.begin() as db:
+        await offer_hosted_models(db, tenant.id, {"gateway/a": [acme], "gateway/b": [acme]})
+        principal = await get_or_create_cli_principal(db, tenant_id=tenant.id, os_user="operator")
+    service = make_backend_service(rt.sessionmaker, rt.settings.turn, capture_source=NO_CAPTURE)
+    policy = await service.tenant_policy(tenant.id)
+    actor = BackendActor(tenant.id, principal.account_id, Subject(is_admin=True, operator=True))
+    await service.set_tenant_allowlist(
+        tenant.id, ("anthropic", "selfhosted"), policy.revision, actor
+    )
+
+    said = await run(operator, "selfhosted", hosts=["Acme"], hosts_keep_no_data=True)
+    assert "Who may run it: only Acme, while they keep no data" in said
+    rule = HostRule(no_retention=True, only=("acme-ai",))
+    assert (await revisions(operator)).hosts == rule
+    await run(operator, "selfhosted", model="gateway/b")
+    kept = await revisions(operator)
+    assert (kept.model, kept.hosts) == ("gateway/b", rule), "a switch keeps the rule"
+    with pytest.raises(typer.BadParameter, match="Pick from: Acme"):
+        await run(operator, "selfhosted", hosts=["nobody"])
+    await run(operator, "selfhosted", hosts=["any"])
+    assert (await revisions(operator)).hosts is None
