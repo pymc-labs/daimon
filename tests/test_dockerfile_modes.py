@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).parents[1]
 
 
@@ -25,6 +27,14 @@ def test_the_final_stage_builds_on_base_and_reads_nothing_from_builder_or_web() 
     final = lines[max(i for i, line in enumerate(lines) if line.startswith("FROM ")) :]
     assert final[0] == "FROM base"
     assert not [line for line in final if re.search(r"from=(builder|web)\b", line)], final
+
+
+@pytest.mark.parametrize("app", ["harness", "notebook-host", "report-host"])
+def test_a_step_that_reads_the_whole_repository_is_the_last_of_its_stage(app: str) -> None:
+    """Every change to the repository runs it again, and all that follows it in its stage."""
+    lines = [line for line in _logical_lines(f"apps/{app}/Dockerfile") if line]
+    (export,) = [i for i, line in enumerate(lines) if "--mount=type=bind,source=.," in line]
+    assert lines[export + 1].startswith("FROM "), lines[export + 1]
 
 
 def test_the_harness_image_ships_its_bytecode() -> None:
