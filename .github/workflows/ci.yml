@@ -797,7 +797,11 @@ jobs:
           if changes["result"] != "success":
               print(f"::error::changes ended {changes['result']}, so nobody knows what was needed")
               sys.exit(1)
-          selected = set(json.loads(changes["outputs"]["jobs"]))
+          jobs = changes.get("outputs", {}).get("jobs")
+          if not jobs:
+              print("::error::changes gave no jobs output")
+              sys.exit(1)
+          selected = set(json.loads(jobs))
           bad = [
               f"{job} ended {state['result']}"
               for job, state in needs.items()

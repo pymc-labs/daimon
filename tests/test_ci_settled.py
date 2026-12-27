@@ -37,6 +37,7 @@ def _jobs() -> dict:
         ("skipped", "skipped", "success", "pytest-db-settled"),
         ("success", "cancelled", "success", "pytest-light-settled"),
         ("success", "skipped", "failure", "changes"),
+        ("success", "skipped", "missing-jobs", "changes"),
         ("success", "skipped", "success", None),
     ],
     ids=[
@@ -45,6 +46,7 @@ def _jobs() -> dict:
         "selected-skipped",
         "cancelled",
         "changes-failure",
+        "missing-jobs-output",
         "unselected-skipped",
     ],
 )
@@ -55,7 +57,7 @@ def test_settled_script_verdict(selected_state, extra_state, changes_state, bad_
     assert match, "run the exact Python heredoc from the workflow"
     needs = {name: {"result": "skipped"} for name in SETTLED}
     needs["changes"] = {
-        "result": changes_state,
+        "result": "success" if changes_state == "missing-jobs" else changes_state,
         "outputs": (
             {
                 "jobs": json.dumps(
