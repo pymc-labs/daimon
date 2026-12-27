@@ -75,32 +75,3 @@ def requester_card(
     return RequestCard(
         f"{title}\n{detail}", action, ("Cancel request",), names_repos=bool(connected_names)
     )
-
-
-def admin_card(
-    request: AccessRequest,
-    *,
-    connected_names: tuple[str, ...],
-    channel_label: str,
-    requester_label: str,
-    ability: Literal["read", "write"],
-) -> RequestCard:
-    """An unconnected name stays hidden until the reader proves GitHub visibility."""
-    if request.status == "waiting_github":
-        return RequestCard("Waiting for GitHub confirmation.", None, ("Hide for me",))
-    where = f"in {channel_label}" if channel_label else "in a direct message"
-    heading = (
-        f"{request.agent_name} needs GitHub access to continue {requester_label}'s request {where}."
-    )
-    names = ", ".join(connected_names) if connected_names else "a repo that isn't connected yet"
-    action = (
-        ("Add repos" if len(connected_names) > 1 else "Add repo")
-        if connected_names
-        else "Connect and add"
-    )
-    return RequestCard(
-        f"{heading}\n{names}\nThe agent can read and change the repo.",
-        action,
-        ("Decline", "Hide for me"),
-        names_repos=bool(connected_names),
-    )

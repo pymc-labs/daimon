@@ -17,7 +17,7 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.credential_requests import mint_request_token
-from daimon.core.github_request_cards import admin_card, requester_card
+from daimon.core.github_request_cards import requester_card
 from daimon.core.github_request_expiry import (
     poll_expired_requests_once,
     retire_expired_forms_once,
@@ -292,17 +292,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     )
     assert private.primary == "Connect and add"
     assert not private.names_repos
-    assert "example/first" not in private.text
-    admin = admin_card(
-        second,
-        connected_names=(),
-        channel_label="#work",
-        requester_label="Someone",
-        ability="write",
-    )
-    assert admin.primary == "Connect and add"
-    assert "example/first" not in admin.text
-    assert admin.secondary == ("Decline", "Hide for me")
+    assert "example/second" not in private.text
     connected = requester_card(
         second,
         connected_names=("example/second",),

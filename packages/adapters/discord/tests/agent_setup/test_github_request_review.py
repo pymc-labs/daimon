@@ -108,7 +108,9 @@ async def test_shared_review_requires_live_admin_and_returns_ephemeral_detail(
     labels = {
         item.label for item in sent["view"].walk_children() if isinstance(item, discord.ui.Button)
     }
-    assert labels >= {"Approve", "Decline"}, "the decisions ride inside the private card"
+    assert labels >= {"Approve", "Decline", "Connect and add"}, (
+        "the decisions ride inside the private card"
+    )
     sync.assert_awaited_once()
 
 
@@ -244,6 +246,10 @@ async def test_uncached_member_decision_edits_requester_thread_card(
         interaction.edit_original_response.assert_not_awaited()
     else:
         assert _said(interaction.edit_original_response.await_args.kwargs)
+        if action == "approve":
+            assert "✓ Added. Helper is continuing." in _said(
+                interaction.edit_original_response.await_args.kwargs
+            )
 
 
 @pytest.mark.asyncio
