@@ -135,8 +135,9 @@ Published inline code may contain an invisible character after `@`, `#` or `<`; 
 Daimon works from the repository's code and the pull request alone. It has no
 access to your chat, your agents or your company data there. It runs code in a
 sandbox that reaches only Python package sites. A change from someone who cannot
-push, or from a fork, is never checked out. The model gets it as text in an empty
-sandbox with no network, secrets or repository files, and may run commands there.
+push, or from a fork, is never checked out. The model gets that change as text
+in an empty sandbox with no network, secrets or repository files; it may run
+commands there.
 
 ### Turn on reviews
 

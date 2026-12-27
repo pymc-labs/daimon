@@ -228,6 +228,7 @@ async def test_outsider_text_gets_code_tool_but_no_network_or_files(
     assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
     assert google.requests[0]["tools"] == [{"type": "code_execution"}]
     assert not google.uploads, "no files go in"
+    assert google.environment_files == {}, "no repository files or secrets are placed there"
     assert answer.cost.cost_usd == 5, "a run that reports no cost counts as the most it can be"
 
 
