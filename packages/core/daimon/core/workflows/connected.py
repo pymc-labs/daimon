@@ -18,10 +18,10 @@ from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.connections.agent_safety import runs_alone, safety_of
 from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn
-from daimon.core.connections.calls import note_run
+from daimon.core.connections.calls import find_here
 from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
-from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.model import Offered, Refused
 from daimon.core.connections.review import level_of
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
@@ -143,10 +143,8 @@ def behind_of(
         if isinstance(use, Refused):
             return use.text
         wanted = str(call.input.get("connection") or "")
-        reach = use.find(wanted)
+        reach = await find_here(sm, turn, use, wanted)
         if isinstance(reach, Refused):
-            waits = use.named(wanted)
-            await note_run(sm, turn, waits if isinstance(waits, Reach) else None, wanted)
             return reach.text
         name, sent = str(call.input.get("tool") or ""), call.input.get("arguments")
         arguments = cast("dict[str, object]", sent) if isinstance(sent, dict) else {}

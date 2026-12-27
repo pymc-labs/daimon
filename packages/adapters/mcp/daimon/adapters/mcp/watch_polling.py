@@ -236,7 +236,7 @@ class Watching:
     parent_channel_id: str
     thread_id: str
     delivery: str
-    #: None while it is being set up, so nothing its owner allowed for it counts yet.
+    #: None while it is being set up, so a refusal there leaves its owner no question.
     id: uuid.UUID | None = None
 
     @classmethod

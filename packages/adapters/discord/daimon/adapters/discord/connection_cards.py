@@ -19,7 +19,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores.tenants import get_tenant
 
 import discord
@@ -48,7 +48,7 @@ async def _presser(
     if parsed is None:
         return None
     async with runtime.sessionmaker() as session:
-        tenant_id = await queue.tenant_of(session, parsed[0])
+        tenant_id = await connection_run_asks.tenant_of(session, parsed[0])
         tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
     if tenant is None:
         return None

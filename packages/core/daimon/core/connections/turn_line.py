@@ -161,7 +161,9 @@ async def app_reads_company_data(
     async with sessions() as session:
         turn = await owner_turn(session, of_personal(tenant_id, person=person), agent_id)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
-    return isinstance(use, AgentUse) and any(r.connection.kept_to_spaces for r in use.usable)
+    return isinstance(use, AgentUse) and any(
+        r.connection.kept_to_spaces for r in (*use.usable, *use.waiting)
+    )
 
 
 __all__ = [

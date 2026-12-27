@@ -14,7 +14,7 @@ import structlog
 from daimon.adapters.teams import workflow_cards
 from daimon.adapters.teams.card_actions import card_actor, replace_card, submitted_fields, toast
 from daimon.core import host_calls, switch_cards
-from daimon.core.connections.run_cards import CARD_PREFIX
+from daimon.core.connections.chat_cards import CARD_PREFIX
 from daimon.core.credential_requests import CUSTOM_ID_PREFIX
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.posted_controls import PostedCard

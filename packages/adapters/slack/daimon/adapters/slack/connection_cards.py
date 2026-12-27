@@ -23,15 +23,15 @@ from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
+from daimon.core.connections.chat_cards import CARD_PREFIX
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
-from daimon.core.connections.run_cards import CARD_PREFIX
 from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_notification_text
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.tenants import get_tenant
@@ -244,7 +244,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
             await say(chat_cards.UNAVAILABLE)
             return
         async with runtime.sessionmaker() as session:
-            tenant_id = await queue.tenant_of(session, parsed[0])
+            tenant_id = await connection_run_asks.tenant_of(session, parsed[0])
         if tenant_id is None or tenant_id != derive_tenant_uuid(
             platform="slack", workspace_id=team_id
         ):

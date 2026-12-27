@@ -1037,7 +1037,6 @@ class SlackApp:
                     settings,
                     platform="slack",
                     send=card_sender(self.runtime),
-                    links=web_at(self.runtime),
                     workflow_round=chat_cards.follower(
                         sm,
                         settings,

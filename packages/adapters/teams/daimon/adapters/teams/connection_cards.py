@@ -33,7 +33,7 @@ from daimon.core.connections.presser import Presser
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import CardState, PostedCard
 from daimon.core.posted_controls.teams_card import build_adaptive_card
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.teams_bot_framework import SERVICE_URL
 from microsoft_teams.api import MessageActivityInput
@@ -172,7 +172,7 @@ class TeamsConnectionCards:
             if parsed is None or deps is None:
                 return Refused(chat_cards.UNAVAILABLE)
             async with self._runtime.sessionmaker() as session:
-                tenant_id = await queue.tenant_of(session, parsed[0])
+                tenant_id = await connection_run_asks.tenant_of(session, parsed[0])
             if tenant_id != clicker.tenant_id:
                 return Refused(chat_cards.UNAVAILABLE)
             presser = self._presser(clicker.tenant_id, clicker.user_id, clicker.is_platform_admin)
