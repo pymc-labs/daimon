@@ -8349,6 +8349,18 @@ class WorkflowStepActivity(Base):
     __table_args__ = (
         Index("ix_workflow_step_activity_step", "step_id", "id"),
         _one_of("kind", ("message", "tool", "note"), "workflow_step_activity"),
+        _one_of(
+            "outcome",
+            ("done", "failed", "refused", "waiting"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
+        _one_of(
+            "approved_how",
+            ("publish", "once", "always"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
@@ -8358,6 +8370,13 @@ class WorkflowStepActivity(Base):
     kind: Mapped[str]
     text: Mapped[str]
     tool: Mapped[str | None]
+    #: A tool call: its id in the agent's session, what it sent (cut and redacted), how it went
+    #: (NULL while it runs) and who approved it, how.
+    call_id: Mapped[str | None]
+    arguments: Mapped[str | None]
+    outcome: Mapped[str | None]
+    approved_by_account_id: Mapped[AccountSetNull]
+    approved_how: Mapped[str | None]
 
 
 class WorkflowEventBuffer(Base):

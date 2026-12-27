@@ -4,22 +4,26 @@ of whoever published it."""
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.stores import workflow_runs, workflow_waits, workflows
+from anthropic.types.beta.sessions import BetaManagedAgentsTextBlock
+from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolVerdict
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
-from daimon.core.workflows import always_allow, inbox, runs, waits
+from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon.core.workflows import always_allow, inbox, run_views, runs, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
+from daimon.core.workflows.step_calls import MAX_ARGUMENTS, call_of, call_text
 from daimon.testing.factories import make_account
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,10 +50,34 @@ async def _allowed(call: ToolCall) -> ToolConfirmationResult:
 
 
 async def _tries(lane: Lane, *calls: ToolCall) -> list[ToolConfirmationResult]:
-    """The step's agent makes the calls, which every other rule allows."""
-    assert lane.step is not None, "the step's turn runs"
+    """The step's agent makes the calls, which every other rule allows, and its turn shows how
+    each went."""
+    assert lane.step is not None and lane.step.on_render is not None, "the step's turn runs"
     decide = lane.step.decide(PolicyApproval(decide=_allowed)).decide
-    return [await decide(call) for call in calls]
+    got: list[ToolConfirmationResult] = []
+    for call in calls:
+        block = ToolUseBlock(
+            "tool_use", f"call-{uuid.uuid4()}", "agent.mcp_tool_use", call.tool_name, call.input,
+            mcp_server_name=call.server_name,
+        )  # fmt: skip
+        await lane.step.on_render(TurnState(content=[block]))
+        got.append(said := await decide(call))
+        text = BetaManagedAgentsTextBlock(type="text", text=said.deny_message or "ok")
+        status = "complete" if said.allow else "failed"
+        ended = replace(block, status=status, result_content=[text], is_error=not said.allow)
+        await lane.step.on_render(TurnState(content=[ended]))
+    return got
+
+
+async def _record(world: World, run_id: uuid.UUID) -> list[tuple[Any, ...]]:
+    """What the run page shows of the step's calls."""
+    async with world.sm() as s:
+        shown = await run_views.step_detail(s, await world.get(run_id), "a", None, now=NOW)
+    assert shown is not None, "the step has run"
+    return [
+        (a.tool, a.arguments, a.outcome, a.approved_how, a.approved_by and a.approved_by.id)
+        for a in shown.activity
+    ]
 
 
 async def _drive(
@@ -151,6 +179,11 @@ async def test_an_allowed_call_goes_out_once_exactly_as_it_was_shown(
     assert '{"id": 1}' in (got[1].deny_message or ""), "its session hears what it may do"
     assert [r.allow for r in got] == [False, False, True, False, False], "that call, one time"
     assert lane.sessions == [None, "ses_1"], "in the session that asked"
+    assert await _record(world, run.id) == [
+        (_WRITE, '{"id": 1}', "done", "once", str(world.owner)),
+        (_WRITE, '{"id": 1}', "refused", None, None),
+        (_WRITE, '{"id": 2}', "waiting", None, None),
+    ], "the run says who allowed it"
 
 
 @pytest.mark.parametrize("answer", [waits.REJECT, None], ids=["refused", "no answer"])
@@ -169,6 +202,8 @@ async def test_a_call_nobody_allowed_never_goes_out_and_the_step_goes_on(
     assert not any(r.allow for r in got), "nothing goes out"
     told = "No one answered in time" if answer is None else "Refused."
     assert told in (got[1].deny_message or ""), f"its session hears why, and goes on: {got[1]}"
+    outcomes = {(args, outcome) for _, args, outcome, *_ in await _record(world, run.id)}
+    assert ('{"id": 1}', "waiting") not in outcomes, "the run says that it was refused"
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["same step", "step changed since"])
@@ -214,6 +249,8 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     await _answers(world, wait, waits.ALWAYS)
     await _drive(world, run.id, lane, always=always)
     assert [r.allow for r in got][2:] == [True, True, True], "it runs from now on in this step"
+    allowed = ("done", "always", str(world.owner))
+    assert [row[2:] for row in await _record(world, run.id)] == [allowed] * 3
 
     async with world.sm() as s:
         live, after = await version(s), await flow(s)
@@ -231,3 +268,73 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     edited_step = after.draft_spec["nodes"]["a"]
     assert edited_step["tools"] == ["crm/search", _WRITE], "the draft has it too"
     assert edited_step["instructions"] == "New words", "and keeps its own edits"
+
+
+async def test_a_run_shows_what_each_call_sent_and_who_approved_it(
+    db_session: AsyncSession,
+) -> None:
+    listed = {"tools": ["crm/search", _WRITE], "writes": {_WRITE: "allow"}}
+    world = await make_world(db_session, _nodes(**listed), "a")
+    await world.grant_all()
+    run = await world.run()
+
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        secret = "https://x.test/?token=hunter2"
+        await _tries(lane, _call("search", q=secret), _call(id=1, note="x" * 9000), _call("drop"))
+        await completes(None)(lane, work, message)
+
+    await _drive(world, run.id, Lane(world, [agent]))
+    search, update, drop = await _record(world, run.id)
+    assert search[2:] == ("done", None, None), "a read needs nobody's yes"
+    assert "hunter2" not in search[1], f"no secret is kept: {search}"
+    assert update[2:] == ("done", "publish", str(world.owner)), "publishing was the yes"
+    assert len(update[1]) == MAX_ARGUMENTS, "and what it sent is cut"
+    assert drop == ("crm/drop", "{}", "refused", None, None)
+
+
+async def test_a_reviewed_change_shows_what_became_of_it(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, _nodes(), "a")
+    await world.grant_all()
+    run = await world.run()
+    step = (await world.claim(run.id, "a")).step
+    results: list[tuple[workflow_proposals.Status, Any]] = [
+        ("rejected", ("refused", None, None)),
+        ("sent", ("done", "once", str(world.owner))),
+        ("unknown", ("failed", "once", str(world.owner))),
+        ("proposed", ("waiting", None, None)),
+    ]
+    async with world.sm.begin() as s:
+        for n, (status, _) in enumerate(results):
+            args = {"n": n, "b": 1}
+            await workflow_runs.save_call(
+                s, tenant_id=world.tenant_id, step_id=step.id, call_id=str(n), tool=_WRITE,
+                arguments=call_text(args), outcome="waiting", approved=None, now=NOW,
+            )  # fmt: skip
+            added = await workflow_proposals.add_proposal(
+                s, tenant_id=world.tenant_id, step_id=step.id, server_url="https://crm.test",
+                tool=_WRITE, arguments=args, reason=None,
+            )  # fmt: skip
+            if status == "proposed":
+                continue
+            assert added is not None, "the step has room for it"
+            yes = [] if status == "rejected" else [added[1].id]
+            await workflow_proposals.decide_proposals(
+                s, step.id, approved=yes, by=world.owner, now=NOW
+            )
+            if yes:
+                await workflow_proposals.settle_proposal(
+                    s, added[1].id, status=status, result=None, now=NOW
+                )
+    assert [row[2:] for row in await _record(world, run.id)] == [shown for _, shown in results]
+
+
+def test_a_call_through_daimon_is_kept_as_the_connections_tool() -> None:
+    inner = {"connection": "crm", "tool": "update_deal", "arguments": {"id": 1}}
+    for name, sent in (
+        ("use_tool", inner),
+        ("call_tool", {"name": "use_tool", "arguments": inner}),
+    ):
+        block = ToolUseBlock(
+            "tool_use", "t", "agent.mcp_tool_use", name, sent, mcp_server_name=DAIMON_SERVER_NAME
+        )
+        assert (call_of(block).key, call_of(block).input) == (_WRITE, {"id": 1}), name

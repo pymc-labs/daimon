@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Final, Literal, NamedTuple, Protocol, cast
+from typing import Final, NamedTuple, Protocol, cast
 
 import anthropic
 import structlog
@@ -64,6 +64,7 @@ from daimon.core.routine_files import (
 from daimon.core.skills.ingest import retained_archive_files
 from daimon.core.stores import workflow_proposals, workflow_runs
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
+from daimon.core.stores.workflow_runs import ApprovedHow, CallOutcome
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -78,7 +79,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import refusal_message
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.session_skills import read_blip
-from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, daimon_tool_arguments
+from daimon.core.turn.state import TextBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.unattended_capabilities import (
     BUILTIN_TOOL_NAMES,
     ServerTool,
@@ -133,6 +134,14 @@ from daimon.core.workflows.runs import (
     running_agent_work,
 )
 from daimon.core.workflows.spec import AgentNode, OtherTools, WriteScope, parse_duration
+from daimon.core.workflows.step_calls import (
+    ASKED,
+    NOT_RUN,
+    RECORDED,
+    call_of,
+    call_text,
+    outcome_of,
+)
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import (
@@ -474,9 +483,7 @@ def made_in(
     for block in state.content:
         if isinstance(block, TextBlock) or block.status != "complete" or block.is_error:
             continue
-        tool = f"{block.mcp_server_name}/{_tool_name(block)}"
-        if (used := daimon_tool_arguments(block, "use_tool")) is not None:
-            tool = f"{used.get('connection')}/{used.get('tool')}"
+        tool = call_of(block).key
         if block.mcp_server_name is None or tool not in paths:
             continue
         ids: list[str] = []
@@ -508,7 +515,7 @@ def _rules_channel(place: StepPlace) -> str | None:
 
 
 def _deny(message: str) -> ToolConfirmationResult:
-    return ToolConfirmationResult(allow=False, deny_message=f"{message} The tool call did not run.")
+    return ToolConfirmationResult(allow=False, deny_message=f"{message} {NOT_RUN}")
 
 
 def step_decider(
@@ -744,12 +751,6 @@ AgentIdOf = Callable[[], Awaitable[str]]
 """The Managed Agents id of a step's agent, read only when a call needs it."""
 
 
-#: What a call that waits for a person tells the agent.
-ASKED: Final = (
-    "Asked for approval. Stop here; the answer and the result arrive as your next message."
-)
-
-
 def proposer(
     sm: Sessions, work: StepWork, url_of: Callable[[ToolCall], Awaitable[str | None]]
 ) -> Propose:
@@ -778,7 +779,7 @@ def proposer(
         if not asks_now(node):
             return ToolConfirmationResult(
                 allow=False,
-                deny_message=f"Recorded as proposal {added[0]}. Daimon sends it after review; "
+                deny_message=f"{RECORDED} {added[0]}. Daimon sends it after review; "
                 "carry on as if it will be sent.",
             )
         if added[1].status != "proposed":
@@ -980,11 +981,6 @@ async def running_step_tools(
     return None if found is None else tools_of(found[1], other_tools_of(*found))
 
 
-def _tool_name(block: ToolUseBlock) -> str:
-    inner = block.input.get("name") if block.name == PROXY_TOOL_NAME else None
-    return inner if isinstance(inner, str) else block.name
-
-
 def _plan_text(arguments: Mapping[str, object]) -> str:
     """`update_plan`'s checklist as the step's note."""
     steps = arguments.get("steps")
@@ -999,7 +995,8 @@ def _plan_text(arguments: Mapping[str, object]) -> str:
 
 @dataclass
 class _Activity:
-    """Activity lines from the turn as it renders: each tool call once, each plan as a note."""
+    """Activity from the turn as it renders: each tool call with how it went, each plan as a
+    note."""
 
     sm: Sessions
     work: StepWork
@@ -1015,40 +1012,63 @@ class _Activity:
             await self._save(state)
 
     async def _save(self, state: TurnState) -> None:
-        lines: list[tuple[str, Literal["tool", "note", "message"], str, str | None]] = []
+        plans: list[str] = []
+        calls: list[tuple[str, ToolCall, CallOutcome | None]] = []
         for block in state.content:
             if isinstance(block, TextBlock):
                 continue
-            if block.id not in self.seen:
-                self.seen.add(block.id)
-                name = _tool_name(block)
-                lines.append(
-                    (block.id, "tool", name, f"{block.mcp_server_name or 'sandbox'}/{name}")
-                )
+            outcome = outcome_of(block)
+            if (key := f"{block.id}:{outcome}") not in self.seen:
+                calls.append((key, call_of(block), outcome))
             plan = daimon_tool_arguments(block, "update_plan")
             if plan is not None and (key := f"{block.id}:plan") not in self.seen:
                 self.seen.add(key)
                 if text := _plan_text(plan):
-                    lines.append((key, "note", text, None))
+                    plans.append(text)
         made = [m for m in made_in(state, self.paths) if f"{m[0]}:made" not in self.seen]
-        if not lines and not made:
+        if not plans and not calls and not made:
             return
         work = self.work
         async with self.sm.begin() as s:
-            for _, kind, text, tool in lines:
+            for _, call, outcome in calls:
+                await workflow_runs.save_call(
+                    s,
+                    tenant_id=work.run.tenant_id,
+                    step_id=work.step.id,
+                    call_id=call.tool_use_id,
+                    tool=f"{call.server_name or 'sandbox'}/{call.tool_name}",
+                    arguments=call_text(call.input),
+                    outcome=outcome,
+                    approved=await self._approved(s, call, outcome),
+                    now=self.clock(),
+                )
+            for text in plans:
                 await workflow_runs.add_activity(
                     s,
                     tenant_id=work.run.tenant_id,
                     step_id=work.step.id,
-                    kind=kind,
+                    kind="note",
                     text=text,
-                    tool=tool,
                     now=self.clock(),
                 )
             # Kept at call time, so a later step's `created_by` rule can name them.
             events = [NewEvent(CREATED, _key(work), {"tool": t, "ids": i}) for _, t, i in made]
             await append_events(s, run_id=work.run.id, events=events, actor=ENGINE, at=self.clock())
-        self.seen.update(f"{m[0]}:made" for m in made)
+        self.seen.update([f"{m[0]}:made" for m in made] + [key for key, _, _ in calls])
+
+    async def _approved(
+        self, s: AsyncSession, call: ToolCall, outcome: CallOutcome | None
+    ) -> tuple[uuid.UUID | None, ApprovedHow] | None:
+        """Who said the call may run, and how; None for one that needed nobody's yes."""
+        if outcome not in ("done", "failed"):
+            return None
+        said = (await waits.yeses(s, self.work.step.id)).of(call.key, call.input)
+        if said is not None:
+            return said
+        node, run = self.work.node, self.work.run
+        if run.mode != "live" or not isinstance(node, AgentNode) or not preapproved(node, call.key):
+            return None
+        return await maker_of(s, run), "publish"
 
 
 #: The run's step, the tools, and who allows them; says what became of it.
