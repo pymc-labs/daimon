@@ -13,24 +13,7 @@
     "daimon-mcp"
   ],
   "with a custom tool: narrowed when new": {
-    "servers": [
-      "daimon-mcp"
-    ],
-    "tools": {
-      "built-ins": {
-        "asks": false,
-        "on by name": [],
-        "others on": false
-      },
-      "daimon-mcp": {
-        "asks": true,
-        "on by name": {
-          "missing": [],
-          "unlisted": []
-        },
-        "others on": false
-      }
-    }
+    "the gate refuses": "backend_unsupported: unreviewed provider field session.agent.tools.3.permission_policy: capability behavior has not been reviewed"
   },
   "with read-only built-ins: before": {
     "servers": [

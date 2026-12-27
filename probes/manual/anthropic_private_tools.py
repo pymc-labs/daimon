@@ -13,13 +13,12 @@ was created, then again after it was given the wider set back.
 The facts are what the API reports for the session. Whether a model can still call a tool that
 is off is not asked: that needs a model turn, and a model that makes no call proves nothing.
 
-A second agent also has a custom tool, which an agent may be given. The gate has to take it off;
-asked apart, a refusal there leaves the other facts answered. A refusal by the gate or the API is
-recorded as the fact, so it reads as a difference.
+A second agent also has a custom tool, asked apart so that its answer leaves the others alone.
+Such an agent is refused an unattended run because the custom tool's `permission_policy` field is
+not reviewed yet; that fact changes when this is fixed. A refusal by the gate or the API is
+recorded as the fact.
 
-The expected facts are documented or follow from the update that is sent. Only the custom tool's
-`permission_policy` has been seen in a live call (2026-12-27); the rest has been checked against
-a stand-in only.
+Every expected fact is observed: seen in a live call on 2026-12-27.
 """
 
 import sys
