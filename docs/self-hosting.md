@@ -197,7 +197,7 @@ copied rows do not come back.
 
 ### Move agents' servers to connections
 
-An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days, and before the next release. Until then nobody can replace such a server's key, or sign in to it again or disconnect it on the agent. Whoever has to can add the server as a connection of their own.
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days. Until then nobody can replace such a server's key, or sign in to it again or disconnect it on the agent. Whoever has to can add the server as a connection of their own.
 
 The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url).
 
@@ -240,13 +240,15 @@ Who may use the connection follows from who could ask the agent on that day:
 | Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
 | Nobody can tell after 7 days, as where a list of people cannot be read to its end | Nobody until an admin shares it |
 
+In a channel that people from outside read, a moved connection works only if it is [opened there](connections.md#use-connections-through-an-agent). For an agent kept to channels, the move opens it in those. For any other agent, it opens it where the agent already answered someone. The dry run names them. An admin opens any other channel, and a server where each person signs in is opened in none.
+
 Nobody is asked before their first use of a moved connection. People can use a connection from any agent and, except on Teams, from their coding tools.
 
 <!-- knowledge: web -->
 In the web app, an admin shares it on the Connections tab.
 <!-- /knowledge -->
 
-Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
+Two agents that had one server with the same key and the same tool rules share one connection. Where their servers had one name but differ, each connection is called after its agent too, as in `docs (helper)`. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
 
 Routines, watches and workflows go on for the person they run for. One whose person may not use the connection, or never signed in where each person does, stops using it, and nobody is asked. The dry run lists it. A workflow that someone else starts by a mention cannot use the connection in that run.
 

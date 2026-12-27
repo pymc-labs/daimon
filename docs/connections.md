@@ -119,10 +119,20 @@ Who reads the room also counts:
 
 In a room the agent lists only what works there, and never tells of a connection others there do not have.
 
-Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin opens it by asking an agent in chat. Anyone there can then use it, with nobody's own account.
+Where people from outside read, a connection works only if an admin opened it in that channel:
+
+| Who has the connection | Not opened in the channel | Opened in the channel |
+| --- | --- | --- |
+| Everyone here | Does not work | Works for everyone there, people from outside too |
+| You alone or named people | Does not work | Works for those who have it |
+| Only a Space | Does not work | Cannot be opened |
+
+Nobody there is told of a connection that is not opened in that channel. So a client's connection stays in that client's channel. Where each person signs in, people from outside cannot use it, and nobody lends them an account. [Company data](#add-a-connection) follows its Spaces there. Where Daimon cannot check who reads, only an opened connection that everyone here has works.
+
+An admin opens or closes a connection by asking an agent in the channel. It counts for the channel and its threads.
 
 <!-- knowledge: web -->
-In the web app, an admin uses **People from outside** in the connection's panel, once everyone here has it.
+In the web app, an admin uses **People from outside** in the connection's panel. It lists the channels where the connection is open, and offers the channels people from outside read.
 <!-- /knowledge -->
 
 A routine, a watch or a workflow has nobody there to ask. If its owner's yes to a connection is missing, Daimon asks the owner once, by private message, and that is the same yes. If the owner leaves, the task stops, and [picked admins](messages.md) are told. A watch on a connection is made only in its owner's own message.
