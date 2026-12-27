@@ -431,26 +431,47 @@ class ReviewRunner:
     async def _broke(self, ask: GithubAskRow, error: Exception | None) -> None:
         """After an error, or None for a process that has to go: wait again, or end."""
         spending = ask.id in self._spending
+        expired_run = False
         async with self.sm.begin() as db:
             current = await store.get(db, ask.id)
             if current is None or current.state not in ("queued", "running"):
                 return
             if current.run_id is not None:
-                await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
-                return
-            running = current.state == "running"
-            again = error is None or (
-                (passing(error) or (isinstance(error, NotStarted) and error.later))
-                and self.clock() - ask.created_at < _RETRY_FOR
-                and not (running and current.cost_usd)
-            )
-            again = again and not spending
-            if again:
-                await store.put_back(db, ask.id, owner=self.owner)
-            elif spending:
-                await store.charge_reserve(
-                    db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                deadline = (current.started_at or self.clock()) + timedelta(
+                    minutes=self.settings.github_reviews.max_minutes
                 )
+                if current.state == "running" and self.clock() >= deadline:
+                    expired_run = await store.save_delivery(
+                        db,
+                        ask.id,
+                        owner=self.owner,
+                        kind="notice",
+                        payload={"body": _failed(ask, error)},
+                        result_state="failed",
+                        now=self.clock(),
+                    )
+                else:
+                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                again = not expired_run
+            else:
+                running = current.state == "running"
+                again = error is None or (
+                    (passing(error) or (isinstance(error, NotStarted) and error.later))
+                    and self.clock() - ask.created_at < _RETRY_FOR
+                    and not (running and current.cost_usd)
+                )
+                again = again and not spending
+                if again:
+                    await store.put_back(db, ask.id, owner=self.owner)
+                elif spending:
+                    await store.charge_reserve(
+                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                    )
+        if expired_run:
+            await self._quietly(ask, self._deliver(ask))
+            return
+        if current.run_id is not None:
+            return
         if again:
             if isinstance(error, NotStarted):
                 await self._quietly(ask, self._say(ask, _WAITING))

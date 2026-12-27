@@ -352,6 +352,69 @@ async def test_saved_text_is_checked_again_after_database_read(world: World, kin
         assert safe_rendered(world.github.reviews[0]["comments"][0]["body"])
 
 
+async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]), max_minutes=1)
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=runner.owner,
+            environment_id="env",
+            run_id="run",
+            run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
+        )
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=runner.owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="run",
+                outcome="done",
+                cost_usd=Decimal("1.20"),
+            ),
+        )
+    for attempt in range(2):
+        current = await world.row(ask_id)
+        with pytest.raises(Exception) as failed:
+            async with world.sm.begin() as db:
+                await store.save_delivery(
+                    db,
+                    ask_id,
+                    owner=runner.owner,
+                    kind="review",
+                    payload={"body": "safe"},
+                    result_state="done",
+                    now=world.now,
+                    findings=[{"title": "\ud800"}],
+                )
+        await runner._broke(current, failed.value)
+        if attempt == 0:
+            assert (await world.row(ask_id)).state == "queued"
+            world.now += timedelta(minutes=2)
+            async with world.sm.begin() as db:
+                resumed = await store.claim_resume(db, ask_id, owner=runner.owner, now=world.now)
+                assert resumed is not None
+    ended = await world.row(ask_id)
+    assert ended.state == "failed"
+    assert ended.cost_usd == Decimal("1.20") and ended.reserved_usd == 0
+    assert "failed" in world.github.comments[100]
+
+
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     ask_id = await world.ask()
     editing = asyncio.Event()
