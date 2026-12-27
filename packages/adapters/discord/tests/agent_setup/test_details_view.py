@@ -48,13 +48,16 @@ from daimon.core.discord_card import component_text
 from daimon.core.github_repo_auth import RepoAccess
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.model_hosts import host_options, hosts_words
+from daimon.core.model_switch import ModelPicker
+from daimon.core.models_catalog import ModelChoice
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import AnsweringPlace, DeploymentDefault
 from daimon.core.setup_conversations import setup_target_label, shared_keys_sentence
 from daimon.core.stores.agent_avatars import AvatarRow
 from daimon.core.stores.agent_owners import clear_owner, set_owner
-from daimon.core.stores.domain import AccountRow, McpTokenRow, TenantRow
+from daimon.core.stores.domain import AccountRow, HostRule, McpTokenRow, ModelHost, TenantRow
 from daimon.core.stores.mcp_tokens import count_tokens_for_account, get_mcp_token
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -700,11 +703,26 @@ def test_full_details_stays_within_the_component_budget(account_id: uuid.UUID) -
             for index in range(75)
         ),
     )
-    view = DetailsView(
-        _state(details, account_id=account_id, expanded_detail="connections"),
-        runtime=_make_runtime(),
-        allowed_user_id=42,
+    details = details.model_copy(update={"web_url": "https://web.example.test/agents/research-bot"})
+    choices = tuple(
+        ModelChoice(
+            id=f"m{index}",
+            label=f"Model {index}",
+            description=None,
+            is_default=False,
+            provider="selfhosted",
+        )
+        for index in range(40)  # more than a select holds, so the search button shows
     )
+    state = _state(details, account_id=account_id, expanded_detail="connections")
+    state.avatar_urls[details.name] = "https://mcp.example.com/avatars/token/abcdef123456.png"
+    state.model_picker = ModelPicker(
+        choices=choices,
+        current=choices[0].model,
+        efforts=("low", "high"),
+        hosts=host_options((ModelHost(slug="acme", name="Acme"),), None),
+    )
+    view = DetailsView(state, runtime=_make_runtime(), allowed_user_id=42)
     components = _walk(view)
     assert len(components) - 1 <= LAYOUT_COMPONENT_BUDGET, (
         f"the widest Details must fit inside {LAYOUT_COMPONENT_BUDGET} components; "
@@ -1170,6 +1188,37 @@ def _model_view(count: int, *, query: str = "", account_id: uuid.UUID) -> Detail
     state.model_picker = ModelPicker(choices=choices, current=choices[0].model)
     state.model_query = query
     return DetailsView(state, runtime=_make_runtime(settings=_mcp_settings()), allowed_user_id=42)
+
+
+def test_the_host_select_names_who_may_run_it_and_the_current_choice(
+    account_id: uuid.UUID,
+) -> None:
+    known = (ModelHost(slug="acme", name="Acme"), ModelHost(slug="zeta", name="Zeta"))
+
+    def host_select(rule: HostRule | None) -> discord.ui.Select[Any]:
+        state = _state(_details(), account_id=account_id)
+        choices = (
+            ModelChoice(
+                id="m", label="Model", description=None, is_default=False, provider="selfhosted"
+            ),
+        )
+        state.model_picker = ModelPicker(
+            choices=choices,
+            current=choices[0].model,
+            hosts=host_options(known, rule),
+            hosts_now=hosts_words(rule, known),
+        )
+        view = DetailsView(state, runtime=_make_runtime(), allowed_user_id=42)
+        return next(
+            i
+            for i in _walk(view)
+            if isinstance(i, discord.ui.Select) and str(i.placeholder).startswith("Who may run it")
+        )
+
+    assert [o.label for o in host_select(None).options if o.default] == ["Any host"]
+    custom = host_select(HostRule(only=("acme", "zeta")))
+    assert not any(o.default for o in custom.options), "no listed choice is the current one"
+    assert custom.placeholder == "Who may run it: only Acme and Zeta"
 
 
 def _model_options(view: DetailsView) -> list[str]:
