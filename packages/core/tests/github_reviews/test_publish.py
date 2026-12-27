@@ -24,7 +24,6 @@ from daimon.core.github_reviews.findings import (
 )
 from daimon.core.github_reviews.publish import (
     BODY_MAX,
-    FINISH_STEPS,
     LIVE_FORMS,
     ReviewRequest,
     build_answer,
@@ -336,6 +335,12 @@ def test_unrenderable_text_uses_the_fixed_safe_sentence() -> None:
     assert safe_rendered(posted, expected_raw=1)
 
 
+def test_finish_text_reports_its_step_to_the_call_only() -> None:
+    counts: dict[str, int] = {}
+    assert finish_text(clean("@victim"), counts=counts) == "@\u2060victim"
+    assert counts == {"a": 1}
+
+
 def test_unrenderable_review_drops_its_fold_but_keeps_its_mark() -> None:
     posted = finish_text("<details>", "\n\n" + mark(ASK_ID), expected_raw=3)
     assert posted == "I could not show this text safely on GitHub. Ask me again.\n\n" + mark(ASK_ID)
@@ -346,10 +351,10 @@ def test_live_forms_are_broken_before_the_hard_fallback() -> None:
     for _, _, plain, escaped in LIVE_FORMS:
         for prefix in ("", "0", "a", "_"):
             for raw in (plain, escaped):
-                before = FINISH_STEPS.copy()
-                posted = finish_text(clean(prefix + raw))
+                counts: dict[str, int] = {}
+                posted = finish_text(clean(prefix + raw), counts=counts)
                 assert safe_rendered(posted)
-                assert sum(FINISH_STEPS[step] - before[step] for step in "ab") == 1, raw
+                assert sum(counts.get(step, 0) for step in "ab") == 1, raw
 
 
 def test_benign_scheme_text_keeps_a_clean_code_block() -> None:
@@ -666,10 +671,10 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
     for index in range(count):
         raw = "".join(rng.choice(fragments) for _ in range(rng.randint(2, 12)))
         broken = clean(raw)
-        before = FINISH_STEPS.copy()
-        posted = finish_text(broken)
+        case_steps: dict[str, int] = {}
+        posted = finish_text(broken, counts=case_steps)
         for step in steps:
-            steps[step] += FINISH_STEPS[step] - before[step]
+            steps[step] += case_steps.get(step, 0)
         assert safe_rendered(posted), (index, repr(raw))
         before_lines = broken.split("\n")
         code = code_block_lines(broken)

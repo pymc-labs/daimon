@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import re
 import string
-from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from typing import Final
@@ -42,7 +41,6 @@ _ACTIVE = re.compile("|".join(f"(?:{form[1]})" for form in LIVE_FORMS), re.I)
 _SOURCE = re.compile(r"(\d+):\d+-(\d+):(\d+)")
 _ESCAPED_PUNCTUATION = re.compile(r"\\(?=[" + re.escape(string.punctuation) + r"])")
 _FIXED_SAFE = "I could not show this text safely on GitHub. Ask me again."
-FINISH_STEPS: Counter[str] = Counter()
 BODY_MAX: Final = 60_000
 """Leave room for fence closure and final safety breaks below GitHub's 65,536 limit."""
 GITHUB_BODY_LIMIT: Final = 65_536
@@ -58,7 +56,7 @@ class ReviewRequest:
     fold: str = ""
     expected_raw: int = 1
 
-    def payload(self) -> dict[str, object]:
+    def payload(self, *, counts: MutableMapping[str, int] | None = None) -> dict[str, object]:
         """The body of `POST /pulls/{n}/reviews`: a comment, never an approval."""
         reserve = 80 if self.unread else 0
         folded = ""
@@ -95,7 +93,9 @@ class ReviewRequest:
                 if left:
                     names += f" ({left} changed files left out)"
                 text += prefix + names
-            return finish_text(text, "\n\n" + self.mark, expected_raw=self.expected_raw)
+            return finish_text(
+                text, "\n\n" + self.mark, expected_raw=self.expected_raw, counts=counts
+            )
 
         target = BODY_MAX
         for _ in range(3):
@@ -104,13 +104,15 @@ class ReviewRequest:
                 break
             target = max(0, target - (len(body) - GITHUB_BODY_LIMIT) - 128)
         else:
-            body = finish_text("", "\n\n" + self.mark, fixed_only=True)
+            body = finish_text("", "\n\n" + self.mark, fixed_only=True, counts=counts)
         comments: list[dict[str, object]] = []
         for comment in self.comments:
             comment_body = comment["body"]
             if not isinstance(comment_body, str):
                 raise ValueError("a line comment needs text")
-            comments.append({**comment, "body": finish_text(comment_body, close_fence=True)})
+            comments.append(
+                {**comment, "body": finish_text(comment_body, close_fence=True, counts=counts)}
+            )
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
@@ -155,32 +157,34 @@ def finish_text(
     close_fence: bool = False,
     expected_raw: int | None = None,
     fixed_only: bool = False,
+    counts: MutableMapping[str, int] | None = None,
 ) -> str:
     """Return only text checked against GitHub's render, or our fixed safe sentence.
 
-    Inline code keeps its invisible breaks. FINISH_STEPS counts the accepted form.
+    Inline code keeps its invisible breaks. A caller may count the accepted form.
     """
+
+    def accepted(step: str, result: str) -> str:
+        if counts is not None:
+            counts[step] = counts.get(step, 0) + 1
+        return result
+
     trusted = trailer.strip()
     mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
     if fixed_only:
-        FINISH_STEPS["d"] += 1
-        return _FIXED_SAFE + ("\n\n" + mark if mark else "")
+        return accepted("d", _FIXED_SAFE + ("\n\n" + mark if mark else ""))
     allowed = expected_raw if expected_raw is not None else int(mark is not None)
     ready = _close_open_fence(text) if trailer or close_fence else text
     broken = ready + trailer
     restored = _unbreak_code(broken)
     if restored is not None and safe_rendered(restored, expected_raw=allowed):
-        FINISH_STEPS["a"] += 1
-        return restored
+        return accepted("a", restored)
     if safe_rendered(broken, expected_raw=allowed):
-        FINISH_STEPS["b"] += 1
-        return broken
+        return accepted("b", broken)
     hard = _hard_form(ready) + trailer
     if safe_rendered(hard, expected_raw=allowed):
-        FINISH_STEPS["c"] += 1
-        return hard
-    FINISH_STEPS["d"] += 1
-    return _FIXED_SAFE + trailer
+        return accepted("c", hard)
+    return accepted("d", _FIXED_SAFE + trailer)
 
 
 def _render(text: str) -> str:
@@ -438,5 +442,5 @@ def without_lines(request: ReviewRequest, review: Review) -> ReviewRequest:
     return replace(request, text="\n\n".join([request.text, *moved]), comments=())
 
 
-def build_answer(text: str, ask_id: UUID) -> str:
-    return finish_text(clean(text, 20_000), "\n\n" + mark(ask_id))
+def build_answer(text: str, ask_id: UUID, *, counts: MutableMapping[str, int] | None = None) -> str:
+    return finish_text(clean(text, 20_000), "\n\n" + mark(ask_id), counts=counts)

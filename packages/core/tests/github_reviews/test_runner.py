@@ -47,6 +47,7 @@ from daimon.testing.github_reviews import SHA, GitHub, comment_event
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 type Sessions = async_sessionmaker[AsyncSession]
 
@@ -222,7 +223,17 @@ async def world(committing_sessionmaker: Sessions) -> AsyncIterator[World]:
 async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
     ask_id = await world.ask()
     model = Model([review_text(FINDING)])
-    await world.drain(world.runner(model))
+    with capture_logs() as logs:
+        await world.drain(world.runner(model))
+    safety = [entry for entry in logs if entry["event"] == "github_reviews.post_text"]
+    assert safety == [
+        {
+            "event": "github_reviews.post_text",
+            "ask_id": str(ask_id),
+            "step": "a",
+            "log_level": "info",
+        }
+    ]
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd, row.reserved_usd) == ("done", Decimal("1.20"), 0), (
         "the run is charged and nothing stays reserved"

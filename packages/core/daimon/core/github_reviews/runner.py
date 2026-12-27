@@ -268,16 +268,31 @@ class ReviewRunner:
         if payload is None:
             raise ValueError("missing saved delivery")
         mark = publish.mark(saved.id)
+
+        def post_step(step: str) -> None:
+            logger = log.warning if step in ("c", "d") else log.info
+            logger("github_reviews.post_text", ask_id=str(saved.id), step=step)
+
         if saved.delivery_kind == "review":
             primary, fallback = payload["primary"], payload["fallback"]
             if not isinstance(primary, dict) or not isinstance(fallback, dict):
                 raise ValueError("bad saved review")
+            steps = payload.get("safety_steps", {"primary": "a", "fallback": "a"})
+            if not isinstance(steps, dict):
+                raise ValueError("missing saved safety steps")
+            saved_steps = cast(Mapping[str, object], steps)
+            primary_step = saved_steps.get("primary")
+            fallback_step = saved_steps.get("fallback")
+            if not isinstance(primary_step, str) or not isinstance(fallback_step, str):
+                raise ValueError("bad saved safety steps")
             try:
+                post_step(primary_step)
                 return await client.post_review(
                     saved.pr_number, cast(dict[str, object], primary), mark=mark
                 )
             except LineRefused:
                 try:
+                    post_step(fallback_step)
                     return await client.post_review(
                         saved.pr_number, cast(dict[str, object], fallback), mark=mark
                     )
@@ -289,11 +304,13 @@ class ReviewRunner:
                     raise
             unanchored = dict(cast(dict[str, object], fallback))
             unanchored.pop("commit_id", None)
+            post_step(fallback_step)
             return await client.post_review(saved.pr_number, unanchored, mark=mark)
         if saved.delivery_kind == "answer":
             body = payload["body"]
             if not isinstance(body, str):
                 raise ValueError("bad saved answer")
+            post_step(str(payload.get("safety_step", "a")))
             if saved.reply_to is not None:
                 url = await client.reply(saved.pr_number, saved.reply_to, body, mark=mark)
                 if saved.status_comment_id is not None:
@@ -306,13 +323,14 @@ class ReviewRunner:
             body = payload["body"]
             if not isinstance(body, str):
                 raise ValueError("bad saved notice")
-            if saved.status_comment_id is not None:
-                return await client.edit_comment(
-                    saved.status_comment_id, publish.finish_text(body), retry=False
-                )
-            return await client.answer(
-                saved.pr_number, publish.finish_text(body, "\n\n" + mark), mark=mark
+            counts: dict[str, int] = {}
+            text = publish.finish_text(
+                body, "" if saved.status_comment_id is not None else "\n\n" + mark, counts=counts
             )
+            post_step(_safety_step(counts))
+            if saved.status_comment_id is not None:
+                return await client.edit_comment(saved.status_comment_id, text, retry=False)
+            return await client.answer(saved.pr_number, text, mark=mark)
         raise ValueError("bad saved delivery kind")
 
     async def _finish(
@@ -833,10 +851,19 @@ class ReviewRunner:
             ),
         )
         flat = publish.without_lines(request, review)
+        primary_counts: dict[str, int] = {}
+        fallback_counts: dict[str, int] = {}
         await self._save_and_deliver(
             ask,
             kind="review",
-            payload={"primary": request.payload(), "fallback": flat.payload()},
+            payload={
+                "primary": request.payload(counts=primary_counts),
+                "fallback": flat.payload(counts=fallback_counts),
+                "safety_steps": {
+                    "primary": _safety_step(primary_counts),
+                    "fallback": _safety_step(fallback_counts),
+                },
+            },
             result_state="done",
             findings=_standing(review, earlier),
         )
@@ -888,11 +915,12 @@ class ReviewRunner:
         )
         if await self._ended(ask, sha, outcome):
             return
-        body = publish.build_answer(answer.text, ask.id)
+        counts: dict[str, int] = {}
+        body = publish.build_answer(answer.text, ask.id, counts=counts)
         await self._save_and_deliver(
             ask,
             kind="answer",
-            payload={"body": body},
+            payload={"body": body, "safety_step": _safety_step(counts)},
             result_state="done",
         )
 
@@ -902,6 +930,11 @@ def _standing(review: Review, earlier: list[Finding]) -> list[Mapping[str, objec
     ended = {item.index for item in review.earlier if item.status != "open"}
     still = [finding for index, finding in enumerate(earlier) if index not in ended]
     return [finding.model_dump() for finding in (*still, *review.findings)]
+
+
+def _safety_step(counts: Mapping[str, int]) -> str:
+    """The strongest form used in a saved post, including its line comments."""
+    return next((step for step in "dcba" if counts.get(step)), "a")
 
 
 def _failed(ask: GithubAskRow, error: Exception | None = None) -> str:
