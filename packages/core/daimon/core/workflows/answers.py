@@ -248,11 +248,13 @@ def _from_text(ask: dict[str, Any], text: str) -> waits.Answer | None:
         return waits.Answer(route=waits.ANSWER, values={"text": text}) if text.strip() else None
     if shape not in ("approve", "choice"):
         return None
-    for name, label in _routes(ask):
-        for words in (label, name, label.split(" ")[0]):
-            found = re.match(rf"\W*{re.escape(words)}\b\W*(.*)$", text, re.S | re.I)
-            if found and not (found[1] and (name, label) == asks.ALWAYS_ALLOW):
-                return waits.Answer(route=name, comment=found[1].strip() or None)
+    routes = _routes(ask)
+    # The longest option it starts with, before any option's first word: "yes and post" isn't "yes".
+    whole = sorted(((w, r) for r in routes for w in (r[1], r[0])), key=lambda o: -len(o[0]))
+    for words, route in [*whole, *((r[1].split(" ")[0], r) for r in routes)]:
+        found = re.match(rf"\W*{re.escape(words)}\b\W*(.*)$", text, re.S | re.I)
+        if found and not (found[1] and route == asks.ALWAYS_ALLOW):
+            return waits.Answer(route=route[0], comment=found[1].strip() or None)
     if ask.get("otherwise") and text.strip():
         return waits.Answer(route=waits.OTHERWISE, values={"text": text.strip()})
     return None

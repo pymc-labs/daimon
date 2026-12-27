@@ -333,3 +333,24 @@ def test_always_allow_is_typed_alone(text: str, route: str | None, comment: str 
     assert asks.reply_words(routes) == (
         "starting with refuse or allow once, or with only always allow"
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "route", "comment"),
+    [
+        ("yes and post", "yes_and_post", None),
+        ("Yes and post, thanks", "yes_and_post", "thanks"),
+        ("yes, and thanks", "yes", "and thanks"),
+        ("option b", "option_b", None),
+        ("option_b", "option_b", None),
+        ("no", "no", None),
+    ],
+)
+def test_a_typed_option_is_the_longest_one_it_starts_with(
+    text: str, route: str, comment: str | None
+) -> None:
+    labels = {"yes": "Yes", "yes_and_post": "Yes and post", "no": "No"}
+    labels |= {"option_a": "Option A", "option_b": "Option B"}
+    ask = {"shape": "choice", "routes": [{"name": n, "label": v} for n, v in labels.items()]}
+    got = answers._from_text(ask, text)  # pyright: ignore[reportPrivateUsage]
+    assert (got and got.route, got and got.comment) == (route, comment)
