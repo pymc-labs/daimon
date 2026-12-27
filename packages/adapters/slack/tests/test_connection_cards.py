@@ -492,15 +492,10 @@ _WRITE = ToolCall(
 )
 
 
-@pytest.mark.parametrize(
-    ("call", "title"),
-    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
-    ids=["the first yes", "a tool that asks first"],
-)
-@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
-async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
-    scene: Scene, call: ToolCall, title: str, answer: int, result: str
+async def _press_the_card_in_a_private_chat(
+    scene: Scene, call: ToolCall, title: str, answer: int, result: str, *, late_post: bool
 ) -> None:
+    release = scene.slack.hold_post_answers() if late_post else None
     await scene.press(MEMBER, await scene.card(MEMBER))
     chat = await _Private.of(scene)
     chat.rooms.calls.append(call)
@@ -526,12 +521,52 @@ async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
     assert title in shown_text(card), shown_text(card)
     [buttons] = [b for a in card["attachments"] for b in a["blocks"] if b["type"] == "actions"]
     press = {"action_id": buttons["elements"][answer]["action_id"]}
-    click = scene.click(ADMIN, press, channel="D_MEMBER")
-    await scene.runtime.confirmations.handle_click(click)
+    other = {"action_id": buttons["elements"][1 - answer]["action_id"]}
+    if release is None:
+        await _press_twice(scene, chat, press)
+    else:  # both presses are made while Slack's answer to the post is held back
+        admin, person = (
+            asyncio.create_task(scene.runtime.confirmations.handle_click(click))
+            for click in (
+                scene.click(ADMIN, other, channel="D_MEMBER"),  # an admin pressing the other button
+                scene.click(MEMBER, press, channel="D_MEMBER"),
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not (admin.done() or person.done()), "the presses wait for the card"
+        release.set()
+        await asyncio.wait_for(asyncio.gather(admin, person), 30)
+    await asyncio.wait_for(asking, 30)
+    assert chat.rooms.answers() == [result], "the person's press is the answer"
+
+
+async def _press_twice(scene: Scene, chat: _Private, press: dict[str, str]) -> None:
+    await scene.runtime.confirmations.handle_click(scene.click(ADMIN, press, channel="D_MEMBER"))
     assert chat.rooms.answers() == [], "nobody else answers, an admin neither"
     await scene.runtime.confirmations.handle_click(scene.click(MEMBER, press, channel="D_MEMBER"))
-    await asking
-    assert chat.rooms.answers() == [result], "the person's press is the answer"
+
+
+_CARDS = pytest.mark.parametrize(
+    ("call", "title"),
+    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
+    ids=["the first yes", "a tool that asks first"],
+)
+
+
+@_CARDS
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
+    scene: Scene, call: ToolCall, title: str, answer: int, result: str
+) -> None:
+    await _press_the_card_in_a_private_chat(scene, call, title, answer, result, late_post=False)
+
+
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_press_before_slack_has_answered_the_post_is_still_the_answer(
+    scene: Scene, answer: int, result: str
+) -> None:
+    """The card shows, and is pressed, while Slack's answer to the post is still on its way."""
+    await _press_the_card_in_a_private_chat(scene, _WRITE, "issues", answer, result, late_post=True)
 
 
 async def test_the_buttons_of_a_card_route_to_one_handler_by_ids_of_their_own(

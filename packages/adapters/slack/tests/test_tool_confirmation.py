@@ -129,6 +129,43 @@ async def test_the_requesters_approve_answers_approved_and_edits_the_card() -> N
             await other_waiting
 
 
+@pytest.mark.parametrize("choice", ["details", "always"])
+async def test_a_details_or_always_press_before_slack_answers_the_post_waits_for_the_card(
+    choice: str,
+) -> None:
+    """Every button of the card is for a card that can already be pressed: it waits for it."""
+    cards = SlackConfirmationCards()
+    client = _client()
+    release = asyncio.Event()
+
+    async def late(**_: object) -> dict[str, str]:
+        await release.wait()
+        return {"ts": "1700.1"}
+
+    client.chat_postMessage = AsyncMock(side_effect=late)
+    hook = cards.hook(cast(AsyncWebClient, client), team_id="T_HOST", channel="C1", thread_ts=None)
+    waiting = asyncio.create_task(hook(_prompt()))
+    while not client.chat_postMessage.await_count:
+        await asyncio.sleep(0)
+    (actions,) = [
+        b
+        for b in client.chat_postMessage.await_args.kwargs["attachments"][0]["blocks"]
+        if b["type"] == "actions"
+    ]
+    token = actions["elements"][0]["action_id"].split(":")[1]
+    press = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:{choice}", "U1")))
+    await asyncio.sleep(0.02)
+    assert not press.done(), "the press waits for the card"
+    client.chat_postEphemeral.assert_not_awaited()
+    release.set()
+    await asyncio.wait_for(press, 1)
+    client.chat_postEphemeral.assert_awaited_once()
+    assert not waiting.done(), "the card is still waiting for its answer"
+    waiting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiting
+
+
 async def test_the_requesters_deny_answers_denied() -> None:
     cards = SlackConfirmationCards()
     client = _client()
