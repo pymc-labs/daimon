@@ -166,7 +166,9 @@ async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any,
         wait = (await workflow_waits.waits_of_step(s, step_row.id))[-1]
     assert (wait.addressees, wait.deliver) == ([str(world.owner)], "dm"), "only its publisher"
     env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
-    (shown,) = (await inbox.item(env, wait.id)).proposals
+    card = await inbox.item(env, wait.id)
+    assert card.kind == "other_tools", "the web card tells it from a proposals review"
+    (shown,) = card.proposals
     assert (shown["tool"], shown["detail"]) == (_WRITE, "id: 1"), "the exact call"
     admin = Who(world.tenant_id, starter.id, admin=True)
     with pytest.raises(waits.NotYours):

@@ -43,7 +43,7 @@ _VERB: Final = {
 }
 _PROPOSAL_ROUTES: Final = {waits.REJECT: "Reject all", waits.APPROVE: "Send selected"}
 
-Kind = Literal["approval", "question", "publish", "proposals"]
+Kind = Literal["approval", "question", "publish", "proposals", "other_tools"]
 
 
 class Decision(BaseModel):
@@ -280,7 +280,7 @@ async def _wait_detail(
         )
     return InboxDetail(
         id=str(wait.id),
-        kind="question" if typed else "proposals" if kind in waits.REVIEWS else "approval",
+        kind="question" if typed else kind if kind in waits.REVIEWS else "approval",
         title=_question(node, wait, key if step.item_index is None else step.node_id)[:120],
         workflow={"id": str(run.workflow_id), "name": workflow.name if workflow else ""},
         run={"id": str(run.id), "number": run.number},

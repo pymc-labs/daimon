@@ -89,7 +89,10 @@ function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
   const patch = usePatch(c.wf.id)
   const paused = c.wf.status === "paused"
   const [now] = useState(Date.now)
-  const fires = useMemo(() => nextFires(cron, zone, now, 3), [cron, zone, now])
+  const fires = useMemo(
+    () => nextFires(cron, zone, now, 3, t.every_weeks && t.anchor ? { every: t.every_weeks, anchor: t.anchor } : undefined),
+    [cron, zone, now, t.every_weeks, t.anchor],
+  )
   const change = (over: Partial<Sched>) => {
     const next = { ...pick, ...over }
     setPick(next)
@@ -148,7 +151,7 @@ function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
         <ChoiceCards label="If a run is missed" disabled={c.ro} value={t.catch_up ?? "skip"} onChange={(v) => c.set(t.id, (x) => { x.catch_up = v })}
           options={[{ value: "skip", label: "Skip", fact: "Wait for the next time" }, { value: "run-once", label: "Run once", fact: "One run when it is back" }]} />
       </Part>
-      {!t.every_weeks && <Part title="Next fires">
+      <Part title="Next fires">
         {paused ? (
           <p className="flex items-center gap-2 text-sm"><Pause className="size-4 text-muted-foreground" />Paused</p>
         ) : (
@@ -161,7 +164,7 @@ function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
             ))}
           </ul>
         )}
-      </Part>}
+      </Part>
     </>
   )
 }
