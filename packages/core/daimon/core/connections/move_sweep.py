@@ -497,7 +497,7 @@ async def _planned(
         ]
         stops = await _stops(place, agent, asked, saved)
         opens = place.opens(asked)
-        left_out = asked.left_out if place.on_claude else frozenset()
+        left_out: frozenset[str] = asked.left_out if place.on_claude else frozenset()
         names = await get_channel_names(
             session,
             tenant_id=tenant_id,

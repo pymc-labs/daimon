@@ -74,7 +74,7 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
         lines.append(f"  opened where people from outside read: {where}")
         if each.left_out:
             lines.append(
-                f"  not opened where another agent answers now: {', '.join(each.left_out)}"
+                f"  not opened where another agent answers instead: {', '.join(each.left_out)}"
                 "; an admin can open it there"
             )
         if each.sign_in == "signed":
