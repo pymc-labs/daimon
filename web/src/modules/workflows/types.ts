@@ -125,10 +125,9 @@ export type Workflow = WorkflowSummary & {
   /** The live spec, or the draft's when nothing is live. */
   spec: Spec; home_name: string; editors: Person[]; runners: Person[]; viewers: Person[]
   monthly_cap_usd: number | null; can_edit: boolean; can_run: boolean; updated_at: string
-  /** Admins approve new grants. Owners are not admins by that role. */
   is_admin: boolean
   pending_request: PublishRequest | null
-  /** The newest request once an admin decided it, until a later publish. */
+  /** The newest request once decided, until a later publish. */
   decided_request: PublishRequest | null
   /** The last publish in this session, shown on the page until the next edit. */
   published: { version: number; by: Person; at: string; note: string; approved_by: Person | null } | null
@@ -150,8 +149,8 @@ export type Validation = { errors: Problem[]; warnings: Problem[]; grants: Grant
 export type Change = { node: string | null; field?: string; effect: "added" | "changed" | "removed" }
 export type Draft = {
   revision: number; base_version: number | null; spec: Spec; changes: Change[]; validation: Validation
-  /** Grants the live version does not hold; publishing them waits on an admin. */
-  new_grants: Grant[]; updated_at: string; updated_by: Person
+  /** What publishing it approves, and whom its runs would act as. */
+  new_grants: Grant[]; run_as: Person; updated_at: string; updated_by: Person
 }
 export type DraftPut = { base_revision: number; spec: Spec }
 

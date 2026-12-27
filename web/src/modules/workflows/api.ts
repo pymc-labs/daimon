@@ -202,7 +202,7 @@ export function useDraftEditor(wf: Workflow | undefined, draft: Draft | undefine
 
   const local = (spec: Spec): Draft => ({
     revision: rev.current ?? 0, base_version: wf?.live_version ?? null, spec, changes: diff(live, spec), validation: validate(spec),
-    new_grants: draft?.new_grants ?? [],
+    new_grants: draft?.new_grants ?? [], run_as: draft?.run_as ?? { id: "", name: "You" },
     updated_at: new Date().toISOString(), updated_by: draft?.updated_by ?? { id: "", name: "" },
   })
   const flush = () => {
@@ -253,14 +253,6 @@ export function usePublish(id: string) {
   return useMutation({
     mutationFn: (note: string) => api.post<Workflow>(`${base(id)}/draft/publish`, { note }),
     onSuccess: (w) => { afterPublish(qc, id, w); toast(`Published v${w.live_version}`) },
-  })
-}
-
-export function useRequestPublish(id: string) {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (note: string) => api.post<Workflow>(`${base(id)}/draft/request`, { note }),
-    onSuccess: (w) => { afterPublish(qc, id, w); toast("Approval requested") },
   })
 }
 

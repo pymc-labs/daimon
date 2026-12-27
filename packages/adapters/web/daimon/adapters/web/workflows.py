@@ -101,7 +101,7 @@ class DraftPut(BaseModel):
 
 
 class MovePreview(BaseModel):
-    """What moving a routine would do: whether it starts paused, the grants the admin gives."""
+    """What moving a routine would do: whether it starts paused, the grants moving it gives."""
 
     paused: bool
     grants: list[Grant]
@@ -462,13 +462,6 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
     @speaks
     async def publish(workflow_id: uuid.UUID, body: Note, caller: Member) -> views.Workflow:  # pyright: ignore[reportUnusedFunction]
         return await service.publish(await env_of(caller), workflow_id, body.note)
-
-    @router.post("/{workflow_id}/draft/request")
-    @speaks
-    async def request_publish(  # pyright: ignore[reportUnusedFunction]
-        workflow_id: uuid.UUID, body: Note, caller: Member
-    ) -> views.Workflow:
-        return await service.request_publish(await env_of(caller), workflow_id, body.note)
 
     @router.post("/{workflow_id}/validate")
     @speaks

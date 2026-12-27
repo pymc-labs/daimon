@@ -3,9 +3,9 @@
 Every tool is the same service call the web app makes (`daimon.core.workflows.service`), as
 the person the chat belongs to. Drafts are edited against a revision, so a stale edit is
 refused with the revision to read again. An agent key or an unattended turn can draft and
-test but never publish; the service says so in words. In a Discord, Slack or Teams turn the
-draft and run answer with cards (`daimon.core.workflows.chat_cards`): Publish and a live run
-wait for the person's press, and a run card follows the run.
+test, and its publish waits for a person's approval (`publish_asks`). In a Discord, Slack or
+Teams turn the draft and run answer with cards (`daimon.core.workflows.chat_cards`): Publish
+and a live run wait for the person's press, and a run card follows the run.
 """
 
 from __future__ import annotations
@@ -59,8 +59,8 @@ DRAFT_CARD = "The draft card is in the thread."
 PUBLISH_CARD = "The draft card is in the thread. It goes live when the person presses Publish."
 RUN_CARD = "The run card is in the thread. The run starts when the person presses Run."
 REQUEST_CARD = (
-    "The request card is in the thread. Nothing is decided until an admin presses Approve "
-    "or Decline on it."
+    "The request card is in the thread. Nothing is decided until the workflow's owner, the "
+    "person whose agent asked, or an admin presses Approve or Decline on it."
 )
 
 
@@ -249,7 +249,7 @@ async def _post_draft(
 ) -> None:
     draft = await service.get_draft(env, workflow_id)
     web = await tenant_links(runtime, auth)
-    card = chat_cards.draft_card(workflow_id, draft, web, admin=env.who.admin)
+    card = chat_cards.draft_card(workflow_id, draft, web)
     await _post(runtime, auth, origin, card)
 
 
@@ -368,11 +368,11 @@ async def _decide_publish_request_impl(
         origin = await _chat_origin(runtime, auth)
         if origin is None and _in_chat_turn(auth):
             raise ToolError(
-                "This conversation's thread cannot be read, so nothing was decided. The admin "
-                "was sent the request card: they press Approve or Decline there."
+                "This conversation's thread cannot be read, so nothing was decided. Use "
+                "Approve or Decline on the request's own card, or in the web app's inbox."
             )
         if origin is not None:
-            # In chat, text the agent read could ask to decide: the admin's own press does.
+            # In chat, text the agent read could ask to decide: the person's own press does.
             web = await tenant_links(runtime, auth)
             await chat_cards.post_request(
                 env, request_id, web, lambda card: _post(runtime, auth, origin, card)
@@ -498,7 +498,7 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Read a workflow: its draft spec and revision, its problems, and its live version.
 
         Read it before editing; edits name the revision they were made from. A publish
-        request waiting for an admin shows here, and so does the latest one an admin decided:
+        request waiting for approval shows here, and so does the latest one decided:
         approved or declined, by whom, and their comment.
         """
         return await _get_workflow_impl(runtime, await _auth(ctx), workflow_id)
@@ -555,16 +555,19 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> Json:
         """Publish the draft as the next live version.
 
-        Needs a person who may edit it and a draft without errors. A member's draft that needs
-        an admin's approval (grants) goes to the admins instead; the result says who has it
-        and where the person sees the answer.
+        Needs edit access and a draft without errors. Its runs act as whoever publishes it,
+        who approves what it needs (grants). A change to only a schedule or input defaults
+        keeps the earlier publisher. With an agent key it waits instead, for the workflow's
+        owner, the person whose key it is, or an admin; the result says who has it and where
+        the answer shows.
         """
         return await _publish_workflow_impl(runtime, await _auth(ctx), workflow_id, note)
 
     @mcp.tool
     async def list_publish_requests(ctx: Context) -> list[Json]:  # pyright: ignore[reportUnusedFunction]
-        """Admins: the members' publish requests waiting for approval, each with what
-        approving allows (grants)."""
+        """The publish requests this person may decide: on workflows they own or that their
+        own agent asked for, and all of them for an admin. Each says what approving allows
+        (grants)."""
         return await _list_publish_requests_impl(runtime, await _auth(ctx))
 
     @mcp.tool
@@ -574,11 +577,12 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         approve: bool,
         comment: Annotated[str, Field(max_length=500)] = "",
     ) -> Json:
-        """Admins: approve a publish request, which publishes it as its requester, or decline
-        it with an optional comment. In a chat conversation this decides nothing: it puts the
-        request's card in the thread, and an admin presses Approve or Decline there.
-        The requester sees the outcome on their Publish card in chat, or else by private
-        message where one reaches them, and on the workflow."""
+        """Approve a publish request, which publishes it under this person's name with its
+        runs acting as them, or decline it with an optional comment. For the workflow's owner,
+        the person whose agent asked, or an admin. In a chat conversation this decides
+        nothing: it puts the request's card in the thread, and they press Approve or Decline
+        there. The person whose agent asked sees the outcome by private message where one
+        reaches them, and on the workflow."""
         return await _decide_publish_request_impl(
             runtime, await _auth(ctx), request_id, approve, comment
         )

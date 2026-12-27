@@ -106,7 +106,7 @@ export function newGrants(live: Spec | null, next: Spec): Grant[] {
 
 export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.owner, h = 2): Draft => ({
   revision, base_version: w.version, spec, changes: diff(w.live, spec), validation: validate(spec),
-  new_grants: newGrants(w.live, spec), updated_at: ago(h), updated_by: by,
+  new_grants: newGrants(w.live, spec), run_as: by, updated_at: ago(h), updated_by: by,
 })
 
 // Inbound lead: research instructions changed, a deal note added after send (a typo in its note reference), spam tagging with no next step.
@@ -134,7 +134,7 @@ export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.
   w.draft = mkDraft(w, s, 3, P.maya!, 1.2)
 }
 
-// Meeting follow-up: files the issues without asking first, so the draft needs an admin grant.
+// Meeting follow-up: files the issues without asking first, so publishing approves that.
 {
   const w = W.find((x) => x.id === "wf_meeting")!, s = clone(SPECS.meeting)
   s.nodes.file!.instructions = "Create one Linear issue per action item in the client's project, owner set from the transcript. Skip items already filed."

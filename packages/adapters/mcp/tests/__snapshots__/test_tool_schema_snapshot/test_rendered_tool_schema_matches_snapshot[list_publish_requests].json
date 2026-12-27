@@ -1,7 +1,8 @@
 {
   "description": [
-    "Admins: the members' publish requests waiting for approval, each with what",
-    "approving allows (grants)."
+    "The publish requests this person may decide: on workflows they own or that their",
+    "own agent asked for, and all of them for an admin. Each says what approving allows",
+    "(grants)."
   ],
   "parameters": {
     "additionalProperties": false,

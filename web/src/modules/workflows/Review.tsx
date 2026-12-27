@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
-import { useCatalog, usePublish, useRequestPublish } from "./api"
+import { useCatalog, usePublish } from "./api"
 import { EFFECT, GRANT, KIND, TRIGGER } from "./kinds"
 import { reviewCount, reviewDiff, type FieldChange, type Line, type Review } from "./review"
 import { titleOf } from "./spec"
@@ -115,7 +115,7 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
       <ReviewSections r={r} />
       {grants.length > 0 && (
         <section>
-          <Heading n={grants.length}>Grants needing an admin</Heading>
+          <Heading n={grants.length}>Publishing approves</Heading>
           <ul>
             {grants.map((g, i) => (
               <li key={i}>
@@ -131,7 +131,7 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
       )}
       <section>
         <Heading>Runs as</Heading>
-        <p className="text-sm">You, from v{next}</p>
+        <p className="text-sm">{draft.run_as.name}, from v{next}</p>
       </section>
       {errors.length > 0 && (
         <section>
@@ -143,14 +143,11 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
   )
 }
 
-/** Publish, or Request approval when the draft adds a grant and you are not an admin. */
+/** Publish the draft as the viewer, who approves the grants it adds. */
 export function ReviewDialog({ wf, draft, open, onOpenChange }: { wf: Workflow; draft: Draft; open: boolean; onOpenChange: (o: boolean) => void }) {
   const [note, setNote] = useState("")
   const publish = usePublish(wf.id)
-  const request = useRequestPublish(wf.id)
-  const needs = draft.new_grants.length > 0 && !wf.is_admin
   const errors = draft.validation.errors
-  const act = needs ? request : publish
   const done = { onSuccess: () => onOpenChange(false) }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -160,10 +157,10 @@ export function ReviewDialog({ wf, draft, open, onOpenChange }: { wf: Workflow; 
         <DialogFooter className="m-0 flex-col items-stretch gap-2 border-t px-5 py-3 sm:flex-col sm:justify-start">
           <div className="flex justify-end gap-2 max-sm:[&>*]:flex-1">
             <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button disabled={errors.length > 0 || act.isPending} onClick={() => act.mutate(note, done)}>{needs ? "Request approval" : "Publish"}</Button>
+            <Button disabled={errors.length > 0 || publish.isPending} onClick={() => publish.mutate(note, done)}>Publish</Button>
           </div>
           {errors.length > 0 && <p className="text-right text-sm text-destructive">{errors.length === 1 ? "Fix 1 problem to publish" : `Fix ${errors.length} problems to publish`}</p>}
-          {act.error && <p className="text-right text-sm text-destructive">{act.error.message}</p>}
+          {publish.error && <p className="text-right text-sm text-destructive">{publish.error.message}</p>}
         </DialogFooter>
       </DialogContent>
     </Dialog>

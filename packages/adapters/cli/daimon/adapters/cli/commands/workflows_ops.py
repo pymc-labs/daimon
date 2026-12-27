@@ -187,19 +187,14 @@ async def publish_draft(
     workflow_id: uuid.UUID,
     note: str,
     *,
-    request: bool,
     as_account: uuid.UUID | None,
     as_json: bool,
 ) -> None:
-    """Publish the draft as the next version, or ask an admin to approve it."""
+    """Publish the draft as the next version."""
     env = await operator_env(rt, tenant_id, owner=as_account)
-    made = await said(
-        (service.request_publish if request else service.publish)(env, workflow_id, note)
-    )
+    made = await said(service.publish(env, workflow_id, note))
     if as_json:
         _say_json(console, made)
-    elif request:
-        _say_text(console, "Asked an admin to approve it. Find it with `workflows inbox`.")
     else:
         _say_text(console, f"Published version {made.live_version}.")
 
@@ -212,9 +207,10 @@ async def decide_publish(
     *,
     approve: bool,
     comment: str | None,
+    as_account: uuid.UUID | None,
     as_json: bool,
 ) -> None:
-    env = await operator_env(rt, tenant_id)
+    env = await operator_env(rt, tenant_id, owner=as_account)
     decided = await said(
         service.decide_publish_request(env, request_id, approve=approve, comment=comment)
     )
@@ -392,7 +388,7 @@ async def list_inbox(
     as_account: uuid.UUID | None,
     as_json: bool,
 ) -> None:
-    """Open asks the caller may answer, and publish requests when it is an admin."""
+    """Open asks the caller may answer, and the publish requests they may decide."""
     env = await operator_env(rt, tenant_id, owner=as_account)
     page = await said(inbox.items_page(env))  # only the full page lists publish requests
     rows = [
@@ -626,17 +622,12 @@ def publish_command(
     workflow: Workflow,
     tenant: Tenant,
     note: Annotated[str, typer.Option("--note", help="What changed.")] = "",
-    request: Annotated[
-        bool, typer.Option("--request", help="Ask an admin to approve it instead.")
-    ] = False,
     as_: As = None,
     as_json: Json = False,
 ) -> None:
-    """Publish the draft as the next version; `--request` asks an admin when it needs one."""
+    """Publish the draft as the next version. Its runs act as whoever publishes it."""
     in_runtime(
-        lambda rt, c: publish_draft(
-            rt, c, tenant, workflow, note, request=request, as_account=as_, as_json=as_json
-        )
+        lambda rt, c: publish_draft(rt, c, tenant, workflow, note, as_account=as_, as_json=as_json)
     )
 
 
@@ -645,12 +636,14 @@ def approve_publish_command(
     request: Annotated[uuid.UUID, typer.Argument(help="The request's id, from `inbox`.")],
     tenant: Tenant,
     comment: Annotated[str | None, typer.Option("--comment")] = None,
+    as_: As = None,
     as_json: Json = False,
 ) -> None:
-    """Approve a publish request: its version goes live, with the grants it asked for."""
+    """Approve a publish request: its version goes live, with the grants it asked for. Its
+    runs act as whoever approves it, so name them with `--as`."""
     in_runtime(
         lambda rt, c: decide_publish(
-            rt, c, tenant, request, approve=True, comment=comment, as_json=as_json
+            rt, c, tenant, request, approve=True, comment=comment, as_account=as_, as_json=as_json
         )
     )
 
@@ -662,12 +655,13 @@ def deny_publish_command(
     comment: Annotated[
         str | None, typer.Option("--comment", help="Why, if you like; the requester is told.")
     ] = None,
+    as_: As = None,
     as_json: Json = False,
 ) -> None:
     """Decline a publish request, with or without a comment."""
     in_runtime(
         lambda rt, c: decide_publish(
-            rt, c, tenant, request, approve=False, comment=comment, as_json=as_json
+            rt, c, tenant, request, approve=False, comment=comment, as_account=as_, as_json=as_json
         )
     )
 
@@ -783,7 +777,7 @@ def inbox_command(
     as_: As = None,
     as_json: Json = False,
 ) -> None:
-    """Open asks the caller may answer, and publish requests when it is an admin."""
+    """Open asks the caller may answer, and the publish requests they may decide."""
     in_runtime(
         lambda rt, c: list_inbox(
             rt, c, tenant, include_decided=all_, as_account=as_, as_json=as_json

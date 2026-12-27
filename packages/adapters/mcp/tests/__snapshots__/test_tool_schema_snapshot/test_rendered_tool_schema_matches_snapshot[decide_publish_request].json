@@ -1,10 +1,11 @@
 {
   "description": [
-    "Admins: approve a publish request, which publishes it as its requester, or decline",
-    "it with an optional comment. In a chat conversation this decides nothing: it puts the",
-    "request's card in the thread, and an admin presses Approve or Decline there.",
-    "The requester sees the outcome on their Publish card in chat, or else by private",
-    "message where one reaches them, and on the workflow."
+    "Approve a publish request, which publishes it under this person's name with its",
+    "runs acting as them, or decline it with an optional comment. For the workflow's owner,",
+    "the person whose agent asked, or an admin. In a chat conversation this decides",
+    "nothing: it puts the request's card in the thread, and they press Approve or Decline",
+    "there. The person whose agent asked sees the outcome by private message where one",
+    "reaches them, and on the workflow."
   ],
   "parameters": {
     "additionalProperties": false,

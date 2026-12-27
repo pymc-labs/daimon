@@ -6,7 +6,7 @@ import { clone, titleOf } from "@/modules/workflows/spec"
 import type {
   Decision, Draft, InboxDecide, InboxDetail, InboxItem, InboxRoute, Person, RunWait, Spec, StepRun, Version, VersionSpec,
 } from "@/modules/workflows/types"
-import { forbidden, notFound, unauthorized, wait } from "./util"
+import { notFound, unauthorized, wait } from "./util"
 import { me } from "./world"
 import { ago, allRuns, detail, draftOf, find, findRun, mkDraft, P, versionsOf, W, type Stored } from "./workflows"
 import { decideWait, visible as released, type Run } from "./workflows-runs"
@@ -170,18 +170,8 @@ export const workflowsInboxHandlers: HttpHandler[] = [
     if (!w?.draft) return notFound()
     if (w.draft.validation.errors.length) return HttpResponse.json({ detail: "Fix the problems first." }, { status: 422 })
     const { note } = (await request.json().catch(() => ({ note: "" }))) as { note: string }
-    if (w.draft.new_grants.length && me()!.role !== "admin") return forbidden("New grants need an admin. Request approval instead.")
     publishNow(w, w.draft.spec, who(), note, null)
     return HttpResponse.json(detail(w))
-  }),
-  http.post("/api/workflows/:id/draft/request", async ({ params, request }) => {
-    await wait(500)
-    const w = find(params.id)
-    if (!w?.draft) return notFound()
-    if (w.draft.validation.errors.length) return HttpResponse.json({ detail: "Fix the problems first." }, { status: 422 })
-    const { note } = (await request.json().catch(() => ({ note: "" }))) as { note: string }
-    requests.add({ workflow: { id: w.id, name: w.draft.spec.name }, version: (w.version ?? 0) + 1, note, by: who(), revision: w.draft.revision, grants: w.draft.new_grants, spec: clone(w.draft.spec) })
-    return HttpResponse.json(detail(w), { status: 201 })
   }),
   http.get("/api/workflows/inbox", async () => {
     await wait()

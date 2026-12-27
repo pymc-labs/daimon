@@ -14,6 +14,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.core._models import PlatformUserName
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -25,6 +26,7 @@ from daimon.core.posted_controls import PostedCard
 from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import get_tenant
@@ -156,17 +158,16 @@ async def test_edit_workflow_draft_when_the_revision_is_stale_names_the_current_
         )
 
 
-async def test_publish_workflow_when_an_agent_key_asks_is_refused_for_a_person(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
-) -> None:
-    runtime, auth = await _person(committing_sessionmaker, db_session, agent_id=uuid.uuid4())
-    made = await _create(runtime, auth, name="Tidy", template=None, spec=None)
+def _name(db: AsyncSession, tenant_id: uuid.UUID, user: str) -> None:
+    """`user` shows by that name."""
+    db.add(
+        PlatformUserName(
+            tenant_id=tenant_id, platform="discord", platform_user_id=user, display_name=user
+        )
+    )
 
-    with pytest.raises(ToolError, match="needs a person"):
-        await _publish(runtime, auth, uuid.UUID(made["id"]), "")
 
-
-async def test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it(
+async def test_an_agent_keys_publish_waits_for_a_person_who_decides_it(
     db_session: AsyncSession,
 ) -> None:
     hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
@@ -176,25 +177,32 @@ async def test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_
     await make_platform_principal(
         db_session, platform="discord", external_id="u1", tenant=tenant, account=owner
     )
+    _name(db_session, world.tenant_id, "u1")
     admin = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="a1", tenant=tenant, account=admin
+    )
     await db_session.commit()
     runtime = _runtime(world.sm)
     asker = auth_identity(world.owner, world.tenant_id, role=Role.USER, platform="discord")
-    made = {"id": str(world.workflow_id)}
+    key = replace(asker, agent_id=uuid.uuid4())
 
-    asked = await _publish(runtime, asker, uuid.UUID(made["id"]), "")
+    asked = await _publish(runtime, key, world.workflow_id, "")
 
     assert asked["status"] == "waiting", asked
     assert asked["message"] == (
-        "T: waiting for an admin to approve it in the web app's inbox. "
-        "You get a private message with their answer."
+        "T: waiting for u1 to approve. You get a private message with the answer."
     ), asked
     shown = await tools._get_workflow_impl(runtime, asker, world.workflow_id)  # pyright: ignore[reportPrivateUsage]
     assert shown["pending_publish_request"]["told"] == views.TOLD_BY_DM, shown
     decider = auth_identity(admin.id, world.tenant_id)  # outside chat, so it decides
     (request,) = await tools._list_publish_requests_impl(runtime, decider)  # pyright: ignore[reportPrivateUsage]
     assert request["workflow"]["name"] == "T" and request["grants"], request
-    assert await tools._list_publish_requests_impl(runtime, asker) == [], "admins only"  # pyright: ignore[reportPrivateUsage]
+    assert await tools._list_publish_requests_impl(runtime, asker) == [request], "the owner too"  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ToolError, match="needs a person"):
+        await tools._decide_publish_request_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, key, uuid.UUID(request["id"]), True, ""
+        )
     decided = await tools._decide_publish_request_impl(  # pyright: ignore[reportPrivateUsage]
         runtime, decider, uuid.UUID(request["id"]), True, "Sign it next time."
     )
@@ -208,24 +216,33 @@ async def test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_
 async def _pending_request(
     db_session: AsyncSession,
 ) -> tuple[Any, McpRuntime, AuthIdentity, AuthIdentity, dict[str, Any]]:
-    """A member's publish request waiting on an admin, both in a Discord turn."""
+    """A publish request of the owner's agent key; an editor (u1) who may not decide it and an
+    admin (a1) who may, both in a Discord turn."""
     hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", spec_fields=hook)
     tenant = await get_tenant(db_session, world.tenant_id)
     admin = await make_account(db_session, tenant=tenant)
     await set_role(db_session, admin.id, Role.ADMIN)
     owner = await get_account(db_session, world.owner)
-    for user, account in (("u1", owner), ("a1", admin)):
+    editor = await make_account(db_session, tenant=tenant)
+    flow = {"tenant_id": world.tenant_id, "workflow_id": world.workflow_id}
+    await workflows_store.update_settings(db_session, **flow, visibility="shared")
+    await workflows_store.set_access(
+        db_session, **flow, role="editor", granted_by=world.owner, account_id=editor.id
+    )
+    for user, account in (("o1", owner), ("u1", editor), ("a1", admin)):
         await make_platform_principal(
             db_session, platform="discord", external_id=user, tenant=tenant, account=account
         )
+    _name(db_session, world.tenant_id, "o1")
     await db_session.commit()
     runtime = _runtime(world.sm)
-    asker = auth_identity(world.owner, world.tenant_id, role=Role.USER, platform="discord")
-    await _publish(runtime, asker, world.workflow_id, "")
+    key = auth_identity(world.owner, world.tenant_id, role=Role.USER, platform="discord")
+    await _publish(runtime, replace(key, agent_id=uuid.uuid4()), world.workflow_id, "")
+    other = auth_identity(editor.id, world.tenant_id, role=Role.USER, platform="discord")
     decider = auth_identity(admin.id, world.tenant_id, platform="discord")
     (request,) = await tools._list_publish_requests_impl(runtime, decider)  # pyright: ignore[reportPrivateUsage]
-    return world, runtime, asker, decider, request
+    return world, runtime, other, decider, request
 
 
 async def test_in_a_chat_turn_whose_origin_is_unreadable_deciding_a_request_decides_nothing(
@@ -271,7 +288,7 @@ async def test_in_a_chat_turn_deciding_a_request_posts_its_card_for_the_admin_to
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Text the agent read never decides: the admin's own press on the card does."""
-    world, runtime, asker, decider, request = await _pending_request(db_session)
+    world, runtime, other, decider, request = await _pending_request(db_session)
     posted: list[PostedCard] = []
 
     async def chat_origin(*_: object) -> object:
@@ -283,8 +300,8 @@ async def test_in_a_chat_turn_deciding_a_request_posts_its_card_for_the_admin_to
 
     monkeypatch.setattr(tools, "_chat_origin", chat_origin)
     monkeypatch.setattr(tools, "post_own_card", post)
-    with pytest.raises(ToolError, match="Only an admin"):
-        await tools._decide_publish_request_impl(runtime, asker, uuid.UUID(request["id"]), True, "")  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ToolError, match="Only the workflow's owner or an admin"):
+        await tools._decide_publish_request_impl(runtime, other, uuid.UUID(request["id"]), True, "")  # pyright: ignore[reportPrivateUsage]
     asked = await tools._decide_publish_request_impl(  # pyright: ignore[reportPrivateUsage]
         runtime, decider, uuid.UUID(request["id"]), True, ""
     )
@@ -310,7 +327,7 @@ async def test_in_a_chat_turn_deciding_a_request_posts_its_card_for_the_admin_to
         )
 
     refused = await press("u1")
-    assert refused.say == "Only an admin can approve this. Ask an admin.", refused
+    assert refused.say == "Only the workflow's owner or an admin can decide this. Ask o1.", refused
     pressed = await press("a1")
     assert (
         pressed.say is None
