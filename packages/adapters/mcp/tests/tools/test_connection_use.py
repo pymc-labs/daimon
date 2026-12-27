@@ -455,13 +455,22 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
     assert "create_issue (changes things, ask first)" in shown, "with what each tool does"
 
 
-async def _routine(scene: Scene, owner: str, name: str = "Weekly report") -> uuid.UUID:
+async def _routine(
+    scene: Scene, owner: str, name: str = "Weekly report", *, destination: str = "channel"
+) -> uuid.UUID:
     async with scene.sessions.begin() as session:
         made = await create_routine(
             session, tenant_id=scene.turns.tenant.id, created_by_user_id=owner, agent_id=AGENT,
             agent_name="Analyst", cron_expr="0 9 * * 1", timezone_="UTC", trigger_message="Check",
             name=name, destination_kind="channel", destination_id="C1", channel_id="C1",
         )  # fmt: skip
+        if destination == "dm":
+            await session.execute(
+                text(
+                    "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
+                ),
+                {"id": made.id},
+            )
     return made.id
 
 
@@ -557,9 +566,12 @@ async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server
     assert scene.server.called == []
 
 
-async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(scene: Scene) -> None:
-    """An unattended job has nobody to answer the first-use question, even in a room."""
-    routine = await _routine(scene, "u-ana")
+@pytest.mark.parametrize("destination", ["dm", "channel"])
+async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
+    scene: Scene, destination: str
+) -> None:
+    """An unattended job names no waiting connection, whether alone or in a room."""
+    routine = await _routine(scene, "u-ana", destination=destination)
     async with scene.sessions.begin() as session:
         await set_routine_private(session, routine)
         await session.execute(
@@ -575,8 +587,65 @@ async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(scene: Sc
     async with _routine_run(scene, routine) as run:
         found = await connection_use.look(scene.turns.runtime, run)
         assert found.sources == []
+        shown = await scene.call("what_can_i_use", identity=run)
+        assert "tracker" not in shown.lower() and "wait" not in shown.lower(), shown
         with pytest.raises(ToolError, match="This is a private job"):
             await scene.call("use_tool", READ, identity=run)
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+    assert scene.server.called == []
+
+
+async def test_a_private_job_without_a_resolved_owner_never_opens_an_admin_ask(
+    scene: Scene,
+) -> None:
+    """A missing owner cannot turn a refused private call into an admin request."""
+    routine = await _routine(scene, "u-unlinked", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+
+    async with _routine_run(scene, routine) as run:
+        with pytest.raises(ToolError, match="This is a private job"):
+            await scene.call("use_tool", READ, identity=run)
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+    assert await _told(scene) == [], "no request is sent to an admin"
+    assert scene.server.called == []
+
+
+async def test_a_private_job_does_not_ask_if_a_connection_loses_its_yes_mid_call(
+    scene: Scene,
+) -> None:
+    """The core call gate resolves access again after the private list is built."""
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    await scene.allow()
+
+    async with _routine_run(scene, routine) as run:
+        found = await connection_use.look(scene.turns.runtime, run)
+        [source] = found.sources
+        await scene.disallow()
+        with pytest.raises(ToolError):
+            await source.call("list_issues", {}, "use_tool")
     async with scene.sessions() as session:
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
     assert scene.server.called == []

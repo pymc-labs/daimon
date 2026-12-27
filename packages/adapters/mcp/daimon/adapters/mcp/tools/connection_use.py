@@ -112,7 +112,9 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    caller = ByAgent(
+        asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn), private=private
+    )
 
     def using(reach: Reach) -> _Approved | None:
         only = None
@@ -129,7 +131,12 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         )  # fmt: skip
 
     async def by_name(wanted: str) -> Connection | Refused:
-        found = await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
+        # A private run may refuse a name, but must never leave a first-use ask for anyone.
+        found = (
+            use.find(wanted)
+            if private
+            else await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
+        )
         if isinstance(found, Refused):
             return Refused(missing) if private else found
         return using(found) or Refused(missing)

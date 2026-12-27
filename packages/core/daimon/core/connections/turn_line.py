@@ -131,7 +131,7 @@ async def routine_line(
         )
         place = of_routine(row, platform=platform, owner=owner and owner.account_id, held=held)
         turn = await owner_turn(session, place, agent_id)
-    return await connections_line(sessions, settings, turn)
+    return await connections_line(sessions, settings, turn, private=row.private)
 
 
 async def agent_chat_line(
