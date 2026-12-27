@@ -43,7 +43,7 @@ def create_may_have_started(error: ProviderError) -> bool:
     code = error.native_error_code or ""
     if code.startswith("http_4"):
         return False
-    if code == "http_503" and error.native_message:
+    if code == "http_503" and error.native_param == "error_body":
         return False
     return error.category not in {
         "invalid_request",

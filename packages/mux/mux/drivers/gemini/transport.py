@@ -664,7 +664,7 @@ def normalize_error(error: Exception) -> ProviderError:
         retryable=status == 429 or (status is not None and status >= 500),
         native_code="503" if status == 503 else None,
         native_error_code=http,
-        native_message=refusal_reason(error) if status == 503 else None,
+        native_param="error_body" if status == 503 and _error_payload(error) is not None else None,
         retry_after_s=bounded_retry_after(retry_delay(error)) if status == 429 else None,
     )
 

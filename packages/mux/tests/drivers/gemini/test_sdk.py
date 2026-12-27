@@ -730,6 +730,29 @@ async def test_a_refused_request_with_a_body_or_a_plain_read_keeps_no_reason(cal
         await client.aio.aclose()
 
 
+@pytest.mark.parametrize("body", [REFUSED_REOPEN, {"error": {"code": 503}}, None])
+async def test_a_503_create_labels_an_error_body_without_echoing_it(
+    body: dict[str, JsonValue] | None,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json=body) if body is not None else httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        with pytest.raises(ProviderError) as exc:
+            await SDKTransport(client).create(
+                {"agent": "antigravity-preview-05-2026", "input": "unquoted private prompt"}
+            )
+        assert exc.value.native_message is None
+        assert exc.value.native_param == ("error_body" if body is not None else None)
+        await client.aio.aclose()
+
+
 @pytest.mark.parametrize(
     "response",
     [

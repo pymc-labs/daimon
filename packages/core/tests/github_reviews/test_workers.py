@@ -80,9 +80,7 @@ async def test_a_run_answers_and_reports_its_cost_for_settlement(
         run("in_progress"),
         run("completed", usage={**USAGE, "total_thought_tokens": 1_000}, steps=SAID),
     ]
-    answer = await NeonWorker(google, poll_s=0.01).run(
-        replace(await order(sm), step=step)
-    )
+    answer = await NeonWorker(google, poll_s=0.01).run(replace(await order(sm), step=step))
     assert (answer.outcome, answer.text) == ("done", "Because."), "the last message is the answer"
     # 40,000 new at $3, 60,000 cached at $0.15 and 3,000 out at $15, per million.
     assert answer.cost.cost_usd == Decimal("0.174"), "thinking is output, cached input is cheaper"
@@ -143,9 +141,7 @@ async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
     google.reads["run-1"] = [run("completed", usage=USAGE, steps=SAID)]
-    answer = await NeonWorker(google, poll_s=0.01).run(
-        await order(sm, max_usd="0.10")
-    )
+    answer = await NeonWorker(google, poll_s=0.01).run(await order(sm, max_usd="0.10"))
     assert answer.outcome == "over_budget"
 
 
@@ -171,9 +167,7 @@ async def test_a_neon_worker_reattaches_without_creating_a_second_run(
         run("in_progress"),
         run("completed", usage=USAGE, steps=SAID),
     ]
-    answer = await NeonWorker(google, poll_s=0.01).resume(
-        await order(sm), "environment-1", "run-1"
-    )
+    answer = await NeonWorker(google, poll_s=0.01).resume(await order(sm), "environment-1", "run-1")
     assert (answer.outcome, answer.text, answer.cost.native_id) == ("done", "Because.", "run-1")
     assert not google.requests, "the existing provider run supplied the answer"
 
@@ -186,9 +180,7 @@ async def test_a_retryable_first_resume_read_keeps_the_live_run(
         ProviderError("overloaded", retryable=True),
         run("completed", usage=USAGE, steps=SAID),
     ]
-    answer = await NeonWorker(google, poll_s=0.01).resume(
-        await order(sm), "environment-1", "run-1"
-    )
+    answer = await NeonWorker(google, poll_s=0.01).resume(await order(sm), "environment-1", "run-1")
     assert (answer.outcome, answer.cost.native_id) == ("done", "run-1")
     assert not google.cancelled and not google.requests
 
@@ -197,9 +189,7 @@ async def test_a_gone_provider_run_is_estimated_without_starting_another(
     committing_sessionmaker: Sessions,
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
-    answer = await NeonWorker(google, poll_s=0.01).resume(
-        await order(sm), "environment-1", "gone"
-    )
+    answer = await NeonWorker(google, poll_s=0.01).resume(await order(sm), "environment-1", "gone")
     assert (answer.outcome, answer.cost.cost_usd, answer.cost.cost_estimated) == (
         "failed",
         Decimal(5),
@@ -246,7 +236,10 @@ async def test_outsider_text_gets_code_tool_but_no_network_or_files(
         (
             "create",
             ProviderError(
-                "overloaded", retryable=True, native_error_code="http_503", native_message="busy"
+                "overloaded",
+                retryable=True,
+                native_error_code="http_503",
+                native_param="error_body",
             ),
             True,
         ),
@@ -284,7 +277,10 @@ async def test_a_start_google_may_have_taken_is_not_free(
         (ProviderError("rate_limited", retryable=True, native_error_code="http_429"), False),
         (
             ProviderError(
-                "overloaded", retryable=True, native_error_code="http_503", native_message="busy"
+                "overloaded",
+                retryable=True,
+                native_error_code="http_503",
+                native_param="error_body",
             ),
             False,
         ),
@@ -375,9 +371,7 @@ async def test_shutdown_before_create_deletes_its_sandbox(
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await NeonWorker(google, poll_s=0.01).run(
-            replace(await order(sm), holds=holds)
-        )
+        await NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     assert google.requests == []
     assert google.deleted_environments == ["environment-1"]
 
@@ -471,8 +465,6 @@ async def test_failed_run_id_save_cancels_the_provider_run(
             raise RuntimeError("database refused save")
 
     with pytest.raises(RuntimeError, match="database refused save"):
-        await NeonWorker(google, poll_s=0.01).run(
-            replace(await order(sm), holds=holds)
-        )
+        await NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     assert google.cancelled == ["run-1"]
     assert google.deleted_environments == ["environment-1"]
