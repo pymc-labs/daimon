@@ -1918,7 +1918,7 @@ async def run(
     # Configure the JSON log chain BEFORE the first log line so structured output
     # takes effect for the whole process (OB-1; this entrypoint owns the call site
     # since 61 is unexecuted).
-    configure_logging(settings.log.level)
+    configure_logging(settings.log.level, process="scheduler")
     log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,

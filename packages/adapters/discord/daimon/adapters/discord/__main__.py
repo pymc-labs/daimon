@@ -152,7 +152,7 @@ async def main() -> None:
         return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
-    configure_logging(settings.log.level)
+    configure_logging(settings.log.level, process="discord")
     log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,

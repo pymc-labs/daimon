@@ -367,7 +367,7 @@ def create_mcp_app(
     # The JSON chain and stdlib redaction before the first log line (uvicorn
     # has configured its loggers by the time it calls this factory); without
     # it structlog's dev renderer prints rich tracebacks with frame locals.
-    configure_logging(effective_settings.log.level)
+    configure_logging(effective_settings.log.level, process="mcp")
     sentry_dsn = (
         effective_settings.sentry.dsn.get_secret_value() if effective_settings.sentry.dsn else None
     )

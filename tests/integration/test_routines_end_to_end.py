@@ -102,7 +102,7 @@ def _scheduler_settings_without_dotenv() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def isolate_scheduler_process_setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Keep the live scheduler path while leaving the pytest worker's hooks alone."""
-    monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level, *, process: None)
     monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
     monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
     with _scheduler_settings_without_dotenv():
