@@ -838,7 +838,10 @@ async def test_an_unavailable_card_edit_after_archiving_is_logged_as_overflow_fa
         await retire_orphaned_turns(runtime, now=_NOW)
 
     assert updated > 1
-    assert "slack.turn.orphan_overflow_failed" in [entry["event"] for entry in logs]
+    events = [entry["event"] for entry in logs]
+    assert "slack.turn.orphan_overflow_failed" in events
+    assert "slack.turn.orphan_answer_withheld" in events
+    assert "slack.turn.orphan_resumed" not in events
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 

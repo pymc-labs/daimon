@@ -926,6 +926,7 @@ async def _put_answer_on_card(
     for chunk, overflow in deliveries[1:]:
         try:
             if not await _may_post_recovered_overflow(runtime, row):
+                sweep.withheld.add(row.id)
                 if posted == 0:
                     await _retrying(
                         sweep,
@@ -939,7 +940,6 @@ async def _put_answer_on_card(
                             ),
                         ),
                     )
-                sweep.withheld.add(row.id)
                 break
             await _retrying(
                 sweep,
