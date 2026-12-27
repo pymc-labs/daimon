@@ -70,8 +70,10 @@ from daimon.core.turn.io import TurnEvent
 from daimon.testing import ma_agent, ma_environment, with_coordinator, with_hidden_capability
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma import MARouter
 from daimon.testing.settings_mock import bare_settings
+from daimon.testing.stopped_clock import stopped_clock
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -121,9 +123,15 @@ class _LiveStream(httpx.AsyncByteStream):
 
     def __init__(self) -> None:
         self.frames: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.waiting = asyncio.Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        while (frame := await self.frames.get()) is not None:
+        while True:
+            self.waiting.set()
+            frame = await self.frames.get()
+            self.waiting.clear()
+            if frame is None:
+                break
             yield frame
 
 
@@ -198,8 +206,10 @@ class FakeSession:
         self.calls: list[tuple[str, Any]] = []
         # Every read of the session's status or event list, to show nothing polls.
         self.reads = 0
+        self.read_started = asyncio.Event()
         # How many times the events stream was opened.
         self.opened = 0
+        self.stream_opened = asyncio.Event()
         # With `live`, the events stream stays open and delivers the log as it grows.
         self.live = False
         self.status = "idle"
@@ -336,6 +346,7 @@ class FakeSession:
 
     def _retrieve(self, _r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         self.reads += 1
+        self.read_started.set()
         body = self.model.model_dump(mode="json")
         if self.stale_status_reads > 0:
             self.stale_status_reads -= 1
@@ -350,6 +361,7 @@ class FakeSession:
         """A live connection, or (the default) one that closes at once: a stream that
         cannot be used, after which the caller reads the state again."""
         self.opened += 1
+        self.stream_opened.set()
         if not self.live:
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"")
         stream = _LiveStream()
@@ -369,6 +381,7 @@ class FakeSession:
 
     def _list(self, request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         self.reads += 1
+        self.read_started.set()
         params = request.url.params
         events = list(self.events)
         if self.stale_lists > 0:
@@ -1876,15 +1889,12 @@ async def _eventually(check: Callable[[], bool]) -> None:
 
 
 async def _reads_while_quiet(fake: FakeSession) -> int:
-    """How many session reads happen over a stretch many times the old poll gap, once
-    the read that follows the subscription is over."""
-    await _eventually(lambda: fake.opened > 0 and fake.reads > 0)
-    settled = -1
-    while settled != fake.reads:
-        settled = fake.reads
-        await asyncio.sleep(0.03)
-    await asyncio.sleep(0.1)
-    return fake.reads - settled
+    """Wait until the worker is parked on the live stream, after its initial reads."""
+    async with hang_limit("the worker to wait on the event stream"):
+        await fake.read_started.wait()
+        await fake.stream_opened.wait()
+        await fake.events.streams[-1].waiting.wait()
+    return fake.reads
 
 
 def _running_turn(fake: FakeSession) -> str:
@@ -1918,7 +1928,10 @@ async def test_the_worker_sleeps_on_the_event_stream_and_reads_only_on_news(
     worker = safety.watch_turn(
         runtime, _auth(), _SESSION, turn_event_id=boundary, rules_channel_id=None
     )
-    assert await _reads_while_quiet(fake) == 0
+    reads = await _reads_while_quiet(fake)
+    with stopped_clock() as clock:
+        await clock.advance(1)
+    assert fake.reads == reads, "a silent stream caused another session read"
 
     fake.status = "idle"
     _pause_now(fake)
@@ -2233,7 +2246,10 @@ async def test_await_turn_returns_on_what_the_agent_says_then_on_the_end(
     await _record(factory, _running_turn(fake))
 
     waiting = asyncio.create_task(_await_turn_impl(runtime, _auth(), _SESSION))
-    assert await _reads_while_quiet(fake) == 0, "a wait reads nothing until there is news"
+    reads = await _reads_while_quiet(fake)
+    with stopped_clock() as clock:
+        await clock.advance(1)
+    assert fake.reads == reads, "a wait reads nothing until there is news"
     assert not waiting.done()
     first = _say(fake, "Step 1 of 3 done")
     news = await asyncio.wait_for(waiting, timeout=5)
