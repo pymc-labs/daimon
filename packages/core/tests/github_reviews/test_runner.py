@@ -247,6 +247,45 @@ async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
     assert world.github.token_bodies[0]["repositories"] == ["model"], "one repository only"
 
 
+async def test_fixed_notice_logs_warning_without_model_text(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="notice",
+            payload={"body": "<details>"},
+            result_state="failed",
+            now=world.now,
+        )
+    with capture_logs() as logs:
+        await world.drain(runner)
+    safety = [entry for entry in logs if entry["event"] == "github_reviews.post_text"]
+    assert safety == [
+        {
+            "event": "github_reviews.post_text",
+            "ask_id": str(ask_id),
+            "step": "d",
+            "log_level": "warning",
+        }
+    ]
+    assert "I could not show this text safely on GitHub." in world.github.comments[100]
+
+
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     ask_id = await world.ask()
     editing = asyncio.Event()

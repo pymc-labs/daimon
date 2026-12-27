@@ -4,16 +4,32 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import pytest
+
 SOURCE = Path(__file__).resolve().parents[2] / "daimon/core/github_reviews"
-TEXT_ARGUMENT = {"post_review": 1, "answer": 1, "reply": 2, "comment": 1, "edit_comment": 1}
+TEXT_ARGUMENT = {
+    "post_review": (1, "payload"),
+    "answer": (1, "body"),
+    "reply": (2, "body"),
+    "comment": (1, "body"),
+    "edit_comment": (1, "body"),
+}
 
 
-def _calls() -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str]]]:
+def _argument(call: ast.Call, index: int, keyword: str) -> str:
+    if len(call.args) > index:
+        return ast.unparse(call.args[index])
+    value = next((item.value for item in call.keywords if item.arg == keyword), None)
+    return ast.unparse(value) if value is not None else "<missing>"
+
+
+def _calls(source: Path = SOURCE) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str]]]:
     sends: list[tuple[str, str, str, str]] = []
     say: list[tuple[str, str]] = []
-    for path in SOURCE.glob("*.py"):
+    for path in sorted(source.rglob("*.py")):
         tree = ast.parse(path.read_text())
 
         class Visit(ast.NodeVisitor):
@@ -33,20 +49,31 @@ def _calls() -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str]]]:
                 if isinstance(node.func, ast.Attribute):
                     method = node.func.attr
                     if method in TEXT_ARGUMENT:
+                        index, keyword = TEXT_ARGUMENT[method]
                         sends.append(
                             (
                                 self.file_name,
                                 self.owner,
                                 method,
-                                ast.unparse(node.args[TEXT_ARGUMENT[method]]),
+                                _argument(node, index, keyword),
                             )
                         )
                     if method == "_say":
-                        say.append((self.owner, ast.unparse(node.args[1])))
+                        say.append((self.owner, _argument(node, 1, "text")))
                 self.generic_visit(node)
 
-        Visit(path.name).visit(tree)
+        Visit(path.relative_to(source).as_posix()).visit(tree)
     return sends, say
+
+
+def _require_known(
+    found: Sequence[tuple[str, ...]], allowed: Mapping[tuple[str, ...], str], kind: str
+) -> None:
+    extra = Counter(found) - Counter(allowed.keys())
+    absent = Counter(allowed.keys()) - Counter(found)
+    assert not extra and not absent, (
+        f"{kind}: unreviewed {list(extra.elements())}; absent {list(absent.elements())}"
+    )
 
 
 def _called_in(file: str, owner: str) -> set[str]:
@@ -143,11 +170,24 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
             "f'No {what}: the pull request changed while I read it. Ask again when it settles.'",
         ): "Fixed words use only review or answer from ask.kind.",
     }
-    assert Counter(sends) == Counter(allowed_sends.keys())
-    assert Counter(say) == Counter(allowed_say.keys())
+    _require_known(sends, allowed_sends, "GitHub text sends")
+    _require_known(say, allowed_say, "trusted status callers")
     assert all(allowed_sends.values()) and all(allowed_say.values())
     assert {"request.payload", "flat.payload"} <= _called_in("runner.py", "_review")
     assert "publish.build_answer" in _called_in("runner.py", "_answer")
     assert "publish.finish_text" in _called_in("runner.py", "_post_saved")
     assert "finish_text" in _called_in("publish.py", "payload")
     assert "finish_text" in _called_in("publish.py", "build_answer")
+
+
+def test_nested_keyword_send_is_named_in_contract_failure(tmp_path: Path) -> None:
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "mod.py").write_text(
+        "async def probe(client, number, raw_text):\n"
+        "    await client.comment(number, body=raw_text)\n"
+    )
+    sends, _ = _calls(tmp_path)
+    assert sends == [("nested/mod.py", "probe", "comment", "raw_text")]
+    with pytest.raises(AssertionError, match=r"nested/mod\.py.*comment"):
+        _require_known(sends, {}, "GitHub text sends")
