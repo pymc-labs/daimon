@@ -25,10 +25,10 @@ from anthropic.types.beta.sessions import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections import connect
 from daimon.core.connections.access import reachable
-from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.calls import CallDeps, call
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
-from daimon.core.connections.model import Actor, Person
+from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
 from daimon.core.direct_messages import start_dm
 from daimon.core.github_credentials import decrypt_token
@@ -196,18 +196,22 @@ class _Left:
     connections: list[str]
     shares: list[str]
     usable: list[str]
-    """What the presser uses without a question."""
+    """What the presser's own tools use without a question."""
     goes_on: list[tuple[uuid.UUID, str | None, str | None]]
 
 
 async def _left(chat: ConnectChat, who: Who) -> _Left:
     person, sessions = chat.person(who), chat.deps.upstream.sessions
-    mine = await reachable(sessions, person, now=chat.deps.upstream.clock())
+    usable = list[str]()
+    for reach in await reachable(sessions, person, now=chat.deps.upstream.clock()):
+        used = await call(chat.deps, person, reach.connection.key, "find_bug", {}, via="use_tool")
+        if not isinstance(used, Refused):
+            usable.append(reach.connection.name)
     async with sessions() as session:
         return _Left(
             [c.name for c in await store.list_connections(session, tenant_id=person.tenant_id)],
             [s.audience for s in await store.list_shares(session, tenant_id=person.tenant_id)],
-            [reach.connection.name for reach in mine if not reach.needs_yes],
+            usable,
             await ready_turns(session),
         )
 
