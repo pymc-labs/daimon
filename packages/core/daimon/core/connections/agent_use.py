@@ -879,6 +879,28 @@ async def shown_in(
     return here, TRY_AGAIN if room.kind == "unreadable" else ROOM_LIST
 
 
+async def outsiders_may_read(
+    sessions: Sessions, place: CallPlace, now: datetime, *, page: RoomKind | None = None
+) -> bool:
+    """Whether people from outside read the room, or nobody can say: held to its channel or not."""
+    return (await room_at(sessions, place, now, page=page)).kind in ("outsiders", "unreadable")
+
+
+async def usable_in_room(
+    sessions: Sessions, settings: Settings, turn: AgentTurn, *, now: datetime
+) -> frozenset[uuid.UUID] | None:
+    """The connections a refusal may name where the turn is. None where nothing is hidden. Where
+    people from outside read, or nobody can say, only those usable there."""
+    if not await outsiders_may_read(sessions, turn.place, now, page=turn.page):
+        return None
+    use = await agent_use(sessions, settings, turn, now=now)
+    return (
+        frozenset()
+        if isinstance(use, Refused)
+        else frozenset(reach.connection.id for reach in use.usable)
+    )
+
+
 async def room_at(
     sessions: Sessions, place: CallPlace, now: datetime, *, page: RoomKind | None = None
 ) -> Room:
@@ -927,12 +949,14 @@ __all__ = [
     "for_yes",
     "named_for_yes",
     "own_turn",
+    "outsiders_may_read",
     "owner_turn",
     "pick",
     "room_at",
     "room_of",
     "shown_in",
     "turn_of",
+    "usable_in_room",
     "turn_on_record",
     "who_has",
 ]

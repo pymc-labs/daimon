@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated
 
 import httpx
@@ -36,6 +37,7 @@ from daimon.core.connections.agent_use import (
     UNKNOWN,
     agent_use,
     ask_in_person,
+    outsiders_may_read,
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
@@ -231,7 +233,18 @@ async def _asker(
         raise ToolError(_NOT_HERE)
     if (asking := await live_asker(runtime, auth)) is not None:
         turn, person = asking.turn, asking.turn.person
-        if turn.place.held is not None and not opening:
+        if not opening and (
+            turn.place.held is not None
+            or (
+                card is not None
+                and await outsiders_may_read(
+                    runtime.session_factory,
+                    turn.place,
+                    datetime.now(UTC),
+                    page=turn.page,
+                )
+            )
+        ):
             raise ToolError(ONLY_THIS_HERE)
         there = turn.asks or (opening and turn.present)
         if person is None or not there or person.account_id != auth.account_id:

@@ -26,6 +26,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import usable_here
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
 from daimon.adapters.mcp.tools.discord import (
     _post_credential_button_impl,  # pyright: ignore[reportPrivateUsage]
@@ -713,7 +714,13 @@ async def _watch_server_url(
     reached = await reached_by(
         runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
     )
-    attached = [item for item in usable_by(ma_agent, reached) if item.name == server]
+    here = await usable_here(runtime, auth)
+    attached = [
+        item
+        for item in usable_by(ma_agent, reached)
+        if item.name == server
+        and (here is None or item.connection is None or item.connection.id in here)
+    ]
     if len(attached) != 1 or server == DAIMON_SERVER_NAME:
         raise ToolError("This agent has no such server. Ask me to list its servers.")
     return ascii_mcp_url(attached[0].address), ma_agent

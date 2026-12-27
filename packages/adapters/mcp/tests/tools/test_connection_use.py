@@ -1696,3 +1696,23 @@ async def test_a_connections_error_answer_stays_an_error_in_the_result_daimon_au
     answered = await connection_tools.run(Source(), "find", {}, None)  # type: ignore[arg-type]
     assert answered.is_error is True
     assert answered.to_mcp_result().is_error is True
+
+
+async def test_a_room_people_from_outside_read_has_no_card_but_for_opening_and_closing(
+    scene: Scene,
+) -> None:
+    """Where no turn is held to its channel, the room is the same one."""
+    await scene.turns.turn(dm=False)
+    async with scene.sessions.begin() as session:
+        await mark_channel_shared(
+            session, tenant_id=scene.turns.tenant.id, platform="discord", channel_id="C1",
+            source="platform",
+        )  # fmt: skip
+    for tool, sent in (
+        ("change_connection", {"connection": "Tracker", "paused": True}),
+        ("remove_connection", {"connection": "Tracker"}),
+        ("share_connection", {"connection": "Tracker", "everyone": True}),
+    ):
+        with pytest.raises(ToolError, match=openings.ONLY_THIS_HERE):
+            await scene.call(tool, sent, identity=scene.identity("hosted", **ADMIN))
+    assert scene.posted == [] and not (await scene.connection()).paused

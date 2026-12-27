@@ -20,7 +20,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
 from daimon.core.connections import manage, openings, views
 from daimon.core.connections.access import Sessions, agent_share_refusal, shares_of
-from daimon.core.connections.agent_use import AgentTurn
+from daimon.core.connections.agent_use import AgentTurn, outsiders_may_read
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     MESSAGE_LABELS,
@@ -115,9 +115,11 @@ class _Reading:
         client: AsyncAnthropic | None,
         actor: Actor,
         turn: AgentTurn | None,
+        *,
+        outsiders: bool = False,
     ) -> None:
         self.sessions, self.identity, self.client, self.actor = sessions, identity, client, actor
-        self.turn, self.held = turn, turn is not None and turn.place.held is not None
+        self.turn, self.held = turn, outsiders
         self.tenant_id, self.platform = actor.person.tenant_id, actor.person.platform or ""
 
     async def managed(self, name: str, *, quiet: bool = False) -> ConnectionRow | Refused:
@@ -353,12 +355,17 @@ async def manage_card(
 ) -> ConnectionCard | Refused:
     """The card for one call of a tool that manages connections, for the person who asks in
     `turn`, or why there is none. A connection they do not see gets the answer of one that is not
-    there. Where the turn is held to its channel, as people from outside read it, only opening and
+    there. Where people from outside read the room, or nobody can say who does, only opening and
     closing a connection there has a card."""
-    if turn is not None and turn.place.held is not None and call.tool_name != "change_connection":
+    outsiders = turn is not None and await outsiders_may_read(
+        sessions, turn.place, datetime.now(UTC), page=turn.page
+    )
+    if outsiders and call.tool_name != "change_connection":
         return Refused(openings.ONLY_THIS_HERE)
     try:
-        card = await _written(_Reading(sessions, identity, client, actor, turn), call)
+        card = await _written(
+            _Reading(sessions, identity, client, actor, turn, outsiders=outsiders), call
+        )
     except ValidationError:
         return Refused(UNREADABLE)
     if isinstance(card, ConnectionCard) and len(headline_words(card.note)) > CHANGE_VALUES_LIMIT:

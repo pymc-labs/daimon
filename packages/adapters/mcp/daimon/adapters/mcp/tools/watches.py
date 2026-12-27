@@ -24,6 +24,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.adapters.mcp.tools._channel_policy import require_dm_grant, require_dm_recipient_allowed
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import usable_here
 from daimon.adapters.mcp.tools.artifacts import create_page_watch
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
@@ -810,7 +811,12 @@ async def create_mcp_watch(
         reached = await reached_by(
             runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
         )
-        held = usable_by(agent, reached)
+        here = await usable_here(runtime, auth)
+        held = [
+            item
+            for item in usable_by(agent, reached)
+            if here is None or item.connection is None or item.connection.id in here
+        ]
         if server.lower().startswith("https://"):
             named = [item for item in held if same_ascii_mcp_url(item.address, server)]
         else:

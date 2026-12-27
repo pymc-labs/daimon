@@ -149,6 +149,7 @@ def _calling(name: str) -> set[str]:
 #: Who asks what an agent may use. The first four are held against the tables below; a step's
 #: call is in `workflows/test_connected.py`, the tools in the MCP adapter's own tests.
 CALLERS = {
+    "core/connections/agent_use.py",
     "core/connections/calls.py",
     "core/connections/agent_safety.py",
     "core/connections/turn_line.py",
