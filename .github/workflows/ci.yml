@@ -746,7 +746,7 @@ jobs:
   # Collect-only, so it needs no database: every sharded suite's legs together
   # must collect exactly what the suite collects unsharded, each test file in
   # exactly one leg. Reads the matrices of every job that loads the shard
-  # plugin (pytest-db, pytest-discord), so a new leg is checked as added.
+  # plugin (pytest-db, pytest-db-settled, pytest-discord), so a new leg is checked as added.
   shard-check:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'shard-check')
