@@ -41,9 +41,10 @@ from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
+from daimon.core.stores import agent_backends, selfhosted_catalog, selfhosted_memory
 from daimon.core.stores import agent_memory_stores as bindings
-from daimon.core.stores import selfhosted_catalog, selfhosted_memory
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.domain import HostRule
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -338,6 +339,33 @@ async def test_an_agent_stamped_as_a_reader_is_never_converted(
         assert ((await record).spec.metadata or {}).get(MA_METADATA_KEY_READER_OF) == "hash", (
             "the record stays where it was"
         )
+
+
+async def test_an_agent_held_to_hosts_is_not_converted(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The new record could not keep the rule, so the agent stays as it is."""
+    tenant = await make_tenant(db_session)
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma1"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="analyst",
+        preview_digest="p",
+        model="gateway/a",
+        hosts=HostRule(no_retention=True),
+    )
+    await db_session.commit()
+    router = MARouter()  # No archive route: archiving the source would fail loudly.
+    router.add_agent_list(ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id))
+    with pytest.raises(UserFacingError, match="only runs on the hosts chosen for it"):
+        await _to_daimon(db_session_factory, router, tenant.id, None)
+    with pytest.raises(ProviderError):
+        await SelfHostedAgents(db_session_factory).resolve(owned_scope(tenant.id, None), "analyst")
 
 
 def _skill_zip(name: str) -> bytes:
