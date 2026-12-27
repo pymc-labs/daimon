@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
@@ -42,6 +42,20 @@ GONE: Final = "This connection is gone. Ask an admin."
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 #: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
+
+
+#: The private messages Connections sends (`messages`): to the admins picked for the kind, and
+#: to the person they are about.
+AdminKind = Literal["share", "review", "ownerless"]
+PersonalKind = Literal["answers", "routines"]
+MessageKind = AdminKind | PersonalKind
+MESSAGE_LABELS: Final[dict[MessageKind, str]] = {
+    "share": "Share requests",
+    "review": "New and changed tools",
+    "ownerless": "Tasks with no owner",
+    "answers": "Answers to your requests",
+    "routines": "Your routines, watches and workflows",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,20 +106,19 @@ class Waiting:
     """An admin has to decide; `request` is theirs to find."""
 
     request: ConnectionRequestRow
-    text: str = (
-        "Waiting for an admin. An admin gets a private message to decide it, "
-        "and you get one with the decision."
-    )
+    text: str = "Waiting for an admin. An admin can approve it in the web app or by asking Daimon."
 
 
 @dataclass(frozen=True, slots=True)
 class Refused:
     """Nothing changed. `text` is plain words and ends with a next step. `again` says a later
-    try may get past it, `sent` that a change went out and may have happened."""
+    try may get past it, `sent` that a change went out and may have happened, `notice` that it is
+    an answer to show only the presser, not a refusal."""
 
     text: str
     again: bool = field(default=False, compare=False)
     sent: bool = field(default=False, compare=False)
+    notice: bool = field(default=False, compare=False)
 
 
 Outcome = Done | Waiting | Refused
@@ -216,6 +229,7 @@ class Offered:
 __all__ = [
     "ADMIN_ONLY",
     "Actor",
+    "AdminKind",
     "Audience",
     "Decided",
     "Deps",
@@ -223,11 +237,14 @@ __all__ = [
     "GONE",
     "KEYS_OFF",
     "Level",
+    "MESSAGE_LABELS",
+    "MessageKind",
     "NOT_YOURS",
     "Offered",
     "Outcome",
     "RETRY_AFTER",
     "Person",
+    "PersonalKind",
     "Reach",
     "Refused",
     "ShareState",

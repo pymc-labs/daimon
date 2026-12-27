@@ -130,3 +130,14 @@ export type ConnectionCall = { id: string; at: string; person: Ref | null; agent
 
 /** `GET /api/agents/{id}/shares`: who an agent is shared with, or why it cannot be. */
 export type AgentShares = { shares: Share[]; refusal: string | null }
+
+// Messages: which private messages about connections a person gets, and who gets the ones admins pick. `GET /messages`.
+export type MessageKind = "share" | "review" | "ownerless" | "answers" | "routines"
+export type MessageSettings = {
+  /** False where the workspace allows no private messages: nothing to show. */
+  available: boolean
+  /** A kind the person can switch; `shown` is false for an admin kind they are not picked for. */
+  mine: { kind: MessageKind; label: string; on: boolean; shown: boolean }[]
+  /** Who gets each admin kind: only an admin sees it. `off` is a person who turned it off. */
+  who: { kind: MessageKind; label: string; people: { id: string; name: string; off: boolean }[] }[] | null
+}

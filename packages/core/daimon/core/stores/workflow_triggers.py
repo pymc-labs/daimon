@@ -649,7 +649,8 @@ async def claim_accepted_events(
     rows = await session.execute(
         select(WorkflowTriggerEvent, WorkflowTrigger)
         .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerEvent.trigger_id)
-        .where(WorkflowTriggerEvent.status == "accepted", *one)
+        .join(Tenant, Tenant.id == WorkflowTrigger.tenant_id)
+        .where(WorkflowTriggerEvent.status == "accepted", Tenant.archived_at.is_(None), *one)
         .order_by(WorkflowTriggerEvent.received_at)
         .limit(limit)
         .with_for_update(of=WorkflowTriggerEvent, skip_locked=True)

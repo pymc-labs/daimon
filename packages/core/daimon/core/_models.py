@@ -8922,9 +8922,8 @@ class ConnectionShare(Base):
     """Who may reach a connection, or an agent: everyone, one person or a Space. A share
     waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
     agent, not a column of any table. A share to a Space that no longer exists grants
-    nothing, until a Space of that name returns. `told_at` is when the person an approved
-    share names was told; `retry_at` holds back the next try. Erasure, and leaving the
-    workspace, delete the shares made to a person."""
+    nothing, until a Space of that name returns. `told_at` and `retry_at` are unused. Erasure,
+    and leaving the workspace, delete the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
@@ -9024,9 +9023,8 @@ class ConnectionRequest(Base):
     new skills. `requested_by` is NULL when Daimon raised it (tools,
     skills). At most one is open per connection, kind and share. A declined share request keeps
     its row with `share_id` cleared, so the requester is still told. `retry_at` holds back a card
-    or an answer that could not go out yet; `no_admin_at` is when the requester was told no admin
-    could get the card. Erasure deletes the account's open requests and clears the chat user id
-    from the rest."""
+    or an answer that could not go out yet; `no_admin_at` is unused. Erasure deletes the
+    account's open requests and clears the chat user id from the rest."""
 
     __tablename__ = "connection_requests"
     __table_args__ = (
@@ -9127,16 +9125,39 @@ class ConnectionConsent(Base):
     allowed_at: Mapped[TsNow]
 
 
+#: The private messages a person may choose to get. Admins pick who gets the first three; the last
+#: two reach the person they are about unless that person turned them off.
+MESSAGE_KINDS: Final = ("share", "review", "ownerless", "answers", "routines")
+
+
+class MessageChoice(Base):
+    """One person's setting for one kind of private message Daimon may send them: `picked_at`
+    since when an admin has them get it (what came up before is not sent to them), `off` where
+    they turned it off themselves, which wins. A row with neither is deleted. Other kinds of
+    message can join `kind` later. The person's erasure deletes theirs."""
+
+    __tablename__ = "message_choices"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "kind", name="pk_message_choices"),
+        Index("ix_message_choices_kind", "tenant_id", "kind"),
+        _one_of("kind", MESSAGE_KINDS, "message_choices"),
+    )
+
+    account_id: Mapped[AccountFK]
+    kind: Mapped[str]
+    tenant_id: Mapped[TenantFK]
+    picked_at: Mapped[datetime | None]
+    off: Mapped[FalseFlag]
+    updated_at: Mapped[TsNowOnUpdate]
+
+
 class ConnectionMove(Base):
     """A server an agent had that became a connection. `agent_id` is the Managed Agents id, `name`
     and `url` what the agent had. `entry` is the server and its tool settings as its definition
     held them, to put back; empty for an operator's server that was never in it. `safety` is what
     the agent's tool rules and the operator's tool safety said of it. `connection_id` holds its
     key, or people's sign-ins where it had no key; `own_connection_id` the sign-ins beside a key.
-    `needs` is what an admin has to do: the server has no `https` address, or its key has to be
-    entered again. `stopped` names the routines, watches and workflows that used it for someone
-    who may not use the connection. `told_at` is when the admins' message was claimed and
-    `retry_at` stays until it went out (a claim not sent in time is claimed again)."""
+    `stopped`, `needs`, `told_at` and `retry_at` are unused and go with the move."""
 
     __tablename__ = "connection_moves"
     __table_args__ = (
@@ -9172,10 +9193,9 @@ RUN_ASK_STATES: Final = ("pending", "allowed", "declined", "failed")
 class ConnectionRunAsk(Base):
     """A routine, watch or workflow that was refused a connection for want of its owner's yes
     (`pending`: the owner is asked once), that its owner allowed (`allowed`), whose owner said
-    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner or,
-    with none, the admins are told once). `carded_at`
-    is when that message was claimed; the row outlives its owner's account, which leaves
-    `account_id` empty. It ends with the task or the connection."""
+    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner is
+    told once). `carded_at` is when that message was claimed; the row outlives its owner's
+    account, which leaves `account_id` empty. It ends with the task or the connection."""
 
     __tablename__ = "connection_run_asks"
     __table_args__ = (

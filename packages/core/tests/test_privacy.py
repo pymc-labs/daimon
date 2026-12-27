@@ -1150,6 +1150,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "connection_requests": "connection_requests",
         "connection_shares": "connection_shares",
         "connection_consents": "connection_consents",
+        "message_choices": "message_choices",
     }
 
     uncovered = report_fields - set(mapping.keys())

@@ -27,6 +27,7 @@ from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
 )
+from daimon.adapters.mcp.tools.connection_messages import register_connection_message_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.adapters.mcp.tools.connections import (
     YOUR_OWN,
@@ -202,6 +203,7 @@ class Scene:
         register_connection_use_tools(mcp, runtime)
         register_connection_chat_tools(mcp, runtime)
         register_connection_form_tools(mcp, runtime)
+        register_connection_message_tools(mcp, runtime)
         mcp.add_transform(AgentChatAwareBM25SearchTransform())
         mcp.add_middleware(_As(edge, identity or self.identity(), harness))
         sent = arguments or {}
@@ -655,20 +657,19 @@ async def _lose_share(scene: Scene) -> None:
 
 @pytest.mark.parametrize(
     ("loss", "told"),
-    [(_leave_workspace, "u-ana"), (_lose_share, "u-ben")],
+    [(_leave_workspace, None), (_lose_share, "u-ben")],
     ids=["left_the_workspace", "share_lost"],
 )
-async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_who_can_help(
-    scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str
+async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_its_owner_alone(
+    scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str | None
 ) -> None:
-    """Claim 5: once the owner is erased or has left, the admins hear which routine lost which
-    connection, once; when only the share ended, its owner hears it, and the run still cannot
-    use the connection."""
+    """Claim 5: when only the share ended, the owner hears once which routine lost which
+    connection; once the owner has left, nobody is messaged. Either way the run cannot use it."""
     routine, _ = await _owned_by_ben(scene)
     await loss(scene)
     await _runs_without_its_yes(scene, routine)
     message = "🔐 Weekly report cannot use Tracker any more"
-    assert await _told(scene) == [(told, message)]
+    assert await _told(scene) == ([(told, message)] if told else [])
     await _runs_without_its_yes(scene, routine)
     assert await _told(scene) == [], "nobody is told twice"
 
@@ -830,6 +831,7 @@ async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
             "connection": "Tracker", "tools": {"list_issues": "ask", "create_issue": "full"},
         },
         "decide_connection_request": {"requests": [str(asked.id)], "approve": True},
+        "pick_message_admins": {"kind": "share", "people": ["77"]},
         "share_agent": {"everyone": True} | agent,
     }  # fmt: skip
 
@@ -947,6 +949,10 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
             "Share Wiki with everyone here.",
             "Asked by: the person with the user id 77.",
             nobody,
+        ],
+        "pick_message_admins": [
+            "Change who gets messages about share requests?",
+            "They get these by private message: the person with the user id 77.",
         ],
         "share_agent": [
             "Share the agent Analyst?",

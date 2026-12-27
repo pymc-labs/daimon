@@ -23,8 +23,10 @@ from daimon.core.connections import inbox, requests, views
 from daimon.core.connections.access import Sessions, agent_share_refusal, shares_of
 from daimon.core.connections.model import (
     ADMIN_ONLY,
+    MESSAGE_LABELS,
     NOT_YOURS,
     Actor,
+    AdminKind,
     Refused,
     manages,
 )
@@ -47,6 +49,7 @@ WHICH_AGENT: Final = (
 NO_SPACE: Final = "No Space has that name. Check the name."
 NOTHING_NAMED: Final = "Say what to change: skills, paused or outside."
 CHOOSE: Final = "Choose who to share with."
+WHICH_ADMINS: Final = "Say which admins."
 _WAITS: Final = "An admin decides it before it applies."
 _FROM_A_CODING_TOOL: Final = "They can use it from their coding tool."
 _OUTSIDE: Final = (
@@ -96,6 +99,12 @@ class _Decide(_Input):
     requests: tuple[uuid.UUID, ...]
     approve: bool
     skills: SkillsMode | None = None
+
+
+class _PickAdmins(_Input):
+    kind: AdminKind
+    people: tuple[str, ...]
+    stop: bool = False
 
 
 class _ShareAgent(_Audience):
@@ -384,6 +393,22 @@ async def _share_agent(on: _Reading, sent: _ShareAgent) -> ConnectionCard | Refu
     )
 
 
+async def _pick_admins(on: _Reading, sent: _PickAdmins) -> ConnectionCard | Refused:
+    if not on.actor.admin:
+        return Refused(ADMIN_ONLY)
+    if not sent.people:
+        return Refused(WHICH_ADMINS)
+    if not all(can_name(on.platform, person) for person in sent.people):
+        return Refused(UNREADABLE)
+    label = MESSAGE_LABELS[sent.kind]
+    says = "They stop getting these" if sent.stop else "They get these by private message"
+    return _card(
+        f"Change who gets messages about {label[:1].lower()}{label[1:]}?",
+        f"{label}: not changed",
+        [f"{says}: {', '.join(await on.people(sent.people))}."],
+    )
+
+
 async def _written(on: _Reading, call: ToolCall) -> ConnectionCard | Refused:
     match call.tool_name:
         case "change_connection":
@@ -396,6 +421,8 @@ async def _written(on: _Reading, call: ToolCall) -> ConnectionCard | Refused:
             return await _review(on, _Review.model_validate(call.input))
         case "decide_connection_request":
             return await _decide(on, _Decide.model_validate(call.input))
+        case "pick_message_admins":
+            return await _pick_admins(on, _PickAdmins.model_validate(call.input))
         case "share_agent":
             return await _share_agent(on, _ShareAgent.model_validate(call.input))
         case _:
@@ -420,4 +447,4 @@ async def manage_card(
     return card
 
 
-__all__ = ["CHOOSE", "NOTHING_NAMED", "NO_SPACE", "TOO_LONG", "manage_card"]
+__all__ = ["CHOOSE", "NOTHING_NAMED", "NO_SPACE", "TOO_LONG", "WHICH_ADMINS", "manage_card"]

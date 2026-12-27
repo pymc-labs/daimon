@@ -212,8 +212,8 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
     if client is None or not channel_id or not message_ts:
         return
 
-    async def say(text: str) -> None:
-        await post_ephemeral(client, channel_id=channel_id, user_id=user_id, text=text, error=True)
+    async def say(text: str, *, error: bool = True) -> None:
+        await post_ephemeral(client, channel_id=channel_id, user_id=user_id, text=text, error=error)
 
     try:
         parsed = chat_cards.parse_custom_id(custom_id)
@@ -236,7 +236,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
         await say(chat_cards.UNAVAILABLE)
         return
     if isinstance(pressed, Refused):
-        await say(pressed.text)
+        await say(pressed.text, error=not pressed.notice)
         return
     try:
         await client.chat_update(  # pyright: ignore[reportUnknownMemberType]

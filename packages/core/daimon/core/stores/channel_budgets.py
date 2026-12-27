@@ -15,6 +15,7 @@ from typing import Any, cast
 from daimon.core._models import ChannelBudget
 from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import BudgetOnLimit, BudgetWindow, ChannelBudgetRow
+from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
@@ -62,7 +63,9 @@ async def list_alert_budgets(session: AsyncSession, *, platform: str) -> list[Ch
     """Every tenant's alert-only budgets on `platform`, for the alert poller."""
     rows = await session.scalars(
         select(ChannelBudget).where(
-            ChannelBudget.platform == platform, ChannelBudget.on_limit == "alert"
+            ChannelBudget.platform == platform,
+            ChannelBudget.on_limit == "alert",
+            ChannelBudget.tenant_id.in_(live_tenant_ids()),
         )
     )
     return [ChannelBudgetRow.model_validate(row) for row in rows]

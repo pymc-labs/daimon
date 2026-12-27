@@ -1,0 +1,37 @@
+{
+  "description": [
+    "Choose which admins get a kind of private message about connections. Admin only. Nobody",
+    "gets these until picked, and an admin who turned a kind off stays without it."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "kind": {
+        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner).",
+        "enum": [
+          "share",
+          "review",
+          "ownerless"
+        ],
+        "type": "string"
+      },
+      "people": {
+        "description": "The admins, named as in share_connection.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "stop": {
+        "default": false,
+        "description": "True for these admins to stop getting it.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "kind",
+      "people"
+    ],
+    "type": "object"
+  }
+}

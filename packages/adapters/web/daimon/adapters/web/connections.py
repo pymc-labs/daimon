@@ -12,7 +12,7 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from functools import cache
+from functools import cache, partial
 from typing import Annotated, Literal
 
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -321,6 +321,46 @@ def _refusal(text: str) -> HTTPException:
     return HTTPException(status_code=_status(text), detail=text)
 
 
+async def asker_of(runtime: WebRuntime, caller: WebCaller) -> Actor:
+    """Who asks, read fresh for this request: an admin holds `integrations.manage`."""
+    async with runtime.sessionmaker() as db:
+        tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
+        principal = await caller.principal(db)
+    person = Person(
+        tenant_id=caller.person.tenant_id,
+        account_id=caller.person.account_id,
+        platform=principal.platform,
+        platform_user_id=principal.external_id,
+        workspace_id=tenant.external_id if tenant is not None else None,
+    )
+    return Actor(person, admin="integrations.manage" in caller.capabilities)
+
+
+async def settled(
+    runtime: WebRuntime, actor: Actor, action: str, outcome: Outcome | Decided
+) -> Done | Waiting | Decided:
+    """Record the write, then answer a refusal as its status. `action` is a fixed code."""
+    result = (
+        "refused"
+        if isinstance(outcome, Refused)
+        else "waiting"
+        if isinstance(outcome, Waiting)
+        else "done"
+    )
+    await record_panel_write(
+        runtime.sessionmaker,
+        tenant_id=actor.person.tenant_id,
+        platform=actor.person.platform,
+        platform_user_id=actor.person.platform_user_id,
+        op="connection_change",
+        outcome="denied" if result == "refused" else "allowed",
+        reason=f"{action}:{result}",
+    )
+    if isinstance(outcome, Refused):
+        raise _refusal(outcome.text)
+    return outcome
+
+
 def _bare(text: str) -> str:
     """A card's words without the emoji they start with in chat."""
     return re.sub(r"^\W+", "", text)
@@ -386,19 +426,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     base = "/api/integrations/connections"
 
-    async def asker(caller: WebCaller) -> Actor:
-        """Who asks, read fresh for this request: an admin holds `integrations.manage`."""
-        async with runtime.sessionmaker() as db:
-            tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
-            principal = await caller.principal(db)
-        person = Person(
-            tenant_id=caller.person.tenant_id,
-            account_id=caller.person.account_id,
-            platform=principal.platform,
-            platform_user_id=principal.external_id,
-            workspace_id=tenant.external_id if tenant is not None else None,
-        )
-        return Actor(person, admin="integrations.manage" in caller.capabilities)
+    asker, settle = partial(asker_of, runtime), partial(settled, runtime)
 
     async def names(tenant_id: uuid.UUID, *accounts: uuid.UUID | None) -> _Names:
         """The names of the people the answer mentions: those who joined the web app by the
@@ -414,30 +442,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
             named = (await space_ids(db, tenant_id=tenant_id)).named
         return _Names(people, {id_: label for label, id_ in named.items()})
-
-    async def settle(
-        actor: Actor, action: str, outcome: Outcome | Decided
-    ) -> Done | Waiting | Decided:
-        """Record the write, then answer a refusal as its status. `action` is a fixed code."""
-        result = (
-            "refused"
-            if isinstance(outcome, Refused)
-            else "waiting"
-            if isinstance(outcome, Waiting)
-            else "done"
-        )
-        await record_panel_write(
-            runtime.sessionmaker,
-            tenant_id=actor.person.tenant_id,
-            platform=actor.person.platform,
-            platform_user_id=actor.person.platform_user_id,
-            op="connection_change",
-            outcome="denied" if result == "refused" else "allowed",
-            reason=f"{action}:{result}",
-        )
-        if isinstance(outcome, Refused):
-            raise _refusal(outcome.text)
-        return outcome
 
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
         found = await views.detail(deps(), actor, connection_id)

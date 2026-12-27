@@ -130,6 +130,8 @@ async def list_all_once(
     """
     stored = 0
     for tenant in await list_tenants_by_platform(sessionmaker, platform="teams"):
+        if tenant.archived_at is not None:
+            continue  # an archived organisation is not listed, whatever installs it still holds
         async with sessionmaker() as session:
             teams = await list_teams_installations(session, tenant_id=tenant.id)
         for position, team in enumerate(teams):

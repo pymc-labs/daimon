@@ -219,6 +219,7 @@ from daimon.core.turn_origin import (
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue, TurnTicket
+from daimon.core.workspace_admission import AllowedWorkspaces
 from microsoft_teams.api import (
     Account,
     AdaptiveCardInvokeActivity,
@@ -702,9 +703,14 @@ class TeamsApp:
                 delay = min(delay * 2, _RECOVERY_MAX_RETRY_DELAY_S)
         if self._teams.enabled:
             await self._reclaim()
-            if self._catch_up is not None:
+            if self._catch_up is not None and not await self._refused_now():
                 # After the reclaim, so a row a predecessor held is replayed, not claimed anew.
                 self.spawn(self._catch_up.run(), name="teams.restart-catch-up")
+
+    async def _refused_now(self) -> bool:
+        """The one check for anything handled without an inbound activity of its own: a
+        restart's replays, a reclaim, Graph's notices. See `TeamInstalls.refused_now`."""
+        return self._installs is not None and await self._installs.refused_now()
 
     async def _reclaim(self) -> None:
         """Replay what an exited process admitted but never handled, oldest first per chat.
@@ -713,6 +719,8 @@ class TeamsApp:
         keep their order, but a message sent since may still run before them.
         A failed pass leaves the rows for the next one.
         """
+        if await self._refused_now():
+            return
         try:
             reclaimed = await self._admissions.reclaim(now=datetime.now(UTC))
         except _DB_ERRORS as exc:
@@ -772,6 +780,8 @@ class TeamsApp:
 
         A message the fence did hold (its turn started) stays done, never rerun.
         """
+        if await self._refused_now():
+            return
         unfenced, self._unfenced = self._unfenced, []
         if not unfenced:
             return
@@ -937,6 +947,7 @@ class TeamsApp:
             signup_credit=settings.billing.signup_credit,
             settings=settings,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
+            allowed=AllowedWorkspaces.of(settings),
         )
 
     async def drain(self, timeout: float) -> None:
@@ -1059,6 +1070,8 @@ class TeamsApp:
         notice answered 202, and the caller moves its watermark past it, so the
         next boot's reclaim runs it.
         """
+        if await self._refused_now():
+            return  # the list refuses this organisation: Graph's notices are not handled either
         source = GraphSource.of_subscription(channel)
         parsed = self._parse_graph(message, source, mentions=mentions)
         if self.draining:
@@ -1080,6 +1093,8 @@ class TeamsApp:
         run in order, as a predecessor's reclaimed ones do. Nothing is read once
         draining; the next boot reads again.
         """
+        if await self._refused_now():
+            return  # the list refuses this organisation: a restart replays nothing for it
         fresh: list[TeamsInbound] = []
         try:
             for message in messages:

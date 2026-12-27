@@ -225,10 +225,12 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "share_connection": "connection",
     "review_connection": "connection",
     "decide_connection_request": "requests",
+    "pick_message_admins": "people",
     "share_agent": "agent",
 }
 
-#: The carded tools that widen who reaches a connection or what it may do, or delete one.
+#: The carded tools that widen who reaches a connection or what it may do, delete one, or choose
+#: which admins are messaged about them.
 CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "change_connection",
@@ -236,6 +238,7 @@ CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
         "share_connection",
         "review_connection",
         "decide_connection_request",
+        "pick_message_admins",
         "share_agent",
     }
 )
@@ -736,6 +739,7 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
         "add_connection",
         "set_connection_key",
         "decide_connection_request",
+        "pick_message_admins",
         "share_agent",
         "unshare_agent",
         "unshare_connection",

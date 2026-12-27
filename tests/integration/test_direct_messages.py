@@ -58,7 +58,7 @@ from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
-from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
+from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings, with_open_workspace_list
 from daimon.testing.turn_router import AGENT_TEXT
 from fastmcp.server.context import Context
 from mux.testing.drivers.anthropic.ma import (
@@ -585,6 +585,7 @@ async def test_discord_dm_waits_for_a_global_slot_and_releases_on_success_and_er
     tenant, deps, admission, *_ = await _setup(db_session, db_session_factory)
     await _start(tenant, deps, admission)
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.discord.max_concurrent_turns = 1
     settings.turn_queue = TurnQueueSettings()
     runtime = DiscordRuntime(

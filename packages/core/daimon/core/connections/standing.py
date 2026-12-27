@@ -234,8 +234,8 @@ async def ask(
 async def owner_gone(
     sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str, task: tuple[str, str]
 ) -> None:
-    """A run found nobody to run for: each connection it held a yes for is lost, and the
-    admins are told once."""
+    """A run found nobody to run for: each connection it held a yes for is
+    lost."""
     kind, place_id = task
     if kind not in connection_run_asks.TASKS:
         return
