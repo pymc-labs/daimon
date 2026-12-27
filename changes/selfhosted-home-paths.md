@@ -1,0 +1,1 @@
+- **Self-hosted agents find the files people attach.** Attached files are named by their place in the agent's home folder, and its file tools took that name literally, so some models answered that the file was missing. An agent that opens a PDF or a workbook as text is now told to use a program for it.

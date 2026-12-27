@@ -59,8 +59,9 @@ def from_jsonl(data: bytes) -> list[JsonValue]:
     """Parse a session file; anything but a header followed by JSON objects is `pi_history`."""
     try:
         entries: list[JsonValue] = [
-            json.loads(line, parse_constant=reject_constant)
-            for line in data.decode().splitlines()
+            parse_line(line)
+            # Not `splitlines`: JSON holds U+2028, U+2029 and U+0085 unescaped.
+            for line in data.decode().split("\n")
             if line.strip()
         ]
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
@@ -69,6 +70,17 @@ def from_jsonl(data: bytes) -> list[JsonValue]:
     if not is_pi_history(entries) or not all(isinstance(entry, dict) for entry in entries):
         raise HarnessError("pi_history", "pi session file has no header or a non-object entry")
     return entries
+
+
+def parse_line(line: str) -> JsonValue:
+    """Parse a line pi wrote; half a character, which UTF-8 cannot hold, becomes `?`.
+
+    JavaScript cuts text by UTF-16 unit, so a shortened text can end inside an emoji.
+    """
+    value: JsonValue = json.loads(line, parse_constant=reject_constant)
+    if "\\ud" not in line.lower():
+        return value
+    return json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
 
 
 def reject_constant(name: str) -> JsonValue:

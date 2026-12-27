@@ -295,8 +295,7 @@
               },
               "type": "session.status_idle"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

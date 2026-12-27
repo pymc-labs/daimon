@@ -27,6 +27,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     build_stub_anthropic,
     combine_handlers,
+    environment_list_response,
     list_response,
     make_fake_ma_handler,
 )
@@ -131,14 +132,19 @@ def test_ma_router_dispatch_no_match_raises() -> None:
 
 
 def test_list_response_format() -> None:
-    """list_response produces the MA list envelope: {data: [...], next_page: None}."""
+    """list_response is a last page as the API sends it: `next_page` is left out, not null."""
     response = list_response([{"id": "x"}])
 
     assert response.status_code == 200, "list_response should return 200"
     body = response.json()
-    assert body == {"data": [{"id": "x"}], "next_page": None}, (
-        "list_response should wrap data in MA list envelope"
-    )
+    assert body == {"data": [{"id": "x"}]}, "list_response should wrap data in MA list envelope"
+
+
+def test_the_environment_list_alone_ends_on_a_null_cursor() -> None:
+    assert environment_list_response([{"id": "x"}]).json() == {
+        "data": [{"id": "x"}],
+        "next_page": None,
+    }
 
 
 def test_shared_constants_are_valid() -> None:

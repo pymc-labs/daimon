@@ -263,7 +263,8 @@ async def claim_wake_row(
             )
             .values(
                 status="claimed",
-                claimed_at=now,
+                # The first claim stays: a wake that is put back waits from then.
+                claimed_at=func.coalesce(TaskContinuation.claimed_at, now),
                 lease_owner=owner,
                 lease_expires_at=now + lease,
                 attempts=TaskContinuation.attempts + 1,

@@ -42,6 +42,7 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import PostedCard, card_for_request
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
+from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.credential_requests import (
@@ -501,5 +502,6 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     await finish_sign_in(scene.deps, link)
     async with scene.runtime.sessionmaker() as session:
         assert await ready_turns(session) == [(scene.accounts[MEMBER], "333", _WORK)]
-    [(user, card)] = await scene.admin_cards()
-    assert (user, card.headline) == (str(ADMIN), "🔐 Review new tools"), "everyone has it"
+        waiting = await queue.list_open(session, tenant_id=scene.tenant_id)
+    assert [request.kind for request in waiting] == ["tools"], "everyone has it"
+    assert await scene.admin_cards() == [], "it waits, and messages nobody"

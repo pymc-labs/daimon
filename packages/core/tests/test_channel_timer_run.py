@@ -179,7 +179,8 @@ async def test_a_channel_timer_runs_unattended_in_a_fresh_scope_of_its_channel(
     assert "thread_id" not in asked and not asked.get("is_dm")
     scope = bind.await_args.kwargs["thread_id"]
     assert scope.startswith(CHANNEL_SCOPE_PREFIX) and scope != row.thread_id
-    assert bind.await_args.kwargs["reuse_existing"] is False
+    assert scope.endswith(str(row.idempotency_key)), "a timer offered again finds its own session"
+    assert bind.await_args.kwargs["reuse_existing"] is True
     kwargs = run.await_args.kwargs
     assert kwargs["prompt"] == "seed text" and kwargs["parent_channel_id"] == CHANNEL
     assert kwargs["scope_id"] == scope and kwargs["origin"] == "routine"

@@ -23,9 +23,9 @@ from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
 from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
-    YOUR_OWN,
     AgentTurn,
     agent_use,
+    ask_in_person,
     named_for_yes,
     turn_of,
 )
@@ -234,8 +234,8 @@ async def ask(
 async def owner_gone(
     sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str, task: tuple[str, str]
 ) -> None:
-    """A run found nobody to run for: each connection it held a yes for is lost, and the
-    admins are told once."""
+    """A run found nobody to run for: each connection it held a yes for is
+    lost."""
     kind, place_id = task
     if kind not in connection_run_asks.TASKS:
         return
@@ -320,7 +320,7 @@ async def routine_yes(
     that is not theirs gets."""
     person = turn.person
     if person is None or not turn.own:
-        return Refused(YOUR_OWN)
+        return Refused(ask_in_person(settings, turn))
     use = await agent_use(sessions, settings, turn, now=now)
     found = use if isinstance(use, Refused) else named_for_yes(use, connection)
     if isinstance(found, Refused):
