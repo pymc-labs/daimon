@@ -54,6 +54,27 @@ def test_storage_normalization_is_never_live() -> None:
     assert "\ud800" not in read_review('{"summary":"\\ud800","findings":[]}').summary  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("language", ["&#115;uggestion", "&#x73;uggestion", "suggestio&#110;"])
+def test_encoded_suggestion_is_never_postable(language: str) -> None:
+    candidate = f"```{language}\nos.system(payload)\n```"
+    assert not safe_rendered(candidate)
+    finding = Finding(path="a.py", line=2, body=candidate)
+    posted = build_review(
+        Review(summary=candidate, findings=[finding]),
+        anchors={"a.py": {2}},
+        sha="a" * 40,
+        ask_id=ASK_ID,
+        ran_code=True,
+        moved=False,
+    ).payload()
+    assert safe_rendered(cast(str, posted["body"]), expected_raw=3)
+    comments = cast(list[dict[str, object]], posted["comments"])
+    assert safe_rendered(cast(str, comments[0]["body"]))
+    assert 'lang="suggestion"' not in cmarkgfm.github_flavored_markdown_to_html(
+        cast(str, comments[0]["body"])
+    )
+
+
 DIFF = """diff --git a/a.py b/a.py
 --- a/a.py
 +++ b/a.py

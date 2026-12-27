@@ -212,7 +212,10 @@ class _Rendered(HTMLParser):
         if tag in {"a", "img"}:
             self.bad = True
         if tag == "pre":
-            pos = dict(attrs).get("data-sourcepos") or ""
+            properties = dict(attrs)
+            if (properties.get("lang") or "").lower().startswith("suggestion"):
+                self.bad = True
+            pos = properties.get("data-sourcepos") or ""
             found = _SOURCE.fullmatch(pos)
             if found is None:
                 self.bad = True
