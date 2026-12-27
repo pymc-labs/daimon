@@ -22,8 +22,11 @@ an admin decides in the inbox or on a card. Until then the live version keeps ru
 approved change runs as whoever approved it. Admins get these requests by private message
 once an admin [picks](messages.md) them.
 
-A run keeps its version until it ends, even after a newer one is published. It stops at its
-next step once the workflow is paused, archived or deleted, or its publisher leaves.
+A run keeps its version until it ends, even after a newer one is published. Pausing the
+workflow stops new runs, and cuts a running step off from company data and Daimon's tools. A
+run in progress otherwise goes on until you use **Cancel run**. It stops at its next Agent
+or Action step once its publisher leaves the team. A workflow with runs in progress can't be
+deleted.
 
 ## Tools a step may use
 

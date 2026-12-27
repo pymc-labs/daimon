@@ -136,6 +136,7 @@ _KEEPS = (
     "packages/adapters/mcp/tests/test_identity_relay_workflow.py::"
     "test_a_running_step_keeps_its_version_until_the_workflow_is_paused"
 )
+_GOES_ON = _W + "test_runs.py::test_a_run_in_progress_goes_on_while_its_workflow_is_paused"
 _THREAD_TAGS = (
     _W + "test_waits.py::test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them"
 )
@@ -465,10 +466,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "keeps the earlier publisher and their approvals": (_PC + _DATA_EDIT, _PC + _ONLY_DATA),
     "An editor can so change the data": _PC + _DATA_EDIT,
     "A run keeps its version until it ends": _KEEPS,
-    "It stops at its next step once": (
-        _KEEPS,
-        _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left",
+    "cuts a running step off from company data and Daimon's tools": _KEEPS,
+    "A run in progress otherwise goes on": _GOES_ON,
+    "It stops at its next Agent or Action step once its publisher leaves": (
+        _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left"
     ),
+    "A workflow with runs in progress can't be deleted": _GOES_ON,
     "approval carries over to your later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_actions.py::test_a_write_grant_is_requested_approved_and_carried_over",

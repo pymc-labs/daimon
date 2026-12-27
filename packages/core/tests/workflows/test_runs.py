@@ -767,6 +767,25 @@ async def test_a_paused_workflow_tells_who_can_resume_it_to_resume_it(
         assert (str(started.value), str(again.value)) == (want, want), name
 
 
+async def test_a_run_in_progress_goes_on_while_its_workflow_is_paused(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    run = await world.run()
+    async with world.sm.begin() as s:
+        await workflows_store.set_status(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="paused"
+        )
+    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    with pytest.raises(service.Refused, match="runs in progress. Cancel them first"):
+        await service.delete(env, world.workflow_id)
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded("done"))
+    assert {k: v.status for k, v in (await world.steps(run.id)).items()} == {
+        "a": "succeeded",
+        "f": "succeeded",
+    }
+
+
 PRIVATE_FLOW: dict[str, Any] = {
     "p": {"kind": "agent", "instructions": "Read my notes", "memory": "personal", "next": "a"},
     "a": {"kind": "agent", "instructions": "Go on", "next": "post"},
