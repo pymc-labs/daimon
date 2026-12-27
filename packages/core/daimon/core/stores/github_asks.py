@@ -544,20 +544,44 @@ async def record_run(
         .on_conflict_do_nothing(constraint="uq_github_ask_runs_ask_native")
         .returning(GithubAskRun.id)
     )
-    if added.scalar_one_or_none() is not None:
-        before = ask.cost_usd
-        if ask.cost_estimated and not run.cost_estimated:
-            recorded = await session.scalar(
-                select(func.coalesce(func.sum(GithubAskRun.cost_usd), 0)).where(
-                    GithubAskRun.ask_id == ask_id
+    before = ask.cost_usd
+    inserted = added.scalar_one_or_none() is not None
+    corrected = False
+    if not inserted and not run.cost_estimated:
+        previous = await session.scalar(
+            select(GithubAskRun)
+            .where(GithubAskRun.ask_id == ask_id, GithubAskRun.native_id == run.native_id)
+            .with_for_update()
+        )
+        if previous is not None and previous.cost_estimated:
+            old_cost = previous.cost_usd
+            for name, value in run.model_dump().items():
+                setattr(previous, name, value)
+            await session.flush()
+            ask.cost_usd += run.cost_usd - old_cost
+            ask.cost_estimated = bool(
+                await session.scalar(
+                    select(func.bool_or(GithubAskRun.cost_estimated)).where(
+                        GithubAskRun.ask_id == ask_id
+                    )
                 )
             )
-            ask.cost_usd = Decimal(recorded or 0)
-            ask.cost_estimated = False
-        else:
-            ask.cost_usd += run.cost_usd
-            ask.cost_estimated = ask.cost_estimated or run.cost_estimated
-        await _debit(session, ask, ask.cost_usd - before, key=f"run:{run.native_id}", markup=markup)
+            corrected = True
+    if inserted or corrected:
+        if inserted:
+            if ask.cost_estimated and not run.cost_estimated:
+                recorded = await session.scalar(
+                    select(func.coalesce(func.sum(GithubAskRun.cost_usd), 0)).where(
+                        GithubAskRun.ask_id == ask_id
+                    )
+                )
+                ask.cost_usd = Decimal(recorded or 0)
+                ask.cost_estimated = False
+            else:
+                ask.cost_usd += run.cost_usd
+                ask.cost_estimated = ask.cost_estimated or run.cost_estimated
+        key = f"run:{run.native_id}" + (":correction" if corrected else "")
+        await _debit(session, ask, ask.cost_usd - before, key=key, markup=markup)
         if not run.cost_estimated:
             await usage_events.record(
                 session,

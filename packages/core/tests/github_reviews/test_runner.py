@@ -1835,6 +1835,57 @@ async def test_a_measured_run_replaces_an_estimate(world: World) -> None:
     assert (row.cost_usd, row.cost_estimated) == (Decimal("1.20"), False)
 
 
+async def test_measured_cost_corrects_estimated_row_for_same_run_once(world: World) -> None:
+    ask_id = await world.ask()
+    first, second = uuid.uuid4(), uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db, ask_id, owner=first, now=world.now,
+                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(db, ask_id, owner=first, environment_id="e", run_id="same")
+        assert await store.record_run(
+            db, ask_id, tenant_id=world.tenant_id, owner=first,
+            run=RunCost(
+                step="review", provider="p", model="m", native_id="same",
+                outcome="failed", cost_usd=Decimal(5), cost_estimated=True,
+            ),
+        )
+    world.now += store.LEASE + timedelta(seconds=1)
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now)
+        assert await store.claim_resume(db, ask_id, owner=second, now=world.now)
+        measured = RunCost(
+            step="review", provider="p", model="m", native_id="same", outcome="done",
+            input_tokens=100, output_tokens=20, cost_usd=Decimal("1.20"),
+        )
+        assert await store.record_run(
+            db, ask_id, tenant_id=world.tenant_id, owner=second, run=measured,
+        )
+        assert await store.record_run(
+            db, ask_id, tenant_id=world.tenant_id, owner=second, run=measured,
+        )
+    row = await world.row(ask_id)
+    assert (row.cost_usd, row.cost_estimated) == (Decimal("1.20"), False)
+    async with world.sm() as db:
+        runs = (await db.scalars(select(GithubAskRun).where(GithubAskRun.ask_id == ask_id))).all()
+        debits = (await db.scalars(select(TenantLedger.delta_usd).where(
+            TenantLedger.tenant_id == world.tenant_id,
+            TenantLedger.reason == "github_review_debit",
+        ))).all()
+        usage = (await db.scalars(select(UsageEvent).where(
+            UsageEvent.managed_session_id == "same",
+        ))).all()
+    assert len(runs) == 1 and (runs[0].cost_usd, runs[0].cost_estimated) == (
+        Decimal("1.20"), False,
+    )
+    assert sorted(debits) == [Decimal("-5"), Decimal("3.80")]
+    assert len(usage) == 1
+
+
 async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -> None:
     first = await world.ask()
     runner = world.runner(
