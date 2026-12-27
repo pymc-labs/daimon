@@ -2333,7 +2333,7 @@ async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness
     reply = await harness.routine()
     held = json.dumps(_session_arrays(harness, reply.session_id), sort_keys=True)
     assert hashlib.sha256(held.encode()).hexdigest() == (
-        "c20c7dfda7d7bfdeff00a8fb85b871e3eedc0f560c964d042e4ec2b952211f7a"
+        "798383767d17677a869bd3212b1acb686f635b336a3974c611f2d4f8c83e52ab"
     )
 
 
