@@ -7,7 +7,7 @@ needs live state; there are none such today.
 
 Not covered, because the payload only exists inside a handler with live Slack or
 database state: credential-request and OAuth cards posted from handlers,
-provider action blocks, budget notices, output-delivery posts, GitHub waiting and
+provider action blocks, budget notices, output-delivery posts, GitHub request-review and
 new-repo views, avatar views, `/memory` and `/github` replies.
 """
 

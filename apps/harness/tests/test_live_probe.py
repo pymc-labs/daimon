@@ -2,6 +2,7 @@
 
 import httpx
 import pytest
+from daimon.testing.hang_limit import hang_limit
 
 from . import test_model_adapter as live_tests
 from .live_probe import C12ModelMismatch, luna_deployment, verify_luna_response
@@ -146,7 +147,7 @@ async def test_checked_client_through_real_adapter_on_loopback(monkeypatch, tmp_
             events.append((kind, data))
 
         context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, emit)
-        async with asyncio.timeout(15):
+        async with hang_limit("the model probe to finish"):
             if echo == "gpt-6.1-sol":
                 with pytest.raises(C12ModelMismatch, match="C12: Responses model") as error:
                     await run_luna_probe(AzureModelAdapter(), context)

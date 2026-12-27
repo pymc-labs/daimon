@@ -67,6 +67,7 @@ from daimon.core.turn.outcomes import current_outcome
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
@@ -496,8 +497,10 @@ async def test_advisory_lock_blocks_second_run(
 
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", record_acquisition)
     monkeypatch.setattr(scheduler_main, "_run_one_tick_step", observe_tick)
-    hang_timeout_s = 30
-    async with asyncio.timeout(hang_timeout_s), asyncio.TaskGroup() as runs:
+    async with (
+        hang_limit("the routine owner and replacement process to finish"),
+        asyncio.TaskGroup() as runs,
+    ):
         with monkeypatch.context() as first:
             first.setattr(scheduler_main, "_send_held_owner_notices", parked("housekeeping"))
             first.setattr(scheduler_main, "sweep_erasure", parked("erasure"))
@@ -545,7 +548,7 @@ async def test_advisory_lock_blocks_second_run(
                     str(tenant_id),
                 )
                 try:
-                    assert await asyncio.wait_for(child.wait(), timeout=hang_timeout_s) == 0
+                    assert await child.wait() == 0
                 finally:
                     if child.returncode is None:
                         child.kill()
@@ -642,7 +645,7 @@ async def test_once_returns_queued_routine_when_lock_is_lost(
     monkeypatch.setattr(scheduler_main, "_build_fire", build_fire)
     monkeypatch.setattr(RoutineDispatcher, "start_claim", track_dispatcher)
     monkeypatch.setattr(RoutineFireStore, "fail", record_failure)
-    async with asyncio.timeout(30), asyncio.TaskGroup() as runs:
+    async with hang_limit("the concurrent routine runs"), asyncio.TaskGroup() as runs:
         owner = runs.create_task(
             scheduler_run(
                 ["--once"],

@@ -68,6 +68,7 @@ from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.asgi import asgi_lifespan
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_leg import turn_leg
 from microsoft_teams.apps.token_manager import TokenManager
@@ -182,7 +183,7 @@ async def _exchange(
             transport = httpx.ASGITransport(app=service.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://parity") as http:
                 response = await http.post("/api/messages", json=activity)
-            async with asyncio.timeout(30):
+            async with hang_limit("the Teams turn tasks to finish"):
                 # Turns first: one reaching its start during the drain is held instead.
                 while tasks := list(service.turns._tasks):
                     await asyncio.gather(*tasks, return_exceptions=True)

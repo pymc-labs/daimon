@@ -13,8 +13,6 @@ from datetime import datetime
 from daimon.core.config import Settings
 from daimon.core.github_panel import connect_link, sync_connect_admin
 from daimon.core.stores.github_access_requests import AccessRequest, set_status
-from daimon.core.stores.github_links import account_link_status
-from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
@@ -23,7 +21,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 WAITING_TEXT = "Waiting for GitHub confirmation."
 DECLINED_TEXT = "An admin declined GitHub access for this request."
-LINK_TEXT = "Link GitHub so Daimon can check that you have access to what this request needs."
 
 
 def added_text(agent_name: str) -> str:
@@ -125,29 +122,3 @@ async def approve_with_connect(
             session, tenant_id=tenant_id, request_id=request_id, account_id=account_id
         )
     return url, changed
-
-
-async def approved_update(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    settings: Settings,
-    request: AccessRequest,
-    *,
-    tenant_id: uuid.UUID,
-    platform: str,
-) -> RequesterUpdate:
-    """After a grant: ask a requester with no GitHub link to link one, else say it continues."""
-    if settings.mcp.app_root_url is not None:
-        async with sessionmaker() as session:
-            linked = await account_link_status(session, account_id=request.requester_account_id)
-        if not linked:
-            async with sessionmaker.begin() as session:
-                url = await mint_link(
-                    session,
-                    tenant_id=tenant_id,
-                    account_id=request.requester_account_id,
-                    platform=platform,
-                    platform_user_id=request.requester_platform_user_id,
-                    root_url=str(settings.mcp.app_root_url),
-                )
-            return RequesterUpdate(LINK_TEXT, can_cancel=True, link_url=url)
-    return RequesterUpdate(added_text(request.agent_name), can_cancel=False)

@@ -17,13 +17,11 @@ from daimon.adapters.slack.agent_setup import (
 from daimon.adapters.slack.agent_setup import github_repos_actions as actions_module
 from daimon.adapters.slack.agent_setup.github_link import send_link
 from daimon.adapters.slack.agent_setup.github_repos import build_view
-from daimon.adapters.slack.agent_setup.github_waiting import build_view as build_waiting_view
 from daimon.adapters.slack.agent_setup.panel_views import build_github_home_view
 from daimon.adapters.slack.agent_setup.state import (
     PanelMetadata,
 )
 from daimon.core.github_panel import GrantsPanel, RepoChoice
-from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
 
 
@@ -32,56 +30,6 @@ def test_github_panel_registers_only_read_actions() -> None:
     assert github_repos.ACTION_BACK in panel_actions.PANEL_ACTION_IDS
     assert github_repos.ACTION_CONNECT_LINK in panel_actions.PANEL_ACTION_IDS
     assert actions_module._ACTIONS <= panel_actions.PANEL_ACTION_IDS  # pyright: ignore[reportPrivateUsage]
-
-
-def _request() -> AccessRequest:
-    now = datetime.now(UTC)
-    return AccessRequest(
-        id=uuid.uuid4(),
-        tenant_id=uuid.uuid4(),
-        requester_account_id=uuid.uuid4(),
-        requester_platform_user_id="U123",
-        platform="slack",
-        parent_channel_id="C123",
-        thread_id="1700.0001",
-        agent_id=uuid.uuid4(),
-        ma_agent_id="ag_helper",
-        agent_name="Helper",
-        repo_names=["example/private"],
-        required_ability="write",
-        approved_by_account_id=None,
-        requested_work="Finish the report",
-        status="open",
-        created_at=now,
-        updated_at=now,
-        expires_at=now,
-        admin_notified_at=None,
-        resumed_at=None,
-    )
-
-
-def test_slack_waiting_review_hides_unconnected_repo_name() -> None:
-    request = _request()
-    view = build_waiting_view(
-        PanelMetadata(team_id="T", channel_id="C", view="github_waiting"),
-        requests=(request,),
-        own=(),
-        connected_names=frozenset(),
-        selected=request,
-    )
-    serialized = str(view["blocks"])
-    assert "example/private" not in serialized
-    assert "Connect and add" in serialized
-    assert "Decline" in serialized and "Hide for me" in serialized
-    named = build_waiting_view(
-        PanelMetadata(team_id="T", channel_id="C", view="github_waiting"),
-        requests=(request,),
-        own=(),
-        connected_names=frozenset({"example/private"}),
-        selected=request,
-    )
-    assert "example/private" in str(named["blocks"])
-    assert "Add repo" in str(named["blocks"])
 
 
 @pytest.mark.asyncio
