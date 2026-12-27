@@ -147,5 +147,9 @@ async def main() -> None:
             await health_server.wait_closed()
 
 
-if __name__ == "__main__":
+def run() -> None:
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

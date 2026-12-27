@@ -916,6 +916,17 @@ jobs:
           lib.read_docs("how-daimon-works.md");
           lib.read_docs("features.md");
           lib.read_source("packages/core/daimon/core/self_knowledge.py")'
+      - name: the worker services start from one process
+        # Without settings each one then exits; that they load and fork is what counts here.
+        run: |
+          docker run -d --name workers --init --entrypoint python daimon:smoke docker/services.py \
+            '{"discord": {}, "slack": {}, "teams": {}, "web": {}, "scheduler": {}}'
+          started() { docker logs workers 2>&1 | jq -Rr 'fromjson? | select(.event == "service.start").service' | sort -u | wc -l; }
+          for _ in $(seq 60); do [ "$(started)" -lt 5 ] || break; sleep 1; done
+          docker logs workers
+          [ "$(started)" -eq 5 ]
+          docker exec workers test -e /tmp/loaded
+          docker rm -f workers
       - name: create the test database with the image's alembic
         env:
           PGPASSWORD: daimon

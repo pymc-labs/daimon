@@ -117,6 +117,14 @@ RUN --mount=type=bind,from=generators,source=/scripts,target=/app/scripts \
     && python scripts/generate_mcp_tool_catalogue.py \
     && python scripts/generate_llms_txt.py
 
+# The worker services run from one process (docker/services.py). The label names the compose
+# file that does so; a deploy reads it.
+COPY --chown=daimon:daimon docker/services.py ./docker/services.py
+USER root
+RUN install -d -o daimon /var/lib/daimon/locks
+USER daimon
+LABEL daimon.compose=compose.workers.yml
+
 # The commit this image was built from; daimon logs it as `release`. Last, so a
 # new commit does not invalidate the layers above.
 ARG DAIMON_RELEASE=""

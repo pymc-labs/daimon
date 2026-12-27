@@ -77,8 +77,8 @@ async def start_when_leased(
 ) -> None:
     """Connect to the gateway only once this process holds the gateway lease.
 
-    A standby (the new container during a deploy overlap) is fully warm but
-    idle here; the old process releases the lease after closing its gateway.
+    A second process on the same database is fully warm but idle here; the first
+    one releases the lease after closing its gateway.
     `stop` ends the wait without touching the lease; `started` is set the moment
     the gateway connection begins, so a later stop must drain instead.
     """
@@ -219,5 +219,9 @@ async def main() -> None:
                 await confirm_click_server.wait_closed()
 
 
-if __name__ == "__main__":
+def run() -> None:
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()
