@@ -174,6 +174,7 @@ def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str
             "core.quotepath=false",
             "diff",
             "--unified=0",
+            "--inter-hunk-context=0",
             "--no-renames",
             "--no-ext-diff",
             "--no-color",
@@ -203,7 +204,9 @@ def added_line(item: Finding, ranges: list[range]) -> int | None:
 def added(root: Path, base: str, head: str) -> list[Finding]:
     paths = [
         path
-        for path in git(root, "diff", "--name-only", "--no-renames", base, head).splitlines()
+        for path in git(
+            root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", base, head
+        ).splitlines()
         if is_test(path)
     ]
     old = Counter(
@@ -215,7 +218,8 @@ def added(root: Path, base: str, head: str) -> list[Finding]:
         for item in scan(path, read(root, head, path)):
             line = added_line(item, ranges.get(path, []))
             if line is None:
-                old[(item.source, item.kind)] -= 1
+                if old[(item.source, item.kind)] > 0:
+                    old[(item.source, item.kind)] -= 1
             else:
                 changed.append((item, line))
     found: list[Finding] = []

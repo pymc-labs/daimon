@@ -199,6 +199,27 @@ def test_diff_without_path_prefix_still_finds_added_call(repo: Path) -> None:
     assert f"{TEST}:5:" in result.stdout
 
 
+def test_test_file_with_a_non_ascii_name_is_still_read(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    path = "packages/core/tests/test_caf\u00e9.py"
+    commit(repo, {path: HEADER + "    await asyncio.sleep(0.1)\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{path}:5:" in result.stdout
+
+
+def test_merged_hunks_setting_does_not_blame_an_untouched_call(repo: Path) -> None:
+    subprocess.run(["git", "-C", str(repo), "config", "diff.interHunkContext", "5"], check=True)
+    sleep = "    await asyncio.sleep(0.1)\n"
+    commit(repo, {TEST: HEADER + "    a = 1\n    b = 1\n" + sleep + "    c = 1\n"})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + "    a = 2\n" + sleep + "    b = 1\n" + sleep + "    c = 2\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:6:" in result.stdout
+    assert f"{TEST}:8:" not in result.stdout
+
+
 def test_stopped_clock_body_is_exempt(repo: Path) -> None:
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     body = (
