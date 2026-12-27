@@ -283,6 +283,26 @@ async def test_a_token_the_server_refuses_is_forgotten_so_the_sign_in_can_be_mad
     assert wire.bearers == ["Bearer revoked"], "and nothing is sent the second time"
 
 
+async def test_a_token_refused_only_at_the_first_call_is_forgotten_too(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Some servers open a session for anybody and ask who it is at the first call."""
+    ana, _ = await _people(db_session)
+    conn = await _conn(db_session, ana.tenant_id, "person")
+    await _token(db_session, ana, conn, "revoked")
+    await db_session.commit()
+    wire = Wire()
+
+    with pytest.raises(McpCallError):
+        async with AsyncExitStack() as stack:
+            opened = await open_upstream(_deps(wire, db_session_factory), ana, conn, stack=stack)
+            assert isinstance(opened, McpToolSession)
+            assert await _kept(db_session_factory, ana, conn)
+            wire.status = 401
+            await opened.list_tools()
+    assert not await _kept(db_session_factory, ana, conn)
+
+
 async def test_a_token_made_while_the_refused_one_was_sent_is_kept(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

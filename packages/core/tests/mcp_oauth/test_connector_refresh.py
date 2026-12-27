@@ -519,15 +519,16 @@ async def test_invalid_grant_deletes_the_row_so_a_reconnect_shows(
 
 
 @pytest.mark.parametrize("code", ["invalid_client", "unauthorized_client"])
-@pytest.mark.parametrize("operators", [False, True])
+@pytest.mark.parametrize("operators", [False, True, None])
 async def test_a_refused_client_is_made_again_only_where_daimon_registered_it(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     code: str,
-    operators: bool,
+    operators: bool | None,
 ) -> None:
     """The server forgot the client Daimon registered: sign in again, which registers anew. An
-    operator's own client is theirs to fix, so its sign-in stays."""
+    operator's own client is theirs to fix, so its sign-in stays, as it does where the caller
+    does not say which clients are the operator's (None)."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     fernet = make_fernet()
@@ -545,7 +546,7 @@ async def test_a_refused_client_is_made_again_only_where_daimon_registered_it(
             )
         ]
         if operators
-        else []
+        else (None if operators is None else [])
     )
 
     async def handler(_req: httpx.Request) -> httpx.Response:
@@ -569,7 +570,7 @@ async def test_a_refused_client_is_made_again_only_where_daimon_registered_it(
             session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
         )
     assert before == {_URL}
-    if operators:
+    if operators is not False:
         with pytest.raises(McpOAuthTokenRefusedError):
             await read()
     else:
@@ -578,7 +579,7 @@ async def test_a_refused_client_is_made_again_only_where_daimon_registered_it(
         urls = await store.list_connector_token_urls(
             session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
         )
-    assert urls == (before if operators else frozenset())
+    assert urls == (frozenset() if operators is False else before)
 
 
 async def test_no_personal_token_where_personal_servers_are_hidden(

@@ -1351,7 +1351,7 @@ async def relay_token(
     connector: Connector,
     *,
     http_factory: HttpFactory | None = None,
-    clients: Sequence[McpOAuthClientSettings] = (),
+    clients: Sequence[McpOAuthClientSettings] | None = None,
 ) -> str | None:
     """The requester's own token, or on a shared thread only an agent-wide one."""
     from daimon.core.mcp_oauth.connector_tokens import connector_access_token

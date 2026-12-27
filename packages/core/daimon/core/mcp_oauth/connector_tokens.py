@@ -160,7 +160,7 @@ async def connector_access_token(
     clock: Clock = lambda: dt.datetime.now(dt.UTC),
     http_factory: HttpFactory | None = None,
     sleep: Sleep = asyncio.sleep,
-    clients: Sequence[McpOAuthClientSettings] = (),
+    clients: Sequence[McpOAuthClientSettings] | None = None,
 ) -> str | None:
     """The bearer token for this turn, refreshed first when near expiry; None without one
     (`server_needs_sign_in` says whether that means a reconnect).
@@ -289,14 +289,15 @@ async def refresh_connector_token(
     sleep: Sleep = asyncio.sleep,
     wait_s: float = 30.0,
     refresh_early: dt.timedelta | None = None,
-    clients: Sequence[McpOAuthClientSettings] = (),
+    clients: Sequence[McpOAuthClientSettings] | None = None,
 ) -> ConnectorTokenRow:
     """Refresh one Daimon-owned grant; concurrent callers share one token call.
 
     Raises `ConnectorReconnectRequiredError` when the grant is gone, has no
     refresh token, or the server answers `invalid_grant` (the row is deleted), or
     `invalid_client` or `unauthorized_client` for a client Daimon registered itself: a new
-    sign-in registers anew. The operator's own `clients` are not Daimon's to replace.
+    sign-in registers anew. The operator's own `clients` are not Daimon's to replace, so without
+    them (None) such a grant stays.
     """
     async with session_factory() as session:
         row = await store.get_connector_token_by_id(session, tenant_id=tenant_id, token_id=token_id)
@@ -363,7 +364,7 @@ async def _exchange_refresh(
     fernet: MultiFernet,
     http_factory: HttpFactory | None,
     clock: Clock,
-    clients: Sequence[McpOAuthClientSettings],
+    clients: Sequence[McpOAuthClientSettings] | None,
 ) -> ConnectorTokenRow:
     tenant_id, token_id = claim.tenant_id, claim.id
     try:
@@ -409,12 +410,16 @@ async def _exchange_refresh(
 
 
 def _dead_grant(
-    error_code: str | None, row: ConnectorTokenRow, clients: Sequence[McpOAuthClientSettings]
+    error_code: str | None,
+    row: ConnectorTokenRow,
+    clients: Sequence[McpOAuthClientSettings] | None,
 ) -> bool:
     """Whether a refused refresh means the grant can only be made again: the server forgot the
     grant, or the client Daimon registered for it."""
     if error_code == "invalid_grant":
         return True
+    if clients is None:
+        return False
     server = canonical_mcp_url(row.server_url)
     operators = any(c.client_id == row.client_id and server in c.mcp_servers for c in clients)
     return error_code in ("invalid_client", "unauthorized_client") and not operators
