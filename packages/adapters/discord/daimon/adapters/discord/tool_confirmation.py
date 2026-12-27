@@ -193,11 +193,15 @@ class _ConfirmationView(discord.ui.LayoutView):
         if card.state == "pending":
             container.add_item(discord.ui.Separator())
             row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+            yes, no = prompt.answers
             approve: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                style=discord.ButtonStyle.success, label="Confirm" if prompt.admin else "Approve"
+                style=discord.ButtonStyle.success, label=yes
             )
             deny: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                style=discord.ButtonStyle.danger, label="Deny"
+                style=discord.ButtonStyle.secondary
+                if prompt.buttons
+                else discord.ButtonStyle.danger,
+                label=no,
             )
             details: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
                 style=discord.ButtonStyle.secondary, label="Details"
@@ -213,8 +217,8 @@ class _ConfirmationView(discord.ui.LayoutView):
                 )
                 always.callback = self._on_always
                 row.add_item(always)
-            # An admin card already shows its details above the buttons.
-            if not prompt.admin:
+            # An admin card and one with its own buttons show all they have above them.
+            if not prompt.admin and prompt.buttons is None:
                 row.add_item(details)
             container.add_item(row)
         footer = _footer(card, prompt)

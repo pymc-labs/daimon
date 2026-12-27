@@ -115,7 +115,9 @@ def _modal_title(kind: CredentialRequestKind, target: str) -> str:
     return _TITLE_FALLBACK[kind]
 
 
-def _form_facts(kind: CredentialRequestKind, *, agent_name: str, target: str) -> tuple[str, ...]:
+def _form_facts(
+    kind: CredentialRequestKind, *, agent_name: str, target: str, note: str
+) -> tuple[str, ...]:
     """The fixed facts shown above the input — one fact per context line.
 
     Everything the request already decided (which agent, which key, which
@@ -136,7 +138,7 @@ def _form_facts(kind: CredentialRequestKind, *, agent_name: str, target: str) ->
             "Daimon stores the keys, not a retained copy of your uploaded file",
         )
     if kind == "connect":
-        return (f"Everyone who uses {target} through Daimon uses this key.",)
+        return (note,)
     repo_url, branch, _path = split_skill_repo_target(target)
     skill_repo_only = (
         ("skill repo only — the working repo does not change",) if kind == "skill_repo" else ()
@@ -207,6 +209,7 @@ def build_credential_modal(
     message_ts: str,
     target: str,
     agent_name: str,
+    note: str = "",
 ) -> dict[str, Any]:
     """The per-kind private form opened from a live request's button click.
 
@@ -216,10 +219,12 @@ def build_credential_modal(
     value, the token, or the `.env` file. Nothing restated here is editable,
     which is what keeps a submitted form unable to retarget the request.
 
+    ``note`` is the one fact on a connection's key form: who will use the key.
+
     ``private_metadata`` carries only routing handles (token, channel, the
     button message's ts) — never a secret, and never the target.
     """
-    facts = _form_facts(kind, agent_name=agent_name, target=target)
+    facts = _form_facts(kind, agent_name=agent_name, target=target, note=note)
     blocks: list[dict[str, Any]] = [_context_block(fact) for fact in facts]
     blocks.append(_form_input(kind))
     return {

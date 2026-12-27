@@ -69,9 +69,7 @@ class TeamsOwnCards:
         if actor is None or not message_id:
             return toast(UNAVAILABLE)
         if custom_id.startswith(CARD_PREFIX):
-            return await self._credentials.connections.press_request_card(
-                activity, actor, custom_id
-            )
+            return await self._credentials.connections.press_run_card(activity, actor, custom_id)
         try:
             answered = await self._press(custom_id, actor, message_id)
         except Exception:

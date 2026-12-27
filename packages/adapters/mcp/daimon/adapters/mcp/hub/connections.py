@@ -1,5 +1,6 @@
 """A person's connections on the hub: who is asking, in which workspaces, for the shared tools
-(`connection_tools`), each connection's own tools by name, and adding one.
+(`connection_tools`), each connection's own tools by name, adding one, and the person's yes to one
+that somebody else shared.
 
 The hub keeps nothing between requests. Each request rebuilds the person's connections from
 their login (`HubIdentity`) and the workspaces that turned the feature on, so a listing and a
@@ -18,7 +19,7 @@ import hashlib
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -44,10 +45,12 @@ from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
 from daimon.adapters.mcp.tools.connection_forms import add_connection_impl
 from daimon.adapters.mcp.tools.hub import _auth_for  # pyright: ignore[reportPrivateUsage]
 from daimon.core.capability_tools import CAPABILITY_TOOLS
+from daimon.core.connections import approval
 from daimon.core.connections.access import reached
 from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Offered, Person
+from daimon.core.connections.model import Offered, Person, Refused
+from daimon.core.connections.sign_in import how_to_sign_in
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
@@ -249,6 +252,24 @@ class ConnectionsHub:
         await self._record_add(auth, "allowed", "add:done")
         return said
 
+    async def use(self, ctx: Context, *, connection: str, stop: bool) -> str:
+        """Keep the person's yes to a connection and show what it holds, or end the yes. The app
+        has no card of ours: the person answers its question about this call. A sign-in of their
+        own is a yes already, so where one is needed they only get its link."""
+        found = await (await self.look(ctx)).find(connection)
+        person, reach = found.caller, found.reach
+        assert isinstance(person, Person), "a login is a person"
+        if not stop and reach.needs_yes and reach.connection.sign_in == "person":
+            return await how_to_sign_in(self._deps, person, reach)
+        decide, upstream = approval.stop if stop else approval.approve, self._deps.upstream
+        done = await decide(upstream.sessions, person, reach.connection.id, now=upstream.clock())
+        if isinstance(done, Refused):
+            raise ToolError(done.text)
+        if stop:
+            return done.text
+        opened = replace(found, reach=replace(reach, needs_yes=False))
+        return f"{done.text}\n\n{await opened.overview()}"
+
     async def _record_add(self, auth: AuthIdentity, outcome: PanelOutcome, reason: str) -> None:
         """As the web app records its own adds."""
         assert auth.platform is not None and auth.platform_user_id is not None, "a sign-in has both"
@@ -361,7 +382,7 @@ class ConnectionsListMiddleware(Middleware):
 
 
 def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
-    """The shared tools for whoever logged in, each connection's own, and adding one."""
+    """The shared tools for whoever logged in, each connection's own, adding one and the yes."""
     register_connection_tools(mcp, hub.look, app=True)
 
     @mcp.tool(annotations=HUB_LABELS["add_connection"])
@@ -377,9 +398,24 @@ def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
     ) -> str:
         """Connect an MCP server to Daimon for the person alone, such as "connect Linear to
         Daimon". Daimon asks the server which sign-in it wants, so never ask the person for one,
-        and never take a key here. Its tools then work from this app, and in Daimon's chats where
-        the person says yes. To share it with others, they ask Daimon in chat."""
+        and never take a key here. Its tools then work from this app and in Daimon's chats. To
+        share it with others, they ask Daimon in chat."""
         return await hub.add(ctx, url=url, name=name, workspace=workspace)
+
+    @mcp.tool(annotations=HUB_LABELS["use_my_connections"])
+    async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        connection: Annotated[str, Field(description="The connection, as what_can_i_use shows it")],
+        stop: bool = False,
+    ) -> str:
+        """Start to use a connection somebody else shared with the person. Ask the person first,
+        say who shared it, and call this only once they said yes. Their yes counts everywhere,
+        in every coding tool, chat and task of theirs, until they stop it, so they are asked
+        once. You get what the connection holds, or a sign-in link for the person where they
+        need their own account.
+
+        With `stop`, end their yes when they ask for that. The next use asks them again."""
+        return await hub.use(ctx, connection=connection, stop=stop)
 
     mcp.add_provider(ConnectionsProvider(hub))
     mcp.add_middleware(ConnectionsListMiddleware(hub))

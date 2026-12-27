@@ -101,6 +101,20 @@ def requested(
     return f"🔌 Connect {name}?", (*address, _YOURS, *key, *readers), buttons
 
 
+def key_note(row: CredentialRequestRow, choice: str | None) -> str:
+    """Who uses the key that is typed into the form behind the button `choice`."""
+    card, name = shown_of(row), plain(row.target)
+    if card is None or not card.connects:
+        return f"Everyone who uses {name} through Daimon uses this key."
+    if choice != "everyone":
+        return f"Only you use this key, until {name} is shared."
+    return f"{_who(card)} will use this key too."
+
+
+def _who(card: Shown) -> str:
+    return f"People in {plain(card.space)}" if card.space_id else "Everyone here"
+
+
 def applied(kind: str, shown: Mapping[str, Any] | None, *, name: str) -> tuple[str, ...]:
     """The card after its press did what it says."""
     name = plain(name)
@@ -111,8 +125,7 @@ def applied(kind: str, shown: Mapping[str, Any] | None, *, name: str) -> tuple[s
         return (f"✅ The shared key for {name} is saved.",)
     if card.choice != "everyone":
         return f"✅ {name} is connected for you.", _YOURS
-    who = f"People in {plain(card.space)}" if card.space_id else "Everyone here"
-    return f"✅ {name} is connected.", f"{who} can use it."
+    return f"✅ {name} is connected.", f"{_who(card)} can use it."
 
 
 __all__ = [
@@ -122,6 +135,7 @@ __all__ = [
     "Shown",
     "actions",
     "applied",
+    "key_note",
     "plain",
     "requested",
     "shown_of",

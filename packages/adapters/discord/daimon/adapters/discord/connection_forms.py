@@ -20,6 +20,7 @@ from daimon.adapters.discord.credential_origin import is_credential_interaction_
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import connect
+from daimon.core.connections.connect_card import key_note
 from daimon.core.connections.presser import Presser
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.membership_subject import membership_refusal, resolve_subject
@@ -87,11 +88,7 @@ class ConnectionKeyModal(discord.ui.Modal):
         self._runtime = runtime
         self._row = request_row
         self._choice = choice
-        self.add_item(
-            discord.ui.TextDisplay(
-                f"-# Everyone who uses {request_row.target} through Daimon uses this key."
-            )
-        )
+        self.add_item(discord.ui.TextDisplay(f"-# {key_note(request_row, choice)}"))
         key_label: discord.ui.Label[ConnectionKeyModal] = discord.ui.Label(
             text="Key",
             component=discord.ui.TextInput(required=True, max_length=4000),

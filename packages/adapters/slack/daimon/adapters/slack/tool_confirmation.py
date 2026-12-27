@@ -95,18 +95,10 @@ def _plain_message_text(value: str) -> str:
 
 def _attachment(card: ConfirmationCard, prompt: ConfirmationPrompt) -> list[dict[str, Any]]:
     blocks = build_confirmation_blocks(card, prompt=prompt)
-    if prompt.admin and card.state == "pending":
-        for block in blocks:
-            if block["type"] == "actions":
-                block["elements"][0]["text"]["text"] = "Confirm"
-        if card.detail_lines:  # Slack refuses a section with empty text.
-            blocks.insert(
-                1,
-                {
-                    "type": "section",
-                    "text": {"type": "plain_text", "text": "\n".join(card.detail_lines)},
-                },
-            )
+    # Slack refuses a section with empty text.
+    if prompt.admin and card.state == "pending" and card.detail_lines:
+        lines = {"type": "plain_text", "text": "\n".join(card.detail_lines)}
+        blocks.insert(1, {"type": "section", "text": lines})
     return [{"color": _COLORS[card.state], "blocks": blocks}]
 
 

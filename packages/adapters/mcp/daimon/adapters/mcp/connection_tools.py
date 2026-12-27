@@ -247,8 +247,8 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
     @mcp.tool(annotations=READS)
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections that can be used here: their tools (which change things, and
-        which ask first), skills, knowledge and server instructions, and where a sign-in is
-        needed first."""
+        which ask first), skills, knowledge and server instructions, and what is needed first
+        where something is: a sign-in, or the person's yes."""
         return await overview(await look(ctx), app=app)
 
     @mcp.tool(annotations=READS)

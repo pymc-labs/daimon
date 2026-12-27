@@ -27,8 +27,7 @@ login also reaches the [connections](connections.md) you can use.
 
 Reading company data from the Spaces you belong to requires a Discord sign-in and
 [connections](connections.md) turned on. Where they are off, no app or agent reads it. To read it through
-an agent that nobody but you and the admins can change, start a fresh conversation
-without a file. You can reopen it only with the same Discord
+an agent, start a fresh conversation without a file. You can reopen it only with the same Discord
 sign-in.
 
 After reading company

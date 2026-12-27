@@ -1,5 +1,4 @@
-"""Connection cards on Slack: the press, the private key form, the admin's request cards, and the
-round that sends them.
+"""Connection cards on Slack: the press, the private key form, and the card a run's owner gets.
 
 The core holds every rule (`daimon.core.connections.connect` and `chat_cards`). Here a press opens
 the key form or is passed on, and what comes back is drawn: the card again, a sign-in link for
@@ -24,6 +23,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.chat_cards import CARD_PREFIX
+from daimon.core.connections.connect_card import key_note
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
 from daimon.core.credential_requests import build_button_value, read_button_value
@@ -42,7 +42,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 log = structlog.get_logger(__name__)
 
 
-def is_request_card_action(action_id: str) -> bool:
+def is_run_card_action(action_id: str) -> bool:
     return action_id.startswith(CARD_PREFIX)
 
 
@@ -179,6 +179,7 @@ async def press_connection_card(
                 message_ts=message_ts,
                 target=row.target,
                 agent_name=row.target_name or "the agent",
+                note=key_note(row, choice),
             ),
         )
         return
@@ -221,8 +222,8 @@ async def run_connect_submission(
     )  # fmt: skip
 
 
-async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
-    """A press on an admin's request card, answered on the card; a refusal is shown to the
+async def press_run_card(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
+    """A press on the card a run's owner got, answered on the card; a refusal is shown to the
     presser alone."""
     team_id = str(obj(payload.get("team")).get("id") or "")
     user_id = str(obj(payload.get("user")).get("id") or "")
@@ -275,9 +276,9 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
 
 
 __all__ = [
-    "is_request_card_action",
+    "is_run_card_action",
     "press_connection_card",
     "retire_lapsed_sign_ins",
-    "press_request_card",
+    "press_run_card",
     "run_connect_submission",
 ]
