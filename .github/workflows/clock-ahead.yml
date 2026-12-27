@@ -1,0 +1,45 @@
+name: Clock ahead tests
+
+on:
+  schedule:
+    - cron: "23 3 * * 2"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days to move the clock ahead
+        type: number
+        required: true
+        default: 30
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clock-ahead
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/setup-daimon
+      - name: Run tests on the real date
+        run: |
+          set +e
+          uv run --with time-machine pytest -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/real.xml"
+          status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          test -f "$RUNNER_TEMP/real.xml"
+      - name: Run tests with the clock ahead
+        env:
+          CLOCK_AHEAD_DAYS: ${{ inputs.days || 30 }}
+        run: |
+          set +e
+          uv run --with time-machine pytest -p scripts.ci.clock_ahead -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/ahead.xml"
+          status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          test -f "$RUNNER_TEMP/ahead.xml"
+      - name: Report newly failing tests
+        run: python3 scripts/ci/clock_ahead.py compare "$RUNNER_TEMP/real.xml" "$RUNNER_TEMP/ahead.xml"

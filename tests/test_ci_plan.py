@@ -68,6 +68,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_report_host_lock.py", "host-lock-check"),
         ("scripts/check_notebook_host_image.py", "notebook-host"),
         ("scripts/nightly_probes.py", "repo"),
+        ("scripts/ci/clock_ahead.py", "repo"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
