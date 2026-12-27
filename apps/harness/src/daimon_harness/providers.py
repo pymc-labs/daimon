@@ -92,7 +92,8 @@ class Provider:
     # cost, in OpenRouter's `/generation` shape: asked when a stream ends without usage.
     usage_lookup: str | None = None
     # It takes OpenRouter's `provider` field, which holds a request to chosen hosts, and lists
-    # them at `/models/<id>/endpoints` and `/endpoints/zdr`.
+    # them at `/models/<id>/endpoints` and `/endpoints/zdr`; its `x-session-id` header keeps a
+    # conversation on one of them.
     host_choice: bool = False
 
 

@@ -1334,3 +1334,27 @@ async def test_a_whole_answer_whose_usage_is_missing_or_odd_is_billed_its_estima
     usage = result.events[1][1]
     assert usage["estimated"] is True
     assert (usage["input_tokens"], usage["output_tokens"]) == (len(b'{"model": "m"}') // 4 + 1, 1)
+
+
+@pytest.mark.parametrize("chooses", [True, False])
+@pytest.mark.parametrize("style", STYLES)
+async def test_a_conversation_goes_out_as_one_hash_where_a_gateway_picks_the_host(
+    style: ApiStyle, chooses: bool
+) -> None:
+    fake = FakeModelServer()
+    fake.script([say("ok"), say("ok")])
+    seen: list[str | None] = []
+
+    class Recording(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert b"sh_session_1" not in request.content + str(request.headers).encode()
+            seen.append(request.headers.get("x-session-id"))
+            return await httpx.ASGITransport(app=fake).handle_async_request(request)
+
+    target = replace(extras_provider(style), host_choice=chooses)
+    hosts = HostRule(only=["acme"]) if chooses else None
+    options = {"conversation": "sh_session_1", "hosts": hosts}
+    for _ in range(2):
+        await call(Recording(), style, {"model": "m"}, target=target, options=options)
+    assert len(seen) == 2 and seen[0] == seen[1], "one value for the whole conversation"
+    assert (seen[0] is not None) is chooses, "sent beside a host rule, only to such a gateway"

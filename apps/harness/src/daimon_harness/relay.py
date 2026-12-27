@@ -17,6 +17,7 @@ message holding that marker (`with_videos`). The bytes never enter pi or the jou
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -1006,6 +1007,7 @@ async def forward(
     headers: Mapping[str, str] | None = None,
     web_search: bool = False,
     hosts: HostRule | None = None,
+    conversation: str | None = None,
     request_id: str | None = None,
     named: Named | None = None,
 ) -> AsyncIterator[Reply]:
@@ -1015,13 +1017,17 @@ async def forward(
     generation id as soon as the answer names it, so a restart can still look it up; with no
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
     `web_search` adds the provider's search tool to the body and `hosts` holds it to them (see
-    `with_extras`); a refused one raises before anything is recorded. On exit exactly one usage
-    outcome is emitted: a request that never connected is a zero `usage`, a whole answer whose
-    usage is missing or malformed is its estimate, and one cut before its end is
-    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
+    `with_extras`); a refused one raises before anything is recorded. `conversation` goes out only
+    as a hash, so a gateway that picks hosts stays on the one whose cache holds it. On exit
+    exactly one usage outcome is emitted: a request that never connected is a zero `usage`, a
+    whole answer whose usage is missing or malformed is its estimate, and one cut before its end
+    is `usage_unavailable`, followed by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, web_search, hosts)
+    sticky: dict[str, str] = {}
+    if conversation is not None and provider.host_choice:
+        sticky["x-session-id"] = hashlib.sha256(conversation.encode()).hexdigest()
     request_id = request_id or str(uuid4())
     sent = input_estimate(body)
     await emit(
@@ -1038,7 +1044,7 @@ async def forward(
             "POST",
             url,
             content=body,
-            headers={"content-type": "application/json", **(headers or {}), **auth},
+            headers={"content-type": "application/json", **(headers or {}), **sticky, **auth},
         ) as upstream:
             kept = named if provider.usage_lookup is not None else None
             reply = Reply(upstream, provider, kept and partial(kept, request_id))
@@ -1107,6 +1113,7 @@ class Grant:
     emit: Emit
     web_search: bool = False  # the turn's search switch
     hosts: HostRule | None = None  # the only hosts that may run the turn's model
+    conversation: str | None = None  # the harness session its requests belong to
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
@@ -1134,6 +1141,7 @@ class ModelRelay:
         *,
         web_search: bool = False,
         hosts: HostRule | None = None,
+        conversation: str | None = None,
         videos: Mapping[str, Video] | None = None,
         named: Named | None = None,
         min_output: int = 0,
@@ -1150,6 +1158,7 @@ class ModelRelay:
             emit,
             web_search,
             hosts,
+            conversation,
             {} if videos is None else videos,
             named,
             min_output,
@@ -1266,6 +1275,7 @@ class ModelRelay:
                     },
                     web_search=grant.web_search,
                     hosts=grant.hosts,
+                    conversation=grant.conversation,
                     named=grant.named,
                 ) as reply:
                     refusal = [chunk async for chunk in reply.chunks()] if reply.refused else []
