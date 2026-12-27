@@ -244,8 +244,8 @@ async def test_a_private_jobs_run_lists_exactly_what_its_session_enables(
         daimon_tools=daimon_tools, routine_id=uuid.uuid4(), execution_id=uuid.uuid4(),
     )  # fmt: skip
 
-    async def is_private(tenant_id: uuid.UUID, routine_id: uuid.UUID) -> bool:
-        assert (tenant_id, routine_id) == (run.tenant_id, run.routine_id)
+    async def is_private(auth: AuthIdentity) -> bool:
+        assert (auth.tenant_id, auth.routine_id) == (run.tenant_id, run.routine_id)
         return private
 
     mcp = _server(private_routine=is_private)
@@ -254,11 +254,26 @@ async def test_a_private_jobs_run_lists_exactly_what_its_session_enables(
         assert {tool.name for tool in await client.list_tools()} == listed
 
 
+async def test_a_routine_whose_verified_place_is_gone_lists_nothing() -> None:
+    run = auth_identity(
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, chat_agent_id=uuid.uuid4(),
+        routine_id=uuid.uuid4(), execution_id=uuid.uuid4(),
+    )  # fmt: skip
+
+    async def unavailable(_auth: AuthIdentity) -> None:
+        return None
+
+    mcp = _server(private_routine=unavailable)
+    mcp.add_middleware(_SetAuth(run))
+    async with Client(mcp) as client:
+        assert await client.list_tools() == []
+
+
 async def test_a_private_jobs_run_on_an_isolated_agent_lists_only_what_its_session_enables() -> (
     None
 ):
-    async def is_private(_tenant_id: uuid.UUID, routine_id: uuid.UUID) -> bool:
-        return routine_id == private
+    async def is_private(auth: AuthIdentity) -> bool:
+        return auth.routine_id == private
 
     private, shared = uuid.uuid4(), uuid.uuid4()
     listed: dict[uuid.UUID, set[str]] = {}

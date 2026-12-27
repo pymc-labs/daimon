@@ -65,11 +65,9 @@ from daimon.core.permissions import (
     needs_executing_agent,
 )
 from daimon.core.platform_words import inside_meaning
-from daimon.core.routine_approval import private_run
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_live_origin,
@@ -910,11 +908,10 @@ async def _in_private_run(runtime: McpRuntime, auth: AuthIdentity) -> bool:
     """Whether the credential is a private job's run with its proof."""
     if auth.routine_id is None or auth.execution_id is None:
         return False
-    async with runtime.session_factory() as session:
-        routine = await get_routine(session, auth.routine_id, tenant_id=auth.tenant_id)
-        return routine is not None and await private_run(
-            session, runtime.settings, routine, auth.execution_id
-        )
+    from daimon.adapters.mcp.tools._call_place import call_place
+
+    place = await call_place(runtime, auth)
+    return place.known and place.private_run
 
 
 async def require_within_hold(

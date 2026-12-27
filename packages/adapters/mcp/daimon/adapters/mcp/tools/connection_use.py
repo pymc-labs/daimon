@@ -21,6 +21,7 @@ from daimon.adapters.mcp.connection_tools import (
     register_connection_tools,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
@@ -38,7 +39,8 @@ from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, is_private, private_use
+from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_use
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -72,6 +74,10 @@ class _Approved(Connection):
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         # With nobody there to approve, `calls` refuses what asks first itself.
+        if self.auth.routine_id is not None:
+            live = await routine_privacy(self.runtime, self.auth)
+            if live is None or (self.asking.turn.place.private_job and not live):
+                raise ToolError(RUN_UNAVAILABLE)
         if via == "make_change" and self.asking.turn.asks:
             card = (self.runtime, self.auth, self.asking.origin)
             await require_card_in(*card, tool_name="make_change")
@@ -86,6 +92,8 @@ async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Aski
     asking = await live_asker(runtime, auth)
     if asking is None:
         raise ToolError(NOT_AN_AGENT)
+    if auth.routine_id is not None and not asking.turn.place.known:
+        raise ToolError(RUN_UNAVAILABLE)
     return runtime.connections, asking
 
 
@@ -102,10 +110,8 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
     policy, listed = runtime.settings.tool_safety, None
-    # By the job itself, not by its proof: without the proof it reads less, and still sends nothing.
-    private = auth.routine_id is not None and await is_private(
-        runtime.session_factory, auth.tenant_id, auth.routine_id
-    )
+    # The same verified place decided the run's private fact and its revision.
+    private = asking.turn.place.private_job
     attached: Mapping[str, frozenset[str]] = {}
     if private:
         attached = attached_reads(runtime.settings)

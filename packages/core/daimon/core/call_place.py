@@ -64,6 +64,8 @@ class CallPlace:
     """A person started the turn and can answer a card."""
     private_run: bool = False
     """A private job's run with its proof (`routine_approval.private_run`)."""
+    private_job: bool = False
+    """The routine was private at this verified place, proof or not."""
     routine_id: uuid.UUID | None = None
 
     @property
@@ -163,6 +165,7 @@ def of_routine(
         held=held,
         reach=private_run,
         private_run=private_run,
+        private_job=row.private,
         routine_id=row.id,
     )
 

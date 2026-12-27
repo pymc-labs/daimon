@@ -11,17 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import declared_door_choice, routine_read_receivers
-from daimon.core.stores.routines import get_routine
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
@@ -46,15 +43,6 @@ ONLY_TO_OWNER: Final = (
     "This is a private job: it reports only to its owner. To send to other people, its owner "
     "can say 'make it a shared job'; it then stops reading their mail and closed rooms."
 )
-
-
-async def is_private(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, routine_id: uuid.UUID
-) -> bool:
-    """Whether the routine is a private job now. It limits a run and grants it nothing."""
-    async with sessions() as session:
-        routine = await get_routine(session, routine_id, tenant_id=tenant_id)
-    return routine is not None and routine.private
 
 
 def private_tools(*, builtins: bool) -> StepTools:
@@ -107,7 +95,6 @@ __all__ = [
     "ONLY_TO_OWNER",
     "PRIVATE_DAIMON_TOOLS",
     "attached_reads",
-    "is_private",
     "private_tools",
     "private_use",
     "tools_digest",

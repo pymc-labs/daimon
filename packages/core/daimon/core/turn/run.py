@@ -788,31 +788,46 @@ async def _connections(
     routine, a workflow step and an agent chat say it in the message they send. What cannot be
     read costs the turn this line, never the turn."""
     # Deferred: the connection rules import the turn's own machinery.
-    from daimon.core.connections.agent_use import turn_on_record
+    from daimon.core.connections.agent_use import owner_turn, turn_on_record
     from daimon.core.connections.turn_line import connections_line
+    from daimon.core.routine_place import live_routine_place
 
     settings, ask = deps.settings, deps.named_context
     if origin_id is None or settings is None:
         return "", None
     human = admission.grant is not None and admission.grant.human_invocation
+    private = dm_private_run.get()
     try:
         async with deps.sessionmaker() as session:
-            found = await turn_on_record(
-                session,
-                origin_id=origin_id,
-                tenant_id=tenant_id,
-                platform=platform,
-                held=admission.hold and admission.hold.channel_id,
-                now=datetime.now(UTC),
-                shared=admission.shared_owner is not None,
-                starts=(human, attended),
-            )
+            if private:
+                relay = admission.dm_routine_relay
+                if relay is None or relay.routine_id is None:
+                    return "", None
+                place = await live_routine_place(
+                    session, settings, tenant_id=tenant_id, routine_id=relay.routine_id,
+                    execution_id=relay.execution, platform=platform,
+                    held=admission.hold and admission.hold.channel_id,
+                )  # fmt: skip
+                if not place.known or not place.private_job:
+                    return "", None
+                turn = await owner_turn(session, place, admission.agent.id)
+            else:
+                found = await turn_on_record(
+                    session,
+                    origin_id=origin_id,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    held=admission.hold and admission.hold.channel_id,
+                    now=datetime.now(UTC),
+                    shared=admission.shared_owner is not None,
+                    starts=(human, attended),
+                )
+                if found is None:
+                    return "", None
+                turn = found[1]
     except Exception:  # named boundary: the message goes out without the line
         log.warning("connection.line_read_failed", exc_info=True)
         return "", None
-    if found is None:
-        return "", None
-    turn = found[1]
 
     async def asked(*, thread_scope: str, prompt: str) -> str:
         assert ask is not None, "passed only with it"
@@ -836,8 +851,8 @@ async def _connections(
             log.warning("mcp_context.failed", server=None, error=type(err).__name__)
             return ""
 
-    line = await connections_line(deps.sessionmaker, settings, turn, private=dm_private_run.get())
-    return line, None if ask is None else asked
+    line = await connections_line(deps.sessionmaker, settings, turn, private=private)
+    return line, None if ask is None or private else asked
 
 
 def _install_audience_gate(

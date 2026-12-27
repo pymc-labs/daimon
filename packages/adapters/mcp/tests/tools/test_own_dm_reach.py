@@ -43,6 +43,7 @@ from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.private_job import tools_digest
 from daimon.core.routine_approval import revision_now
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -325,7 +326,7 @@ async def _caller(
                     tenant_id=tenant.id,
                     routine_id=routine.id,
                     expires_at=now + dt.timedelta(minutes=10),
-                    revision=await revision_now(db, routine) if private else None,
+                    revision=await revision_now(db, routine),
                     tools_digest=None if private == "list not noted" else tools_digest(None),
                 )
             fire = (routine.id, execution)
@@ -847,7 +848,7 @@ async def test_only_the_private_jobs_own_free_run_reads_a_room_limited_by_hand(
             False,
             id="held run",
         ),
-        pytest.param({"run": "ended"}, "This routine's run has ended", True, id="ended run"),
+        pytest.param({"run": "ended"}, RUN_UNAVAILABLE, False, id="ended run"),
     ],
 )
 async def test_any_other_credential_reads_no_window_even_of_an_open_room(

@@ -31,6 +31,7 @@ def _routine(kind: str | None, destination: str | None, channel: str | None) -> 
         destination_kind=kind,
         destination_id=destination,
         channel_id=channel,
+        private=False,
     )
 
 

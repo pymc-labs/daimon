@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -33,7 +33,12 @@ from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
+from daimon.core.call_place import of_routine
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings, Settings
+from daimon.core.connections import declared
+from daimon.core.connections.access import list_shares, spaces_of
+from daimon.core.connections.agent_use import AgentUse, agent_use, owner_turn
+from daimon.core.connections.turn_line import routine_line
 from daimon.core.direct_messages import (
     admit_cold_dm,
     reply_to_dm_result,
@@ -51,6 +56,9 @@ from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX
 from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import audience_facts, discord_raw_facts, workspace_members
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
@@ -67,14 +75,16 @@ from daimon.core.stores.domain import (
     pin_json,
 )
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.spaces import put_named_spaces
 from daimon.core.stores.tenant_ledger import get_channel_spend
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.outcomes import current_outcome
 from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
@@ -142,6 +152,7 @@ class Upstream:
         self.credentials: dict[str, dict[str, dict[str, Any]]] = {}
         self.encrypted_tokens: dict[str, bytes] = {}
         self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.message_titles: list[dict[str, Mapping[str, str]] | None] = []
         self.updates: list[tuple[str, dict[str, Any]]] = []
         self.dead: set[str] = set()
         self.kill_first_send = False
@@ -238,6 +249,11 @@ class Upstream:
                         return httpx.Response(
                             503, json={"error": {"type": "api_error", "message": "offline"}}
                         )
+                if "user.message" in kinds:
+                    observed = current_outcome.get()
+                    self.message_titles.append(
+                        None if observed is None else dict(observed.tool_titles)
+                    )
                 self.state.sessions[sid].status = "idle" if "user.interrupt" in kinds else "running"
                 async with self.changed:
                     self.sent.extend((sid, event) for event in body["events"])
@@ -2439,29 +2455,113 @@ async def test_a_private_job_on_another_provider_is_refused_before_any_session(
 
 
 @pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
-async def test_a_private_job_is_told_only_of_the_attached_server(harness: Harness, private: bool):
+async def test_a_private_job_is_told_only_of_the_attached_server(
+    harness: Harness, private: bool, monkeypatch: pytest.MonkeyPatch
+):
     """`use_tool` refuses it every other connection, one with the attached server's name too."""
-    [door] = door_settings("records").mcp_identity.doors
+    door_config = door_settings("records")
+    [door] = door_config.mcp_identity.doors
     entry = door.model_dump(mode="json") | {"channel_scoped": False}
+    entry["workspaces"] = [f"discord:{GUILD}"]
+    entry["door"]["titles"] = {"summary": "Read records"}
     identity = McpIdentitySettings.model_validate({"servers": [entry]})
-    settings = harness.settings.model_copy(update={"mcp_identity": identity})
+    from daimon.core.config import DiscordSettings
+    from daimon.core.discord_membership import open_discord_dm
+    from pydantic import SecretStr
+
+    settings = harness.settings.model_copy(
+        update={
+            "mcp_identity": identity,
+            "mcp": door_config.mcp,
+            "discord": DiscordSettings(bot_token=SecretStr("bot-token")) if private else None,
+        }
+    )
+    if private:
+
+        async def offline_open(token: str, user_id: str) -> str:
+            return await open_discord_dm(token, user_id, transport=httpx.MockTransport(_opened()))
+
+        monkeypatch.setattr("daimon.adapters.scheduler.main.open_discord_dm", offline_open)
     harness.settings, harness.deps = settings, replace(harness.deps, settings=settings)
     server = FakeServer([listed_tool("summary", reads=True)])
-    for name in ("docs", "library"):
+    for name in ("docs",) if private else ("docs", "library"):
         await share_connection(
             harness.factory, settings, tenant_id=harness.tenant.id, server=server, name=name,
             url=f"https://{name}.example.com/mcp",
         )  # fmt: skip
-    async with harness.factory.begin() as db:
-        await db.execute(
-            text("UPDATE connections SET signed_server = 'records' WHERE key = 'library'")
-        )
+    if private:
+        await declared.refresh(harness.factory, identity)
+        async with harness.factory.begin() as db:
+            records = next(
+                conn
+                for conn in await connection_store.list_connections(db, tenant_id=harness.tenant.id)
+                if conn.signed_server == "records"
+            )
+            assert records.kept_to_spaces, "a declared data server stays inside Spaces"
+            policy = from_yaml_spaces(
+                {"north": {"member_roles": [str(GUILD + 1)], "mcp_servers": ["records"]}}
+            )  # fmt: skip
+            policy["internal_role_ids"] = [str(GUILD + 1)]
+            await set_access_policy(
+                db, tenant_id=harness.tenant.id, policy=TenantAccessPolicy.model_validate(policy)
+            )
+            await put_named_spaces(db, tenant_id=harness.tenant.id, rooms={"north": ()})
+            await workspace_members.upsert_member(
+                db, tenant_id=harness.tenant.id, platform_user_id=OWNER_A,
+                is_admin=False, now=datetime.now(UTC), role_ids=[str(GUILD + 1)],
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            generation = await audience_facts.publish_facts(
+                db, tenant_id=harness.tenant.id, rooms={}, now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )  # fmt: skip
+            await discord_raw_facts.replace_raw_facts(
+                db, tenant_id=harness.tenant.id,
+                facts=discord_raw_facts.RawFacts(
+                    str(GUILD), OWNER_B,
+                    roles={str(GUILD): 0, str(GUILD + 1): 0},
+                    members=(discord_raw_facts.Member(OWNER_A, (str(GUILD + 1),)),),
+                ),
+                generation=generation, now=now,
+            )  # fmt: skip
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, target=FeatureTarget("workspace"), key="spaces",
+                value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+        async with harness.factory() as db:
+            shares = await list_shares(db, tenant_id=harness.tenant.id)
+            assert any(s.connection_id == records.id for s in shares), shares
     row = await (_private_row if private else _routine_row)(harness)
+    if private:
+        async with harness.factory() as db:
+            owner = await find_platform_principal(
+                db, tenant_id=row.tenant_id, platform="discord", external_id=OWNER_A
+            )
+            assert owner is not None
+            place = of_routine(row, platform="discord", owner=owner.account_id, private_run=True)
+            turn = await owner_turn(db, place, row.agent_id)
+        use = await agent_use(harness.factory, settings, turn, now=datetime.now(UTC))
+        assert turn.person is not None
+        assert await spaces_of(harness.factory, turn.person, datetime.now(UTC)), "owner spaces"
+        assert isinstance(use, AgentUse) and use.usable, (place, use)
+        assert any(r.connection.signed_server == "records" for r in use.usable), (
+            [(r.connection.key, r.connection.signed_server) for r in use.usable],
+            [(r.connection.key, r.connection.signed_server) for r in use.by_name],
+            [(r.connection.key, r.connection.signed_server) for r in use.elsewhere],
+        )
+        direct = await routine_line(
+            harness.factory, settings, row, platform="discord", agent_id=row.agent_id
+        )
+        assert "records" in direct, direct
     await harness.fire(row)
     [sid] = harness.upstream.state.sessions
     sent = json.dumps(harness.upstream.events(sid, "user.message"))
-    told = "library" if private else "docs, library, private_a, private_b and slack"
+    told = "records" if private else "docs, library, private_a, private_b and slack"
     assert f"You have {told}: use_tool" in sent, sent.partition("<connections>")[2][:200] or sent
+    assert harness.upstream.message_titles[-1] is not None
+    if private:
+        assert harness.upstream.message_titles[-1].get("records") == {"summary": "Read records"}
+        assert "docs" not in harness.upstream.message_titles[-1]
 
 
 async def test_a_private_job_that_would_report_to_a_channel_never_runs(harness: Harness):

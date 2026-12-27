@@ -79,9 +79,9 @@ __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
 
 
 class PrivateRoutine(Protocol):
-    """Whether a routine is a private job (`private_job.is_private` with its database bound)."""
+    """A verified routine's private fact, or None when its place is gone."""
 
-    def __call__(self, tenant_id: uuid.UUID, routine_id: uuid.UUID) -> Awaitable[bool]: ...
+    def __call__(self, auth: AuthIdentity) -> Awaitable[bool | None]: ...
 
 
 class RunningStep(Protocol):
@@ -205,11 +205,12 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
 
     async def _private_names(self, auth: AuthIdentity) -> frozenset[str] | None:
         """The Daimon tools the session of a private job's run enables; None for any other."""
-        if (
-            self._private_routine is None
-            or auth.routine_id is None
-            or not await self._private_routine(auth.tenant_id, auth.routine_id)
-        ):
+        if self._private_routine is None or auth.routine_id is None:
+            return None
+        private = await self._private_routine(auth)
+        if private is None:
+            return frozenset()
+        if not private:
             return None
         offered = auth.daimon_tools
         if offered is not None:

@@ -57,7 +57,8 @@ from daimon.core.features.tool_gate import (
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.personal_tools import COMPANY_DATA_TOOLS
-from daimon.core.private_job import ONLY_TO_OWNER, PRIVATE_DAIMON_TOOLS, is_private
+from daimon.core.private_job import ONLY_TO_OWNER, PRIVATE_DAIMON_TOOLS
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
@@ -311,12 +312,6 @@ async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
         return False
 
 
-async def _in_private_job(runtime: McpRuntime, auth: AuthIdentity) -> bool:
-    return auth.routine_id is not None and await is_private(
-        runtime.session_factory, auth.tenant_id, auth.routine_id
-    )
-
-
 async def _in_agent_chat(runtime: McpRuntime, auth: AuthIdentity) -> bool:
     """Whether the credential is from an unplaced Discord agent chat with a personal
     registration in its workspace. A failed lookup keeps the tools hidden."""
@@ -496,13 +491,15 @@ class CapabilityGateMiddleware(Middleware):
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
         ):
             raise ToolError(refused)
-        # Whatever started the run, and with or without its proof. A listed tool costs no read.
-        if (
-            isinstance(auth, AuthIdentity)
-            and tool not in PRIVATE_DAIMON_TOOLS
-            and await _in_private_job(self._runtime, auth)
-        ):
-            raise ToolError(ONLY_TO_OWNER)
+        # A changed or deleted routine has no place. Its previous private run cannot widen.
+        if isinstance(auth, AuthIdentity) and auth.routine_id is not None:
+            from daimon.adapters.mcp.tools._call_place import routine_privacy
+
+            private = await routine_privacy(self._runtime, auth)
+            if private is None:
+                raise ToolError(RUN_UNAVAILABLE)
+            if private and tool not in PRIVATE_DAIMON_TOOLS:
+                raise ToolError(ONLY_TO_OWNER)
         if tool == _SEARCH_TOOL:
             token = _SEARCHING.set(True)
             try:
@@ -556,6 +553,14 @@ class CapabilityGateMiddleware(Middleware):
         auth = await ctx.get_state("auth") if ctx is not None else None
         if not isinstance(auth, AuthIdentity):
             return tools
+        private = False
+        if auth.routine_id is not None:
+            from daimon.adapters.mcp.tools._call_place import routine_privacy
+
+            verified = await routine_privacy(self._runtime, auth)
+            if verified is None:
+                return []
+            private = verified
         settings = self._runtime.settings
         unset = gated_tools(
             k
@@ -578,10 +583,7 @@ class CapabilityGateMiddleware(Middleware):
             # The skill loader is found by search only, so the catalogue stays as it was. A
             # private job has no search: it lists the loader where it has skills to load.
             absent = await _connection_cards_off(self._runtime, auth)
-            if not (
-                await _in_private_job(self._runtime, auth)
-                and await _loads_skills(self._runtime, auth)
-            ):
+            if not (private and await _loads_skills(self._runtime, auth)):
                 absent |= SKILL_LOADER_TOOLS
             tools = [t for t in tools if t.name not in absent]
             return [without_pages(t) for t in tools] if pageless else tools

@@ -622,10 +622,12 @@ async def test_a_private_job_without_a_resolved_owner_never_opens_an_admin_ask(
     assert scene.server.called == []
 
 
-async def test_a_private_job_does_not_ask_if_a_connection_loses_its_yes_mid_call(
+@pytest.mark.parametrize("change", ["consent", "shared", "deleted"])
+async def test_a_private_job_does_not_ask_if_its_permission_changes_mid_call(
     scene: Scene,
+    change: str,
 ) -> None:
-    """The core call gate resolves access again after the private list is built."""
+    """A returned connection rechecks both its yes and the run's verified revision."""
     routine = await _routine(scene, "u-ana", destination="dm")
     async with scene.sessions.begin() as session:
         await set_routine_private(session, routine)
@@ -643,12 +645,69 @@ async def test_a_private_job_does_not_ask_if_a_connection_loses_its_yes_mid_call
     async with _routine_run(scene, routine) as run:
         found = await connection_use.look(scene.turns.runtime, run)
         [source] = found.sources
-        await scene.disallow()
+        if change == "consent":
+            await scene.disallow()
+        else:
+            async with scene.sessions.begin() as session:
+                if change == "shared":
+                    await set_routine_private(session, routine, private=False)
+                else:
+                    await session.execute(
+                        text("DELETE FROM routines WHERE id = :id"), {"id": routine}
+                    )
         with pytest.raises(ToolError):
             await source.call("list_issues", {}, "use_tool")
     async with scene.sessions() as session:
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
     assert scene.server.called == []
+
+
+@pytest.mark.parametrize("change", ["shared", "deleted"])
+async def test_a_private_run_cannot_widen_when_its_routine_changes_after_placement(
+    scene: Scene, change: str
+) -> None:
+    """The next session read must not turn a placed private fire into a shared one."""
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+    await scene.allow()
+    [door] = door_settings("records").mcp_identity.doors
+    identity = McpIdentitySettings.model_validate({"servers": [door.model_dump(mode="json")]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    original = scene.sessions
+
+    class AfterPlacement(AsyncSession):
+        changed = False
+
+        async def __aexit__(self, kind: object, value: object, traceback: object) -> None:
+            await super().__aexit__(kind, value, traceback)
+            if not AfterPlacement.changed:
+                AfterPlacement.changed = True
+                async with original.begin() as session:
+                    if change == "shared":
+                        await set_routine_private(session, routine, private=False)
+                    else:
+                        await session.execute(
+                            text("DELETE FROM routines WHERE id = :id"), {"id": routine}
+                        )
+
+    raced = async_sessionmaker(original.kw["bind"], class_=AfterPlacement, expire_on_commit=False)
+    runtime = replace(scene.turns.runtime, session_factory=raced)
+    posted_before = len(scene.posted)
+
+    async with _routine_run(scene, routine) as run:
+        try:
+            source = await (await connection_use.look(runtime, run)).find("tracker")
+            await source.call("list_issues", {}, "use_tool")
+        except ToolError:
+            pass
+        assert AfterPlacement.changed, "the routine changed after its verified place read"
+        assert scene.server.called == [], "an off-list connection was never called"
+        assert len(scene.posted) == posted_before, "the run sent no first-use ask"
+        with pytest.raises(ToolError):
+            await connection_use.look(runtime, run)
+    async with original() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
 
 
 async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:

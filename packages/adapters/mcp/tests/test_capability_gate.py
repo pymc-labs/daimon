@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,12 +45,15 @@ from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.private_job import ONLY_TO_OWNER
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
+from daimon.core.routine_approval import revision_now
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS, CallerSkills, LoadableSkill
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import (
     SessionProvenance,
     erase_agent_chat_provenance_for_account,
@@ -58,7 +62,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
-from daimon.testing.builders import new_routine, set_routine_private
+from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
@@ -804,11 +808,18 @@ async def test_the_skill_loader_follows_the_calling_sessions_recorded_skills(
 
 async def _routine_of(
     sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *, private: bool
-) -> uuid.UUID:
+) -> tuple[uuid.UUID, uuid.UUID]:
     async with sessionmaker() as session, session.begin():
         row = await new_routine(session, tenant_id, created_by_user_id="u-owner")
         await set_routine_private(session, row.id, private=private)
-    return row.id
+        current = await get_routine(session, row.id, tenant_id=tenant_id)
+        assert current is not None
+        execution = await new_routine_execution(
+            session, tenant_id=tenant_id, routine_id=row.id,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            revision=await revision_now(session, current),
+        )  # fmt: skip
+    return row.id, execution
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
@@ -820,29 +831,40 @@ async def test_a_private_job_lists_the_skill_loader_where_it_has_skills_to_load(
     tenant_id, account = await _tenant_and_account(sessionmaker)
     await _live_session(sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"),))
     await _live_session(sessionmaker, tenant_id, account, "grant-none", ())
-    routine_id = str(await _routine_of(sessionmaker, tenant_id, private=private))
+    routine_id, execution = await _routine_of(sessionmaker, tenant_id, private=private)
     for grant, loads in (("grant-a", True), ("grant-none", False)):
-        _chat(monkeypatch, tenant_id, account, grant, routine_id=routine_id)
+        _chat(
+            monkeypatch, tenant_id, account, grant,
+            routine_id=str(routine_id), execution_id=str(execution),
+        )  # fmt: skip
         async with Client(mcp) as client:
             listed = {t.name for t in await client.list_tools()}
         expected = SKILL_LOADER_TOOLS if private and loads else set[str]()
         assert listed & SKILL_LOADER_TOOLS == expected, grant
+    _chat(
+        monkeypatch, tenant_id, account, "grant-a",
+        routine_id=str(routine_id), execution_id=str(uuid.uuid4()),
+    )  # fmt: skip
+    async with Client(mcp) as client:
+        assert await client.list_tools() == [], "a fire that ended lists no tools"
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
 async def test_a_private_job_calls_no_tool_off_its_list_whatever_started_it(
     sessionmaker: async_sessionmaker[AsyncSession], private: bool
 ) -> None:
-    """By the job alone: no fire is recorded here, so there is no proof either."""
+    """A live fire checks the private list even without an owner-DM proof."""
     tenant_id, account = await _tenant_and_account(sessionmaker)
+    routine_id, execution = await _routine_of(sessionmaker, tenant_id, private=private)
     run = auth_identity(
         account, tenant_id, role=Role.USER, platform="discord", chat_agent_id=uuid.uuid4(),
-        routine_id=await _routine_of(sessionmaker, tenant_id, private=private),
-        execution_id=uuid.uuid4(),
+        routine_id=routine_id, execution_id=execution,
     )  # fmt: skip
     for tool in ("report_routine_problem", "memory_create", "search_tools", "call_tool"):
         assert await _gate(sessionmaker, run, tool) == (ONLY_TO_OWNER if private else "ran"), tool
     assert await _gate(sessionmaker, run, "where_am_i") == "ran"
+    expired = replace(run, execution_id=uuid.uuid4())
+    assert await _gate(sessionmaker, expired, "where_am_i") == RUN_UNAVAILABLE
 
 
 async def test_the_loader_serves_only_the_calling_sessions_skills(

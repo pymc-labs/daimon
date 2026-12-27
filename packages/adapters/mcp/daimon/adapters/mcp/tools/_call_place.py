@@ -13,14 +13,10 @@ from datetime import UTC, datetime
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
-from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine, of_turn
+from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_turn
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.routine_approval import private_run, revision_now
+from daimon.core.routine_place import live_routine_place
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.identity import find_platform_principal
-from daimon.core.stores.lead_intake import fire_revision
-from daimon.core.stores.routines import get_routine
-from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import get_session_origin
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,31 +81,18 @@ async def _routine_place(
     if auth.execution_id is None:
         return unknown
     async with nullcontext(session) if session is not None else runtime.session_factory() as db:
-        started = await fire_revision(db, auth.tenant_id, auth.routine_id, auth.execution_id)
-        row = await get_routine(db, auth.routine_id, tenant_id=auth.tenant_id)
-        if started is None or row is None or await revision_now(db, row) != started:
-            return unknown
-        platform = auth.platform
-        if platform is None:
-            tenant = await get_tenant(db, auth.tenant_id)
-            platform = tenant.platform if tenant is not None else None
-        if platform is None:
-            return unknown
-        owner = (
-            await find_platform_principal(
-                db,
-                tenant_id=auth.tenant_id,
-                platform=platform,
-                external_id=row.created_by_user_id,
-            )
-            if row.created_by_user_id
-            else None
-        )
-        proven = await private_run(db, runtime.settings, row, auth.execution_id)
-    return of_routine(
-        row, platform=platform, owner=owner.account_id if owner else None, held=unknown.held,
-        private_run=proven,
-    )  # fmt: skip
+        return await live_routine_place(
+            db, runtime.settings, tenant_id=auth.tenant_id, routine_id=auth.routine_id,
+            execution_id=auth.execution_id, platform=auth.platform, held=unknown.held,
+        )  # fmt: skip
+
+
+async def routine_privacy(runtime: McpRuntime, auth: AuthIdentity) -> bool | None:
+    """A live routine's verified private fact, or None when its place is gone."""
+    if auth.routine_id is None:
+        return False
+    place = await call_place(runtime, auth)
+    return place.private_job if place.known else None
 
 
 async def web_origin(
@@ -138,4 +121,4 @@ async def web_origin(
     return origin
 
 
-__all__ = ["call_place", "placed_turn", "web_origin"]
+__all__ = ["call_place", "placed_turn", "routine_privacy", "web_origin"]
