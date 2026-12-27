@@ -29,8 +29,6 @@ export type FeatureView = {
   locked: boolean
   unavailable: string | null
   summary: string
-  /** `backend` when Dynamic is set but runs as On, the model provider being unable to load skills on demand. */
-  fallback?: "backend"
 }
 
 /** `server_admin`: whether the caller may set a value only a server admin may pick, such as On for an agent's connections. */

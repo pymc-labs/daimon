@@ -84,8 +84,8 @@ function useGroups(place: FeaturePlace, tier: Tier, edit: boolean, report: (erro
     )
     return (
       <>
-        {v.fallback ? <div className="flex min-w-0 flex-1 flex-col gap-1">{select}<span className="text-xs text-muted-foreground">{v.summary}</span></div> : select}
-        {overridden && !v.fallback && <span className="text-xs text-muted-foreground">{v.summary}</span>}
+        {select}
+        {overridden && <span className="text-xs text-muted-foreground">{v.summary}</span>}
         {lockable && (
           <Button
             variant={lockable.locked ? "secondary" : "outline"} size="sm" disabled={save.pending} aria-pressed={lockable.locked}
