@@ -151,6 +151,27 @@ def test_model_text_can_do_nothing_on_github(raw: str, gone: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        ("backticks", "`" * 60_000),
+        ("tildes", "~" * 60_000),
+        ("tags", "<" * 60_000),
+        ("comments", "<!--" * 60_000),
+        ("brackets", "[" * 60_000),
+        ("mentions", "@" * 60_000),
+    ],
+    ids=["backticks", "tildes", "tags", "comments", "brackets", "mentions"],
+)
+def test_long_homogeneous_model_text_finishes_promptly(name: str, raw: str) -> None:
+    began = time.perf_counter()
+    posted = finish_text(clean(raw))
+    elapsed = time.perf_counter() - began
+    print(f"{name}={elapsed:.3f}s")
+    assert safe_rendered(posted)
+    assert elapsed < 5, f"{name} must not stall the scheduler"
+
+
+@pytest.mark.parametrize(
     "command", ["/merge", "- /approve now", "> codex review", "Claude: fix it"]
 )
 def test_model_text_starts_no_other_bot(command: str) -> None:

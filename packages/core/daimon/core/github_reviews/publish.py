@@ -122,6 +122,8 @@ class ReviewRequest:
 def clean(text: str, limit: int = 6000) -> str:
     """Break live GitHub syntax in one piece, then cut it. Full repository commit
     hashes stay linkable because they notify nobody."""
+    raw_cut = len(text) > limit
+    text = text[:limit]
     text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     while True:
         stripped = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
@@ -134,10 +136,10 @@ def clean(text: str, limit: int = 6000) -> str:
     # A tag or an entity ends at the break. Escaping would show as text inside code.
     text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
     text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
-    text = re.sub(r"(```+|~~~+)[ \t]*suggestion", r"\1text", text, flags=re.I)
+    text = re.sub(r"((?<!`)`{3,}|(?<!~)~{3,})[ \t]*suggestion", r"\1text", text, flags=re.I)
     text = _BOT_COMMAND.sub(lambda m: f"{m[1]}`{m[2].strip()}`", text)
     text = _break_live_forms(text)
-    return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
+    return text if len(text) <= limit and not raw_cut else text[:limit] + "\n\n(cut here: too long)"
 
 
 def _break_live_forms(text: str) -> str:
