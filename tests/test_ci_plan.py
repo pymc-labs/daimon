@@ -68,6 +68,9 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_report_host_lock.py", "host-lock-check"),
         ("scripts/check_notebook_host_image.py", "notebook-host"),
         ("scripts/nightly_probes.py", "repo"),
+        ("scripts/ci/clock_ahead.py", "repo"),
+        ("apps/harness/tests/test_repository_git.py", "harness-clock-contract"),
+        ("packages/core/tests/artifacts/test_azurite.py", "core"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
@@ -170,6 +173,19 @@ def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
     assert jobs == {"lint", "pytest-db", "pytest-light", "shard-check"}
     legs = json.loads(plan.plan_tests([".github/workflows/deploy.yml"])["pytest-db"])["include"]
     assert {leg["suite"] for leg in legs} == {"core"}
+
+
+def test_mixed_clock_test_changes_run_the_core_contract() -> None:
+    from scripts.ci.clock_ahead import NOT_JUDGED_MIXED_CLOCK
+
+    for test_id in NOT_JUDGED_MIXED_CLOCK:
+        module = test_id.split("::", 1)[0]
+        path = module.replace(".", "/") + ".py"
+        assert path in plan.FILES, path
+        suites, _ = _tests([path])
+        assert "core" in suites, path
+        if path.startswith("apps/harness/"):
+            assert "harness" in suites, path
 
 
 def test_without_a_base_every_leg_runs() -> None:

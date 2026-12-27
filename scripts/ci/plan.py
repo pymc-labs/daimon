@@ -55,6 +55,10 @@ FILES: dict[str, str] = {
     "scripts/ci/tests_changed.py": "repo",
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",
+    "scripts/ci/clock_ahead.py": "repo",
+    # The core contract reads both mixed-clock test IDs from their real JUnit reports.
+    "apps/harness/tests/test_repository_git.py": "harness-clock-contract",
+    "packages/core/tests/artifacts/test_azurite.py": "core",
     "scripts/nightly_probes.py": "repo",
     "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
@@ -244,6 +248,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     # Core settings import the receiver package when the image starts.
     "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
+# A change to this harness test also runs the core JUnit-ID contract that reads it.
+SUITES["harness-clock-contract"] = (*SUITES["harness"], "core")
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
