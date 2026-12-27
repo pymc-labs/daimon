@@ -187,6 +187,7 @@ async def propose(
             sign_in=found.sign_in,
             address=url,
             team=team,
+            admin=actor.admin,
             needs={"key": "key", "person": "sign_in"}.get(found.sign_in),  # pyright: ignore[reportArgumentType]
             readers=here.readers,
             space_id=None if here.space is None else here.space[0],
@@ -548,7 +549,7 @@ async def _share(session: AsyncSession, person: Person, shown: Shown, conn: Conn
     connection theirs alone, and the card says so."""
     shared = await manage.share_in(
         session,
-        Actor(person, False),
+        Actor(person, shown.admin),
         conn.id,
         audience="space" if shown.space_id else "everyone",
         space_id=shown.space_id,
