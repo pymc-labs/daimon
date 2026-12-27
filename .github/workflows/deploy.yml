@@ -12,9 +12,9 @@ name: Deploy
 # one particular estate and are kept in the operator's private
 # infrastructure repository rather than here.
 #
-# Reusable deploy body: callable from other workflows (workflow_call) or
-# dispatched manually (workflow_dispatch). Deliberately no push trigger —
-# adding this file changes no existing deploy behavior.
+# Called by ci.yml (staging, each push to main) and promote.yml (production), or
+# dispatched by hand. Every script comes from this workflow's own commit, never
+# from the commit it deploys: a rollback targets commits that lack them.
 on:
   workflow_call:
     inputs:
@@ -27,15 +27,15 @@ on:
         required: true
         type: string
       daimon_digest:
-        description: "Prebuilt staging daimon image digest from this CI run"
+        description: "Soaked staging daimon image digest (promote.yml)"
         required: false
         type: string
       notebook_digest:
-        description: "Prebuilt staging notebook-host image digest from this CI run"
+        description: "Soaked staging notebook-host image digest (promote.yml)"
         required: false
         type: string
       report_digest:
-        description: "Prebuilt staging report-host image digest from this CI run"
+        description: "Soaked staging report-host image digest (promote.yml)"
         required: false
         type: string
       harness_digest:
@@ -80,69 +80,46 @@ jobs:
       group: deploy-gcp-${{ inputs.environment }}
       cancel-in-progress: false
     env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      SHA: ${{ inputs.sha }}
       REGION: ${{ vars.GCP_REGION }}
-      AR_HOST: ${{ vars.GCP_REGION }}-docker.pkg.dev
-      REPO: ${{ vars.GCP_AR_REPO }}
       ZONE: ${{ vars.GCP_ZONE }}
-      NOTEBOOK_DOMAIN: ${{ vars.NOTEBOOK_DOMAIN }}
-      REPORT_DOMAIN: ${{ vars.REPORT_DOMAIN }}
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REPO: ${{ vars.GCP_AR_REPO }}
+      REGISTRY: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_AR_REPO }}
+      SOURCE_REGISTRY: ${{ inputs.source_registry }}
     steps:
-      # Guard both entry points: ci.yml/promote.yml pass a full github.sha,
-      # but workflow_dispatch is free text — reject branch names, short SHAs,
-      # and anything else that isn't a pinned 40-hex commit. Passed via env so
-      # the input is data, never shell code.
+      # ci.yml and promote.yml pass a full SHA, but a dispatch is free text: refuse branch
+      # names and short SHAs. Always read from env, so the input is data, never shell code.
       - name: Assert full 40-hex SHA
-        env:
-          SHA: ${{ inputs.sha }}
         run: |
           echo "$SHA" | grep -Eq '^[0-9a-f]{40}$' \
             || { echo "Input '$SHA' is not a full 40-char lowercase hex SHA" >&2; exit 1; }
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ inputs.sha }}
-          fetch-depth: 0
-
-      # A main CI run that main has already moved past must not deploy: an older run
-      # that reached the deploy after a newer one rolled staging back mid-smoke. The
-      # newer run deploys a superset. Checked once this job holds the environment's
-      # concurrency slot: a queued older run starts only after the newer one finishes.
-      # Skips only when the SHA is not main's head and is provably its ancestor; the
-      # head, a commit off main, or a history neither git nor the API can read always deploy.
+      # Main has moved past this commit: a newer run deploys a superset, and this one would
+      # roll staging back. Asked once this job holds its turn. Only a commit that main
+      # provably contains is skipped; its head, any other commit and any error deploy.
       - name: Skip a deploy main has already superseded
         id: fresh
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          SHA: ${{ inputs.sha }}
-          # The API answers when git cannot (scripts/ci/deploy_superseded.sh).
           GH_TOKEN: ${{ github.token }}
         run: |
-          result="$(bash scripts/ci/deploy_superseded.sh "$SHA")"
-          echo "$result" | tee -a "$GITHUB_OUTPUT"
-          if echo "$result" | grep -qx 'superseded=true'; then
-            head="$(echo "$result" | sed -n 's/^head=//p')"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || head="$SHA"
+          [ "$head" != "$SHA" ] || exit 0
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...$head" \
+            --jq '.status == "ahead" and .behind_by == 0') || ahead=false
+          if [ "$ahead" = true ]; then
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Deploy of $SHA skipped: superseded by $head (main's newer run deploys it)."
-            echo "superseded by $head"
           fi
 
-      # The migrate gate runs against a shared database, so a SHA that carries a migration
-      # main never added (a branch dispatch) must never reach it. Compared by tree, not
-      # history: a branch commit main reached through a merge can still hold a migration
-      # that was rechained before the merge. Main's first-parent history keeps the names
-      # of migrations it later renamed, so older main SHAs still deploy.
-      - name: Refuse migrations that are not on main
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: steps.fresh.outputs.superseded != 'true'
-        env:
-          SHA: ${{ inputs.sha }}
-        run: |
-          versions=packages/core/alembic/versions
-          extra="$(comm -23 <(git ls-tree -r --name-only "$SHA" -- "$versions" | sort -u) \
-            <(git log --first-parent --no-renames --diff-filter=A --name-only --format= origin/main -- "$versions" | sort -u))"
-          if [ -n "$extra" ]; then
-            echo "::error::$SHA holds migrations main never added; deploy the main SHA that has them instead:"
-            echo "$extra"
-            exit 1
-          fi
+
+      - name: Fetch the commit to deploy
+        if: steps.fresh.outputs.superseded != 'true'
+        run: git cat-file -e "$SHA^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$SHA"
 
       - id: auth
         if: steps.fresh.outputs.superseded != 'true'
@@ -157,1206 +134,405 @@ jobs:
         with:
           skip_install: true
 
+      - name: Register the IAP SSH key
+        id: ssh_key
+        if: steps.fresh.outputs.superseded != 'true'
+        background: true
+        timeout-minutes: 4
+        run: scripts/ci/iap-ssh-key.sh "$REPO" "$ZONE"
+
       - name: Configure Docker for Artifact Registry
         if: steps.fresh.outputs.superseded != 'true'
-        run: gcloud auth configure-docker ${{ env.AR_HOST }} --quiet
+        run: |
+          gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
+          [ -n "$SOURCE_REGISTRY" ] || exit 0
+          [ "$ENVIRONMENT" = production ] \
+            || { echo "Soaked digests are promoted only to production" >&2; exit 1; }
+          [[ "$SOURCE_REGISTRY" =~ ^[a-z0-9.-]+/[a-z0-9-]+/[a-z0-9_-]+$ ]] \
+            || { echo "Malformed source registry" >&2; exit 1; }
+          gcloud auth configure-docker "${SOURCE_REGISTRY%%/*}" --quiet
 
-      # Copies the soaked staging images into this registry (promote.yml).
       - uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
-        if: (inputs.environment == 'production' && inputs.source_registry != '') && steps.fresh.outputs.superseded != 'true'
+        if: inputs.source_registry != '' && steps.fresh.outputs.superseded != 'true'
         with:
           version: v0.22.1
 
-      - name: Compute image tags
-        if: steps.fresh.outputs.superseded != 'true'
-        id: tags
-        run: |
-          # The full SHA: the staging tag promote.yml trusts, written only by the
-          # post-gate step below (never by a build), and the tag a promote copies to.
-          SHA=$(git rev-parse HEAD)
-          BASE=${{ env.AR_HOST }}/${{ vars.GCP_PROJECT_ID }}/${{ env.REPO }}
-          echo "daimon=$BASE/daimon:$SHA" >> "$GITHUB_OUTPUT"
-          echo "notebook=$BASE/notebook-host:$SHA" >> "$GITHUB_OUTPUT"
-          echo "report=$BASE/report-host:$SHA" >> "$GITHUB_OUTPUT"
-          echo "harness=$BASE/daimon-harness:$SHA" >> "$GITHUB_OUTPUT"
-
-      # Main CI refreshes only the components whose files changed since the last
-      # deploy recorded its commit (scripts/ci/plan.py). Planned again here, not
-      # taken from the candidate job: another deploy may have moved that record
-      # since. Manual and production deploys refresh everything, inline, because
-      # a rollback checks out an old SHA that may not have the planner. Every
-      # deploy refreshes each running VM's env from Secret Manager, and recreates their
-      # services when a secret or config changed.
+      # Main CI refreshes only what changed since the commit the last deploy recorded
+      # (scripts/ci/plan.py); without that record, and in every other deploy, everything.
+      # Every deploy refreshes each VM's settings, and restarts what they changed.
       - name: Plan the components to refresh
-        if: steps.fresh.outputs.superseded != 'true'
         id: plan
+        if: steps.fresh.outputs.superseded != 'true'
         env:
           SELECTIVE: ${{ inputs.selective }}
-          WORKERS_VM: ${{ vars.GCP_AR_REPO }}-workers
         run: |
-          if [ "$SELECTIVE" = true ] && [ "${{ inputs.environment }}" = staging ]; then
-            bash scripts/ci/deploy_plan.sh "$WORKERS_VM" "$ZONE"
-          else
-            printf '%s\n' full=true daimon_image=true notebook_image=true report_image=true \
-              harness_image=true mcp=true workers=all "reconcile=discord slack teams" \
-              smoke=true notebook_vm=true | tee -a "$GITHUB_OUTPUT"
+          base=""
+          if [ "$SELECTIVE" = true ] && [ "$ENVIRONMENT" = staging ]; then
+            base=$(gcloud compute instances describe "$REPO-workers" --zone "$ZONE" \
+              --format='value(metadata.items.extract(deployed-sha).flatten())') || base=""
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || base=""
           fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          python3 scripts/ci/plan.py deploy --base "$base" --head "$SHA"
 
-      # gcloud's IAP tunnel warns, and runs slower, without NumPy.
-      - name: Give the IAP tunnel NumPy
-        if: steps.fresh.outputs.superseded != 'true'
-        run: |
-          py="$RUNNER_TEMP/gcloud-python"
-          if python3 -m venv "$py" && "$py/bin/pip" install --quiet --disable-pip-version-check numpy; then
-            printf '%s\n' "CLOUDSDK_PYTHON=$py/bin/python" CLOUDSDK_PYTHON_SITEPACKAGES=1 >> "$GITHUB_ENV"
-          fi
+      - parallel:
+          - name: Choose the daimon image
+            id: daimon
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              CHANGED: ${{ steps.plan.outputs.daimon_image }}
+              DIGEST: ${{ inputs.daimon_digest }}
+            run: scripts/ci/select_image.sh daimon "$CHANGED" "$REPO-workers" daimon-image
+          - name: Choose the notebook-host image
+            id: notebook
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              CHANGED: ${{ steps.plan.outputs.notebook_image }}
+              DIGEST: ${{ inputs.notebook_digest }}
+            run: scripts/ci/select_image.sh notebook-host "$CHANGED" "$REPO-notebook" notebook-image
+          - name: Choose the report-host image
+            id: report
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              CHANGED: ${{ steps.plan.outputs.report_image }}
+              DIGEST: ${{ inputs.report_digest }}
+            run: scripts/ci/select_image.sh report-host "$CHANGED" "$REPO-notebook" report-image
+          - name: Choose the harness image
+            id: harness
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              CHANGED: ${{ steps.plan.outputs.harness_image }}
+              BASE: ${{ steps.plan.outputs.base }}
+              DIGEST: ${{ inputs.harness_digest }}
+            run: scripts/ci/select_harness.sh "$CHANGED" "$BASE"
+          # The migrate job's label names the commit whose migrations ran last. A deploy that
+          # brings none, a rollback above all, skips them; without a readable label they run.
+          - name: Decide whether migrations run
+            id: migrations
+            if: steps.fresh.outputs.superseded != 'true'
+            run: |
+              applied=$(gcloud run jobs describe "$REPO-migrate" --region "$REGION" --format=json \
+                | jq -r '.metadata.labels["migrated-sha"] // ""') || applied=""
+              python3 scripts/ci/plan.py migrate --base "$applied" --head "$SHA"
 
-      # The harness VM is optional: an environment without it, or a SHA from before the
-      # harness (a rollback), skips every harness step below.
-      - name: Find the harness VM
-        if: steps.fresh.outputs.superseded != 'true'
-        id: harness_vm
-        env:
-          VM: ${{ vars.GCP_AR_REPO }}-harness
+      # The database is shared, so a migration main never added (a branch dispatch) must not
+      # reach it; a push to main has none. Compared by tree, not history: a branch commit that
+      # main reached through a merge can hold a migration rechained before the merge. Main's
+      # first-parent history keeps the names it later renamed, so older main SHAs still deploy.
+      - name: Refuse migrations that are not on main
+        if: steps.migrations.outputs.migrate == 'true' && github.event_name != 'push' && steps.fresh.outputs.superseded != 'true'
         run: |
-          if [ ! -f apps/harness/src/daimon_harness/pool.py ]; then
-            echo "::notice::This SHA has no harness pool; skipping the harness."
-            exit 0
-          fi
-          if ! status=$(gcloud compute instances describe "$VM" --zone "$ZONE" \
-            --format='value(status)' 2>"$RUNNER_TEMP/harness-vm.err"); then
-            grep -q 'was not found' "$RUNNER_TEMP/harness-vm.err" \
-              || { cat "$RUNNER_TEMP/harness-vm.err" >&2; exit 1; }
-            status=missing
-          fi
-          if [ "$status" != RUNNING ]; then
-            echo "::notice::Harness VM $VM is $status; skipping the harness."
-            exit 0
-          fi
-          echo "vm=$VM" >> "$GITHUB_OUTPUT"
-
-      - name: Select immutable prebuilt images or canonical build tags
-        if: steps.fresh.outputs.superseded != 'true'
-        id: images
-        env:
-          SELECTIVE: ${{ inputs.selective }}
-          DAIMON_DIGEST: ${{ inputs.daimon_digest }}
-          NOTEBOOK_DIGEST: ${{ inputs.notebook_digest }}
-          REPORT_DIGEST: ${{ inputs.report_digest }}
-          HARNESS_DIGEST: ${{ inputs.harness_digest }}
-          SOURCE_REGISTRY: ${{ inputs.source_registry }}
-          DAIMON_CHANGED: ${{ steps.plan.outputs.daimon_image }}
-          NOTEBOOK_CHANGED: ${{ steps.plan.outputs.notebook_image }}
-          REPORT_CHANGED: ${{ steps.plan.outputs.report_image }}
-          HARNESS_CHANGED: ${{ steps.plan.outputs.harness_image }}
-          PLAN_BASE: ${{ steps.plan.outputs.base }}
-          HARNESS_VM: ${{ steps.harness_vm.outputs.vm }}
-          VM_PREFIX: ${{ vars.GCP_AR_REPO }}
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          RUN_TAG: deploy-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          BASE="$AR_HOST/${{ vars.GCP_PROJECT_ID }}/$REPO"
-          # A previous attempt may have passed the gates and published some or
-          # all of this commit's tags. Use those exact manifests on a rerun.
-          reuse_staging_tag() {
-            local package="$1" tag_ref="$2" tag current error
-            REUSED_REF=""
-            tag="${tag_ref##*:}"
-            error="$RUNNER_TEMP/staging-tag.err"
-            if ! current="$(gcloud artifacts tags list --package="$package" --repository="$REPO" \
-              --location="$REGION" --project="$PROJECT_ID" \
-              --filter="name=\"projects/$PROJECT_ID/locations/$REGION/repositories/$REPO/packages/$package/tags/$tag\"" \
-              --limit=1 --format='value(version)' 2>"$error")"; then
-              # Artifact Registry returns 404 when the package has never been pushed.
-              # Confirm the repository exists before treating that as a missing tag.
-              if grep -Fq "/projects/$PROJECT_ID/locations/$REGION/repositories/$REPO/packages/$package/tags" "$error" \
-                && grep -Fq '"code": 404' "$error" \
-                && grep -Fq '"message": "Requested entity was not found."' "$error" \
-                && grep -Fq '"status": "NOT_FOUND"' "$error"; then
-                if gcloud artifacts repositories describe "$REPO" --location="$REGION" \
-                  --project="$PROJECT_ID" --format='value(name)' >/dev/null \
-                  2>"$RUNNER_TEMP/staging-repository.err"; then
-                  return 0
-                fi
-                cat "$RUNNER_TEMP/staging-repository.err" >&2
-                return 1
-              fi
-              cat "$error" >&2
-              echo "Could not inspect canonical tag for $package" >&2
-              return 1
-            fi
-            [ -n "$current" ] || return 0
-            [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]] \
-              || { echo "Invalid canonical digest for $package" >&2; return 1; }
-            REUSED_REF="$BASE/$package@$current"
-            gcloud artifacts docker images describe "$REUSED_REF" --format=json >/dev/null \
-              || { echo "Canonical image for $package is not served" >&2; return 1; }
-          }
-          # A promote ships the exact images that soaked on staging: each is copied
-          # under this SHA's tag, and only a digest this registry then serves is used.
-          promote_image() {
-            local name="$1" package="$2" digest="$3" tag="$4" served
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Malformed $name digest" >&2; return 1; }
-            crane copy "$SOURCE_REGISTRY/$package@$digest" "$tag"
-            served="$(gcloud artifacts docker images describe "$BASE/$package@$digest" \
-              --format='value(image_summary.digest)')"
-            [ "$served" = "$digest" ] || { echo "$BASE/$package@$digest is not served" >&2; return 1; }
-            echo "build_$name=false" >> "$GITHUB_OUTPUT"
-            echo "$name=$BASE/$package@$digest" >> "$GITHUB_OUTPUT"
-          }
-          if [ "$SELECTIVE" != true ] && [ -n "$SOURCE_REGISTRY" ]; then
-            if [ "${{ inputs.environment }}" != production ]; then
-              echo "Soaked digests are promoted only to production" >&2
-              exit 1
-            fi
-            [[ "$SOURCE_REGISTRY" =~ ^[a-z0-9.-]+/[a-z0-9-]+/[a-z0-9_-]+$ ]] \
-              || { echo "Malformed source registry" >&2; exit 1; }
-            gcloud auth configure-docker "${SOURCE_REGISTRY%%/*}" --quiet
-            promote_image daimon daimon "$DAIMON_DIGEST" "${{ steps.tags.outputs.daimon }}"
-            promote_image notebook notebook-host "$NOTEBOOK_DIGEST" "${{ steps.tags.outputs.notebook }}"
-            promote_image report report-host "$REPORT_DIGEST" "${{ steps.tags.outputs.report }}"
-            # Staging tags a harness only where its VM ran: without one, production keeps its own.
-            if [ -n "$HARNESS_VM" ] && [ -n "$HARNESS_DIGEST" ]; then
-              promote_image harness daimon-harness "$HARNESS_DIGEST" "${{ steps.tags.outputs.harness }}"
-            elif [ -n "$HARNESS_VM" ]; then
-              echo "::notice::No soaked harness image for this SHA; the harness VM keeps its image."
-            fi
-            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$SELECTIVE" != true ]; then
-            if [ -n "$DAIMON_DIGEST$NOTEBOOK_DIGEST$REPORT_DIGEST$HARNESS_DIGEST" ]; then
-              echo "Prebuilt digests need the selective main CI path" >&2
-              exit 1
-            fi
-            # Any build uses a run tag; only the post-gate step writes SHA tags.
-            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
-            select_manual_image() {
-              local name="$1" package="$2" tag_ref="$3"
-              if [ "${{ inputs.environment }}" = staging ]; then
-                reuse_staging_tag "$package" "$tag_ref"
-              else
-                REUSED_REF=""
-              fi
-              if [ -n "$REUSED_REF" ]; then
-                echo "build_$name=false" >> "$GITHUB_OUTPUT"
-                echo "$name=$REUSED_REF" >> "$GITHUB_OUTPUT"
-              else
-                echo "build_$name=true" >> "$GITHUB_OUTPUT"
-                echo "$name=$BASE/$package:$RUN_TAG" >> "$GITHUB_OUTPUT"
-              fi
-            }
-            select_manual_image daimon daimon "${{ steps.tags.outputs.daimon }}"
-            select_manual_image notebook notebook-host "${{ steps.tags.outputs.notebook }}"
-            select_manual_image report report-host "${{ steps.tags.outputs.report }}"
-            [ -z "$HARNESS_VM" ] || select_manual_image harness daimon-harness "${{ steps.tags.outputs.harness }}"
-            exit 0
-          fi
-          if [ "${{ inputs.environment }}" != staging ]; then
-            echo "Prebuilt digests are restricted to staging" >&2
+          git fetch --quiet --no-tags --unshallow --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+          versions=packages/core/alembic/versions
+          extra="$(comm -23 <(git ls-tree -r --name-only "$SHA" -- "$versions" | sort -u) \
+            <(git log --first-parent --no-renames --diff-filter=A --name-only --format= origin/main -- "$versions" | sort -u))"
+          if [ -n "$extra" ]; then
+            echo "::error::$SHA holds migrations main never added; deploy the main SHA that has them instead:"
+            echo "$extra"
             exit 1
           fi
-          # This commit's tested tag, then this run's candidate; else, unchanged
-          # since the last deploy, the image the VM boots; else a build from source.
-          # A malformed or missing candidate fails rather than falling back to a build.
-          # A build here gets a run tag until the gates pass.
-          select_image() {
-            local name="$1" package="$2" digest="$3" changed="$4" vm="$5" key="$6" tag_ref="$7" ref=""
-            reuse_staging_tag "$package" "$tag_ref"
-            if [ -n "$REUSED_REF" ]; then
-              ref="$REUSED_REF"
-            elif [ -n "$digest" ]; then
-              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Malformed $name digest" >&2; return 1; }
-              ref="$BASE/$package@$digest"
-              # Confirm the digest is a manifest Artifact Registry can serve.
-              gcloud artifacts docker images describe "$ref" --format=json >/dev/null
-            elif [ "$changed" != true ]; then
-              ref="$(gcloud compute instances describe "$vm" --zone "$ZONE" \
-                --format="value(metadata.items.extract($key).flatten())" || true)"
-              [[ "$ref" =~ ^"$BASE/$package@"sha256:[0-9a-f]{64}$ ]] || ref=""
-              if [ -n "$ref" ] && ! gcloud artifacts docker images describe "$ref" --format=json >/dev/null; then
-                echo "::notice::$ref is no longer in the registry; building $name."
-                ref=""
-              fi
-            fi
-            if [ -z "$ref" ]; then
-              echo "build_$name=true" >> "$GITHUB_OUTPUT"
-              echo "$name=$BASE/$package:$RUN_TAG" >> "$GITHUB_OUTPUT"
-              return 0
-            fi
-            echo "build_$name=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the source to build
+        if: (steps.daimon.outputs.build == 'true' || steps.notebook.outputs.build == 'true' || steps.report.outputs.build == 'true' || steps.harness.outputs.build == 'true') && steps.fresh.outputs.superseded != 'true'
+        run: git worktree add --quiet --detach "$RUNNER_TEMP/source" "$SHA"
+
+      # Built with the runner's own Docker: no builder to set up. The cache is written at the
+      # end of the job, after go-live. No provenance or SBOM: they would turn the push into an
+      # image index, and what reads these images expects a plain manifest.
+      - parallel:
+          # Written again only by the record step, so a deploy that fails or is cancelled
+          # after this makes the next selective deploy a full one.
+          - name: Forget the deployed commit until this deploy passes
+            if: inputs.environment == 'staging' && steps.fresh.outputs.superseded != 'true'
+            run: |
+              cleared() {
+                local value
+                value=$(gcloud compute instances describe "$REPO-workers" --zone "$ZONE" \
+                  --format='value(metadata.items.extract(deployed-sha).flatten())') && [ -z "$value" ]
+              }
+              for attempt in 1 2 3; do
+                cleared && exit 0
+                gcloud compute instances remove-metadata "$REPO-workers" --zone "$ZONE" --keys deployed-sha || sleep 5
+              done
+              cleared || { echo "Could not clear deployed-sha on $REPO-workers" >&2; exit 1; }
+          - name: Copy the soaked images
+            if: inputs.source_registry != '' && steps.fresh.outputs.superseded != 'true'
+            env:
+              IMAGES: ${{ steps.daimon.outputs.ref }} ${{ steps.notebook.outputs.ref }} ${{ steps.report.outputs.ref }} ${{ steps.harness.outputs.ref }}
+            run: xargs -n 1 -P 4 scripts/ci/copy_image.sh <<< "$IMAGES"
+          - name: Build + push daimon image
+            id: build_daimon
+            if: steps.daimon.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              tags: ${{ steps.daimon.outputs.ref }}
+              push: true
+              build-args: DAIMON_RELEASE=${{ inputs.sha }}
+              provenance: false
+              sbom: false
+              cache-from: type=gha,scope=daimon
+          - name: Build + push notebook-host image
+            id: build_notebook
+            if: steps.notebook.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              file: ${{ runner.temp }}/source/apps/notebook-host/Dockerfile
+              tags: ${{ steps.notebook.outputs.ref }}
+              push: true
+              provenance: false
+              sbom: false
+              cache-from: type=gha,scope=notebook-host
+          - name: Build + push report-host image
+            id: build_report
+            if: steps.report.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              file: ${{ runner.temp }}/source/apps/report-host/Dockerfile
+              tags: ${{ steps.report.outputs.ref }}
+              push: true
+              provenance: false
+              sbom: false
+              cache-from: type=gha,scope=report-host
+          # ci.yml's harness-image job writes this cache.
+          - name: Build + push harness image
+            id: build_harness
+            if: steps.harness.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              file: ${{ runner.temp }}/source/apps/harness/Dockerfile
+              tags: ${{ steps.harness.outputs.ref }}
+              push: true
+              build-args: HARNESS_VERSION=${{ inputs.sha }}
+              provenance: false
+              sbom: false
+              cache-from: type=gha,scope=harness
+
+      # Everything after this names an image by its digest. No harness VM, no harness image.
+      - name: Pin the images by digest
+        id: images
+        if: steps.fresh.outputs.superseded != 'true'
+        env:
+          DAIMON: ${{ steps.daimon.outputs.ref }}
+          DAIMON_BUILT: ${{ steps.build_daimon.outputs.digest }}
+          NOTEBOOK: ${{ steps.notebook.outputs.ref }}
+          NOTEBOOK_BUILT: ${{ steps.build_notebook.outputs.digest }}
+          REPORT: ${{ steps.report.outputs.ref }}
+          REPORT_BUILT: ${{ steps.build_report.outputs.digest }}
+          HARNESS: ${{ steps.harness.outputs.ref }}
+          HARNESS_BUILT: ${{ steps.build_harness.outputs.digest }}
+        run: |
+          pin() {
+            local name="$1" ref="$2" built="$3"
+            [ -z "$built" ] || ref="${ref%:*}@$built"
+            [[ "$ref" =~ ^"$REGISTRY"/[a-z-]+@sha256:[0-9a-f]{64}$ ]] \
+              || { echo "No digest for the $name image: '$ref'" >&2; return 1; }
             echo "$name=$ref" >> "$GITHUB_OUTPUT"
           }
-          select_image daimon daimon "$DAIMON_DIGEST" "$DAIMON_CHANGED" "$VM_PREFIX-workers" daimon-image "${{ steps.tags.outputs.daimon }}"
-          select_image notebook notebook-host "$NOTEBOOK_DIGEST" "$NOTEBOOK_CHANGED" "$VM_PREFIX-notebook" notebook-image "${{ steps.tags.outputs.notebook }}"
-          select_image report report-host "$REPORT_DIGEST" "$REPORT_CHANGED" "$VM_PREFIX-notebook" report-image "${{ steps.tags.outputs.report }}"
-          # A harness VM that missed a deploy (stopped at the time) is behind the plan's
-          # base, so it takes this SHA's harness whatever the plan says.
-          if [ -n "$HARNESS_VM" ] && [ "$HARNESS_CHANGED" != true ]; then
-            took=$(gcloud compute instances describe "$HARNESS_VM" --zone "$ZONE" \
-              --format='value(metadata.items.extract(deployed-sha).flatten())' || true)
-            [ -n "$PLAN_BASE" ] && [ "$took" = "$PLAN_BASE" ] || HARNESS_CHANGED=true
-          fi
-          [ -z "$HARNESS_VM" ] || select_image harness daimon-harness "" "$HARNESS_CHANGED" "$HARNESS_VM" harness-image "${{ steps.tags.outputs.harness }}"
-          echo "prebuilt=true" >> "$GITHUB_OUTPUT"
-
-      - name: Start staging IAP SSH key registration
-        if: (inputs.environment == 'staging' && steps.images.outputs.prebuilt == 'true') && steps.fresh.outputs.superseded != 'true'
-        env:
-          REPO_NAME: ${{ vars.GCP_AR_REPO }}
-          IAP_SSH_STATE: ${{ runner.temp }}/iap-ssh-key
-        run: |
-          mkdir -p "$IAP_SSH_STATE"
-          scripts/ci/iap-ssh-key.sh run "$IAP_SSH_STATE" 180 "$REPO_NAME" "$ZONE" \
-            >"$IAP_SSH_STATE/launcher.log" 2>&1 < /dev/null &
-
-      # Manual staging deploys reuse tested tags, building any missing images from
-      # the pinned SHA. Rebuild promotes build from that SHA. Main CI selects
-      # missing tags from candidates, deployed images or builds. No provenance
-      # or SBOM attestations: they would turn the push into an image index, while
-      # existing consumers expect a plain image manifest.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: (steps.images.outputs.build_daimon == 'true' || steps.images.outputs.build_notebook == 'true' || steps.images.outputs.build_report == 'true' || steps.images.outputs.build_harness == 'true') && steps.fresh.outputs.superseded != 'true'
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
-
-      - name: Build + push daimon image
-        if: (steps.images.outputs.build_daimon == 'true') && steps.fresh.outputs.superseded != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile
-          tags: ${{ steps.images.outputs.daimon }}
-          push: true
-          build-args: DAIMON_RELEASE=${{ inputs.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=daimon
-
-      - name: Build + push notebook-host image
-        if: (steps.images.outputs.build_notebook == 'true') && steps.fresh.outputs.superseded != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/notebook-host/Dockerfile
-          tags: ${{ steps.images.outputs.notebook }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=notebook-host
-
-      - name: Build + push report-host image
-        if: (steps.images.outputs.build_report == 'true') && steps.fresh.outputs.superseded != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/report-host/Dockerfile
-          tags: ${{ steps.images.outputs.report }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=report-host
-
-      # ci.yml's harness-image job warms this cache.
-      - name: Build + push harness image
-        if: (steps.images.outputs.build_harness == 'true') && steps.fresh.outputs.superseded != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/harness/Dockerfile
-          tags: ${{ steps.images.outputs.harness }}
-          push: true
-          build-args: HARNESS_VERSION=${{ inputs.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=harness
-
-      # Written again only by the record step, so a deploy that fails or is
-      # cancelled after this makes the next selective deploy a full one.
-      - name: Forget the deployed commit until this deploy passes
-        if: (inputs.environment == 'staging') && steps.fresh.outputs.superseded != 'true'
-        env:
-          WORKERS_VM: ${{ vars.GCP_AR_REPO }}-workers
-        run: |
-          cleared() {
-            local value
-            value=$(gcloud compute instances describe "$WORKERS_VM" --zone "$ZONE" \
-              --format='value(metadata.items.extract(deployed-sha).flatten())') && [ -z "$value" ]
-          }
-          for attempt in 1 2 3; do
-            cleared && exit 0
-            gcloud compute instances remove-metadata "$WORKERS_VM" --zone "$ZONE" --keys deployed-sha || sleep 5
-          done
-          cleared || { echo "Could not clear deployed-sha on $WORKERS_VM" >&2; exit 1; }
-
-      # The migrate job's label names the commit whose migrations ran last. A deploy that
-      # brings none, a rollback above all, skips them; without a readable label they run.
-      - name: Decide whether migrations run
-        if: steps.fresh.outputs.superseded != 'true'
-        id: migrations
-        env:
-          SHA: ${{ inputs.sha }}
-        run: |
-          applied=$(gcloud run jobs describe "$REPO-migrate" --region "$REGION" --format=json \
-            | jq -r '.metadata.labels["migrated-sha"] // ""') || applied=""
-          python3 scripts/ci/plan.py migrate --base "$applied" --head "$SHA"
+          pin daimon "$DAIMON" "$DAIMON_BUILT"
+          pin notebook "$NOTEBOOK" "$NOTEBOOK_BUILT"
+          pin report "$REPORT" "$REPORT_BUILT"
+          [ -z "$HARNESS" ] || pin harness "$HARNESS" "$HARNESS_BUILT"
 
       # promote.yml finds the last production migrations by this step's name.
       - name: Run migrations (blocking gate)
-        if: (steps.migrations.outputs.migrate == 'true') && steps.fresh.outputs.superseded != 'true'
+        if: steps.migrations.outputs.migrate == 'true' && steps.fresh.outputs.superseded != 'true'
         env:
-          SHA: ${{ inputs.sha }}
           DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
         run: |
           gcloud run jobs update "$REPO-migrate" --region "$REGION" --image "$DAIMON_IMAGE"
           gcloud run jobs execute "$REPO-migrate" --region "$REGION" --wait
           gcloud run jobs update "$REPO-migrate" --region "$REGION" --update-labels "migrated-sha=$SHA"
 
-      # MCP itself mints vault credentials (agent-chat, hub and OAuth).
-      # Update it before any drain, using a bounded compatibility window on
-      # the initial cutover. All later deployments keep strict admission.
-      - name: Deploy MCP registered minters
-        if: (steps.plan.outputs.mcp == 'true') && steps.fresh.outputs.superseded != 'true'
-        id: mcp_minters
-        run: |
-          SERVICE=$(gcloud run services describe ${{ vars.GCP_AR_REPO }}-mcp --region "$REGION" --format=json) || {
-            echo "MCP service must be provisioned first; see the manual cutover runbook" >&2
-            exit 1
-          }
-          MODE=$(echo "$SERVICE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((e.get("value", "") for e in d["spec"]["template"]["spec"]["containers"][0].get("env", []) if e["name"] == "DAIMON_MCP__ALLOW_LEGACY_TOKENS"), ""))')
-          CUTOFF=$(echo "$SERVICE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((e.get("value", "") for e in d["spec"]["template"]["spec"]["containers"][0].get("env", []) if e["name"] == "DAIMON_MCP__LEGACY_TOKEN_CUTOFF"), ""))')
-          REQUEST_TIMEOUT=$(echo "$SERVICE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d["spec"]["template"]["spec"].get("timeoutSeconds", 300)))')
-          if [ -n "$CUTOFF" ]; then
-            CUTOFF_EPOCH=$(date -u -d "$CUTOFF" +%s)
-            if [ "$MODE" = false ] || [ "$CUTOFF_EPOCH" -le "$(date +%s)" ]; then
-              LEGACY=false
-            elif [ "$MODE" = true ]; then
-              # A retry retains the original deadline; it never reopens or extends it.
-              LEGACY=true
-            else
-              echo "Existing MCP cutover configuration is incomplete; refusing to reopen it" >&2
-              exit 1
-            fi
-          elif [ -z "$MODE" ]; then
-            LEGACY=true
-            CUTOFF=$(date -u -d '+5 hours' +%Y-%m-%dT%H:%M:%SZ)
-          else
-            echo "Existing MCP cutover deadline is missing; refusing to reopen it" >&2
-            exit 1
-          fi
-          echo "window=$LEGACY" >> "$GITHUB_OUTPUT"
-          echo "MCP bounded non-internal legacy window=$LEGACY cutoff=$CUTOFF"
-          gcloud run services update ${{ vars.GCP_AR_REPO }}-mcp --region "$REGION" \
-            --image "${{ steps.images.outputs.daimon }}" \
-            --update-env-vars "DAIMON_MCP__ALLOW_LEGACY_TOKENS=$LEGACY,DAIMON_MCP__LEGACY_TOKEN_CUTOFF=$CUTOFF"
-          # Old revision requests may finish preparation and mint after traffic
-          # has switched. Bound their last possible mint by the old request timeout.
-          echo "$(( $(date +%s) + REQUEST_TIMEOUT ))" > "$RUNNER_TEMP/mcp-legacy-minters-until"
+      - name: Wait for the IAP SSH key
+        wait: ssh_key
 
-      - name: Resolve seam URL for report-host
+      # MCP mints the bots' credentials, so it goes live first; the bots follow in seconds.
+      - name: Hand over to the new release
+        id: hand_over
         if: steps.fresh.outputs.superseded != 'true'
-        id: seam
-        run: |
-          # report-host's DAIMON_REPORT__MCP_URL points at the same mcp
-          # Cloud Run service the workers call, mounted at /mcp. The service
-          # URL is stable for the life of the service but has no predictable
-          # form, so it is discovered the same way the health gate step
-          # below discovers it, not hardcoded or stored as a variable.
-          URL=$(gcloud run services describe ${{ vars.GCP_AR_REPO }}-mcp --region "$REGION" \
-            --format='value(status.url)')
-          echo "url=$URL/mcp" >> "$GITHUB_OUTPUT"
-
-      - name: Wait for staging IAP SSH key registration
-        if: (inputs.environment == 'staging' && steps.images.outputs.prebuilt == 'true') && steps.fresh.outputs.superseded != 'true'
-        env:
-          IAP_SSH_STATE: ${{ runner.temp }}/iap-ssh-key
-        run: scripts/ci/iap-ssh-key.sh wait "$IAP_SSH_STATE" 190
-
-      - name: Register the IAP SSH key
-        if: (inputs.environment != 'staging' || steps.images.outputs.prebuilt != 'true') && steps.fresh.outputs.superseded != 'true'
-        run: |
-          # Keep this inline: rollback workflows check out the requested old
-          # SHA, which may not contain the helper script used by current main.
-          # The first SSH on a fresh runner generates a key and writes it to
-          # project metadata before either VM refresh below starts.
-          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-notebook --zone "$ZONE" \
-            --tunnel-through-iap --command true
-          # gcloud waits for a new key to reach only the VM it connects to, so
-          # wait for the workers VM (when running) to accept it as well.
-          STATUS=$(gcloud compute instances describe ${{ vars.GCP_AR_REPO }}-workers \
-            --zone "$ZONE" --format='value(status)')
-          if [ "$STATUS" = "RUNNING" ]; then
-            for i in $(seq 1 6); do
-              if gcloud compute ssh ${{ vars.GCP_AR_REPO }}-workers --zone "$ZONE" \
-                --tunnel-through-iap --command true; then
-                break
-              fi
-              if [ "$i" = "6" ]; then
-                echo "workers VM did not accept the SSH key" >&2
-                exit 1
-              fi
-              sleep 10
-            done
-          fi
-
-      - name: Start notebook-host VM refresh (in the background)
-        if: steps.fresh.outputs.superseded != 'true'
-        id: notebook_refresh
-        run: |
-          # Runs alongside the worker refresh below; the two VMs share nothing.
-          # Output and exit status go to files rather than this step's log, so
-          # the step returns at once and "Wait for notebook-host VM refresh"
-          # reports both once the worker refresh is done.
-          (
-            rc=0
-            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-notebook --zone "$ZONE" \
-              --tunnel-through-iap --command '
-                # Same reason as the workers refresh below: without this the
-                # exit status comes from the trailing `prune || true` and every
-                # failure inside is silent.
-                set -euo pipefail
-                export NOTEBOOK_IMAGE="${{ steps.images.outputs.notebook }}"
-                # Caddy fronts notebook-host with TLS on this domain; the compose
-                # file interpolates NOTEBOOK_DOMAIN + NOTEBOOK_PUBLIC_URL_BASE
-                export NOTEBOOK_DOMAIN="${{ env.NOTEBOOK_DOMAIN }}"
-                export NOTEBOOK_PUBLIC_URL_BASE="https://${{ env.NOTEBOOK_DOMAIN }}"
-                # report-host is the second service on this same VM, behind the
-                # same Caddy on its own hostname.
-                export REPORT_IMAGE="${{ steps.images.outputs.report }}"
-                export REPORT_DOMAIN="${{ env.REPORT_DOMAIN }}"
-                export REPORT_PUBLIC_URL_BASE="https://${{ env.REPORT_DOMAIN }}"
-                export REPORT_MCP_URL="${{ steps.seam.outputs.url }}"
-                # Same DOCKER_CONFIG redirect as the workers refresh: use root
-                # docker config (has the Artifact Registry credential helper).
-                export DOCKER_CONFIG=/root/.docker
-                # Ordering matters: refresh env -> refresh compose assets ->
-                # pull -> up -d. Recreating (up -d) is what makes a container
-                # read the new env_file; docker restart does NOT. NOTEBOOK_IMAGE
-                # must keep coming from the freshly computed tag exported above
-                # and must never be re-derived from VM metadata (stale metadata
-                # rolls the image back). The refresh script (pulled from the
-                # assets bucket) exits nonzero on a
-                # permission or transient Secret Manager failure, failing the
-                # deploy — intended: a config the pipeline cannot assemble must
-                # not read green.
-                config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.notebook.yml /etc/daimon/Caddyfile 2>/dev/null | sha256sum || true; }
-                before=$(config)
-                sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
-                sudo chmod 755 /usr/local/bin/daimon-refresh-env
-                sudo /usr/local/bin/daimon-refresh-env
-                sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.notebook.yml /etc/daimon/compose.notebook.yml
-                caddyfile_before=$(sudo sha256sum /etc/daimon/Caddyfile 2>/dev/null || true)
-                sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/Caddyfile /etc/daimon/Caddyfile
-                if [ "${{ steps.plan.outputs.notebook_vm }}" != true ] && [ "$(config)" = "$before" ]; then
-                  echo "notebook config unchanged: nothing to recreate"
-                  exit 0
-                fi
-                cd /etc/daimon
-                sudo -E docker compose -f compose.notebook.yml pull
-                sudo -E docker compose -f compose.notebook.yml up -d --remove-orphans
-                # Caddy reads its config only at start, and `up -d` does not
-                # recreate it for a changed bind-mounted file: restart on change.
-                if [ "$caddyfile_before" != "$(sudo sha256sum /etc/daimon/Caddyfile)" ]; then
-                  sudo -E docker compose -f compose.notebook.yml restart caddy
-                  sleep 5
-                  # A bad Caddyfile exits at start; the report gate below skips Caddy.
-                  if [ "$(sudo docker inspect --format "{{.State.Running}}" daimon-caddy-1)" != "true" ]; then
-                    echo "caddy not running after its config changed" >&2
-                    exit 1
-                  fi
-                fi
-                # Gate: report-host must come up and stay up. `up -d` alone does
-                # not fail on a crash-looping container, and a green step that
-                # proves nothing is worse than a red one -- same reasoning as
-                # the slack worker gate below, modelled on it here.
-                for i in $(seq 1 20); do
-                  sleep 6
-                  running=$(sudo docker inspect --format "{{.State.Running}}" daimon-report-host-1)
-                  restarts=$(sudo docker inspect --format "{{.RestartCount}}" daimon-report-host-1)
-                  if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
-                    && sudo docker exec daimon-report-host-1 python -c "import urllib.request; urllib.request.urlopen(\"http://localhost:8002/health\", timeout=3)" 2>/dev/null; then
-                    echo "report host healthy (attempt $i)"
-                    break
-                  fi
-                  if [ "$i" = "20" ]; then
-                    echo "report host not healthy after 120s (running=$running restarts=$restarts)" >&2
-                    exit 1
-                  fi
-                done
-                # Same prune as the workers refresh (see comment there).
-                sudo docker image prune -af || true
-              ' || rc=$?
-            echo "$rc" > "$RUNNER_TEMP/notebook-refresh.rc.tmp"
-            mv "$RUNNER_TEMP/notebook-refresh.rc.tmp" "$RUNNER_TEMP/notebook-refresh.rc"
-          ) > "$RUNNER_TEMP/notebook-refresh.log" 2>&1 < /dev/null &
-
-      - name: Refresh worker VM containers (recreate in place)
-        if: steps.fresh.outputs.superseded != 'true'
-        id: refresh
-        run: |
-          set -o pipefail
-          # Skip the refresh when the workers VM is stopped (nothing to recreate).
-          STATUS=$(gcloud compute instances describe ${{ vars.GCP_AR_REPO }}-workers \
-            --zone "$ZONE" --format='value(status)')
-          if [ "$STATUS" != "RUNNING" ]; then
-            echo "workers VM is $STATUS — skipping container refresh"
-            exit 0
-          fi
-          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-workers --zone "$ZONE" \
-            --tunnel-through-iap --command '
-              # Without this the payload runs to the end regardless and the
-              # step exits with the status of the LAST command -- the trailing
-              # `prune || true` -- so a failed asset fetch, a failed env
-              # refresh, or a failed `up -d` all reported success. Every
-              # "refresh failed" comment below was aspirational until now.
-              set -euo pipefail
-              export DAIMON_IMAGE="${{ steps.images.outputs.daimon }}"
-              # sudo -E keeps the SSH user HOME, so docker would look for
-              # Artifact Registry credentials in ~/.docker (none there). Point
-              # at root docker config, where the boot startup script ran
-              # `gcloud auth configure-docker`.
-              export DOCKER_CONFIG=/root/.docker
-              # Ordering matters: refresh env -> refresh compose assets ->
-              # pull -> up -d. Recreating (up -d) is what makes a container
-              # read the new env_file; docker restart does NOT, which cost
-              # real time in the past. DAIMON_IMAGE must keep coming from the
-              # freshly computed tag exported above and must never be
-              # re-derived from VM metadata (stale metadata rolls the image
-              # back). The refresh script (pulled from the assets bucket)
-              # exits nonzero on a permission or transient
-              # Secret Manager failure, failing the deploy — intended: a
-              # config the pipeline cannot assemble must not read green.
-              config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.worker.yml 2>/dev/null | sha256sum || true; }
-              before=$(config)
-              sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
-              sudo chmod 755 /usr/local/bin/daimon-refresh-env
-              sudo /usr/local/bin/daimon-refresh-env
-              sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.worker.yml /etc/daimon/compose.worker.yml
-              # Main CI recreates only the services whose files changed; the rest
-              # keep running. "all" is every service in the compose file.
-              services="${{ steps.plan.outputs.workers }}"
-              # A container reads its env and compose config only when recreated.
-              if [ "$services" != all ] && [ "$(config)" != "$before" ]; then
-                echo "config changed: recreating every service"
-                services=all
-              fi
-              if [ -z "$services" ]; then
-                echo "worker config unchanged: nothing to recreate"
-                exit 0
-              fi
-              cd /etc/daimon
-              sudo -E docker compose -f compose.worker.yml pull
-              wants() { case " $services " in *" all "*|*" $1 "*) return 0 ;; esac; return 1; }
-              # --timeout exceeds the 90s stop_grace_period in the worker asset.
-              # The adapters drain in-flight turns for up to 60s
-              # after SIGTERM (_DRAIN_GRACE_S), but docker kills a container
-              # 10s after SIGTERM by default, so every recreate cut live
-              # turns and left a "Daimon restarted" card behind.
-              # Images from before the gateway lease would connect at once beside
-              # the live replica, so a rollback to one (promote.yml reuses this
-              # workflow for older SHAs) falls back to stop-first recreation.
-              if wants discord; then
-                if sudo docker run --rm --entrypoint python "$DAIMON_IMAGE" -c "import importlib.util,sys; sys.exit(importlib.util.find_spec(\"daimon.core.stores.discord_gateway_lease\") is None)"; then
-                  echo "discord deploy path: overlap (image has the gateway lease)"
-                  # Discord overlap. Stop-first recreation leaves the gateway closed
-                  # until the new process has imported, built its runtime and
-                  # connected (~14s), and any interaction in that gap gets no ack.
-                  # Start the new replica beside the old one instead: it warms up and
-                  # then waits on the Discord gateway lease (a Postgres advisory
-                  # lock). The old process keeps serving until it is stopped, drains,
-                  # closes its gateway and releases the lease; the new one connects
-                  # right after. Compose numbers containers max+1, so the names
-                  # alternate (daimon-discord-1, -2, -3...); never assume `-1`.
-                  OLD_DISCORD=$(sudo -E docker compose -f compose.worker.yml ps -a -q discord)
-                  OLD_COUNT=$(printf "%s\n" "$OLD_DISCORD" | grep -c . || true)
-                  sudo -E docker compose -f compose.worker.yml up -d --no-deps --no-recreate \
-                    --scale discord=$((OLD_COUNT + 1)) discord
-                  NEW_DISCORD=""
-                  for id in $(sudo -E docker compose -f compose.worker.yml ps -a -q discord); do
-                    printf "%s\n" "$OLD_DISCORD" | grep -q "^$id" || NEW_DISCORD="$NEW_DISCORD $id"
-                  done
-                  # Do not stop the old process until the new one is a warm standby
-                  # (container up, liveness responder bound, which main binds before
-                  # it waits for the lease). An idle old process would otherwise
-                  # close the gateway at once and the gap would again include the
-                  # new process startup. If the new one never gets there, fail the
-                  # deploy and leave the old one serving.
-                  discord_ready=""
-                  for i in $(seq 1 40); do
-                    sleep 3
-                    discord_ready=1
-                    for id in $NEW_DISCORD; do
-                      running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
-                      restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
-                      if [ "$running" != "true" ] || [ "$restarts" != "0" ] \
-                        || ! sudo docker exec "$id" python -c "import urllib.request; from daimon.core.config import load_settings; urllib.request.urlopen(\"http://localhost:%d/\" % load_settings().discord.health_port, timeout=3)" 2>/dev/null; then
-                        discord_ready=""
-                      fi
-                    done
-                    if [ -n "$NEW_DISCORD" ] && [ -n "$discord_ready" ]; then
-                      echo "new discord replica is a warm standby (attempt $i)"
-                      break
-                    fi
-                    discord_ready=""
-                  done
-                  if [ -z "$discord_ready" ]; then
-                    echo "new discord replica not ready after 120s; keeping the old one" >&2
-                    sudo docker logs --tail 50 $NEW_DISCORD >&2 || true
-                    sudo docker rm -f $NEW_DISCORD || true
-                    exit 1
-                  fi
-                  if [ -n "$OLD_DISCORD" ]; then
-                    # Same grace as below: the old process drains in-flight turns.
-                    sudo docker stop -t 95 $OLD_DISCORD
-                    sudo docker rm $OLD_DISCORD
-                  fi
-                else
-                  echo "discord deploy path: stop-first (image has no gateway lease)"
-                fi
-              fi
-              # Discord is already on the new image with the same config, so this
-              # leaves the new replica alone and recreates the other services.
-              if [ "$services" = all ]; then
-                sudo -E docker compose -f compose.worker.yml up -d --remove-orphans --timeout 95
-              else
-                sudo -E docker compose -f compose.worker.yml up -d --no-deps --timeout 95 $services
-              fi
-              # Gate: the slack worker must come up and stay up. Its liveness
-              # responder binds only once startup is done (including
-              # `daimon defaults apply` when the service runs through the image
-              # entrypoint), and a bad Slack config crash-loops the container rather than
-              # failing `up -d` — so require a running container with zero
-              # restarts that answers on its liveness port before calling the
-              # refresh done. Discord fails loudly on its own (bad token kills
-              # the gateway handshake); Slack is the one that dies silently.
-              # Polled every 2s within the same 120s budget.
-              if wants slack; then
-                for i in $(seq 1 60); do
-                  sleep 2
-                  running=$(sudo docker inspect --format "{{.State.Running}}" daimon-slack-1)
-                  restarts=$(sudo docker inspect --format "{{.RestartCount}}" daimon-slack-1)
-                  if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
-                    && sudo docker exec daimon-slack-1 python -c "import urllib.request; urllib.request.urlopen(\"http://localhost:8083/\", timeout=3)" 2>/dev/null; then
-                    echo "slack worker healthy (attempt $i)"
-                    break
-                  fi
-                  if [ "$i" = "60" ]; then
-                    echo "slack worker not healthy after 120s (running=$running restarts=$restarts)" >&2
-                    exit 1
-                  fi
-                done
-              fi
-              # Gate: the web app, the same way. Where it is not configured it exits
-              # 0 at once, which is a clean outcome rather than a crash.
-              if wants web; then
-                for i in $(seq 1 60); do
-                  sleep 2
-                  state=$(sudo docker inspect --format "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}" daimon-web-1 || echo "missing 1 0")
-                  set -- $state
-                  if { [ "$1" = exited ] || [ "$1" = restarting ]; } && [ "$2" = 0 ]; then
-                    echo "web app not configured; exited cleanly"
-                    break
-                  fi
-                  if [ "$1" = running ] && [ "$3" = 0 ] \
-                    && sudo docker exec daimon-web-1 python -c "import urllib.request; from daimon.core.config import load_settings; urllib.request.urlopen(\"http://localhost:%d/healthz\" % load_settings().web.port, timeout=3)" 2>/dev/null; then
-                    echo "web app healthy (attempt $i)"
-                    break
-                  fi
-                  if [ "$i" = "60" ]; then
-                    echo "web app not healthy after 120s (status=$1 exit=$2 restarts=$3)" >&2
-                    exit 1
-                  fi
-                done
-              fi
-              # Prune superseded image tags after the new ones are in use —
-              # each deploy leaves a ~1GB tag behind, and a full root disk
-              # breaks IAP SSH key writes (breaking this very refresh step).
-              sudo docker image prune -af || true
-            ' | tee "$RUNNER_TEMP/workers-refresh.log"
-          # Nothing restarted: no reconcile to wait for, no minters refreshed.
-          if grep -q "^worker config unchanged" "$RUNNER_TEMP/workers-refresh.log"; then
-            exit 0
-          fi
-          # Every service restarted, so the checks after this cover them all.
-          if grep -q "^config changed: recreating every service" "$RUNNER_TEMP/workers-refresh.log"; then
-            printf '%s\n' "reconcile=discord slack teams" smoke=true >> "$GITHUB_OUTPUT"
-          fi
-          date +%s > "$RUNNER_TEMP/workers-refreshed-at"
-
-      - name: Wait for notebook-host VM refresh
-        # Also after a failed worker refresh, so the notebook-host outcome is
-        # always on record; not after a cancel, which ends the job anyway.
-        if: ${{ !cancelled() && steps.notebook_refresh.outcome == 'success' && steps.fresh.outputs.superseded != 'true' }}
-        run: |
-          # 15 minutes; the refresh's own gates give up well before that.
-          for _ in $(seq 1 450); do
-            [ -f "$RUNNER_TEMP/notebook-refresh.rc" ] && break
-            sleep 2
-          done
-          cat "$RUNNER_TEMP/notebook-refresh.log"
-          if [ ! -f "$RUNNER_TEMP/notebook-refresh.rc" ]; then
-            echo "notebook-host refresh still running after 15 minutes" >&2
-            exit 1
-          fi
-          exit "$(cat "$RUNNER_TEMP/notebook-refresh.rc")"
-
-      - name: Drain legacy MCP turns before first verifier cutover
-        if: steps.fresh.outputs.superseded != 'true'
-        id: mcp_cutover
-        env:
-          LEGACY_WINDOW: ${{ steps.mcp_minters.outputs.window }}
-        run: |
-          if [ "$LEGACY_WINDOW" = true ]; then
-            test -f "$RUNNER_TEMP/workers-refreshed-at" || {
-              echo "Cannot verify registered minters were refreshed; verifier cutover refused" >&2
-              exit 1
-            }
-            WORKERS_AT=$(cat "$RUNNER_TEMP/workers-refreshed-at")
-            MCP_AT=$(cat "$RUNNER_TEMP/mcp-legacy-minters-until")
-            LAST_MINTER=$(( WORKERS_AT > MCP_AT ? WORKERS_AT : MCP_AT ))
-            # Last old minter + the 45-minute turn ceiling + propagation margin.
-            DRAIN_UNTIL=$(( LAST_MINTER + 2760 ))
-            while [ "$(date +%s)" -lt "$DRAIN_UNTIL" ]; do sleep 30; done
-            CUTOFF=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            gcloud run services update ${{ vars.GCP_AR_REPO }}-mcp --region "$REGION" \
-              --update-env-vars "DAIMON_MCP__ALLOW_LEGACY_TOKENS=false,DAIMON_MCP__LEGACY_TOKEN_CUTOFF=$CUTOFF"
-          fi
-
-      - name: Health gate
-        if: steps.fresh.outputs.superseded != 'true'
-        run: |
-          URL=$(gcloud run services describe ${{ vars.GCP_AR_REPO }}-mcp --region "$REGION" \
-            --format='value(status.url)')
-          # /healthz is intercepted by Google Front End on run.app domains (404s
-          # before reaching the container); /readyz passes through and also
-          # verifies DB connectivity.
-          for i in $(seq 1 10); do
-            if curl -sfI "$URL/readyz" >/dev/null; then echo "healthy"; exit 0; fi
-            sleep 6
-          done
-          echo "mcp did not become healthy" >&2; exit 1
-
-      - name: Post-deploy smoke turn
-        if: (steps.plan.outputs.smoke == 'true' || steps.refresh.outputs.smoke == 'true') && steps.fresh.outputs.superseded != 'true'
-        timeout-minutes: 5
-        run: |
-          # Deliberately no VM-status precheck and no error-suppressing fallback
-          # here (unlike the worker refresh step above): a deploy that could not
-          # be smoke-verified must fail loudly, not read green. Production runs
-          # one billed turn on its dedicated smoke tenant. If the workers VM is
-          # stopped, the SSH command below fails and so does this step.
-          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-workers --zone "$ZONE" \
-            --tunnel-through-iap --command '
-              export DAIMON_IMAGE="${{ steps.images.outputs.daimon }}"
-              export SMOKE_DEPLOY_SHA="${{ inputs.sha }}"
-              export DOCKER_CONFIG=/root/.docker
-              cd /etc/daimon
-              sudo -E docker compose -f compose.worker.yml run --rm smoke
-            '
-
-      - name: Let the adapters' boot reconcile settle
-        if: ((steps.refresh.outputs.reconcile || steps.plan.outputs.reconcile) != '') && steps.fresh.outputs.superseded != 'true'
+        timeout-minutes: 15
         env:
           DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
-          SERVICES: ${{ steps.refresh.outputs.reconcile || steps.plan.outputs.reconcile }}
+          UPDATE_MCP: ${{ steps.plan.outputs.mcp }}
+        run: scripts/ci/hand_over.sh
+
+      - name: Refresh the notebook VM
+        id: notebook_vm
+        if: steps.fresh.outputs.superseded != 'true'
+        background: true
+        timeout-minutes: 15
+        env:
+          IMAGES_CHANGED: ${{ steps.plan.outputs.notebook_vm }}
+          NOTEBOOK_IMAGE: ${{ steps.images.outputs.notebook }}
+          NOTEBOOK_DOMAIN: ${{ vars.NOTEBOOK_DOMAIN }}
+          REPORT_IMAGE: ${{ steps.images.outputs.report }}
+          REPORT_DOMAIN: ${{ vars.REPORT_DOMAIN }}
         run: |
-          # After it starts, each adapter reconciles its installs against the
-          # shipped defaults in the background; the verify below would read a
-          # reconcile still in flight as drift, or pass on the old state before
-          # the reconcile writes. The fixed floor is 90s after the worker
-          # refresh. The step ends sooner only when every running container
-          # that reconciles at boot has logged its own completion event since
-          # it started. Anything else (a failure event, no event in this image,
-          # a service with no completion event, an unreadable log, an SSH
-          # failure) waits for the floor, so this never ends later than it.
-          [ -f "$RUNNER_TEMP/workers-refreshed-at" ] || exit 0
-          deadline=$(( $(cat "$RUNNER_TEMP/workers-refreshed-at") + 90 ))
-          remaining=$(( deadline - $(date +%s) ))
-          [ "$remaining" -gt 0 ] || exit 0
-          # Leave the remote loop time to report before the deadline cuts SSH.
-          budget=$(( remaining - 10 ))
-          if [ "$budget" -gt 0 ] && [[ "$DAIMON_IMAGE" =~ ^[A-Za-z0-9./:@_-]+$ ]] \
-            && [[ "$SERVICES" =~ ^[a-z\ ]+$ ]]; then
-            remote=$(cat <<'REMOTE'
-          set -u
-          cd /etc/daimon || exit 3
-          export DOCKER_CONFIG=/root/.docker DAIMON_IMAGE="$image"
-          end=$(( $(date +%s) + budget ))
-          fallback() { echo "boot reconcile: $*; keeping the fixed wait"; exit 3; }
-          # Events are JSON log lines: {"event": "<name>", ...}.
-          logged() { printf "%s\n" "$1" | grep -qF "\"event\": \"$2\""; }
-          while :; do
-            pending=""
-            # Each worker service this deploy restarted that reconciles installs
-            # at boot. The scheduler reconciles only on a resolver miss at fire time.
-            for svc in $services; do
-              case $svc in
-                # One event per process once every reconcile the first
-                # on_ready started (and any seed already in flight) is done.
-                discord)
-                  done_events="discord.boot_reconcile_complete"
-                  failure_events="discord.boot_reconcile_failed" ;;
-                slack)
-                  done_events="slack.boot_sweep_complete slack.boot_sweep_skipped"
-                  failure_events="slack.boot_sweep_crashed slack.boot_sweep_tenant_failed slack.boot_sweep_reconcile_failed_ready_tenant slack.boot_sweep_status_flip_failed" ;;
-                teams)
-                  done_events="teams.tenant_ready teams.tenant_archived"
-                  failure_events="teams.tenant_reconcile_failed teams.task_failed" ;;
-              esac
-              ids=$(sudo -E docker compose -f compose.worker.yml ps -a -q "$svc" </dev/null) \
-                || fallback "cannot list $svc"
-              for id in $ids; do
-                state=$(sudo docker inspect --format "{{.State.Status}} {{.State.ExitCode}} {{.HostConfig.RestartPolicy.Name}} {{.State.StartedAt}} {{.Config.Image}}" "$id" </dev/null) \
-                  || fallback "cannot inspect $svc"
-                set -- $state
-                [ "$5" = "$image" ] || fallback "$svc runs $5"
-                # Exited for good (teams without settings exits 0): it writes nothing.
-                if [ "$1" = exited ] && { [ "$3" = no ] || { [ "$3" = on-failure ] && [ "$2" = 0 ]; }; }; then
-                  continue
-                fi
-                [ -n "$done_events" ] || fallback "$svc logs no completion event"
-                if [ "$1" != running ]; then
-                  pending="$pending $svc"
-                  continue
-                fi
-                # Only this run of the container: a restart reconciles again.
-                logs=$(sudo docker logs --since "$4" "$id" 2>&1 </dev/null) || logs=""
-                for event in $failure_events; do
-                  if logged "$logs" "$event"; then fallback "$svc logged $event"; fi
-                done
-                complete=""
-                for event in $done_events; do
-                  if logged "$logs" "$event"; then complete=1; fi
-                done
-                [ -n "$complete" ] || pending="$pending $svc"
-              done
-            done
-            if [ -z "$pending" ]; then
-              echo "boot reconcile complete in every reconciling container"
-              exit 0
-            fi
-            [ "$(date +%s)" -lt "$end" ] || fallback "still waiting on$pending"
-            sleep 2
+          # The report host calls the mcp service, whose address only Cloud Run knows.
+          mcp=$(gcloud run services describe "$REPO-mcp" --region "$REGION" --format='value(status.url)')
+          scripts/ci/on_vm.sh "$REPO-notebook" scripts/ci/refresh_notebook.sh \
+            "ASSETS=gs://$REPO-assets" "IMAGES_CHANGED=$IMAGES_CHANGED" "REPORT_MCP_URL=$mcp/mcp" \
+            "NOTEBOOK_IMAGE=$NOTEBOOK_IMAGE" "NOTEBOOK_DOMAIN=$NOTEBOOK_DOMAIN" \
+            "REPORT_IMAGE=$REPORT_IMAGE" "REPORT_DOMAIN=$REPORT_DOMAIN"
+
+      # Records its own VM: the commit it took is what the next deploy compares, so a VM that
+      # failed or missed this deploy is tried again.
+      - name: Refresh the harness VM
+        id: harness_vm
+        if: steps.images.outputs.harness != '' && steps.fresh.outputs.superseded != 'true'
+        background: true
+        timeout-minutes: 20
+        env:
+          HARNESS_IMAGE: ${{ steps.images.outputs.harness }}
+        run: |
+          # The key registration waited only for the notebook and workers VMs.
+          for attempt in 1 2 3 4 5 6; do
+            gcloud compute ssh "$REPO-harness" --zone "$ZONE" --tunnel-through-iap --command true && break
+            [ "$attempt" != 6 ] || { echo "harness VM did not accept the SSH key" >&2; exit 1; }
+            sleep 10
           done
-          REMOTE
-          )
-            payload="budget=$budget image=$DAIMON_IMAGE services=\"$SERVICES\"
-          $remote"
-            if timeout "$remaining" gcloud compute ssh ${{ vars.GCP_AR_REPO }}-workers --zone "$ZONE" \
-              --tunnel-through-iap --command "$payload"; then
-              exit 0
-            fi
+          scripts/ci/on_vm.sh "$REPO-harness" scripts/ci/refresh_harness.sh \
+            "ASSETS=gs://$REPO-assets" "HARNESS_IMAGE=$HARNESS_IMAGE"
+          scripts/ci/record.sh "$REPO-harness" "harness-image=$HARNESS_IMAGE" "deployed-sha=$SHA"
+
+      # No check that the workers VM runs, and no fallback: a new image that no billed turn
+      # proved must not read green. Production's turn runs on its own smoke tenant.
+      - name: Seed the defaults and run a smoke turn
+        if: (steps.plan.outputs.daimon_image == 'true' || steps.hand_over.outputs.workers == 'handed over') && steps.fresh.outputs.superseded != 'true'
+        timeout-minutes: 8
+        run: |
+          gcloud compute ssh "$REPO-workers" --zone "$ZONE" --tunnel-through-iap --command "
+            cd /etc/daimon && sudo docker compose run --rm smoke defaults apply \
+              && sudo docker compose run --rm smoke smoke --deploy-sha $SHA"
+
+      # A check still in flight would read as drift below. Ends when every adapter that
+      # started says its own is done; anything else, a rollback to the old compose file
+      # included, waits until 90s after the hand-over.
+      - name: Let the adapters' boot reconcile settle
+        if: steps.hand_over.outputs.workers == 'handed over' && steps.fresh.outputs.superseded != 'true'
+        env:
+          HANDED_OVER_AT: ${{ steps.hand_over.outputs.at }}
+        run: |
+          left() { echo $(( HANDED_OVER_AT + 90 - $(date +%s) )); }
+          budget=$(( $(left) - 10 ))
+          if [ "$budget" -gt 0 ] && timeout "$(left)" gcloud compute ssh "$REPO-workers" --zone "$ZONE" \
+            --tunnel-through-iap --command "cd /etc/daimon && sudo python3 - $budget" < scripts/ci/settle.py; then
+            exit 0
           fi
-          wait_s=$(( deadline - $(date +%s) ))
-          if [ "$wait_s" -gt 0 ]; then
-            echo "waiting ${wait_s}s"
-            sleep "$wait_s"
+          if [ "$(left)" -gt 0 ]; then
+            echo "waiting $(left)s"
+            sleep "$(left)"
           fi
 
+      # In both environments: an install that drifted from the shipped spec is what this
+      # catches. Walks every ready install, so its time grows with their number.
       - name: Verify deployed installs match shipped defaults
-        if: ((steps.refresh.outputs.reconcile || steps.plan.outputs.reconcile) != '') && steps.fresh.outputs.superseded != 'true'
-        # No environment gate, deliberately: this runs on every staging deploy
-        # that restarts an adapter that reconciles installs, AND every production
-        # promote, like the smoke turn above.
-        # A production install drifting from the shipped spec is exactly the
-        # failure mode this step exists to catch.
-        #
-        # Own timeout, sized larger than the smoke turn's: this walks every
-        # ready install's resources sequentially against the provider, not a
-        # single turn, so its budget scales with install count rather than
-        # with one turn's latency. Revisit this budget as installs grow.
+        if: steps.hand_over.outputs.workers == 'handed over' && steps.fresh.outputs.superseded != 'true'
         timeout-minutes: 10
         env:
           STAGING_QA_TENANT: ${{ vars.STAGING_QA_TENANT }}
         run: |
-          # Same failure discipline as the smoke turn step above: no VM-status
-          # precheck, no error-suppressing fallback. A deploy whose installs
-          # could not be checked against the shipped defaults must fail loudly,
-          # not read green — that silent gap is exactly what this step closes.
-          verify_tenant_arg=""
-          if [ "${{ inputs.environment }}" = staging ] && [ -n "$STAGING_QA_TENANT" ]; then
-            # Validate before interpolating into the remote shell command.
+          warn=""
+          if [ "$ENVIRONMENT" = staging ] && [ -n "$STAGING_QA_TENANT" ]; then
+            # Validate before it becomes part of the remote command.
             if [[ ! "$STAGING_QA_TENANT" =~ ^[a-z][a-z0-9_-]*:[A-Za-z0-9_-]+$ ]]; then
               echo "Invalid STAGING_QA_TENANT selector" >&2
               exit 2
             fi
-            verify_tenant_arg="--warn-tenant $STAGING_QA_TENANT"
+            warn="--warn-tenant $STAGING_QA_TENANT"
           fi
           verify() {
-            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-workers --zone "$ZONE" \
-              --tunnel-through-iap --command "
-                export DAIMON_IMAGE="${{ steps.images.outputs.daimon }}"
-                export DOCKER_CONFIG=/root/.docker
-                cd /etc/daimon
-                sudo -E docker compose -f compose.worker.yml run --rm smoke defaults verify $verify_tenant_arg
-              "
+            gcloud compute ssh "$REPO-workers" --zone "$ZONE" --tunnel-through-iap \
+              --command "cd /etc/daimon && sudo docker compose run --rm smoke defaults verify $warn"
           }
-          # The settle step above waits for every boot reconcile to report done,
-          # or for its floor; one retry a minute later covers a reconcile slower
-          # than the floor. Real drift fails both attempts.
+          # One retry covers a reconcile slower than the wait above. Real drift fails both.
           if ! verify; then
             echo "verify failed; retrying in 60s"
             sleep 60
             verify
           fi
 
-      # The VM startup scripts run on every boot, and the copy baked in when the
-      # VM was created names an old image. They prefer these keys, so a reboot
-      # restarts the release this deploy just verified instead of that old one.
-      # Written only here, after the health gate, the settle wait and the defaults
-      # verify have all passed, and never read back into the refresh steps above.
-      # The keys are deploy-owned: Terraform ignores them. A failed write fails
-      # the deploy, because a green deploy must leave a VM that reboots into it.
-      # The services are already live when this runs: if only this step fails,
-      # do not roll back. Re-run the job or write the keys by hand.
-      - name: Record deployed image digests for VM boot
-        if: steps.fresh.outputs.superseded != 'true'
-        id: record
+      - name: Wait for the notebook VM
+        wait: notebook_vm
+
+      # Only after every gate, so a reboot starts a release that passed. Also for a stopped
+      # workers VM: this is what its next boot should start. The services are already live:
+      # if only this fails, run the job again rather than rolling back.
+      - parallel:
+          - name: Record the workers VM's image and commit
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
+            run: scripts/ci/record.sh "$REPO-workers" "daimon-image=$DAIMON_IMAGE" "deployed-sha=$SHA"
+          - name: Record the notebook VM's images
+            if: steps.fresh.outputs.superseded != 'true'
+            env:
+              NOTEBOOK_IMAGE: ${{ steps.images.outputs.notebook }}
+              REPORT_IMAGE: ${{ steps.images.outputs.report }}
+            run: scripts/ci/record.sh "$REPO-notebook" "notebook-image=$NOTEBOOK_IMAGE" "report-image=$REPORT_IMAGE"
+
+      # After the records: a harness failure fails the deploy without holding them back.
+      - name: Wait for the harness VM
+        wait: harness_vm
+
+      - name: Mark tested staging images promotable
+        if: inputs.selective && steps.fresh.outputs.superseded != 'true'
         env:
           DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
           NOTEBOOK_IMAGE: ${{ steps.images.outputs.notebook }}
           REPORT_IMAGE: ${{ steps.images.outputs.report }}
-          VM_PREFIX: ${{ vars.GCP_AR_REPO }}
-        run: |
-          set -euo pipefail
-          # Full registry/name@sha256:<hex> for an image given as a tag or a digest.
-          pinned_reference() {
-            local image="$1" base digest
-            base="${image%@*}"
-            base="${base%:*}"
-            digest="$(gcloud artifacts docker images describe "$image" \
-              --format='value(image_summary.digest)')"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "No image digest for $image" >&2
-              return 1
-            fi
-            printf '%s@%s\n' "$base" "$digest"
-          }
-          recorded_value() {
-            # extract() reads one key's value; no other key is output.
-            gcloud compute instances describe "$1" --zone "$ZONE" \
-              --format="value(metadata.items.extract($2).flatten())"
-          }
-          # add-metadata merges into the existing keys, so the startup script and
-          # the declared secret list are never touched. A concurrent metadata
-          # write makes gcloud fail on a stale fingerprint: retry, then verify.
-          record() {
-            local vm="$1" key="$2" value="$3" attempt
-            for attempt in 1 2 3; do
-              if gcloud compute instances add-metadata "$vm" --zone "$ZONE" \
-                --metadata "$key=$value" \
-                && [ "$(recorded_value "$vm" "$key")" = "$value" ]; then
-                echo "$vm $key=$value"
-                return 0
-              fi
-              sleep 5
-            done
-            echo "Could not record $key on $vm" >&2
-            return 1
-          }
-          daimon="$(pinned_reference "$DAIMON_IMAGE")"
-          notebook="$(pinned_reference "$NOTEBOOK_IMAGE")"
-          report="$(pinned_reference "$REPORT_IMAGE")"
-          # Also when the workers VM is stopped: the refresh above skipped it, and
-          # this is what its next boot should start.
-          record "$VM_PREFIX-workers" daimon-image "$daimon"
-          record "$VM_PREFIX-notebook" notebook-image "$notebook"
-          record "$VM_PREFIX-notebook" report-image "$report"
-          # Last: the next main deploy refreshes what changed since this commit.
-          record "$VM_PREFIX-workers" deployed-sha "${{ inputs.sha }}"
-          printf '%s\n' "daimon=$daimon" "notebook=$notebook" "report=$report" >> "$GITHUB_OUTPUT"
-
-      # After Daimon's own services have rolled, passed the gates and recorded their
-      # digests, so a harness failure fails the deploy without holding any of that back.
-      # A failed refresh records nothing for the harness VM, so the next deploy retries it.
-      - name: Refresh harness VM
-        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
-        run: |
-          # The key registration above waits only for the notebook and workers VMs.
-          for i in $(seq 1 6); do
-            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command true && break
-            if [ "$i" = "6" ]; then
-              echo "harness VM did not accept the SSH key" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command '
-            # Same refresh order and failure rules as the workers refresh above.
-            set -euo pipefail
-            # A first boot or a replaced VM may still be installing Docker and its registry login.
-            for i in $(seq 1 60); do
-              [ "$(systemctl is-active google-startup-scripts || true)" = activating ] || break
-              if [ "$i" = "60" ]; then
-                echo "harness VM startup script still running after 10 minutes" >&2
-                exit 1
-              fi
-              sleep 10
-            done
-            export HARNESS_IMAGE="${{ steps.images.outputs.harness }}"
-            export DOCKER_CONFIG=/root/.docker
-            config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.harness.yml 2>/dev/null | sha256sum || true; }
-            before=$(config)
-            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
-            sudo chmod 755 /usr/local/bin/daimon-refresh-env
-            sudo /usr/local/bin/daimon-refresh-env
-            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.harness.yml /etc/daimon/compose.harness.yml
-            # The compose file reads its secrets from the env file, not from the container env.
-            compose() { sudo -E docker compose --env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml "$@"; }
-            # The first boot starts no harness, so compare with what runs, not with the plan.
-            running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
-            after=$(config)
-            allowed=0
-            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$after" = "$before" ]; then
-              # Still gated below: an earlier run may have failed after starting this one.
-              echo "harness config unchanged: nothing to recreate"
-              allowed=$(sudo docker inspect --format "{{.RestartCount}}" "$(compose ps -q)")
-            else
-              compose pull
-              # A changed env or compose file recreates even where compose sees no change.
-              if [ "$after" = "$before" ]; then
-                compose up -d --remove-orphans
-              else
-                compose up -d --remove-orphans --force-recreate
-              fi
-            fi
-            # Gate: up, not restarted since, and ready to start conversations.
-            for i in $(seq 1 20); do
-              sleep 6
-              id=$(compose ps -a -q | head -n 1)
-              running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
-              restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
-              if [ "$running" = "true" ] && [ "$restarts" = "$allowed" ] \
-                && sudo docker exec "$id" python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
-                echo "harness healthy (attempt $i)"
-                break
-              fi
-              if [ "$i" = "20" ]; then
-                echo "harness not healthy after 120s (running=$running restarts=$restarts)" >&2
-                exit 1
-              fi
-            done
-            # Conversation containers keep the image they run on; the rest go.
-            sudo docker image prune -af || true
-          '
-
-      # The harness VM's own record, written only once its refresh passed. The commit it
-      # took is what the next deploy's plan compares, so a VM that missed this one is retried.
-      - name: Record deployed harness image for VM boot
-        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
-        id: record_harness
-        env:
           HARNESS_IMAGE: ${{ steps.images.outputs.harness }}
-          VM_PREFIX: ${{ vars.GCP_AR_REPO }}
         run: |
-          set -euo pipefail
-          # Full registry/name@sha256:<hex> for an image given as a tag or a digest.
-          pinned_reference() {
-            local image="$1" base digest
-            base="${image%@*}"
-            base="${base%:*}"
-            digest="$(gcloud artifacts docker images describe "$image" \
-              --format='value(image_summary.digest)')"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "No image digest for $image" >&2
-              return 1
-            fi
-            printf '%s@%s\n' "$base" "$digest"
-          }
-          recorded_value() {
-            # extract() reads one key's value; no other key is output.
-            gcloud compute instances describe "$1" --zone "$ZONE" \
-              --format="value(metadata.items.extract($2).flatten())"
-          }
-          # add-metadata merges into the existing keys, so the startup script and
-          # the declared secret list are never touched. A concurrent metadata
-          # write makes gcloud fail on a stale fingerprint: retry, then verify.
-          record() {
-            local vm="$1" key="$2" value="$3" attempt
-            for attempt in 1 2 3; do
-              if gcloud compute instances add-metadata "$vm" --zone "$ZONE" \
-                --metadata "$key=$value" \
-                && [ "$(recorded_value "$vm" "$key")" = "$value" ]; then
-                echo "$vm $key=$value"
-                return 0
-              fi
-              sleep 5
-            done
-            echo "Could not record $key on $vm" >&2
-            return 1
-          }
-          harness="$(pinned_reference "$HARNESS_IMAGE")"
-          record "$VM_PREFIX-harness" harness-image "$harness"
-          record "$VM_PREFIX-harness" deployed-sha "${{ inputs.sha }}"
-          echo "harness=$harness" >> "$GITHUB_OUTPUT"
+          # Unquoted: without a harness VM there is no harness image to tag.
+          # shellcheck disable=SC2086
+          scripts/ci/mark_promotable.sh "$NOTEBOOK_IMAGE" "$REPORT_IMAGE" $HARNESS_IMAGE "$DAIMON_IMAGE"
 
-      - name: Mark tested staging images promotable
-        if: (steps.images.outputs.prebuilt == 'true') && steps.fresh.outputs.superseded != 'true'
-        env:
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          HARNESS_IMAGE: ${{ steps.record_harness.outputs.harness }}
-          HARNESS_TAG: ${{ steps.tags.outputs.harness }}
-        run: |
-          # promote.yml trusts only these full-SHA tags, and nothing else in any
-          # workflow writes them. Published last, daimon's last of all, after every gate.
-          lookup_tag() {
-            local package="$1" tag="$2"
-            gcloud artifacts tags list --package="$package" --repository="$REPO" \
-              --location="$REGION" --project="$PROJECT_ID" \
-              --filter="name=\"projects/$PROJECT_ID/locations/$REGION/repositories/$REPO/packages/$package/tags/$tag\"" \
-              --limit=1 --format='value(version)'
-          }
-          promote_tag() {
-            local package="$1" image="$2" tag_ref="$3" expected tag current
-            expected="${image##*@}"
-            tag="${tag_ref##*:}"
-            if [[ ! "$expected" =~ ^sha256:[0-9a-f]{64}$ || \
-                  "$tag_ref" != "$AR_HOST/$PROJECT_ID/$REPO/$package:$tag" ]]; then
-              echo "Invalid promotable image or tag for $package" >&2
-              return 1
-            fi
-            if ! current="$(lookup_tag "$package" "$tag")"; then
-              echo "Could not inspect canonical tag for $package" >&2
-              return 1
-            fi
-            if [[ "$current" == "$expected" ]]; then
-              echo "$package:$tag already points to the tested digest"
-              return 0
-            fi
-            if [[ -n "$current" ]]; then
-              echo "Canonical tag $package:$tag points to $current, expected $expected" >&2
-              return 1
-            fi
-            # Create is atomic and refuses an existing tag. A second runner
-            # may publish the same tag between our lookup and this call.
-            if ! gcloud artifacts tags create "$tag" --package="$package" \
-              --version="$expected" --repository="$REPO" --location="$REGION" \
-              --project="$PROJECT_ID" --quiet; then
-              if ! current="$(lookup_tag "$package" "$tag")"; then
-                echo "Could not inspect tag after creation failed for $package" >&2
-                return 1
-              fi
-              if [[ "$current" == "$expected" ]]; then
-                echo "$package:$tag was concurrently published at the tested digest"
-                return 0
-              fi
-              echo "Could not safely publish canonical tag $package:$tag (found: ${current:-missing})" >&2
-              return 1
-            fi
-            if ! current="$(lookup_tag "$package" "$tag")"; then
-              echo "Could not verify canonical tag for $package" >&2
-              return 1
-            fi
-            if [[ "$current" != "$expected" ]]; then
-              echo "Canonical tag $package:$tag is $current after creation, expected $expected" >&2
-              return 1
-            fi
-          }
-          # Pinned digests: an image built in this job is named by its tag above.
-          promote_tag notebook-host "${{ steps.record.outputs.notebook }}" "${{ steps.tags.outputs.notebook }}"
-          promote_tag report-host "${{ steps.record.outputs.report }}" "${{ steps.tags.outputs.report }}"
-          # Optional: promote.yml skips the harness at a SHA without this tag.
-          if [ -n "$HARNESS_IMAGE" ]; then
-            promote_tag daimon-harness "$HARNESS_IMAGE" "$HARNESS_TAG"
-          fi
-          promote_tag daimon "${{ steps.record.outputs.daimon }}" "${{ steps.tags.outputs.daimon }}"
+      # The same builds again, now all cached, to write the cache the next build reads.
+      - parallel:
+          - name: Write the daimon build cache
+            if: inputs.selective && steps.daimon.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            continue-on-error: true
+            timeout-minutes: 5
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              build-args: DAIMON_RELEASE=${{ inputs.sha }}
+              provenance: false
+              outputs: type=cacheonly
+              cache-from: type=gha,scope=daimon
+              cache-to: type=gha,mode=max,scope=daimon,ignore-error=true
+          - name: Write the notebook-host build cache
+            if: inputs.selective && steps.notebook.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            continue-on-error: true
+            timeout-minutes: 5
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              file: ${{ runner.temp }}/source/apps/notebook-host/Dockerfile
+              provenance: false
+              outputs: type=cacheonly
+              cache-from: type=gha,scope=notebook-host
+              cache-to: type=gha,mode=max,scope=notebook-host,ignore-error=true
+          - name: Write the report-host build cache
+            if: inputs.selective && steps.report.outputs.build == 'true' && steps.fresh.outputs.superseded != 'true'
+            continue-on-error: true
+            timeout-minutes: 5
+            uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+            with:
+              builder: default
+              context: ${{ runner.temp }}/source
+              file: ${{ runner.temp }}/source/apps/report-host/Dockerfile
+              provenance: false
+              outputs: type=cacheonly
+              cache-from: type=gha,scope=report-host
+              cache-to: type=gha,mode=max,scope=report-host,ignore-error=true

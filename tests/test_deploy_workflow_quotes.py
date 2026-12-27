@@ -121,23 +121,16 @@ def _check_workflow(name: str, source: str) -> int:
                 )
             except ValueError as exc:
                 raise AssertionError(f"{name}:{line}: {display}: {exc}") from exc
-            expected = [
-                "gcloud",
-                "compute",
-                "ssh",
-                "VALUE",
-                "--zone",
-                "$ZONE",
-                "--tunnel-through-iap",
-            ]
             assert (
                 len(words) >= 7
-                and words[:3] == expected[:3]
-                and words[3].startswith("VALUE")
-                and words[4:7] == expected[4:7]
+                and words[:3] == ["gcloud", "compute", "ssh"]
+                and words[3].startswith("$REPO-")
+                and words[4:7] == ["--zone", "$ZONE", "--tunnel-through-iap"]
             ), f"{name}:{line}: unexpected SSH arguments: {display}"
             assert len(words) >= 8, f"{name}:{line}: missing --command: {display}"
             inline = words[7].startswith("--command=")
+            if words[-2] == "<":  # a script sent on standard input
+                words = words[:-2]
             assert words[7] == "--command" or inline, (
                 f"{name}:{line}: unexpected --command position: {display}"
             )
@@ -166,9 +159,8 @@ def test_deploy_workflow_remote_scripts() -> None:
     scripts = 0
     for workflow in sorted((*_WORKFLOWS.glob("*.yml"), *_WORKFLOWS.glob("*.yaml"))):
         scripts += _check_workflow(workflow.name, workflow.read_text())
-    # deploy.yml has 4 inline payloads and 1 forwarded shell variable (the boot
-    # reconcile wait).
-    assert scripts == 6, f"expected exactly 6 remote scripts, found {scripts}"
+    # deploy.yml's smoke turn, settle wait and defaults check; on_vm.sh quotes the rest.
+    assert scripts == 3, f"expected exactly 3 remote scripts, found {scripts}"
 
 
 def test_self_hosting_workflow_uses_placeholder_configuration() -> None:
@@ -198,9 +190,7 @@ def test_self_hosting_workflow_uses_placeholder_configuration() -> None:
     ],
 )
 def test_ssh_quote_fixtures(filename: str, command: str, error: str | None) -> None:
-    run = (
-        f'gcloud compute ssh ${{{{ vars.VM }}}} --zone "$ZONE" \\\n  --tunnel-through-iap {command}'
-    )
+    run = f'gcloud compute ssh "$REPO-vm" --zone "$ZONE" \\\n  --tunnel-through-iap {command}'
     source = "jobs:\n  test:\n    steps:\n      - run: |\n" + "".join(
         f"          {line}\n" for line in run.splitlines()
     )
@@ -213,7 +203,7 @@ def test_ssh_quote_fixtures(filename: str, command: str, error: str | None) -> N
 
 def test_ssh_behind_timeout_is_still_checked() -> None:
     run = (
-        'if timeout "$remaining" gcloud compute ssh ${{ vars.VM }} --zone "$ZONE" \\\n'
+        'if timeout "$remaining" gcloud compute ssh "$REPO-vm" --zone "$ZONE" \\\n'
         "  --tunnel-through-iap --command 'echo ok' 'split'; then :; fi"
     )
     source = "jobs:\n  test:\n    steps:\n      - run: |\n" + "".join(

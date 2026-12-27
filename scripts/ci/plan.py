@@ -62,6 +62,17 @@ FILES: dict[str, str] = {
     # Their contract tests are repo tests, but a change deploys everything it can break.
     ".github/workflows/deploy.yml": "deploy-workflow",
     ".github/workflows/promote.yml": "deploy-workflow",
+    "scripts/ci/copy_image.sh": "deploy-workflow",
+    "scripts/ci/hand_over.sh": "deploy-workflow",
+    "scripts/ci/iap-ssh-key.sh": "deploy-workflow",
+    "scripts/ci/on_vm.sh": "deploy-workflow",
+    "scripts/ci/record.sh": "deploy-workflow",
+    "scripts/ci/refresh_harness.sh": "deploy-workflow",
+    "scripts/ci/refresh_notebook.sh": "deploy-workflow",
+    "scripts/ci/refresh_workers.sh": "deploy-workflow",
+    "scripts/ci/select_harness.sh": "deploy-workflow",
+    "scripts/ci/select_image.sh": "deploy-workflow",
+    "scripts/ci/settle.py": "deploy-workflow",
     # The web adapter's links parity test reads it.
     "web/src/lib/deep-links.json": "web-links",
     # The browser mock and web adapter tests share these deletion previews.
@@ -315,25 +326,23 @@ JOBS: dict[str, tuple[str, ...]] = {
 }
 ALL_SUITES = tuple(sorted({s for suites in (*SUITES.values(), *JOBS.values()) for s in suites}))
 
-#: Worker VM compose services one area's change can restart on its own.
-SERVICES = ("discord", "slack", "teams", "scheduler", "web")
-#: Staging components each area changes. "all" in workers means every compose service.
+#: Deploy components each area changes. The workers run the daimon image, so a new one always
+#: refreshes them; `mcp` is apart because an adapter's change does not need its restart.
 COMPONENTS: dict[str, tuple[str, ...]] = {
-    "core": ("daimon", "mcp", "workers:all"),
-    "migrations": ("daimon", "mcp", "workers:all"),
+    "core": ("daimon", "mcp"),
+    "migrations": ("daimon", "mcp"),
     # The harness image builds the mux package as well.
-    "mux": ("daimon", "mcp", "workers:all", "harness"),
-    "door-runtime": ("daimon", "mcp", "workers:all"),
-    "deploy-workflow": ("daimon", "notebook", "report", "harness", "mcp", "workers:all"),
-    "discord": ("daimon", "workers:discord"),
-    "slack": ("daimon", "workers:slack"),
-    "teams": ("daimon", "workers:teams"),
-    "scheduler": ("daimon", "workers:scheduler"),
-    "web": ("daimon", "workers:web"),
-    "spa": ("daimon", "workers:web"),
+    "mux": ("daimon", "mcp", "harness"),
+    "door-runtime": ("daimon", "mcp"),
+    "deploy-workflow": ("daimon", "notebook", "report", "harness", "mcp"),
+    "discord": ("daimon",),
+    "slack": ("daimon",),
+    "teams": ("daimon",),
+    "scheduler": ("daimon",),
+    "web": ("daimon",),
+    "spa": ("daimon",),
     "mcp": ("daimon", "mcp"),
-    # The workers launch the pod runtimes, so they restart on a change.
-    "eval-sandbox-runtime": ("daimon", "workers:all"),
+    "eval-sandbox-runtime": ("daimon",),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
     "host-lock-check": ("notebook", "report"),
@@ -417,33 +426,15 @@ def _shipped(path: str) -> bool:
 
 def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
     paths = None if paths is None else list(paths)
-    full = paths is None or any(area(path) == "all" for path in paths)
-    if paths is None or full:
-        parts = {"daimon", "notebook", "report", "harness", "mcp", "workers:all"}
+    if paths is None or any(area(path) == "all" for path in paths):
+        parts = {"daimon", "notebook", "report", "harness", "mcp"}
     else:
         parts = {
             part for path in paths if _shipped(path) for part in COMPONENTS.get(area(path), ())
         }
-    every = "workers:all" in parts
-    refreshed = set(SERVICES) if every else {s for s in SERVICES if f"workers:{s}" in parts}
-    turn = {"mcp"} & parts or {"discord", "slack", "teams", "scheduler"} & refreshed
-
-    def flag(value: object) -> str:
-        return "true" if value else "false"
-
-    notebook_vm = {"notebook", "report"} & parts
-    return {
-        "full": flag(full),
-        "daimon_image": flag("daimon" in parts),
-        "notebook_image": flag("notebook" in parts),
-        "report_image": flag("report" in parts),
-        "harness_image": flag("harness" in parts),
-        "mcp": flag("mcp" in parts),
-        "workers": "all" if every else " ".join(s for s in SERVICES if s in refreshed),
-        "reconcile": " ".join(s for s in ("discord", "slack", "teams") if s in refreshed),
-        "smoke": flag(turn),
-        "notebook_vm": flag(notebook_vm),
-    }
+    images = {f"{name}_image": {name} for name in ("daimon", "notebook", "report", "harness")}
+    wanted = {**images, "mcp": {"mcp"}, "notebook_vm": {"notebook", "report"}}
+    return {key: "true" if names & parts else "false" for key, names in wanted.items()}
 
 
 def plan_migrate(

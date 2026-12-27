@@ -71,6 +71,7 @@ def _ci() -> dict[str, Any]:
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
+        ("scripts/ci/hand_over.sh", "deploy-workflow"),
         ("deploy/azure/main.bicep", "repo"),
         ("scripts/teams/build_package.py", "teams-builder"),
         ("typings/pydub/__init__.pyi", "tooling"),
@@ -253,7 +254,6 @@ def test_jobs_match_ci_yml() -> None:
         "journeys-offline",
         "tests-ran",
         "settled-tests",
-        "docker-publish-candidate",
         "staging-quiet",
         "deploy-gcp",
     }
@@ -522,94 +522,38 @@ def test_files_a_suite_reads_select_it() -> None:
 
 def test_deploy_without_a_base_refreshes_everything() -> None:
     full = plan.plan_deploy(None)
-    assert full["full"] == "true"
-    assert full["workers"] == "all"
+    assert set(full.values()) == {"true"}
     assert plan.plan_deploy(["Dockerfile"]) == full
-
-
-def test_deploy_yml_inline_full_plan_matches() -> None:
-    steps = yaml.safe_load((_ROOT / ".github/workflows/deploy.yml").read_text())["jobs"]["deploy"][
-        "steps"
-    ]
-    run = next(step["run"] for step in steps if step.get("id") == "plan")
-    printf = run[run.index("printf '%s\\n'") : run.index("| tee")].replace("\\\n", " ")
-    inline = dict(arg.split("=", 1) for arg in shlex.split(printf)[2:])
-    assert inline == plan.plan_deploy(None)
-
-
-_NO_DEPLOY = {
-    "daimon_image": "false",
-    "notebook_image": "false",
-    "report_image": "false",
-    "harness_image": "false",
-    "mcp": "false",
-    "workers": "",
-    "reconcile": "",
-    "smoke": "false",
-    "notebook_vm": "false",
-}
+    assert plan.plan_deploy([".github/workflows/deploy.yml"]) == full
 
 
 @pytest.mark.parametrize(
-    ("paths", "expected"),
+    ("paths", "parts"),
     [
-        (["packages/door/daimon_door/_door.py"], {
-            "daimon_image": "true", "notebook_image": "false", "report_image": "false",
-            "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
-            "smoke": "true", "notebook_vm": "false",
-        }),
-        (["docs/examples/fastmcp_server.py"], _NO_DEPLOY),
-        (["packages/testing/daimon/testing/door_fixtures/CONTRACT.md"], _NO_DEPLOY),
-        (["packages/door/tests/test_document.py"], _NO_DEPLOY),
-        (["web/src/mock/fixtures/delete-place-names.json"], _NO_DEPLOY),
-        (["docs/x.md", "packages/core/tests/test_x.py", "tests/parity/test_y.py"], {
-            "daimon_image": "false", "workers": "", "smoke": "false", "notebook_vm": "false",
-        }),
-        (["packages/adapters/web/daimon/adapters/web/app.py", "web/src/App.tsx"], {
-            "daimon_image": "true", "mcp": "false", "workers": "web",
-            "reconcile": "", "smoke": "false",
-        }),
-        (["packages/adapters/slack/daimon/adapters/slack/app.py"], {
-            "workers": "slack", "reconcile": "slack", "smoke": "true", "notebook_vm": "false",
-        }),
-        (["packages/adapters/mcp/daimon/adapters/mcp/server.py"], {
-            "mcp": "true", "workers": "", "smoke": "true",
-        }),
-        (["packages/core/daimon/core/x.py"], {
-            "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
-            "notebook_image": "false",
-        }),
-        (["packages/core/daimon/core/evals/sandbox/kubernetes.py"], {
-            "daimon_image": "true", "mcp": "false", "workers": "all",
-        }),
-        (["packages/core/alembic/versions/0100_x.py"], {
-            "mcp": "true", "workers": "all", "smoke": "true",
-        }),
-        ([".github/workflows/deploy.yml"], {
-            "full": "false", "workers": "all", "notebook_vm": "true",
-            "report_image": "true", "harness_image": "true",
-        }),
-        (["tests/test_ci_plan.py", ".github/workflows/docs.yml", "deploy/azure/main.bicep"], {
-            "daimon_image": "false", "workers": "", "notebook_vm": "false",
-        }),
-        (["apps/report-host/src/report_host/app.py"], {
-            "report_image": "true", "notebook_image": "false", "daimon_image": "false",
-            "notebook_vm": "true", "smoke": "false",
-        }),
-        (["apps/harness/src/daimon_harness/pool.py"], {**_NO_DEPLOY, "harness_image": "true"}),
+        (["packages/door/daimon_door/_door.py"], "daimon_image mcp"),
+        (["docs/examples/fastmcp_server.py"], ""),
+        (["packages/testing/daimon/testing/door_fixtures/CONTRACT.md"], ""),
+        (["packages/door/tests/test_document.py"], ""),
+        (["web/src/mock/fixtures/delete-place-names.json"], ""),
+        (["docs/x.md", "packages/core/tests/test_x.py", "tests/parity/test_y.py"], ""),
+        # An adapter's change leaves MCP running.
+        (["packages/adapters/web/daimon/adapters/web/app.py", "web/src/App.tsx"], "daimon_image"),
+        (["packages/adapters/slack/daimon/adapters/slack/app.py"], "daimon_image"),
+        (["packages/adapters/mcp/daimon/adapters/mcp/server.py"], "daimon_image mcp"),
+        (["packages/core/daimon/core/x.py"], "daimon_image mcp"),
+        (["packages/core/daimon/core/evals/sandbox/kubernetes.py"], "daimon_image"),
+        (["packages/core/alembic/versions/0100_x.py"], "daimon_image mcp"),
+        (["tests/test_ci_plan.py", ".github/workflows/docs.yml", "deploy/azure/main.bicep"], ""),
+        (["apps/report-host/src/report_host/app.py"], "report_image notebook_vm"),
+        (["apps/harness/src/daimon_harness/pool.py"], "harness_image"),
         # The harness image builds mux too.
-        (["packages/mux/mux/drivers/selfhosted/wire.py"], {
-            "harness_image": "true", "daimon_image": "true", "workers": "all",
-        }),
-        (["apps/harness/tests/test_pool.py", "tests/harness_conformance/test_x.py"], _NO_DEPLOY),
+        (["packages/mux/mux/drivers/selfhosted/wire.py"], "daimon_image mcp harness_image"),
+        (["apps/harness/tests/test_pool.py", "tests/harness_conformance/test_x.py"], ""),
     ],
-)  # fmt: skip
-def test_deploy_refreshes_only_changed_components(
-    paths: list[str], expected: dict[str, str]
-) -> None:
+)
+def test_deploy_refreshes_only_changed_components(paths: list[str], parts: str) -> None:
     result = plan.plan_deploy(paths)
-    assert result["full"] == "false"
-    assert result == result | expected
+    assert {key for key, value in result.items() if value == "true"} == set(parts.split())
 
 
 _OLD, _NEW = "versions/0001_a.py", "versions/0002_b.py"
@@ -678,48 +622,6 @@ def test_a_rollback_in_a_shallow_checkout_names_the_migrations_that_stay(tmp_pat
     assert output == "migrate=false\n"
     assert "- `0003_c.py` **schema: contract" in summary
     assert decide("")[0] == decide("f" * 40)[0] == "migrate=true\n"
-
-
-def _executable(path: Path, body: str) -> None:
-    path.write_text("#!/bin/sh\n" + body)
-    path.chmod(0o700)
-
-
-@pytest.mark.parametrize(
-    ("recorded", "have", "fetch", "base"),
-    [
-        ("a" * 40, True, True, "a" * 40),
-        ("a" * 40, False, True, "a" * 40),
-        ("a" * 40, False, False, ""),
-        ("", True, True, ""),
-        ("main", True, True, ""),
-        ("a" * 40 + "; true", True, True, ""),
-    ],
-)
-def test_deploy_plan_falls_back_to_a_full_deploy(
-    tmp_path: Path, recorded: str, have: bool, fetch: bool, base: str
-) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    _executable(bin_dir / "gcloud", f"printf '%s\\n' {shlex.quote(recorded)}\n")
-    _executable(
-        bin_dir / "git",
-        f'case "$1" in cat-file) exit {0 if have else 1} ;; fetch) exit {0 if fetch else 1} ;; esac\n',
-    )
-    _executable(bin_dir / "python3", 'printf "%s\\n" "$@"\n')
-    output = tmp_path / "outputs"
-    result = subprocess.run(
-        ["bash", str(_ROOT / "scripts/ci/deploy_plan.sh"), "vm", "zone"],
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    *notice, script, mode, flag, passed = result.stdout.splitlines()
-    assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
-    assert bool(notice) is not bool(base)
-    assert output.read_text() == f"base={base}\n", "deploy.yml checks the harness VM against it"
 
 
 #: Test folders no CI job runs, and why. Each folder that holds a test module is found from

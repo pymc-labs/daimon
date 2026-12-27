@@ -12,7 +12,7 @@ permissions:
 # A new push to a pull request cancels that PR's superseded run. Pushes to main
 # and manual runs get a group of their own (the run id), so they are never
 # cancelled and never queue behind each other: main's run is the one that
-# publishes the staging candidate and deploys it.
+# deploys staging.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -824,7 +824,7 @@ jobs:
   # Pull requests and self-hosted main runs without GCP config exercise the
   # three service Dockerfiles and the compute-session image without publishing
   # images or staging credentials. Hosted main runs build the service
-  # Dockerfiles in docker-publish-candidate instead.
+  # Dockerfiles in deploy.yml instead.
   docker-build:
     needs: changes
     if: (github.event_name != 'push' || github.ref != 'refs/heads/main' || vars.GCP_WIF_PROVIDER == '') && contains(fromJSON(needs.changes.outputs.jobs), 'docker-build')
@@ -1143,93 +1143,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
-  # Unique candidate tags are deliberately not the full-SHA tags consumed
-  # by promote.yml. Passing digests pins staging to these exact tested images;
-  # deploy.yml assigns promotable SHA tags only after all staging gates pass.
-  docker-publish-candidate:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: staging
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      daimon-digest: ${{ steps.daimon.outputs.digest }}
-      notebook-digest: ${{ steps.notebook.outputs.digest }}
-      report-digest: ${{ steps.report.outputs.digest }}
-    env:
-      AR_HOST: ${{ vars.GCP_REGION }}-docker.pkg.dev
-      REPO: ${{ vars.GCP_AR_REPO }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOY_SA }}
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-        with:
-          skip_install: true
-      - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker "$AR_HOST" --quiet
-      # Images unchanged since the last staging deploy are not rebuilt; deploy.yml
-      # plans again once it holds the deploy slot and builds anything still missing.
-      - name: Plan the images to build
-        id: plan
-        run: bash scripts/ci/deploy_plan.sh "$REPO-workers" "${{ vars.GCP_ZONE }}"
-      - name: Compute candidate tags
-        id: tags
-        run: |
-          BASE="$AR_HOST/${{ vars.GCP_PROJECT_ID }}/$REPO"
-          TAG="ci-${{ github.run_id }}-${{ github.run_attempt }}"
-          echo "daimon=$BASE/daimon:$TAG" >> "$GITHUB_OUTPUT"
-          echo "notebook=$BASE/notebook-host:$TAG" >> "$GITHUB_OUTPUT"
-          echo "report=$BASE/report-host:$TAG" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.daimon_image == 'true' || steps.plan.outputs.notebook_image == 'true' || steps.plan.outputs.report_image == 'true'
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
-      - name: Build + push candidate daimon
-        id: daimon
-        if: steps.plan.outputs.daimon_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile
-          tags: ${{ steps.tags.outputs.daimon }}
-          push: true
-          build-args: DAIMON_RELEASE=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=daimon
-          cache-to: type=gha,mode=max,scope=daimon,ignore-error=true
-      - name: Build + push candidate notebook-host
-        id: notebook
-        if: steps.plan.outputs.notebook_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/notebook-host/Dockerfile
-          tags: ${{ steps.tags.outputs.notebook }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=notebook-host
-          cache-to: type=gha,mode=max,scope=notebook-host,ignore-error=true
-      - name: Build + push candidate report-host
-        id: report
-        if: steps.plan.outputs.report_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/report-host/Dockerfile
-          tags: ${{ steps.tags.outputs.report }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=report-host
-          cache-to: type=gha,mode=max,scope=report-host,ignore-error=true
-
   # Debounce for staging deploys. It starts with the push, in parallel with the
   # tests, and deploy-gcp waits for it, so a SHA deploys once its CI passes and
   # this floor (STAGING_QUIET_MINUTES: default 5, 0 = none, max 30) has elapsed;
@@ -1257,7 +1170,7 @@ jobs:
 
   deploy-gcp:
     name: Deploy to GCP (staging)
-    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline, docker-publish-candidate]
+    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline]
     # vars.GCP_WIF_PROVIDER doubles as the deploy switch: repository variables
     # don't propagate to forks/clones, so a repo with no GCP config skips this
     # job cleanly (green CI) instead of failing at the auth step. Operators
@@ -1275,7 +1188,4 @@ jobs:
     with:
       environment: staging
       sha: ${{ github.sha }}
-      daimon_digest: ${{ needs.docker-publish-candidate.outputs.daimon-digest }}
-      notebook_digest: ${{ needs.docker-publish-candidate.outputs.notebook-digest }}
-      report_digest: ${{ needs.docker-publish-candidate.outputs.report-digest }}
       selective: true
