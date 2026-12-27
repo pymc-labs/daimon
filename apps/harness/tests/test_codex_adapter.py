@@ -8,12 +8,14 @@ import os
 import shutil
 import signal
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from daimon_harness.codex_adapter import CODEX_VERSION, CodexConnection, CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
@@ -590,8 +592,15 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
     from daimon_harness.service import create_app
 
     stopping = asyncio.Event()
+    killed = asyncio.Event()
     processes = []
     original = CodexConnection.stop
+    original_killpg = os.killpg
+
+    def observe_killpg(pid, sig):
+        original_killpg(pid, sig)
+        if sig == signal.SIGKILL and any(p.pid == pid for p in processes):
+            killed.set()
 
     async def slow_shutdown(self):
         processes.append(self.process)
@@ -601,10 +610,11 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
         await original(self)
 
     monkeypatch.setattr(CodexConnection, "stop", slow_shutdown)
+    monkeypatch.setattr(os, "killpg", observe_killpg)
     request = TurnRequest.model_validate(
         {
             **turn(),
-            "limits": {"max_tool_calls": 3, "deadline_s": 2 if interrupt == "deadline" else 30},
+            "limits": {"max_tool_calls": 3, "deadline_s": 30},
         }
     )
     app = create_app(
@@ -622,11 +632,21 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url="http://test"
             ) as client:
-                response = await client.post(
-                    f"/v0/turns/{request.turn_id}/cancel",
-                    headers={"Authorization": "Bearer test-token"},
-                )
+                async with asyncio.TaskGroup() as tasks:
+                    with stopped_clock() as clock:
+                        response_task = tasks.create_task(
+                            client.post(
+                                f"/v0/turns/{request.turn_id}/cancel",
+                                headers={"Authorization": "Bearer test-token"},
+                            )
+                        )
+                        await clock.finish(killed.wait())
+                response = response_task.result()
                 assert response.json() == {"cancelled": True}
+        else:
+            with stopped_clock() as clock:
+                await clock.advance(request.limits.deadline_s)
+                await clock.finish(killed.wait())
         async with hang_limit("the interrupted turn to finish"):
             await supervisor.tasks[request.turn_id]
         events = supervisor.journal.events(request.session_id)
@@ -636,6 +656,10 @@ async def test_interrupt_during_controller_shutdown(tmp_path, monkeypatch, codex
         assert sum(e.type == "turn_ended" for e in events) == 1
         assert all(p.returncode == -signal.SIGKILL for p in processes)
     finally:
+        for process in processes:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    original_killpg(process.pid, signal.SIGKILL)
         await supervisor.close()
 
 
