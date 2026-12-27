@@ -2,7 +2,7 @@
 
 Run with GEMINI_API_KEY: uv run python probes/manual/gemini_plain_review.py
 This call creates no environment, file or stored interaction. Its expected fact
-is a hypothesis until the lead runs the probe; never print the answer text.
+was observed in a live call on 2026-12-27; never print the answer text.
 """
 
 import sys
