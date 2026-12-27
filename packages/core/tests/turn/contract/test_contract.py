@@ -196,7 +196,7 @@ async def test_a_status_read_denied_access_ends_the_turn(
 ) -> None:
     monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
     script = Script(connections=[Conn(1, "hold")], status_refusal=status, deadline_s=2)
-    result = await backend.run(monkeypatch, script)
+    result = await _status_after_quiet(backend, monkeypatch, script)
     assert result.state.termination == TerminationReason.UPSTREAM
     assert result.facts["status_failed"] == 1
     assert len(result.lifecycle.terminal_failures) == 1
