@@ -160,11 +160,7 @@ class ReviewRunner:
             if ask.id not in self.tasks:
                 self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._deliver(ask)))
         for ask in lost:
-            log.warning("github_reviews.lost", ask_id=str(ask.id), repo=ask.repo_full_name)
-            # Under a key of its own: this process may still have a task for the ask.
-            self.tasks[uuid.uuid4()] = asyncio.create_task(
-                self._quietly(ask, self._say(ask, _failed(ask)))
-            )
+            log.warning("github_reviews.lost", ask_id=str(ask.id))
         for ask in cleanup:
             if ask.id not in self._cleanup_tasks:
                 self._cleanup_tasks[ask.id] = asyncio.create_task(

@@ -685,7 +685,7 @@ async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     row = await world.row(ask_id)
-    assert not lost
+    assert [ask.id for ask in lost] == [ask_id]
     assert (row.state, row.cost_usd, row.cost_estimated) == ("delivering", Decimal(5), True)
     assert row.cleanup_pending and row.environment_id == "environment"
     assert row.delivery_kind == "notice" and row.reserved_usd == 0
@@ -746,6 +746,35 @@ async def test_lost_preparation_saves_retryable_notice_without_changing_cost(
     assert (row.state, row.cost_usd) == ("failed", prior_cost)
     assert "failed on our side" in world.github.comments[100]
     assert f"<!-- daimon-ask:{ask_id} -->" in world.github.comments[100]
+
+
+async def test_lost_preparation_logs_its_id_without_one_shot_post(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+    world.now += store.LEASE + timedelta(seconds=1)
+    runner = world.runner(Model([]))
+    with capture_logs() as logs:
+        await runner.sweep()
+        await runner.wait()
+    assert any(
+        event.get("event") == "github_reviews.lost" and event.get("ask_id") == str(ask_id)
+        for event in logs
+    )
+    assert all("repo" not in event for event in logs if event.get("event") == "github_reviews.lost")
+    assert len(world.github.comments) == 1, "only the saved delivery posts"
 
 
 async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world: World) -> None:

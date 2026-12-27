@@ -791,7 +791,7 @@ async def take_lost(
             now=now,
         )
     await session.flush()
-    return [GithubAskRow.model_validate(row) for row in rows if row.state == "failed"]
+    return [GithubAskRow.model_validate(row) for row in rows if row.state == "delivering"]
 
 
 async def request_stop(session: AsyncSession, *, repo_id: int, pr_number: int) -> int:

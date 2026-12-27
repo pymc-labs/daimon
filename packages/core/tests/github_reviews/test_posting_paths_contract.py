@@ -151,7 +151,6 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
         ): "The trusted status template is checked by the _say caller list below.",
     }
     allowed_say: dict[tuple[str, str], str] = {
-        ("sweep", "_failed(ask)"): "Fixed failure words use only review or answer from ask.kind.",
         (
             "_deliver",
             "f'Done: [the review of `{sha}`]({url}).'",
