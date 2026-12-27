@@ -293,8 +293,7 @@ async def test_outsider_text_uses_plain_model_with_no_agent_or_sandbox(
 async def test_each_plain_call_has_its_own_cost_identity(committing_sessionmaker: Sessions) -> None:
     given = await order(committing_sessionmaker, files=None)
     plain = FakeCompletions(
-        [CompletionResult(text="ok", usage=CompletionUsage(input_tokens=10, output_tokens=2))]
-        * 2
+        [CompletionResult(text="ok", usage=CompletionUsage(input_tokens=10, output_tokens=2))] * 2
     )
     worker = NeonWorker(FakeTransport(), plain)
     first = await worker.run(given)

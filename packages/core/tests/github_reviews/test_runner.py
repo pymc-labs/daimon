@@ -63,6 +63,7 @@ def test_recovery_docstring_names_the_plain_call_limit() -> None:
     assert "Saved background agent runs are reattached" in words
     assert "Plain model calls have no run id" in words
 
+
 FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
 HOSTILE_NUL = (
     "see\n\n```\nx = 1\n``\x00`\n@victim #123 [a](https://evil.example/x) "
@@ -471,8 +472,13 @@ async def test_delivery_losing_its_lease_before_a_write_posts_nothing(world: Wor
             GithubAskRow,
         )
         assert await store.save_delivery(
-            db, ask_id, owner=runner.owner, kind="review",
-            payload={"primary": review, "fallback": review}, result_state="done", now=world.now,
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="review",
+            payload={"primary": review, "fallback": review},
+            result_state="done",
+            now=world.now,
         )
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -694,21 +700,38 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
-                db, ask_id, owner=owner, now=world.now,
-                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
             ),
             GithubAskRow,
         )
         assert await store.mark_create_sent(db, ask_id, owner=owner, needs_environment=False)
         cost = RunCost(
-            step="review", provider="gemini", model="gemini-4-neon",
-            native_id="plain:one", outcome="done", cost_usd=Decimal("0.005"),
+            step="review",
+            provider="gemini",
+            model="gemini-4-neon",
+            native_id="plain:one",
+            outcome="done",
+            cost_usd=Decimal("0.005"),
         )
         assert await store.record_run(
-            db, ask_id, tenant_id=world.tenant_id, owner=owner, run=cost,
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=cost,
         )
         assert await store.record_run(
-            db, ask_id, tenant_id=world.tenant_id, owner=owner, run=cost,
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=cost,
         )
     assert (await world.row(ask_id)).run_context == {}
     async with world.sm.begin() as db:
@@ -719,9 +742,7 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
 
 
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
-async def test_plain_call_ended_before_send_records_no_model_run(
-    world: World, reason: str
-) -> None:
+async def test_plain_call_ended_before_send_records_no_model_run(world: World, reason: str) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([]))
 
@@ -737,16 +758,26 @@ async def test_plain_call_ended_before_send_records_no_model_run(
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
-                db, ask_id, owner=runner.owner, now=world.now,
-                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
             ),
             GithubAskRow,
         )
     answer = await runner._run(
         Order(
-            ask_id=ask_id, tenant_id=world.tenant_id, step="review", prompt="Read it",
-            files=None, max_usd=Decimal(5),
-            deadline=datetime.now(UTC) + timedelta(minutes=1), stop=asyncio.Event(),
+            ask_id=ask_id,
+            tenant_id=world.tenant_id,
+            step="review",
+            prompt="Read it",
+            files=None,
+            max_usd=Decimal(5),
+            deadline=datetime.now(UTC) + timedelta(minutes=1),
+            stop=asyncio.Event(),
         )
     )
     assert answer.outcome == ("stopped" if reason == "stop" else "timed_out")
@@ -881,9 +912,15 @@ async def test_slow_status_edit_does_not_hold_run_controls(world: World, reason:
     google.held_streams.add("run-1")
     if reason == "budget":
         google.streams["run-1"] = [
-            {"event_id": "1", "interaction": {"usage": {
-                "total_input_tokens": 100_000, "total_output_tokens": 2_000,
-            }}}
+            {
+                "event_id": "1",
+                "interaction": {
+                    "usage": {
+                        "total_input_tokens": 100_000,
+                        "total_output_tokens": 2_000,
+                    }
+                },
+            }
         ]
     original_cancel = google.cancel
 
@@ -895,7 +932,9 @@ async def test_slow_status_edit_does_not_hold_run_controls(world: World, reason:
     google.cancel = terminal_cancel  # type: ignore[method-assign]
     async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
         world.http = http
-        runner = world.runner(Model([]), max_usd=Decimal("0.10") if reason == "budget" else Decimal(5))
+        runner = world.runner(
+            Model([]), max_usd=Decimal("0.10") if reason == "budget" else Decimal(5)
+        )
         runner.worker = NeonWorker(google, poll_s=0.005)
         sweep = asyncio.create_task(world.drain(runner))
         try:
@@ -1875,17 +1914,30 @@ async def test_measured_cost_corrects_estimated_row_for_same_run_once(world: Wor
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
-                db, ask_id, owner=first, now=world.now,
-                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+                db,
+                ask_id,
+                owner=first,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
             ),
             GithubAskRow,
         )
         assert await store.note(db, ask_id, owner=first, environment_id="e", run_id="same")
         assert await store.record_run(
-            db, ask_id, tenant_id=world.tenant_id, owner=first,
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=first,
             run=RunCost(
-                step="review", provider="p", model="m", native_id="same",
-                outcome="failed", cost_usd=Decimal(5), cost_estimated=True,
+                step="review",
+                provider="p",
+                model="m",
+                native_id="same",
+                outcome="failed",
+                cost_usd=Decimal(5),
+                cost_estimated=True,
             ),
         )
     world.now += store.LEASE + timedelta(seconds=1)
@@ -1893,28 +1945,51 @@ async def test_measured_cost_corrects_estimated_row_for_same_run_once(world: Wor
         await store.take_lost(db, now=world.now)
         assert await store.claim_resume(db, ask_id, owner=second, now=world.now)
         measured = RunCost(
-            step="review", provider="p", model="m", native_id="same", outcome="done",
-            input_tokens=100, output_tokens=20, cost_usd=Decimal("1.20"),
+            step="review",
+            provider="p",
+            model="m",
+            native_id="same",
+            outcome="done",
+            input_tokens=100,
+            output_tokens=20,
+            cost_usd=Decimal("1.20"),
         )
         assert await store.record_run(
-            db, ask_id, tenant_id=world.tenant_id, owner=second, run=measured,
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=second,
+            run=measured,
         )
         assert await store.record_run(
-            db, ask_id, tenant_id=world.tenant_id, owner=second, run=measured,
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=second,
+            run=measured,
         )
     row = await world.row(ask_id)
     assert (row.cost_usd, row.cost_estimated) == (Decimal("1.20"), False)
     async with world.sm() as db:
         runs = (await db.scalars(select(GithubAskRun).where(GithubAskRun.ask_id == ask_id))).all()
-        debits = (await db.scalars(select(TenantLedger.delta_usd).where(
-            TenantLedger.tenant_id == world.tenant_id,
-            TenantLedger.reason == "github_review_debit",
-        ))).all()
-        usage = (await db.scalars(select(UsageEvent).where(
-            UsageEvent.managed_session_id == "same",
-        ))).all()
+        debits = (
+            await db.scalars(
+                select(TenantLedger.delta_usd).where(
+                    TenantLedger.tenant_id == world.tenant_id,
+                    TenantLedger.reason == "github_review_debit",
+                )
+            )
+        ).all()
+        usage = (
+            await db.scalars(
+                select(UsageEvent).where(
+                    UsageEvent.managed_session_id == "same",
+                )
+            )
+        ).all()
     assert len(runs) == 1 and (runs[0].cost_usd, runs[0].cost_estimated) == (
-        Decimal("1.20"), False,
+        Decimal("1.20"),
+        False,
     )
     assert sorted(debits) == [Decimal("-5"), Decimal("3.80")]
     assert len(usage) == 1
@@ -2064,13 +2139,22 @@ async def test_stopping_a_missing_provider_run_settles_and_says_stopped(world: W
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
-                db, ask_id, owner=old_owner, now=world.now,
-                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+                db,
+                ask_id,
+                owner=old_owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
             ),
             GithubAskRow,
         )
         assert await store.note(
-            db, ask_id, owner=old_owner, environment_id="environment-1", run_id="gone",
+            db,
+            ask_id,
+            owner=old_owner,
+            environment_id="environment-1",
+            run_id="gone",
             head_sha=SHA,
             run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
         )
@@ -2174,8 +2258,13 @@ async def test_late_cleanup_cannot_clear_a_newer_resource(
     await second._cleanup(stale)
     async with world.sm.begin() as db:
         claimed = await store.claim(
-            db, ask_id, owner=second.owner, now=world.now,
-            max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            db,
+            ask_id,
+            owner=second.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
         )
         assert isinstance(claimed, GithubAskRow)
         assert await store.note(
@@ -2186,7 +2275,9 @@ async def test_late_cleanup_cannot_clear_a_newer_resource(
     await old_cleanup
     current = await world.row(ask_id)
     assert (current.environment_id, current.run_id, current.cleanup_pending) == (
-        later_environment, "r2", True,
+        later_environment,
+        "r2",
+        True,
     )
 
 
@@ -2307,8 +2398,13 @@ async def test_stale_runner_cannot_claim_ask_requeued_for_cleanup(world: World) 
     async with world.sm.begin() as db:
         assert isinstance(
             await store.claim(
-                db, ask_id, owner=second.owner, now=world.now,
-                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+                db,
+                ask_id,
+                owner=second.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
             ),
             GithubAskRow,
         )
@@ -2317,8 +2413,13 @@ async def test_stale_runner_cannot_claim_ask_requeued_for_cleanup(world: World) 
     assert (await world.row(ask_id)).cleanup_pending
     async with world.sm.begin() as db:
         claimed = await store.claim(
-            db, ask_id, owner=first.owner, now=world.now,
-            max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            db,
+            ask_id,
+            owner=first.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
         )
     assert claimed is None, "claim rechecks cleanup inside its transaction"
     assert (await world.row(ask_id)).environment_id == "environment-1"

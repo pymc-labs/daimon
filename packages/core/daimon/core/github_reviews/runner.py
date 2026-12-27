@@ -710,7 +710,8 @@ class ReviewRunner:
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, note="too large")
             return await self._save_and_deliver(
-                ask, kind="notice",
+                ask,
+                kind="notice",
                 payload={"body": f"No {what}: this repository or change is too large for me."},
                 result_state="failed",
             )
@@ -718,7 +719,8 @@ class ReviewRunner:
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, note="head kept moving")
             return await self._save_and_deliver(
-                ask, kind="notice",
+                ask,
+                kind="notice",
                 payload={
                     "body": f"No {what}: the pull request changed while I read it. "
                     "Ask again when it settles."
