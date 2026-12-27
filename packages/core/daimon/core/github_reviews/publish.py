@@ -30,7 +30,15 @@ _STANDING: Final = {"fixed": "Fixed", "open": "Still open", "withdrawn": "Withdr
 _BREAK = "\u2060"
 _SOURCEPOS = cmarkgfm.Options.CMARK_OPT_SOURCEPOS
 _SENTINEL = "DAIMON_END_OF_POST_9f4b1d6e"
-_ACTIVE = re.compile(r"@\w|#\d|GH-\d|www\.|://", re.I)
+LIVE_FORMS: Final = (
+    (r"@", r"@\w", "@name", r"@\_name"),
+    (r"#", r"#\d", "#123", r"\#123"),
+    (r"GH", r"GH-\d", "GH-123", r"GH\-123"),
+    (r":", r"://", "https://x.example", r"https\://x.example"),
+    (r"www", r"www\.", "www.x.example", r"www\.x.example"),
+)
+"""Break triggers and their rendered form, with plain and escaped test examples."""
+_ACTIVE = re.compile("|".join(f"(?:{form[1]})" for form in LIVE_FORMS), re.I)
 _SOURCE = re.compile(r"(\d+):\d+-(\d+):(\d+)")
 _ESCAPED_PUNCTUATION = re.compile(r"\\(?=[" + re.escape(string.punctuation) + r"])")
 _FIXED_SAFE = "I could not show this text safely on GitHub. Ask me again."
@@ -110,22 +118,19 @@ def clean(text: str, limit: int = 6000) -> str:
     # Broken, not cut out: `handlers[name](x)` in code reads as a link too.
     text = text.replace("](", "]" + _BREAK + "(")
     text = text.replace("]:", "]" + _BREAK + ":")
-    text = re.sub(
-        r"(?<![a-zA-Z0-9])([a-z][a-z0-9+.-]*)(://)",
-        lambda m: m[1] + ":" + _BREAK + "//",
-        text,
-        flags=re.I,
-    )
-    text = re.sub(r"(?<![a-zA-Z0-9])www\.", "www" + _BREAK + ".", text, flags=re.I)
     # A tag or an entity ends at the break. Escaping would show as text inside code.
     text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
     text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
     text = re.sub(r"(```+|~~~+)[ \t]*suggestion", r"\1text", text, flags=re.I)
-    text = re.sub(r"@(?=\w)", "@" + _BREAK, text)
-    text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
-    text = re.sub(r"(?<![a-zA-Z0-9])GH-(?=\d)", "GH-" + _BREAK, text, flags=re.I)
     text = _BOT_COMMAND.sub(lambda m: f"{m[1]}`{m[2].strip()}`", text)
+    text = _break_live_forms(text)
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
+
+
+def _break_live_forms(text: str) -> str:
+    for trigger, _, _, _ in LIVE_FORMS:
+        text = re.sub(trigger, lambda match: match[0] + _BREAK, text, flags=re.I)
+    return text
 
 
 def finish_text(
@@ -264,8 +269,7 @@ def _hard_form(text: str) -> str:
         for index, line in enumerate(lines)
     )
     stripped = _broken_fences(stripped)
-    stripped = re.sub(r"www|GH|[@#:]", lambda m: m[0] + _BREAK, stripped, flags=re.I)
-    return stripped
+    return _break_live_forms(stripped)
 
 
 def _unbreak_code(text: str) -> str | None:

@@ -25,6 +25,7 @@ from daimon.core.github_reviews.findings import (
 from daimon.core.github_reviews.publish import (
     BODY_MAX,
     FINISH_STEPS,
+    LIVE_FORMS,
     ReviewRequest,
     build_answer,
     build_review,
@@ -318,6 +319,21 @@ def test_unrenderable_review_drops_its_fold_but_keeps_its_mark() -> None:
     posted = finish_text("<details>", "\n\n" + mark(ASK_ID), expected_raw=3)
     assert posted == "I could not show this text safely on GitHub. Ask me again.\n\n" + mark(ASK_ID)
     assert safe_rendered(posted, expected_raw=1)
+
+
+def test_live_forms_are_broken_before_the_hard_fallback() -> None:
+    for _, _, plain, escaped in LIVE_FORMS:
+        for prefix in ("", "0", "a", "_"):
+            for raw in (plain, escaped):
+                before = FINISH_STEPS.copy()
+                posted = finish_text(clean(prefix + raw))
+                assert safe_rendered(posted)
+                assert sum(FINISH_STEPS[step] - before[step] for step in "ab") == 1, raw
+
+
+def test_benign_scheme_text_keeps_a_clean_code_block() -> None:
+    raw = "use :// in URLs\n\n```py\n@inside #123\n```"
+    assert finish_text(clean(raw)).endswith("```py\n@inside #123\n```")
 
 
 def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
