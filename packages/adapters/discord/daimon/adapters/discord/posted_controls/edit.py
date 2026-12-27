@@ -100,11 +100,19 @@ async def edit_posted_card(
                     builtin=False,
                 )
                 await transport.edit(
-                    fetched, view=view, allowed_mentions=discord.AllowedMentions.none()
+                    fetched,
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    _allow_replacement=state != "expired",
                 )
             else:
                 await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.HTTPException, OSError, aiohttp.ClientError) as err:
+        except (
+            discord.HTTPException,
+            discord.ClientException,
+            OSError,
+            aiohttp.ClientError,
+        ) as err:
             # OSError covers a timeout or dropped connection discord.py does
             # not retry, so a caller editing many cards still reaches the rest.
             _log.warning(

@@ -93,8 +93,10 @@ async def test_edit_targets_the_rows_own_message_with_a_layout_view() -> None:
     assert RECEIVED_FOOTER in _text(kwargs["view"]), "the received card says the value arrived"
 
 
+@pytest.mark.parametrize("state", ["received", "expired"])
 async def test_webhook_card_uses_resolved_channel_not_partial_messageable(
     monkeypatch: pytest.MonkeyPatch,
+    state: CardState,
 ) -> None:
     client = _client()
     fetched = MagicMock(spec=discord.Message)
@@ -120,10 +122,40 @@ async def test_webhook_card_uses_resolved_channel_not_partial_messageable(
     monkeypatch.setattr(DiscordPostTransport, "__init__", capture_init)
     edit = AsyncMock()
     monkeypatch.setattr(DiscordPostTransport, "edit", edit)
-    await edit_posted_card(client, row=_row(), state="received")
+    await edit_posted_card(client, row=_row(), state=state)
     edit.assert_awaited_once()
     assert used_channels == [channel]
     assert edit.call_args.args[0] is fetched
+    assert edit.call_args.kwargs["_allow_replacement"] is (state != "expired")
+
+
+async def test_expired_webhook_card_without_its_webhook_logs_and_posts_nothing() -> None:
+    client = _client()
+    client.application_id = 7
+    client.http = MagicMock()
+    client.http.channel_webhooks = AsyncMock(return_value=[])
+    fetched = MagicMock(spec=discord.Message)
+    fetched.webhook_id = 30
+    fetched.application_id = 7
+    fetched.author.name = "Research"
+    partial = MagicMock(spec=discord.PartialMessage)
+    partial.fetch = AsyncMock(return_value=fetched)
+    client.get_partial_messageable.return_value.get_partial_message.return_value = partial
+    channel = MagicMock(spec=discord.Thread)
+    channel.id = 333
+    channel.parent = MagicMock(spec=discord.TextChannel)
+    channel.parent.id = 987654321
+    channel.send = AsyncMock()
+    client.get_channel.return_value = channel
+
+    with structlog.testing.capture_logs() as logs:
+        await edit_posted_card(client, row=_row(), state="expired")
+
+    client.http.channel_webhooks.assert_awaited_once_with(channel.parent.id)
+    channel.send.assert_not_awaited()
+    assert [(entry["event"], entry["err_type"]) for entry in logs] == [
+        ("posted_card.edit_failed", "ClientException")
+    ]
 
 
 async def test_edit_suppresses_every_mention() -> None:
