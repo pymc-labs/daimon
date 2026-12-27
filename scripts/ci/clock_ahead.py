@@ -30,6 +30,7 @@ class MixedClockCase:
 
 # Python issues a short-lived credential under the shifted clock; another clock checks it today.
 # Signatures are failure text observed in run 52156241954, never test IDs alone.
+# The forwarder discards the TLS error, so any clone failure at that step gives the same text.
 NOT_JUDGED_MIXED_CLOCK: dict[str, MixedClockCase] = {
     (
         "apps.harness.tests.test_repository_git::"
@@ -37,8 +38,9 @@ NOT_JUDGED_MIXED_CLOCK: dict[str, MixedClockCase] = {
     ): MixedClockCase(
         "The Python forwarder's OpenSSL checks its test certificate against the real OS clock.",
         (
-            'await grant("turn-1", WRITE_TOKEN, "owner/name")',
-            "AssertionError: assert ['owner/name'] == []",
+            '\n>               await grant("turn-1", WRITE_TOKEN, "owner/name")\n',
+            '\n>       assert (await asyncio.to_thread(prepare, work, payload))["failed"] == []\n',
+            "\nE       AssertionError: assert ['owner/name'] == []\n",
         ),
     ),
     (
@@ -46,7 +48,13 @@ NOT_JUDGED_MIXED_CLOCK: dict[str, MixedClockCase] = {
         "test_private_upload_sas_read_headers_and_tamper_rejection"
     ): MixedClockCase(
         "Azurite checks a Python-signed link's start time against the real clock.",
-        ("assert response.status_code == 200", "assert 403 == 200"),
+        (
+            "\n>           assert response.status_code == 200\n",
+            "\nE           assert 403 == 200\n",
+            "\nE            +  where 403 = <Response [403 Server failed to authenticate "
+            "the request. Make sure the value of the Authorization header is formed "
+            "correctly including the signature.]>.status_code\n",
+        ),
     ),
 }
 

@@ -202,6 +202,146 @@ def test_comparison_uses_real_pytest_junit_reports(
     assert compare(reports[1], reports[1], "sample") == 0
 
 
+# Captured failure text: harness and core (1/6) logs from run 52156241954.
+_REPOSITORY_FAILURE = (
+    "tmp_path = PosixPath('/tmp/pytest-of-runner/pytest-1/popen-gw1/test_"
+    "real_git_clones_fetches_a0')\n"
+    "monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f5191325"
+    "790>\n"
+    "\n"
+    "    async def test_real_git_clones_fetches_and_pushes_only_as_the_gr"
+    "ant_allows(\n"
+    "        tmp_path: Path, monkeypatch: pytest.MonkeyPatch\n"
+    "    ) -> None:\n"
+    "        ca, certificate, key = certificates(tmp_path)\n"
+    '        monkeypatch.setenv("SSL_CERT_FILE", str(ca))  # the forwarde'
+    "r's TLS trusts the test's CA\n"
+    '        monkeypatch.delenv("HARNESS_TOOL_ENV", raising=False)\n'
+    '        root, source = tmp_path / "host" / "owner", tmp_path / "sour'
+    'ce"\n'
+    "        root.mkdir(parents=True)\n"
+    '        subprocess.run(["git", "init", "-q", "-b", "main", str(sourc'
+    "e)], check=True)\n"
+    '        (source / "README").write_text("first")\n'
+    '        identity = ["-c", "user.name=test", "-c", "user.email=test@e'
+    'xample.com"]\n'
+    '        subprocess.run(["git", "-C", str(source), "add", "README"], '
+    "check=True)\n"
+    '        subprocess.run(["git", "-C", str(source), *identity, "commit'
+    '", "-qm", "first"], check=True)\n'
+    '        for name in ("name.git", "name-other.git"):\n'
+    '            subprocess.run(["git", "clone", "-q", "--bare", str(sour'
+    "ce), str(root / name)], check=True)\n"
+    '        origin = root / "name.git"\n'
+    "    \n"
+    '        host = Host(tmp_path / "host")\n'
+    "        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH"
+    ")\n"
+    "        context.load_cert_chain(certificate, key)\n"
+    '        server = await asyncio.start_server(host.serve, "127.0.0.1",'
+    " 0, ssl=context)\n"
+    '        url = f"https://localhost:{server.sockets[0].getsockname()[1'
+    ']}/owner/name"\n'
+    '        work = tmp_path / "work"\n'
+    "        work.mkdir()\n"
+    "        forwarder = RepositoryForwarder()\n"
+    "    \n"
+    "        async def grant(turn_id: str, token: str, *checkouts: str) -"
+    "> None:\n"
+    '            """Turn setup as the service runs it: a grant, then the '
+    'tool home\'s git config."""\n'
+    '            forwarder.revoke("turn-1")  # the first turn has ended\n'
+    "            payload: Payload = {\n"
+    '                "files": [],\n'
+    '                "forward": await forwarder.grant(turn_id, {url + ".g'
+    'it": token}),\n'
+    '                "repositories": [{"url": url, "path": path, "ref": N'
+    "one} for path in checkouts],\n"
+    "            }\n"
+    "            assert (await asyncio.to_thread(prepare, work, payload))"
+    '["failed"] == []\n'
+    "    \n"
+    "        async def run(*args: str) -> subprocess.CompletedProcess[str"
+    "]:\n"
+    "            return await asyncio.to_thread(git, work, *args)\n"
+    "    \n"
+    '        checkout = work / "owner/name"\n'
+    "        try:\n"
+    "            async with server:\n"
+    '                monkeypatch.setenv("HOME", str(work))  # setup\'s own'
+    " `git config --global`\n"
+    '                monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")\n'
+    '>               await grant("turn-1", WRITE_TOKEN, "owner/name")\n'
+    "\n"
+    "apps/harness/tests/test_repository_git.py:247: \n"
+    "_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ "
+    "_ _ _ _ _ _ \n"
+    "\n"
+    "turn_id = 'turn-1', token = 'ghs_write7f3a9c2e1b', checkouts = ('own"
+    "er/name',)\n"
+    "payload = {'files': [], 'forward': {'https://localhost:37809/owner/n"
+    "ame.git': 'http://127.0.0.1:42787/0aa30c2c182f5578b9e62b6b067743ba'}"
+    ", 'repositories': [{'path': 'owner/name', 'ref': None, 'url': 'https"
+    "://localhost:37809/owner/name'}]}\n"
+    "@py_assert0 = ['owner/name']\n"
+    "\n"
+    "    async def grant(turn_id: str, token: str, *checkouts: str) -> No"
+    "ne:\n"
+    '        """Turn setup as the service runs it: a grant, then the tool'
+    ' home\'s git config."""\n'
+    '        forwarder.revoke("turn-1")  # the first turn has ended\n'
+    "        payload: Payload = {\n"
+    '            "files": [],\n'
+    '            "forward": await forwarder.grant(turn_id, {url + ".git":'
+    " token}),\n"
+    '            "repositories": [{"url": url, "path": path, "ref": None}'
+    " for path in checkouts],\n"
+    "        }\n"
+    '>       assert (await asyncio.to_thread(prepare, work, payload))["fa'
+    'iled"] == []\n'
+    "E       AssertionError: assert ['owner/name'] == []\n"
+    "E         \n"
+    "E         Left contains one more item: 'owner/name'\n"
+    "E         \n"
+    "E         Full diff:\n"
+    "E         - []\n"
+    "E         + [\n"
+    "E         +     'owner/name',\n"
+    "E         + ]\n"
+    "\n"
+    "apps/harness/tests/test_repository_git.py:237: AssertionError"
+)
+
+_STORAGE_FAILURE = (
+    "azurite_settings = ArtifactsSettings(backend='azure_blob', endpoint_"
+    "url=HttpUrl('http://127.0.0.1:32769/localartifacts'), bucket='charts"
+    "'...tr(''), azure_connection_string=SecretStr('**********'), azure_c"
+    "lient_id=None, region='us-east-1', url_ttl_seconds=600)\n"
+    "\n"
+    "    async def test_private_upload_sas_read_headers_and_tamper_reject"
+    "ion(\n"
+    "        azurite_settings: ArtifactsSettings,\n"
+    "    ) -> None:\n"
+    "        store = build_artifact_store(azurite_settings)\n"
+    "        stored = await store.upload_and_presign(\n"
+    '            key="tenant/t/account/a/chart report.svg",\n'
+    '            content=b"<svg></svg>",\n'
+    '            content_type="image/svg+xml",\n'
+    "            ttl_seconds=321,\n"
+    "        )\n"
+    "        parsed = urlsplit(stored.url)\n"
+    "        async with httpx.AsyncClient() as client:\n"
+    "            response = await client.get(stored.url)\n"
+    ">           assert response.status_code == 200\n"
+    "E           assert 403 == 200\n"
+    "E            +  where 403 = <Response [403 Server failed to authenti"
+    "cate the request. Make sure the value of the Authorization header is"
+    " formed correctly including the signature.]>.status_code\n"
+    "\n"
+    "packages/core/tests/artifacts/test_azurite.py:100: AssertionError"
+)
+
+
 def test_mixed_clock_table_matches_real_junit_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -216,15 +356,9 @@ def test_mixed_clock_table_matches_real_junit_ids(
     )
     observed_failures = {
         "apps.harness.tests.test_repository_git::"
-        "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows": (
-            'await grant("turn-1", WRITE_TOKEN, "owner/name")\n'
-            'assert (await asyncio.to_thread(prepare, work, payload))["failed"] == []\n'
-            "AssertionError: assert ['owner/name'] == []"
-        ),
+        "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows": _REPOSITORY_FAILURE,
         "packages.core.tests.artifacts.test_azurite::"
-        "test_private_upload_sas_read_headers_and_tamper_rejection": (
-            "assert response.status_code == 200\nAssertionError: assert 403 == 200"
-        ),
+        "test_private_upload_sas_read_headers_and_tamper_rejection": _STORAGE_FAILURE,
     }
     assert observed_failures.keys() == NOT_JUDGED_MIXED_CLOCK.keys()
     pythonpath = os.pathsep.join((str(tmp_path), str(_ROOT), os.environ.get("PYTHONPATH", "")))
@@ -275,6 +409,24 @@ def test_mixed_clock_table_matches_real_junit_ids(
 
         assert compare(ahead, ahead, "harness") == 0
         assert summary.read_text().count("Not judged: mixed clock") == 1
+
+        if "test_repository_git" in expected_id:
+            # The first grant is still printed as context for a later failure.
+            failure.text = observed_failures[expected_id].replace(
+                '\n>               await grant("turn-1", WRITE_TOKEN, "owner/name")\n',
+                '\n                await grant("turn-1", WRITE_TOKEN, "owner/name")\n',
+            )
+        else:
+            # The signed-link read still returned 403 at the same assertion.
+            failure.text = observed_failures[expected_id].replace(
+                "Server failed to authenticate the request.", "A different 403 response."
+            )
+        assert failure.text != observed_failures[expected_id]
+        tree.write(ahead)
+        summary.unlink()
+        assert compare(real, ahead, "harness") == 1
+        assert "Not judged: mixed clock" not in summary.read_text()
+        assert expected_id in summary.read_text()
 
         failure.text = "AssertionError: a different failure"
         tree.write(ahead)
