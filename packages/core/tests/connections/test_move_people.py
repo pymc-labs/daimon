@@ -7,8 +7,9 @@ from datetime import timedelta
 
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.connections import chat_cards, inbox, move, move_sweep, requests
+from daimon.core.connections import move, move_sweep, requests
 from daimon.core.connections.model import Actor
+from daimon.core.mcp_identity import relay_url
 from daimon.core.stores import (
     connection_consents,
     connection_moves,
@@ -21,10 +22,11 @@ from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import Platform
 from daimon.testing.factories import make_routine
 from daimon.testing.room_readers import Rooms
+from daimon.testing.stored_rows import list_for_place
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_move import AGENT_ID, FERNET, NOW, Install
+from .test_move import AGENT_ID, FERNET, NOW, Install, _declare
 
 ANA, BEN, NEW, ADMIN, GUEST = "101", "102", "103", "104", "105"
 """Ana and Ben have an account; the new person and the admin never used Daimon."""
@@ -155,14 +157,48 @@ async def test_only_some_people(install: Install) -> None:
     else:
         await _set(install, users=(ANA,))
         could = {ANA, ADMIN}
+    async with install.sessions.begin() as session:
+        for each in (ANA, BEN):
+            await make_routine(
+                session, tenant=install.tenant, agent_id=AGENT_ID,
+                agent_name=f"of {each}", created_by_user_id=each,
+            )  # fmt: skip
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert planned.stops == tuple(f"of {each}" for each in (ANA, BEN) if each not in could)
     await install.sweep()
     assert await _who(install) == could, "an admin may ask where only the workspace limits it"
 
 
+async def test_a_data_server_s_runs_go_on_whoever_may_ask_its_agent(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Its Spaces say who reaches it, so the dry run names no run that loses it."""
+    install = await Install(committing_sessionmaker).start()
+    await _declare(install)
+    url = relay_url("https://daimon.example.com/mcp", "ledger")
+    install.agent("agent_1", name="ledger", url=url)
+    await _set(install, users=(BEN,))
+    async with install.sessions.begin() as session:
+        routine = await make_routine(
+            session, tenant=install.tenant, agent_id="agent_1", created_by_user_id=ANA
+        )
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert (planned.people, planned.stops) == (frozenset({BEN, ADMIN}), ())
+    await install.sweep()
+    async with install.sessions() as session:
+        yes = await list_for_place(session, kind="routine", place_id=str(routine.id))
+    assert [each.account_id for each in yes] == [install.people[0].account_id]
+
+
 async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
     await _set(install, cut=True, runs_in=(KEPT,))
+    async with install.sessions.begin() as session:
+        await make_routine(
+            session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id=ANA
+        )
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
     assert planned.people == frozenset() and planned.waits, "an admin picks, but not yet"
+    assert planned.stops == (), "its runs go on meanwhile"
     assert await install.sweep() is False
     assert (await install.turn()).mcp_servers and not await install.held(), (
         "it may be readable soon"
@@ -175,13 +211,6 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
 
     async with install.sessions() as session:
         [asked] = await connection_requests.list_open(session, tenant_id=install.tenant_id)
-    entry = await inbox.asked(install.sessions, install.tenant_id, asked.id)
-    assert entry is not None
-    [card] = chat_cards.request_cards(
-        entry, asker=None, who=None, owner=None, web=None, used_by=["Payroll helper"]
-    )
-    assert card.headline == "Payroll helper used docs. Who may use it?"
-    assert [button.label for button in card.buttons] == ["Not now", "Everyone here"]
     await requests.decide(
         install.deps.changes,
         Actor(install.people[0], admin=True),

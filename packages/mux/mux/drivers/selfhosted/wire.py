@@ -47,9 +47,12 @@ __all__ = [
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
+    "HISTORY_UNREADABLE",
+    "MODEL_FORBIDDEN",
     "MODEL_INCOMPLETE",
     "MODEL_KEY_REFUSED",
     "MODEL_NO_CREDIT",
+    "MODEL_OVERLOADED",
     "MODEL_RATE_LIMITED",
     "OPEN_EVENT_TYPES",
     "OUTPUT_DIRECTORY",
@@ -135,14 +138,21 @@ PROTOCOL = "daimon-harness/0"
 # Error kind for a conversation sealed because its tools could not be stopped.
 # It is never retryable; the person starts a new conversation.
 CLEANUP_EXHAUSTED = "cleanup_exhausted"
+# How the harness refuses a conversation whose history it cannot read: its local journal, or its
+# saved records. Failing storage gives the same answers. Other refusals of one conversation clear
+# by themselves, or with the harness that wrote its newer checkpoint.
+HISTORY_UNREADABLE = frozenset({"durability_unavailable", "Session restore unavailable"})
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"
 # Error kinds for a turn whose model request the provider refused: too many requests just now,
-# no credit left on the account, or a key it does not accept.
+# no credit left on the account, a key it does not accept, a key not allowed this request, or
+# a service that is down or overloaded.
 MODEL_RATE_LIMITED = "model_rate_limited"
 MODEL_NO_CREDIT = "model_no_credit"
 MODEL_KEY_REFUSED = "model_key_refused"
+MODEL_FORBIDDEN = "model_forbidden"
+MODEL_OVERLOADED = "model_overloaded"
 # Error kind for a turn whose conversation or message is longer than its model can read.
 THREAD_TOO_LONG = "thread_too_long"
 # Error kind for a turn whose answer the model's output limit cut short: what it wrote stays in

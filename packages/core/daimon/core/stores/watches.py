@@ -919,6 +919,13 @@ async def record_delivery_session(
     return stored == session_id
 
 
+async def forget_delivery_session(session: AsyncSession, wake_key: uuid.UUID) -> None:
+    """Let a report whose turn never began run again, on another session."""
+    await session.execute(
+        update(WatchFiring).where(WatchFiring.wake_key == wake_key).values(delivery_session_id=None)
+    )
+
+
 @dataclass(frozen=True)
 class WatchRun:
     """A watch that still runs the wake its firing queued, and that firing."""

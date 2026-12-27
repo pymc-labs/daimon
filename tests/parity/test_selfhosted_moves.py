@@ -308,7 +308,8 @@ class Moves:
         if to[0] == "anthropic":
             return any(b"totals" in file for file in self.claude.mounted)
         if to[0] == "openai":
-            return any(call.url.path == "/v1/files" for call in self.openai.requests)
+            uploads = [call for call in self.openai.requests if call.url.path == "/v1/files"]
+            return any(b"totals" in call.content for call in uploads)
         newest = max(self.workspaces(), key=lambda work: work.stat().st_ctime)
         return [path.read_text() for path in newest.rglob("report.txt")] == ["totals"]
 
@@ -382,8 +383,7 @@ async def test_a_conversation_and_its_files_move_with_the_model(
             assert {name: (work / name).read_text() for name in FILES} == FILES
             history = moves.e2e.pi.records("start")[-1]["session"]
         else:
-            # OpenAI's deployment authorizes no upload: only the conversation reaches it.
-            assert moves.files_arrived(new) == (new != OPENAI)
+            assert moves.files_arrived(new)
             history = moves.prompt(new)
         for sent in range(1, moves.sent):
             assert f"Message {sent}" in history, "the conversation's earlier messages"

@@ -85,8 +85,7 @@ async def test_an_admins_share_applies_at_once_and_a_members_waits(world: World)
 
     asked = await requests.share(world.deps, world.member, conn.id, audience="everyone")
     assert isinstance(asked, Waiting) and asked.text == (
-        "Waiting for an admin. An admin gets a private message to decide it, "
-        "and you get one with the decision."
+        "Waiting for an admin. An admin can approve it in the web app or by asking Daimon."
     )
 
     shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")

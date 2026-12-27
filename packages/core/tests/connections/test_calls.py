@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import get_args
@@ -46,6 +47,7 @@ from daimon.core.connections.skills_knowledge import (
     KNOWLEDGE_MAX_BYTES,
     copy_skill,
     list_knowledge,
+    list_skills,
     read_knowledge,
     read_skill,
 )
@@ -95,11 +97,14 @@ class Server:
         self.answers: dict[str, httpx.Response] = {}
         """What a method answers instead, as a server that is down, refuses or sends junk."""
         self.changed_since_listed: dict[str, bytes] = {}
+        self.waits: list[tuple[str, float]] = []
+        """Each method asked, with the seconds Daimon would wait for its answer."""
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         message = json.loads(request.content)
         method = message["method"]
         self.methods.append(method)
+        self.waits.append((method, request.extensions["timeout"]["read"]))
         self.keys.append(request.headers.get("authorization"))
         if method == "notifications/initialized":
             return httpx.Response(202)
@@ -809,18 +814,10 @@ async def test_reading_one_file_of_a_skill_fetches_that_file_and_checks_it(scene
 
 
 async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked_quickly(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
+    scene: Scene,
 ) -> None:
     now = 0.0
     scene.deps = replace(scene.deps, failed=calls.ListingFailures(clock=lambda: now))
-    limits: list[float] = []
-    dialled = calls.open_upstream
-
-    async def spy(*args: object, **kwargs: object):
-        limits.append(kwargs["limits"].timeout_s if "limits" in kwargs else 60.0)  # type: ignore[attr-defined]
-        return await dialled(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(calls, "open_upstream", spy)
     await scene.build()
     reach = await scene.reach(scene.adder)
     scene.server.answers["tools/list"] = httpx.Response(503)
@@ -829,14 +826,70 @@ async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked
     second = await list_tools(scene.deps, scene.adder, reach)
     assert first == second == Refused("Docs did not answer. Try again in a moment.")
     assert scene.server.methods.count("tools/list") == 1, "the second listing did not ask"
-    assert limits == [10.0], "a listing waits about ten seconds"
+    assert ("tools/list", 10.0) in scene.server.waits, "a listing waits about ten seconds"
 
     called = await call(scene.deps, scene.adder, "docs", "search", {}, via="direct")
     assert called == first and scene.server.methods.count("tools/list") == 2
-    assert limits[-1] == 60.0, "a call asks whatever a listing found, and waits as a call may"
+    assert scene.server.waits[-1] == ("tools/list", 60.0), "a call asks anyway, and waits longer"
 
     del scene.server.answers["tools/list"]
     assert isinstance(await list_tools(scene.deps, scene.adder, reach), Refused), "still waiting"
     now = calls.LISTING_RETRY_S + 1
     assert not isinstance(await list_tools(scene.deps, scene.adder, reach), Refused)
     assert scene.server.methods.count("tools/list") == 3, "asked again once the wait was over"
+
+
+async def test_knowledge_that_failed_does_not_hide_the_skills_of_the_same_server(
+    scene: Scene,
+) -> None:
+    await scene.build()
+    reach = await scene.reach(scene.adder)
+    scene.server.answers["resources/list"] = httpx.Response(503)
+
+    assert isinstance(await list_knowledge(scene.deps, scene.adder, reach), Refused)
+    assert not isinstance(await list_skills(scene.deps, scene.adder, reach), Refused)
+
+
+async def test_a_new_key_is_tried_at_once_though_a_listing_just_failed(scene: Scene) -> None:
+    await scene.build(sign_in="key")
+    await scene.with_shared_key()
+    scene.server.answers["tools/list"] = httpx.Response(503)
+    listed = await list_tools(scene.deps, scene.adder, await scene.reach(scene.adder))
+    assert isinstance(listed, Refused)
+
+    del scene.server.answers["tools/list"]
+    key = encrypt_token(scene.deps.upstream.fernet, "new-key")
+    async with scene.sessions.begin() as session:
+        await store.set_key(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, ciphertext=key
+        )
+    listed = await list_tools(scene.deps, scene.adder, await scene.reach(scene.adder))
+    assert not isinstance(listed, Refused), "the failure was the old key's"
+    assert scene.server.keys[-1] == "Bearer new-key"
+
+
+@pytest.mark.parametrize("listing", [list_skills, list_knowledge])
+async def test_skills_and_knowledge_of_a_dead_server_hold_up_a_listing_no_longer_than_its_tools(
+    scene: Scene, listing: Callable[..., Awaitable[object]]
+) -> None:
+    now = 0.0
+    scene.deps = replace(scene.deps, failed=calls.ListingFailures(clock=lambda: now))
+    await scene.build()
+    reach = await scene.reach(scene.adder)
+    scene.server.answers["server/discover"] = httpx.Response(503)
+
+    first = await listing(scene.deps, scene.adder, reach)
+    second = await listing(scene.deps, scene.adder, reach)
+    assert first == second == Refused("Docs did not answer. Try again in a moment.")
+    assert scene.server.waits == [("server/discover", 10.0)], "asked once, for ten seconds"
+    assert not isinstance(await list_tools(scene.deps, scene.adder, reach), Refused), (
+        "its tools are still asked for"
+    )
+
+    del scene.server.answers["server/discover"]
+    assert isinstance(await read_knowledge(scene.deps, scene.adder, "docs", "docs://faq"), str)
+    assert scene.server.waits[-1] == ("resources/read", 60.0), (
+        "a read asks anyway, and waits longer"
+    )
+    now = calls.LISTING_RETRY_S + 1
+    assert not isinstance(await listing(scene.deps, scene.adder, reach), Refused)

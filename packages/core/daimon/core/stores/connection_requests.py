@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 TABLES: Final[tuple[str, ...]] = ("connection_requests",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
-#: How long after its decision a requester who asked outside chat is still told it.
+#: How long after something came up or was decided a message about it still goes out.
 TELL_FOR = timedelta(days=1)
 
 RequestKind = Literal["share", "tools", "skills"]
@@ -65,9 +65,9 @@ async def open_request(
     requester_platform_user_id: str | None = None,
 ) -> ConnectionRequestRow:
     """Ask for a decision. `requested_by` is None when Daimon raised it. When the same request is
-    already open, its payload is replaced and, if that changed it, its card is claimable again
-    and it gets a new id, so a card or page that showed the old ask finds the request gone and a
-    press on it decides nothing."""
+    already open, its payload is replaced and, if that changed it, it is raised anew: its card is
+    claimable again and it gets a new id, so a card or page that showed the old ask finds the
+    request gone and a press on it decides nothing."""
     stmt = insert(ConnectionRequest).values(
         tenant_id=tenant_id,
         kind=kind,
@@ -87,6 +87,7 @@ async def open_request(
             "id": case((changed, func.gen_random_uuid()), else_=ConnectionRequest.id),
             "carded_at": case((changed, None), else_=ConnectionRequest.carded_at),
             "retry_at": case((changed, None), else_=ConnectionRequest.retry_at),
+            "created_at": case((changed, func.now()), else_=ConnectionRequest.created_at),
         },
     ).returning(ConnectionRequest)
     orm = await session.scalar(stmt)
@@ -106,14 +107,17 @@ async def get_request(
     return None if orm is None else ConnectionRequestRow.model_validate(orm)
 
 
-async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID | None:
-    """A request's, or a run's ask's, workspace, for a press in a private message that names
-    none."""
-    return await session.scalar(
-        select(ConnectionRequest.tenant_id).where(ConnectionRequest.id == request_id)
-    ) or await session.scalar(
-        select(ConnectionRunAsk.tenant_id).where(ConnectionRunAsk.id == request_id)
-    )
+async def tenant_of(session: AsyncSession, card_id: uuid.UUID) -> uuid.UUID | None:
+    """The workspace of a press in a private message: a request's, a run's ask's, or the one that
+    "Stop these" names itself."""
+    for column, found in (
+        (ConnectionRequest.tenant_id, ConnectionRequest.id),
+        (ConnectionRunAsk.tenant_id, ConnectionRunAsk.id),
+        (Tenant.id, Tenant.id),
+    ):
+        if (tenant_id := await session.scalar(select(column).where(found == card_id))) is not None:
+            return tenant_id
+    return None
 
 
 async def count_pending(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
@@ -212,24 +216,6 @@ async def sent(session: AsyncSession, request_id: uuid.UUID) -> None:
     )
 
 
-async def mark_no_admin(session: AsyncSession, request_id: uuid.UUID, now: datetime) -> bool:
-    """Note that the requester is told no admin can get the card. False when they already were."""
-    found = await session.scalar(
-        update(ConnectionRequest)
-        .where(ConnectionRequest.id == request_id, ConnectionRequest.no_admin_at.is_(None))
-        .values(no_admin_at=now)
-        .returning(ConnectionRequest.id)
-    )
-    return found is not None
-
-
-async def unmark_no_admin(session: AsyncSession, request_id: uuid.UUID) -> None:
-    """Take back `mark_no_admin`, because the requester's card did not go out."""
-    await session.execute(
-        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values(no_admin_at=None)
-    )
-
-
 def _on(platform: str) -> ColumnElement[bool]:
     return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
 
@@ -237,12 +223,14 @@ def _on(platform: str) -> ColumnElement[bool]:
 async def claim_uncarded(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[ConnectionRequestRow]:
-    """Open requests on `platform` whose admins have no card yet, claimed (`carded_at` set)."""
+    """Open requests on `platform` raised within `TELL_FOR` whose cards are not sent yet, claimed
+    (`carded_at` set)."""
     ids = locked_batch_ids(
         select(ConnectionRequest.id)
         .where(
             ConnectionRequest.state == "open",
             claimable(ConnectionRequest.carded_at, ConnectionRequest.retry_at, now),
+            ConnectionRequest.created_at >= func.now() - TELL_FOR,
             _on(platform),
         )
         .order_by(ConnectionRequest.created_at),

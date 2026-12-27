@@ -67,7 +67,12 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.qa_mcp_gate import McpGate as McpGate
 from daimon.testing.qa_mcp_gate import RunBearer as RunBearer
 from mux.testing.conformance.default_capability import MCP_TOOLS
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    environment_list_response,
+    list_response,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -223,7 +228,7 @@ def synthetic_anthropic(
         rf"/v1/agents/{QA_AGENT_ID}$",
         lambda _r, _m: httpx.Response(200, json=agent),
     )
-    router.add("GET", r"/v1/environments$", lambda _r, _m: list_response([environment]))
+    router.add("GET", r"/v1/environments$", lambda _r, _m: environment_list_response([environment]))
     router.add("GET", r"/v1/sessions$", lambda _r, _m: list_response([session]))
     router.add(
         "GET", rf"/v1/sessions/{QA_SESSION_ID}$", lambda _r, _m: httpx.Response(200, json=session)

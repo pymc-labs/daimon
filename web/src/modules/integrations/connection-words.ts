@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { api } from "@/lib/api"
 
-import type { Connection, ConnectionRequest, ConnectionStatus, ConnectionTool, Level, RequestKind, Share, SignIn, SkillsMode, ToolKind } from "./types"
+import type { Connection, ConnectionRequest, ConnectionStatus, ConnectionTool, Level, MessageSettings, RequestKind, Share, SignIn, SkillsMode, ToolKind } from "./types"
 
 export const BASE = "/api/integrations/connections"
 export const KEY = ["integrations", "connections"]
@@ -55,3 +55,6 @@ export function linkTab() {
 
 /** The requests waiting for an admin; only an admin may read them. */
 export const useRequests = (enabled = true) => useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`), enabled })
+
+/** The private messages a person gets, and for an admin who gets the rest. */
+export const useMessages = () => useQuery({ queryKey: [...KEY, "messages"], queryFn: () => api.get<MessageSettings>(`${BASE}/messages`), retry: false })

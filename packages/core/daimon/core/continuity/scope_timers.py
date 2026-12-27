@@ -25,6 +25,7 @@ from daimon.core.continuity.wakes import (
     claim_wake,
     release_wake,
     retry_admission_denial,
+    retry_unsent,
     settle_wake,
     start_wake,
 )
@@ -117,6 +118,8 @@ async def dispatch_scope_timer(
                 return
             skip_reason = f"admission_denied:{exc.reason}"
         except (DaimonError, MuxError, anthropic_pkg.APIError, *dispatch_errors) as exc:
+            if await retry_unsent(sessionmaker, claim, row, exc, now=now):
+                return
             log.warning(
                 "scope_timer.dispatch_failed",
                 row_id=str(row.id),

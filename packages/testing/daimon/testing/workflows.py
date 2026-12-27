@@ -11,8 +11,8 @@ from typing import Any
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core._models import PlatformPrincipal, Tenant, WorkflowDelivery, WorkflowRun
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
+from daimon.core.stores import message_choices, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, Role, TenantRow
@@ -285,8 +285,8 @@ async def make_publish_request(
     admin_user: str,
 ) -> tuple[World, publish_requests.PublishRequestRow]:
     """A request filed outside chat by `member_user` to publish an unsigned webhook, waiting
-    on `admin_user`, an admin, both linked on `platform` in a workspace that allows private
-    messages."""
+    on `admin_user`, an admin picked for such requests, both linked on `platform` in a workspace
+    that allows private messages."""
     hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
     world = await make_world(
         db_session, {"f": {"kind": "finish"}}, "f", platform=platform,
@@ -301,6 +301,9 @@ async def make_publish_request(
         )
         db_session.add(principal)
     await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=True)
+    await message_choices.change(
+        db_session, tenant_id=world.tenant_id, account_id=admin.id, kind="publish", picked=True
+    )
     await db_session.commit()
     env = service.Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
     await service.request_publish(env, world.workflow_id, "")
