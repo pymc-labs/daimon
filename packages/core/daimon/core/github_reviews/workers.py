@@ -366,14 +366,16 @@ class NeonWorker:
         why: Outcome | None = None
         reading: asyncio.Task[dict[str, JsonValue]] | None = None
         status_update: asyncio.Future[None] | None = None
+        saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
         try:
-            saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
             save_deadline: float | None = None
+            cancel_error: CancellationUnconfirmed | None = None
+            run: dict[str, JsonValue] = {"status": "in_progress"}
             while not saved.done():
                 try:
                     if save_deadline is None:
-                        await asyncio.shield(saved)
+                        await asyncio.wait_for(asyncio.shield(saved), self.poll_s)
                     else:
                         await asyncio.wait_for(
                             asyncio.shield(saved), timeout=max(0, save_deadline - time.monotonic())
@@ -383,14 +385,34 @@ class NeonWorker:
                     if save_deadline is None:
                         save_deadline = time.monotonic() + RUN_ID_SAVE_GRACE_S
                 except TimeoutError:
-                    saved.cancel()
-                    raise asyncio.CancelledError from None
+                    if save_deadline is not None:
+                        saved.cancel()
+                        raise asyncio.CancelledError from None
+                if not cancelled and why is None and not saved.done():
+                    why = (
+                        "stopped"
+                        if order.stop.is_set()
+                        else "timed_out"
+                        if datetime.now(UTC) >= order.deadline
+                        else "over_budget"
+                        if _spent(live) >= order.max_usd
+                        else None
+                    )
+                    if why is not None:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+                        try:
+                            run = await self._cancel(transport, run_id)
+                        except CancellationUnconfirmed as error:
+                            cancel_error = error
             saved.result()
             if cancelled:
                 raise asyncio.CancelledError
-            status_update = asyncio.ensure_future(order.started())
-            run: dict[str, JsonValue] = {"status": "in_progress"}
-            while True:
+            if cancel_error is not None:
+                raise cancel_error
+            if why is None:
+                status_update = asyncio.ensure_future(order.started())
+            while why is None:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(order.stop.wait(), self.poll_s)
                 now = time.monotonic()
@@ -449,7 +471,14 @@ class NeonWorker:
                     reading = None
                 if run.get("status") not in _GOING:
                     break
-        except (asyncio.CancelledError, CancellationUnconfirmed):
+        except asyncio.CancelledError:
+            if not saved.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(saved), RUN_ID_SAVE_GRACE_S)
+                except (TimeoutError, asyncio.CancelledError):
+                    saved.cancel()
+            raise
+        except CancellationUnconfirmed:
             raise
         except BaseException:
             # Nobody will read this run, so it must not go on spending.

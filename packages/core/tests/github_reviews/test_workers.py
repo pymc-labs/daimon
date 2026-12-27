@@ -778,6 +778,88 @@ async def test_slow_run_id_save_without_shutdown_waits_for_the_database(
     assert google.cancelled == []
 
 
+@pytest.mark.parametrize("reason", ["stop", "deadline", "budget"])
+async def test_run_controls_continue_while_its_id_is_being_saved(
+    committing_sessionmaker: Sessions, reason: str
+) -> None:
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    google.held_streams.add("run-1")
+    if reason == "budget":
+        google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
+    terminal_cancel(google)
+    cancelled = asyncio.Event()
+    original_cancel = google.cancel
+
+    async def cancel(run_id: str) -> dict[str, JsonValue]:
+        result = await original_cancel(run_id)
+        cancelled.set()
+        return result
+
+    google.cancel = cancel  # type: ignore[method-assign]
+    saving, release = asyncio.Event(), asyncio.Event()
+    saved: list[str] = []
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            saving.set()
+            await release.wait()
+            saved.append(run_id)
+
+    given = await order(committing_sessionmaker, max_usd="0.10" if reason == "budget" else "5")
+    if reason == "deadline":
+        given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
+    task = asyncio.create_task(NeonWorker(google, poll_s=0.005).run(replace(given, holds=holds)))
+    try:
+        await asyncio.wait_for(saving.wait(), 1)
+        if reason == "stop":
+            given.stop.set()
+        await asyncio.wait_for(cancelled.wait(), 0.3)
+        assert not task.done(), "the accepted run id still has to be saved"
+    finally:
+        release.set()
+    answer = await asyncio.wait_for(task, 1)
+    assert (
+        answer.outcome
+        == {"stop": "stopped", "deadline": "timed_out", "budget": "over_budget"}[reason]
+    )
+    assert saved == ["run-1"]
+
+
+async def test_shutdown_during_cancel_still_waits_for_the_run_id_save(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    saving, save_release, cancelling = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    saved: list[str] = []
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            saving.set()
+            await save_release.wait()
+            saved.append(run_id)
+
+    async def cancel(_run_id: str) -> dict[str, JsonValue]:
+        cancelling.set()
+        await asyncio.Event().wait()
+        return run("cancelled")
+
+    google.cancel = cancel  # type: ignore[method-assign]
+    given = await order(committing_sessionmaker)
+    task = asyncio.create_task(NeonWorker(google, poll_s=0.005).run(replace(given, holds=holds)))
+    await asyncio.wait_for(saving.wait(), 1)
+    given.stop.set()
+    await asyncio.wait_for(cancelling.wait(), 1)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done(), "shutdown still waits for the accepted run id"
+    save_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert saved == ["run-1"]
+
+
 async def test_failed_run_id_save_cancels_the_provider_run(
     committing_sessionmaker: Sessions,
 ) -> None:
