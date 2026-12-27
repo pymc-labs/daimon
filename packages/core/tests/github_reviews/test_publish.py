@@ -347,6 +347,14 @@ def test_unrenderable_review_drops_its_fold_but_keeps_its_mark() -> None:
     assert safe_rendered(posted, expected_raw=1)
 
 
+def test_fixed_fallback_discards_an_untrusted_trailer() -> None:
+    counts: dict[str, int] = {}
+    posted = finish_text("<details>", trailer=" @victim https://evil.example", counts=counts)
+    assert posted == "I could not show this text safely on GitHub. Ask me again."
+    assert safe_rendered(posted)
+    assert counts == {"d": 1}
+
+
 def test_live_forms_are_broken_before_the_hard_fallback() -> None:
     for _, _, plain, escaped in LIVE_FORMS:
         for prefix in ("", "0", "a", "_"):

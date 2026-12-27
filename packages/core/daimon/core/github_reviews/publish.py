@@ -150,6 +150,10 @@ def _break_live_forms(text: str) -> str:
     return text
 
 
+def _fixed_post(mark: str | None) -> str:
+    return _FIXED_SAFE + ("\n\n" + mark if mark else "")
+
+
 def finish_text(
     text: str,
     trailer: str = "",
@@ -172,7 +176,7 @@ def finish_text(
     trusted = trailer.strip()
     mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
     if fixed_only:
-        return accepted("d", _FIXED_SAFE + ("\n\n" + mark if mark else ""))
+        return accepted("d", _fixed_post(mark))
     allowed = expected_raw if expected_raw is not None else int(mark is not None)
     ready = _close_open_fence(text) if trailer or close_fence else text
     broken = ready + trailer
@@ -184,7 +188,7 @@ def finish_text(
     hard = _hard_form(ready) + trailer
     if safe_rendered(hard, expected_raw=allowed):
         return accepted("c", hard)
-    return accepted("d", _FIXED_SAFE + trailer)
+    return accepted("d", _fixed_post(mark))
 
 
 def _render(text: str) -> str:
