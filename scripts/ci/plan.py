@@ -80,7 +80,6 @@ FILES: dict[str, str] = {
     "scripts/ci/refresh_workers.sh": "deploy-workflow",
     "scripts/ci/select_harness.sh": "deploy-workflow",
     "scripts/ci/select_image.sh": "deploy-workflow",
-    "scripts/ci/settle.py": "deploy-workflow",
     # The web adapter's links parity test reads it.
     "web/src/lib/deep-links.json": "web-links",
     # The browser mock and web adapter tests share these deletion previews.

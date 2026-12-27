@@ -394,7 +394,6 @@ def test_a_deploy_touches_and_records_things_in_order() -> None:
         _LIVE,
         "Refresh the notebook VM",
         "Seed the defaults and run a smoke turn",
-        "Let the adapters' boot reconcile settle",
         "Verify deployed installs match shipped defaults",
         "Wait for the notebook VM",
         *_RECORDS,
@@ -423,11 +422,12 @@ def test_what_runs_in_a_deploy_depends_on_what_it_changes() -> None:
         assert conditions[name] == always
     assert conditions["Refresh the harness VM"] == "steps.images.outputs.harness != ''"
     handed_over = "steps.hand_over.outputs.workers == 'handed over'"
-    assert conditions["Seed the defaults and run a smoke turn"] == (
-        f"steps.plan.outputs.daimon_image == 'true' || {handed_over}"
-    )
-    assert conditions["Let the adapters' boot reconcile settle"] == handed_over
-    assert conditions["Verify deployed installs match shipped defaults"] == handed_over
+    # Not only after a hand-over: a red deploy that is run again finds its image in place.
+    for name in (
+        "Seed the defaults and run a smoke turn",
+        "Verify deployed installs match shipped defaults",
+    ):
+        assert conditions[name] == f"steps.plan.outputs.daimon_image == 'true' || {handed_over}"
     forget = "Forget the deployed commit until this deploy passes"
     assert conditions[forget] == "inputs.environment == 'staging'"
     assert conditions["Copy the soaked images"] == "inputs.source_registry != ''"

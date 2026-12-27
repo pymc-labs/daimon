@@ -17,8 +17,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.ci import settle
-
 _ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS = _ROOT / "scripts/ci"
 _SHA = "a" * 40
@@ -651,100 +649,25 @@ def test_the_harness_vm_recreates_what_changed_and_checks_the_harness(
 # --- after the hand-over ----------------------------------------------------------------
 
 
-def _logged(*events: str) -> list[str]:
-    """`service.start:slack` is slack's start; the rest are events with no fields we read."""
-    lines = ["Attaching to workers", "[1, 2]"]
-    for event in events:
-        name, _, service = event.partition(":")
-        lines.append(json.dumps({"event": name} | ({"service": service} if service else {})))
-    return lines
-
-
-_STARTS = ("service.start:discord", "service.start:slack", "service.start:teams")
-_DONE = ("discord.boot_reconcile_complete", "slack.boot_sweep_complete", "teams.tenant_ready")
-
-
-@pytest.mark.parametrize(
-    ("events", "left"),
-    [
-        ((*_STARTS, *_DONE), set()),
-        ((*_STARTS, *_DONE[:2], "teams.tenant_archived"), set()),
-        (("service.start:slack", "slack.boot_sweep_skipped"), set()),
-        # Services that check nothing at start, and adapters that are off, are not waited for.
-        (("service.start:web", "service.start:scheduler"), set()),
-        (_STARTS, {"discord", "slack", "teams"}),
-        ((*_STARTS, *_DONE[1:]), {"discord"}),
-        # Only what follows the adapter's own last start counts.
-        (("service.start:slack", "slack.boot_sweep_complete", "service.start:slack"), {"slack"}),
-        ((), {"every service"}),
-    ],
-)
-def test_the_deploy_waits_for_the_adapters_that_started(
-    events: tuple[str, ...], left: set[str]
-) -> None:
-    assert settle.unsettled(_logged(*events)) == left
-
-
-@pytest.mark.parametrize("failure", sorted(settle.FAILED))
-def test_a_failed_check_is_never_settled(failure: str) -> None:
-    for events in ((*_STARTS, *_DONE, failure), (*_STARTS, failure, *_DONE)):
-        with pytest.raises(RuntimeError, match=failure):
-            settle.unsettled(_logged(*events))
-
-
-def test_settle_reads_the_running_container(runner: Runner) -> None:
-    (runner.home / "logs").write_text("\n".join(_logged(*_STARTS, *_DONE)))
-    runner.stub("docker", 'cat "$S/logs"')
-    command = [sys.executable, str(_SCRIPTS / "settle.py"), "0"]
-    assert runner.execute(command, {}).returncode == 0
-    assert runner.calls("docker") == ["docker compose logs --no-log-prefix workers"]
-    (runner.home / "logs").write_text("\n".join(_logged(*_STARTS)))
-    assert "still waiting for discord, slack, teams" in runner.execute(command, {}).stderr
-    runner.stub("docker", "exit 1")  # one container per service, after a rollback
-    assert runner.execute(command, {}).returncode != 0
-
-
-@pytest.mark.parametrize(
-    ("ago", "settled", "asked", "waited"),
-    [
-        (20, True, "60", []),
-        (20, False, "60", ["sleep 70"]),
-        (85, True, None, ["sleep 5"]),  # too little left to be worth a connection
-        (95, True, None, []),
-    ],
-)
-def test_the_settle_wait_ends_90_seconds_after_the_hand_over(
-    runner: Runner, ago: int, settled: bool, asked: str | None, waited: list[str]
-) -> None:
-    runner.stub("date", "echo 1000")
-    runner.stub("timeout", 'shift; exec "$@"')
-    runner.stub("gcloud", f"[ {int(settled)} = 1 ]")
-    done = runner.shell(
-        _step("Let the adapters' boot reconcile settle"), HANDED_OVER_AT=str(1000 - ago)
-    )
-    assert done.returncode == 0, done.stderr
-    remote = runner.calls("gcloud")
-    assert [call.rsplit(" ", 1)[1] for call in remote] == ([asked] if asked else [])
-    assert runner.calls("sleep") == waited
-
-
 @pytest.mark.parametrize(
     ("environment", "tenant", "drift", "code", "commands"),
     [
         ("staging", "slack:T1", 0, 0, ["defaults verify --warn-tenant slack:T1"]),
         ("production", "slack:T1", 0, 0, ["defaults verify"]),
-        ("staging", "", 1, 0, ["defaults verify"] * 2),  # a reconcile slower than the wait
-        ("staging", "", 2, 1, ["defaults verify"] * 2),
+        ("staging", "", 1, 0, ["defaults verify"] * 2),  # an install its adapter was still fixing
+        ("staging", "", 9, 1, ["defaults verify"] * 3),
         ("staging", "slack:T1; true", 0, 2, []),
     ],
 )
-def test_drift_fails_the_deploy_after_one_retry(
+def test_drift_fails_the_deploy_ten_minutes_after_the_hand_over(
     runner: Runner, environment: str, tenant: str, drift: int, code: int, commands: list[str]
 ) -> None:
     runner.stub("gcloud", f'[ "$(grep -c "compute ssh" "$S/calls")" -gt {drift} ]')
+    # Each look at the clock is 250 seconds after the one before it.
+    runner.stub("date", 'echo $(( 1000 + 250 * $(grep -c "^date" "$S/calls") ))')
     done = runner.shell(
         _step("Verify deployed installs match shipped defaults"),
-        ENVIRONMENT=environment, STAGING_QA_TENANT=tenant,
+        ENVIRONMENT=environment, STAGING_QA_TENANT=tenant, HANDED_OVER_AT="1000",
     )  # fmt: skip
     assert done.returncode == code
     ran = [call.split("smoke ", 1)[1].rstrip() for call in runner.calls("gcloud")]

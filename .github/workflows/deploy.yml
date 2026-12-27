@@ -423,31 +423,16 @@ jobs:
             cd /etc/daimon && sudo docker compose run --rm smoke defaults apply \
               && sudo docker compose run --rm smoke smoke --deploy-sha $SHA"
 
-      # A check still in flight would read as drift below. Ends when every adapter that
-      # started says its own is done; anything else, a rollback to the old compose file
-      # included, waits until 90s after the hand-over.
-      - name: Let the adapters' boot reconcile settle
-        if: steps.hand_over.outputs.workers == 'handed over' && steps.fresh.outputs.superseded != 'true'
+      # In both environments: an install that drifted from the shipped spec is what this
+      # catches. Walks every ready install, so its time grows with their number. After its
+      # start each adapter brings its installs up to the spec, which takes minutes with many
+      # of them, and one it has not reached yet reads as drift: only what still differs ten
+      # minutes after the hand-over fails the deploy.
+      - name: Verify deployed installs match shipped defaults
+        if: (steps.plan.outputs.daimon_image == 'true' || steps.hand_over.outputs.workers == 'handed over') && steps.fresh.outputs.superseded != 'true'
+        timeout-minutes: 15
         env:
           HANDED_OVER_AT: ${{ steps.hand_over.outputs.at }}
-        run: |
-          left() { echo $(( HANDED_OVER_AT + 90 - $(date +%s) )); }
-          budget=$(( $(left) - 10 ))
-          if [ "$budget" -gt 0 ] && timeout "$(left)" gcloud compute ssh "$REPO-workers" --zone "$ZONE" \
-            --tunnel-through-iap --command "cd /etc/daimon && sudo python3 - $budget" < scripts/ci/settle.py; then
-            exit 0
-          fi
-          if [ "$(left)" -gt 0 ]; then
-            echo "waiting $(left)s"
-            sleep "$(left)"
-          fi
-
-      # In both environments: an install that drifted from the shipped spec is what this
-      # catches. Walks every ready install, so its time grows with their number.
-      - name: Verify deployed installs match shipped defaults
-        if: steps.hand_over.outputs.workers == 'handed over' && steps.fresh.outputs.superseded != 'true'
-        timeout-minutes: 10
-        env:
           STAGING_QA_TENANT: ${{ vars.STAGING_QA_TENANT }}
         run: |
           warn=""
@@ -459,16 +444,12 @@ jobs:
             fi
             warn="--warn-tenant $STAGING_QA_TENANT"
           fi
-          verify() {
-            gcloud compute ssh "$REPO-workers" --zone "$ZONE" --tunnel-through-iap \
-              --command "cd /etc/daimon && sudo docker compose run --rm smoke defaults verify $warn"
-          }
-          # One retry covers a reconcile slower than the wait above. Real drift fails both.
-          if ! verify; then
-            echo "verify failed; retrying in 60s"
-            sleep 60
-            verify
-          fi
+          until gcloud compute ssh "$REPO-workers" --zone "$ZONE" --tunnel-through-iap \
+            --command "cd /etc/daimon && sudo docker compose run --rm smoke defaults verify $warn"; do
+            [ "$(date +%s)" -lt $(( HANDED_OVER_AT + 600 )) ] || exit 1
+            echo "verify failed; trying again in 30s"
+            sleep 30
+          done
 
       - name: Wait for the notebook VM
         wait: notebook_vm
