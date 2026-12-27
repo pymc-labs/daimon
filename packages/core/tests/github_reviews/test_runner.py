@@ -2066,6 +2066,31 @@ async def test_stale_runner_cannot_claim_ask_requeued_for_cleanup(world: World) 
     assert (await world.row(ask_id)).environment_id == "environment-1"
 
 
+async def test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery(world: World) -> None:
+    world.now = datetime.now(UTC)
+    ask_id = await world.ask()
+    google = FakeTransport()
+    google.responses = [{"id": "run-1", "status": "in_progress"}]
+
+    async def accepted_but_running(run_id: str) -> dict[str, Any]:
+        google.cancelled.append(run_id)
+        return google.saved[run_id]
+
+    google.cancel = accepted_but_running  # type: ignore[method-assign]
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.005)
+    await runner.sweep()
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.005)
+    async with world.sm.begin() as db:
+        await store.request_stop(db, repo_id=3, pr_number=12)
+    await asyncio.wait_for(runner.wait(), 2)
+    row = await world.row(ask_id)
+    assert row.state == "queued" and row.reserved_usd == Decimal(5)
+    assert row.run_id == "run-1" and row.environment_id == "environment-1"
+    assert google.deleted_environments == []
+
+
 async def test_shutdown_during_create_charges_and_cleans_without_restarting(world: World) -> None:
     ask_id = await world.ask()
     creating = asyncio.Event()

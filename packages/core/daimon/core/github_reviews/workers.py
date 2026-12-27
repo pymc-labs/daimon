@@ -36,6 +36,7 @@ PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
 _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
 _GOING: Final = ("in_progress", "queued")
+_ENDED: Final = ("completed", "failed", "cancelled", "incomplete")
 
 
 def create_may_have_started(error: ProviderError) -> bool:
@@ -495,9 +496,12 @@ class NeonWorker:
     async def _cancel(self, transport: Transport, run_id: str) -> dict[str, JsonValue]:
         """Cancel, and try again while Google still counts the closed stream as attached."""
         try:
-            return await _cancel_run(transport, run_id, poll_s=self.poll_s)
+            run = await _cancel_run(transport, run_id, poll_s=self.poll_s)
         except (TimeoutError, ProviderError) as error:
             raise CancellationUnconfirmed from error
+        if run.get("status") not in _ENDED:
+            raise CancellationUnconfirmed("the provider has not confirmed the run ended")
+        return run
 
 
 async def clear_provider_resources(
@@ -507,9 +511,9 @@ async def clear_provider_resources(
     assert isinstance(transport, EnvironmentTransport)
     if run_id is not None:
         try:
-            if (await _bounded(transport.get(run_id))).get("status") in _GOING:
+            if (await _bounded(transport.get(run_id))).get("status") not in _ENDED:
                 ended = await _cancel_run(transport, run_id, poll_s=poll_s)
-                if ended.get("status") in _GOING:
+                if ended.get("status") not in _ENDED:
                     return False
         except TimeoutError:
             log.warning("github_reviews.cleanup_read_timed_out", run_id=run_id)

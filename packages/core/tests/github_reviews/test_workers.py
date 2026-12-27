@@ -57,6 +57,17 @@ def run(status: str, **more: Any) -> dict[str, Any]:
     return {"id": "run-1", "status": status, **more}
 
 
+def terminal_cancel(google: FakeTransport) -> None:
+    """Script a provider that reports a terminal status after accepting cancel."""
+    original = google.cancel
+
+    async def cancel(run_id: str) -> dict[str, JsonValue]:
+        google.saved[run_id] = run("cancelled", usage=USAGE)
+        return await original(run_id)
+
+    google.cancel = cancel  # type: ignore[method-assign]
+
+
 def test_worker_keeps_only_inputs_it_reads() -> None:
     assert "sm" not in NeonWorker.__dataclass_fields__
     assert "settings" not in NeonWorker.__dataclass_fields__
@@ -107,6 +118,7 @@ async def test_neon_is_cancelled_with_its_stream_closed(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
+    terminal_cancel(google)
     google.held_streams.add("run-1")
     google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
     given = await order(sm, max_usd=max_usd)
@@ -128,6 +140,7 @@ async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress", usage=USAGE)]
+    terminal_cancel(google)
     google.held_streams.add("run-1")
     worker = NeonWorker(google, poll_s=0.01, usage_gap_s=0.01)
     answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
@@ -204,6 +217,7 @@ async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
+    terminal_cancel(google)
     given = replace(
         await order(sm),
         deadline=datetime.now(UTC) + timedelta(milliseconds=200),
@@ -467,6 +481,7 @@ async def test_stalled_provider_read_does_not_block_limits(
     monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.2, raising=False)
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
+    terminal_cancel(google)
     if reason == "budget":
         google.held_streams.add("run-1")
         google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
@@ -524,6 +539,20 @@ async def test_unconfirmed_cancel_keeps_resources_for_cleanup(
     assert not await asyncio.wait_for(worker.clear("environment-1", "run-1"), 0.2)
     assert google.deleted_environments == []
     release.set()
+
+
+async def test_accepted_cancel_with_running_read_keeps_run_and_sandbox(
+    committing_sessionmaker: Sessions,
+) -> None:
+    given = await order(committing_sessionmaker)
+    given.stop.set()
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    with pytest.raises(workers.CancellationUnconfirmed):
+        await NeonWorker(google, poll_s=0.001).run(given)
+    assert google.cancelled == ["run-1"], "Google accepted one cancel request"
+    assert google.deleted_environments == []
+    assert "environment-1" in google.environment_files
 
 
 @pytest.mark.parametrize("failure", ["timeout", "provider"])
@@ -723,6 +752,7 @@ async def test_failed_run_id_save_cancels_the_provider_run(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
+    terminal_cancel(google)
 
     async def holds(_environment: str, run_id: str | None) -> None:
         if run_id is not None:
