@@ -11,6 +11,7 @@ observe real COMMIT visibility.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
+from datetime import timedelta
 
 import pytest
 import pytest_asyncio
@@ -37,6 +38,24 @@ from .harness import stop_confirmation_workers
 # A worker reads through the test's connection; stopping it only in the autouse
 # fixture below, which tears down after the database, races the rollback.
 add_background_drain(stop_confirmation_workers)
+
+
+@pytest.fixture
+def private_admission_budget(
+    room_admission_db_budget: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep private access tests focused on decisions while real database work runs."""
+    from daimon.adapters.mcp import door_relay, personal_decision
+    from daimon.core import discord_admission, door_decision
+    from daimon.core.stores import discord_admission_kv
+
+    monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SCAN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_CLAIM_TTL", timedelta(seconds=70))
+    monkeypatch.setattr(personal_decision, "FACTS_WAIT_S", 60.0)
+    monkeypatch.setattr(door_decision, "FACTS_WAIT_S", 60.0)
+    monkeypatch.setattr(door_relay, "FACTS_WAIT_S", 60.0)
 
 
 @pytest.fixture(autouse=True)
