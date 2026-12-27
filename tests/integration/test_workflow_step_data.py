@@ -4,6 +4,7 @@ what its `writes_to` allows, through the lane turn, the relay and the receiver."
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -42,6 +43,7 @@ from daimon.core.stores import (
     connections,
     workflow_publish_requests,
     workflow_runs,
+    workflow_waits,
     workflows,
 )
 from daimon.core.stores.agent_memory_stores import insert_memory_store
@@ -51,8 +53,10 @@ from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.posture import ToolConfirmationResult
-from daimon.core.workflows import engine, runs
+from daimon.core.workflows import engine, runs, waits
+from daimon.core.workflows.access import who_of
 from daimon.core.workflows.agent_step import AgentStepExecutor
+from daimon.core.workflows.always_allow import always_allow
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.taint import catalog_of
@@ -305,7 +309,8 @@ async def _flow(
         world.deps.membership_resolver,
         provider,
     )
-    execute = AgentStepExecutor(world.sessions, settings, turn, targets=turn.targets)
+    always = functools.partial(always_allow, world.sessions, settings, world.deps.anthropic)
+    execute = AgentStepExecutor(world.sessions, settings, turn, targets=turn.targets, always=always)
 
     async def executor(work: runs.StepWork) -> Any:
         outcome = await execute(work)
@@ -725,6 +730,45 @@ async def test_a_running_step_goes_on_after_a_newer_version(world: World) -> Non
     await flow.start()
 
     assert got == [_OK, _OK], f"its run keeps the version it started with: {got}"
+
+
+async def test_always_allow_lets_the_same_step_go_on_and_later_runs_ask_nobody(
+    world: World,
+) -> None:
+    """Its publisher is no admin, and the version it makes does not cut the running step off."""
+    tools = ["tools/read", _WRITE]
+    flow = await _flow(world, tools=tools, writes={_WRITE: "allow"}, other_tools="ask")
+    me, tenant_id = world.admission.account_id, world.room.tenant_id
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.append(await flow.call("other_item", _ARGS))
+        got.append(await flow.call("move_item", _ARGS))
+
+    _script(world, calls, tool="other_item", turns=2, **_ARGS)
+    await flow.start()
+    assert (await flow.step_status(), got) == ("waiting", []), "it asks before anything goes out"
+
+    async with world.sessions() as db:
+        step = next(s for s in await workflow_runs.list_steps(db, flow.run_id) if s.node_id == "a")
+        (wait,) = await workflow_waits.waits_of_step(db, step.id)
+        who = await who_of(db, tenant_id, me)
+    assert who is not None and not who.admin, "its publisher is no admin"
+    now, always = datetime.now(UTC), waits.Answer(route=waits.ALWAYS)
+    settings = world.deps.settings
+    await waits.decide_wait(world.sessions, settings, who, wait.id, always, via="web", now=now)
+    for _ in range(3):
+        await run_once(flow.engine)
+
+    async with world.sessions() as db:
+        made = await workflows.get_workflow(db, tenant_id=tenant_id, workflow_id=flow.id)
+    assert made is not None and made.live_version == 2, "a new version is live"
+    assert got == [_OK, _OK], f"the same step still changes the data after it: {got}"
+    assert await flow.step_status() == "succeeded", "and ends well"
+
+    _script(world, calls, tool="other_item", **_ARGS)
+    await flow.start()
+    assert await flow.step_status() == "succeeded" and got[2:] == [_OK, _OK], f"unasked: {got}"
 
 
 @pytest.mark.parametrize("change", [_step_ends, _left_space, _operator_denies])

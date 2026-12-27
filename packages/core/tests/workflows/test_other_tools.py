@@ -139,7 +139,6 @@ async def test_a_test_run_asks_nobody_about_a_call_and_refuses_it(db_session: As
 async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any, list[Any]]:
     """A live step whose agent asked to update one deal, waiting for the answer."""
     world = await make_world(db, _nodes(other_tools="ask", timeout="1m", **step), "a")
-    await set_role(db, world.owner, Role.ADMIN)
     tenant = await get_tenant(db, world.tenant_id)
     assert tenant is not None, "the workflow's workspace exists"
     starter = await make_account(db, tenant=tenant)
@@ -221,17 +220,23 @@ async def test_a_call_nobody_allowed_never_goes_out_and_the_step_goes_on(
     assert ('{"id": 1}', "waiting") not in outcomes, "the run says that it was refused"
 
 
-@pytest.mark.parametrize("edited", [False, True], ids=["same step", "step changed since"])
+@pytest.mark.parametrize("since", [None, "the step changed", "somebody else has published"])
 async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, edited: bool
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, since: str | None
 ) -> None:
+    """Never over another's version: that would put all of their steps in this person's name."""
     world, run, lane, wait, got = await _parked(db_session)
+    other = uuid.UUID(run.triggered_by["account_id"])
     listed = agents_with({"helper": ["crm/search", _WRITE]})
     monkeypatch.setattr(always_allow, "tenant_agents", lambda *_: listed)
 
+    said: list[str] = []
+
     async def always(work: StepWork, tools: Any, by: uuid.UUID) -> str:
         client = AsyncAnthropic(api_key="test")
-        return await always_allow.always_allow(world.sm, world.settings, client, work, tools, by)
+        found = await always_allow.always_allow(world.sm, world.settings, client, work, tools, by)
+        said.append(found)
+        return found
 
     async def flow(s: AsyncSession) -> workflows.WorkflowRow:
         found = await workflows.get_workflow(
@@ -255,10 +260,12 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
             base_revision=kept.draft_revision, spec=draft, account_id=world.owner,
         )  # fmt: skip
-        if edited:
+        if since:
+            changed = since == "the step changed"
             await workflows.publish_version(
-                s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, spec=draft,
-                spec_hash="h2", source="web", published_by=world.owner,
+                s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+                spec=draft if changed else (await version(s)).spec, spec_hash="h2", source="web",
+                published_by=world.owner if changed else other,
             )  # fmt: skip
         before = await version(s)
     await _answers(world, wait, waits.ALWAYS)
@@ -269,8 +276,8 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
 
     async with world.sm() as s:
         live, after = await version(s), await flow(s)
-    if edited:
-        assert live == before, "a step that changed since is left as it is"
+    if since:
+        assert live == before and "for this run only" in said[0] and since in said[0], said
         return
     step = {
         **before.spec["nodes"]["a"],
@@ -279,7 +286,7 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     }
     assert live.spec["nodes"] == before.spec["nodes"] | {"a": step}, "that tool, on that step"
     assert live.spec["name"] == before.spec["name"], "no pending edit went live with it"
-    assert live.published_by_account_id == world.owner and _WRITE in (live.note or "")
+    assert live.maker_account_id == world.owner and _WRITE in (live.note or "")
     edited_step = after.draft_spec["nodes"]["a"]
     assert edited_step["tools"] == ["crm/search", _WRITE], "the draft has it too"
     assert edited_step["instructions"] == "New words", "and keeps its own edits"
