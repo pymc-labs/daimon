@@ -27,7 +27,7 @@ def test_ci_runs_teams_tests() -> None:
     assert spec and spec.loader
     plan = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plan)
-    legs = plan.matrix_legs(workflow["jobs"]["pytest-db-settled"])
+    legs = plan.matrix_legs(workflow["jobs"]["pytest-db"])
     teams = [leg for leg in legs if leg["suite"] == "teams"]
     assert len(teams) == 1, "CI must run the Teams adapter tests"
     assert teams[0]["paths"] == "packages/adapters/teams", (

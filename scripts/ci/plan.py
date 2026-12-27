@@ -253,15 +253,15 @@ MATRICES: dict[str, list[Leg]] = {
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
         *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
         *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
-        # This suite has had intermittent failures in the database job.
+        # These suites have had intermittent failures in the database job.
         *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
         *_shards("slack", 1, "packages/adapters/slack", **{"fetch-depth": 1}),
+        *_shards("teams", 1, "packages/adapters/teams", **{"fetch-depth": 1}),
     ],
     "pytest-db-settled": [
         *(
             leg
             for suite, paths in (
-                ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
                 # telemetry baselines; their conftests name the tests known to fail.
