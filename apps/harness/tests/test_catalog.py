@@ -368,6 +368,8 @@ async def test_a_gateways_hosts_are_listed_with_their_limits_and_refreshed(tmp_p
         endpoint("clean/int4", pricing=dear),
         endpoint("safety/zdr"),
         endpoint("toolless", supported_parameters=[]),
+        endpoint("mixed/fp8"),
+        endpoint("mixed/unpriced", pricing={}),
     ]
     private: list[JsonValue] = [
         {"model_id": "acme/big", "tag": "clean/fp8", "safety_retention": False},
@@ -391,10 +393,18 @@ async def test_a_gateways_hosts_are_listed_with_their_limits_and_refreshed(tmp_p
 
     clock = Clock()
     catalog = make_catalog(tmp_path, upstream, clock)
-    alias, big = (await catalog.get()).models
+    first = await catalog.get()
+    assert first.hosts_pending and [m.hosts for m in first.models] == [None, None], "listed at once"
+    assert catalog.hosting is not None
+    await catalog.hosting
+    listed = await catalog.get()
+    assert not listed.hosts_pending, "every model's hosts are read, or known to have none"
+    alias, big = listed.models
     assert alias.hosts is None, "a model with no hosts of its own takes no choice"
     clean, plain, safety = big.hosts or []
-    assert [h.slug for h in (clean, plain, safety)] == ["clean", "plain", "safety"]
+    assert [h.slug for h in (clean, plain, safety)] == ["clean", "plain", "safety"], (
+        "a host with an endpoint nobody can price is not offered"
+    )
     assert (clean.input_multiplier, clean.output_multiplier) == ("15", "1.5"), "its dearest rate"
     assert (clean.context_window, clean.max_output_tokens) == (64_000, 8000)
     assert [h.no_retention for h in (clean, plain, safety)] == [True, False, False]
@@ -405,6 +415,8 @@ async def test_a_gateways_hosts_are_listed_with_their_limits_and_refreshed(tmp_p
         await catalog.get()
         assert catalog.background is not None
         await catalog.background
+        assert catalog.hosting is not None
+        await catalog.hosting
         found = {m.id: m for m in (await catalog.get()).models}["openrouter/acme/big"].hosts
         assert (found is not None) is kept, "an unread host list is trusted for six hours"
     await catalog.close()

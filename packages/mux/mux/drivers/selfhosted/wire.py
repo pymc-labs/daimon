@@ -900,6 +900,8 @@ class ModelsResponse(ResponseModel):
     models: list[ModelEntry]
     fetched_at: AwareDatetime
     stale: bool  # the last refresh failed and this is the cache
+    # Who runs some models is still being read: their `hosts` are None for now, not for good.
+    hosts_pending: bool = False
 
 
 class CompleteRequest(WireModel):
