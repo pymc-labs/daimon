@@ -79,7 +79,9 @@ step that sees it and writes is refused unless an approval binds the write. With
 spec-level `untrusted_waiver: <reason>` lifts this for every step; writes keep their grants.
 
 `writes` can instead map each write tool to `allow`, `ask` or `refuse`, with `*` for the
-rest; unlisted tools are refused. An `ask` waits mid-step for `review` (people, the owner
+rest. Publishing approves each tool in the step's `tools` that `writes` allows. `other_tools`
+(on a step or in `defaults`) says what a call to any other tool does: `refuse`, `stop` the
+step, or `ask` whoever published it. An `ask` waits mid-step for `review` (people, the owner
 by default) where `ask_in` says: `dm`, `thread` or `inbox`. Daimon's own writes cannot
 ask, and a step with personal memory asks only the person it runs as, by DM.
 
@@ -111,7 +113,7 @@ untrusted input.
 
 A step that must write with nobody watching lists `writes_to`: a `tool`, a `where`
 rule per argument (`in`, `prefix`, `domains` or `created_by`) and `free` arguments.
-Prefer it to `writes: allow`. `writes: policy` writes only as the server allows every
+`writes: policy` writes only as the server allows every
 unattended run.
 
 `stage` on a step and a `card` on the spec put runs on a board. `card.date` names the

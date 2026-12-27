@@ -168,14 +168,17 @@ Validation refuses such a step unless an Approval before it binds the write. A w
 [waiver](workflows-advanced.md#trust-outside-input) is exempt.
 
 A bound write sends exactly what was approved. An Agent step sets each write
-tool to allow, ask or refuse, and refuses any tool it does not name. An ask
+tool to allow, ask or refuse. A call to a tool it does not name is refused, stops the
+step or asks whoever published it, as
+[`other_tools`](workflows-advanced.md#tools-a-step-may-use) says. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
 the agent then hears what was sent. A step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
 cut off, the step hears it may have been sent.
 
 The agent's own [tool rules](permissions.md#agent-tool-rules) apply too: a tool
-they refuse is refused, and one they ask about is asked of the step's approvers.
+they refuse is refused, and one they ask about is asked of the step's approvers unless
+publishing approved it.
 Validation warns on a step that names a tool they refuse or ask about.
 A test run asks only its tester, who answers every ask. A test run never writes
 to real systems.
@@ -188,6 +191,9 @@ nobody is messaged. The grant carries over to later versions. The member is told
 answer shows.
 
 ## Runs
+
+A run keeps each tool call of an Agent step: what it sent, how it went, and who approved it.
+Long values are cut and secrets removed.
 
 You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.

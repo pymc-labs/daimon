@@ -51,8 +51,19 @@ _DATA = "tests/integration/test_workflow_step_data.py::"
 _DATA_PUBLISH = _W + "test_data_tools.py::"
 _DATA_WRITES = (
     _DATA + "test_live_step_reads_and_makes_only_its_scoped_write",
-    _DATA + "test_step_without_a_live_scope_only_reads",
+    _DATA + "test_publishing_a_step_with_a_change_allowed_is_its_approval",
+    _DATA + "test_a_step_with_no_live_approval_only_reads",
 )
+_OTHER = _W + "test_other_tools.py::"
+_OTHER_ONCE = _OTHER + "test_an_allowed_call_goes_out_once_exactly_as_it_was_shown"
+_OTHER_ALWAYS = _OTHER + "test_always_allow_publishes_that_tool_for_that_step_and_nothing_else"
+_OTHER_NO = _OTHER + "test_a_call_nobody_allowed_never_goes_out_and_the_step_goes_on"
+_OTHER_STOP = _OTHER + "test_a_call_outside_the_approved_tools_is_refused_or_stops_the_step"
+_OTHER_TEST = _OTHER + "test_a_test_run_asks_nobody_about_a_call_and_refuses_it"
+_DATA_LIMITED = _DATA + "test_the_sessions_own_rules_refuse_a_write_its_step_only_allows"
+_APPROVED = _DATA + "test_an_approved_tool_runs_at_ask_first_and_never_at_no_access"
+_NOWHERE = _DATA + "test_a_step_that_works_nowhere_never_reads_for_someone_elses_workflow"
+_AUDIT = _OTHER + "test_a_run_shows_what_each_call_sent_and_who_approved_it"
 _DATA_REFUSED = (
     _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
     _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
@@ -760,32 +771,56 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
         "test_a_lock_pins_only_a_sealed_private_workflow_version",
     ),
+    "An Agent step's `tools` lists the tools it may use": _OTHER_STOP,
+    "Publishing approves each": (_APPROVED, _AUDIT),
+    "It still does not run at No access": (
+        _APPROVED,
+        _DATA + "test_running_step_loses_the_data_server_at_once",
+    ),
+    "A test run changes nothing.": _DATA_WRITES[2],
+    "`other_tools` says what a call to any other tool do": _OTHER_STOP,
+    "Set it on a step, or for every step under `defaults`": _OTHER_STOP,
+    "`stop` ends the step": _OTHER_STOP,
+    "`ask` sends whoever published the version": _OTHER_ONCE,
+    "says what a call to any other tool does": (_OTHER_STOP, _OTHER_ONCE),
+    "Allow once lets that call through one time.": _OTHER_ONCE,
+    "Always allow also adds the tool": _OTHER_ALWAYS,
+    "If the step has changed since": _OTHER_ALWAYS,
+    "With no answer in a day the call is refused": _OTHER_NO,
+    "Waiting does not use up the step's `timeout`.": _OTHER_ONCE,
+    "A test run refuses the call instead of asking.": _OTHER_TEST,
+    "A call to a tool it does not name is refused": (_OTHER_STOP, _OTHER_ONCE),
+    "`writes_to` also limits a tool that `writes` allows.": _DATA_LIMITED,
+    "A run keeps each tool call of an Agent step": _AUDIT,
+    "Long values are cut and secrets removed.": _AUDIT,
     "An Agent step can use a company data server": _DATA_WRITES[0],
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
     "A step on OpenAI needs its built-in tools approved": _SHELL,
     "The agent must be allowed to use connections": _DATA
     + "test_running_step_loses_the_data_server_at_once",
-    "The step changes company data only through `writes_to`": _DATA_WRITES,
-    "A `writes` setting is not enough.": _DATA_WRITES[1],
+    "The step changes company data only in a live run": _DATA_WRITES,
+    "A step with no place works as that person's own private chat": (
+        _NOWHERE,
+        "tests/integration/test_workflow_step_data_providers.py::"
+        "test_a_step_that_works_nowhere_reads_and_changes_in_its_persons_private_place",
+    ),
     "List each tool in the step's `tools`": _DATA_REFUSED[0],
-    "The scope stands in for the server's card": _DATA_WRITES[0],
-    "A read needs Full access.": _DATA_PUBLISH
-    + "test_a_level_that_asks_rules_out_a_read_but_no_scoped_change",
+    "That stands in for the server's card.": (_DATA_WRITES[1], _APPROVED),
     "Actions that need a person, file edits and personal Google tools stay closed.": (
         _DATA_WRITES[0],
         _DATA_REFUSED[0],
     ),
-    "A test run only reads.": _DATA_WRITES[1],
+    "A test run only reads.": _DATA_WRITES[2],
     "Publish again to let a step use tools added to the server": _DATA
     + "test_a_version_published_without_the_data_server_never_gets_it",
     "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
-    "It also refuses one in a step with no place": _DATA_REFUSED,
+    "It also refuses one off Discord": _DATA_REFUSED,
     "They hold for the person the run is for and for whoever": _DATA_AUTHOR,
     "In a test run they hold for whoever last edited the draft.": _DATA_AUTHOR,
     "A step's output shows what it read.": _DATA_SEEN,
     "Everyone who can open the workflow can see it": _DATA_SEEN,
-    "The room must also be one that only the team can read.": _DATA
+    "In a room, only the team may be able to read it.": _DATA
     + "test_running_step_loses_only_its_changes",
     "In one try, a step cannot send the same change twice": _DATA_AGAIN,
     "If the answer is lost or unclear, the step is told": _DATA_AGAIN,
@@ -805,7 +840,6 @@ GUIDANCE = (
     "Post to chat, start runs from mentions",
     "Each is a field of the workflow spec",
     "covers mentions, polls and schedules",
-    "Prefer it to `writes: allow`.",
     "`writes: policy` writes only as the server allows every",
     "link the workflow page for the full canvas",
     "An agent step may work `at`",

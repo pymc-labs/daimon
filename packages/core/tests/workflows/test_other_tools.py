@@ -123,6 +123,20 @@ async def test_a_call_outside_the_approved_tools_is_refused_or_stops_the_step(
     assert call.key in (after.error_message or ""), f"it names the tool: {after.error_message}"
 
 
+async def test_a_test_run_asks_nobody_about_a_call_and_refuses_it(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, _nodes(other_tools="ask"), "a")
+    run = await world.run(mode="test")
+    got: list[ToolConfirmationResult] = []
+
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        got.extend(await _tries(lane, _call()))
+        await completes(None)(lane, work, message)
+
+    await _drive(world, run.id, Lane(world, [agent]))
+    assert [r.allow for r in got] == [False], f"it changes nothing: {got}"
+    assert (await world.steps(run.id))["a"].status == "succeeded", "and waits for nobody"
+
+
 async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any, list[Any]]:
     """A live step whose agent asked to update one deal, waiting for the answer."""
     world = await make_world(db, _nodes(other_tools="ask", timeout="1m", **step), "a")
