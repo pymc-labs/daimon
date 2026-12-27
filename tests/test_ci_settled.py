@@ -111,9 +111,9 @@ def test_each_matrix_suite_belongs_to_one_job():
         "slack",
         "teams",
         "web",
-        "simulated",
         "recorded",
     }
+    assert owners["simulated"] == {"pytest-db"}
     assert {suite for suite, jobs in owners.items() if "pytest-light-settled" in jobs} == {
         "door",
         "mux",

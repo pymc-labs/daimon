@@ -112,13 +112,12 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
             == 1
         )
     assert {leg["suite"] for leg in legs} == {
-        "core", "mcp", "parity",
+        "core", "mcp", "parity", "simulated",
     }  # fmt: skip
     assert {leg["suite"] for leg in settled_legs} == {
         "slack",
         "teams",
         "web",
-        "simulated",
         "recorded",
     }
     assert {leg["suite"] for leg in discord_legs} == {"discord"}

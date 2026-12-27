@@ -253,6 +253,8 @@ MATRICES: dict[str, list[Leg]] = {
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
         *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
         *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
+        # This suite has had intermittent failures in the database job.
+        *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
     ],
     "pytest-db-settled": [
         *(
@@ -261,8 +263,6 @@ MATRICES: dict[str, list[Leg]] = {
                 ("slack", "packages/adapters/slack"),
                 ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
-                # Whole turns on each provider, from a fresh install, over faked HTTP.
-                ("simulated", "tests/simulated"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
                 # telemetry baselines; their conftests name the tests known to fail.
                 ("recorded", "tests/golden tests/judge tests/baselines"),
