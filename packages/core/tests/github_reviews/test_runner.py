@@ -2088,6 +2088,28 @@ async def test_an_explicit_create_refusal_is_free(world: World) -> None:
     assert "No review" in world.github.comments[100]
 
 
+async def test_saved_stop_before_create_ends_stopped_without_a_provider_run(world: World) -> None:
+    ask_id = await world.ask()
+    google = FakeTransport()
+    upload = google.upload_archive
+
+    async def stop_after_upload(*args: Any, **kwargs: Any) -> None:
+        await upload(*args, **kwargs)
+        async with world.sm.begin() as db:
+            assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+
+    google.upload_archive = stop_after_upload  # type: ignore[method-assign]
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("stopped", 0, 0)
+    assert google.requests == []
+    assert google.deleted_environments == ["environment-1"]
+    assert "Stopped" in world.github.comments[100]
+
+
 async def test_retryable_refusal_keeps_unconfirmed_sandbox_for_cleanup(world: World) -> None:
     world.now = datetime.now(UTC)
     ask_id = await world.ask()

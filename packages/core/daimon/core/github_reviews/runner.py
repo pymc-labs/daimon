@@ -859,6 +859,14 @@ class ReviewRunner:
             async with self.sm.begin() as db:
                 await store.clear_create_sent(db, order.ask_id, owner=self.owner)
             self._spending.discard(order.ask_id)
+            if order.stop.is_set():
+                return Answer(
+                    "stopped",
+                    "",
+                    RunCost(
+                        step=order.step, provider="", model="", native_id="", outcome="stopped"
+                    ),
+                )
             raise
         if not answer.cost.native_id:
             return answer
@@ -881,6 +889,12 @@ class ReviewRunner:
             if not await store.mark_create_sent(
                 db, ask_id, owner=self.owner, needs_environment=needs_environment
             ):
+                if (
+                    await store.heartbeat(db, ask_id, owner=self.owner, now=self.clock()) is True
+                    and (stop := self._running.get(ask_id)) is not None
+                ):
+                    stop.set()
+                    raise NotStarted("stopped before creation")
                 raise _LostLease
         self._spending.add(ask_id)
 
