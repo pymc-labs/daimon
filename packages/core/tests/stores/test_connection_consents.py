@@ -22,6 +22,7 @@ from daimon.core.stores import connections as connection_store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import AccountRow, TenantRow
+from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -151,7 +152,7 @@ async def test_an_owner_is_asked_once_for_a_connection_whatever_task_needs_it(
     assert not await _ask(db_session, ana, docs, "workflow", "w1"), "it waits for them"
     assert await _ask(db_session, ana, wiki, "routine", "r1"), "another connection"
     assert await _ask(db_session, ben, docs, "routine", "r2"), "another person"
-    [ask, _] = await connection_run_asks.list_for_task(db_session, kind="routine", place_id="r1")
+    [ask, _] = await run_asks(db_session, kind="routine", place_id="r1")
     await connection_run_asks.decline(db_session, ask.id)
     assert not await _ask(db_session, ana, docs, "workflow", "w1"), "they said not now"
     yes = {"account_id": ana.id, "connection_id": docs.id}
@@ -176,8 +177,8 @@ async def test_what_a_task_asked_goes_with_the_task(db_session: AsyncSession) ->
     await workflows.delete_workflow(db_session, tenant_id=tenant.id, workflow_id=flow.id)
     await watches.delete_watch(db_session, uuid.UUID(tasks["watch"]), now=NOW)
     for kind, place in tasks.items():
-        assert not await connection_run_asks.list_for_task(db_session, kind=kind, place_id=place)  # type: ignore[arg-type]
-    assert await connection_run_asks.list_for_task(db_session, kind="routine", place_id="kept")
+        assert not await run_asks(db_session, kind=kind, place_id=place)  # type: ignore[arg-type]
+    assert await run_asks(db_session, kind="routine", place_id="kept")
 
 
 async def test_erasure_takes_the_persons_own_and_not_the_channel_of_no_one(

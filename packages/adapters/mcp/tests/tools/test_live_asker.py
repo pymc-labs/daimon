@@ -324,7 +324,9 @@ async def test_the_turn_after_a_request_card_is_the_presser_s_own(
 
 
 async def test_a_timer_is_its_owner_s_and_asks_nobody(turns: Turns) -> None:
-    """The timer runs in a thread of its own; its turn has the id of the claim that began it."""
+    """The timer runs in a thread of its own; its turn has the id of the claim that began it.
+
+    Nobody is messaged for a timer: it answers in the chat it was set in, so no card asks."""
     origin = await turns.turn(turns.ben, dm=False, attended=False)
     async with turns.runtime.session_factory.begin() as session:
         await record_continuation(

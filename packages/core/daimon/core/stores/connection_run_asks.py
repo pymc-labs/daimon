@@ -109,15 +109,6 @@ async def tenant_of(session: AsyncSession, card_id: uuid.UUID) -> uuid.UUID | No
     return None
 
 
-async def list_for_task(session: AsyncSession, *, kind: TaskKind, place_id: str) -> list[RunAskRow]:
-    rows = await session.scalars(
-        select(ConnectionRunAsk)
-        .where(ConnectionRunAsk.kind == kind, ConnectionRunAsk.place_id == place_id)
-        .order_by(ConnectionRunAsk.created_at)
-    )
-    return [RunAskRow.model_validate(row) for row in rows]
-
-
 async def decline(session: AsyncSession, ask_id: uuid.UUID) -> None:
     """The owner said not now: no run asks them for this connection again."""
     await session.execute(
@@ -189,7 +180,6 @@ __all__ = [
     "decline",
     "delete_for_task",
     "get_ask",
-    "list_for_task",
     "open_ask",
     "sent",
     "tenant_of",

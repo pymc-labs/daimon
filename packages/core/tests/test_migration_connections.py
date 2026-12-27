@@ -226,6 +226,19 @@ async def test_the_first_use_keeps_yeses_shares_and_levels_and_sends_nothing(
         "connection_skills",
         {**t, "connection_id": added, "uri": "skill://a", "name": "A", "digest": "a"},
     )
+    run = {**t, "agent_id": "agent_a", "kind": "routine", "connection_id": added}
+    await _insert(
+        db_session,
+        "connection_run_asks",
+        {**run, "place_id": "r1", "account_id": ana, "state": "failed"},
+        {**run, "place_id": "r2", "account_id": ana, "state": "pending"},
+        {**run, "place_id": "r3", "account_id": None, "state": "failed"},
+    )
+    await _insert(
+        db_session,
+        "feature_values",
+        {**t, "tier": "workspace", "key": "agent_connections", "value": "ask", "surface": "web"},
+    )
     await _insert(
         db_session,
         "message_choices",
@@ -262,8 +275,14 @@ async def test_the_first_use_keeps_yeses_shares_and_levels_and_sends_nothing(
     assert await _rows(
         db_session, "SELECT to_regclass('connection_requests'), to_regclass('connection_skills')"
     ) == [(None, None)]
+    assert await _rows(
+        db_session, "SELECT place_id FROM connection_run_asks ORDER BY place_id"
+    ) == [("r2",), ("r3",)], "an owner's failed ask is dropped, so the first use asks again"
+    value = "SELECT value FROM feature_values WHERE key = 'agent_connections'"
+    assert await _rows(db_session, value) == [("on",)]
 
     await _before_first_use(db_session)
+    assert await _rows(db_session, value) == [("ask",)], "and an agent's connections ask again"
     assert await _tables(db_session) == TABLES
     assert await _rows(
         db_session, "SELECT state, count(*) FROM connection_shares GROUP BY state"

@@ -7,9 +7,10 @@ an admin now stands, but not one the move asked for by itself, which would open 
 to people nobody chose. `connection_tools` has one row per name, with the strictest level its
 wordings had, empty for the default. `connection_consents` keeps only the channels the move wrote.
 `connections.paused_by` lets whoever paused one resume it. The requests, the skills, the
-messages about them and a timer's note of whose turn set it go. Contract: the release still
+messages about them and a timer's note of whose turn set it go, and so do the run asks that failed
+for a person: they were told, and the first use asks again. Contract: the release still
 running reads the dropped columns and tables. The downgrade brings them back empty, so an admin
-reviews again and people are asked again.
+reviews again and people are asked again, and the agents' connections go back to asking.
 
 downgrade: destructive
 schema: contract
@@ -138,10 +139,14 @@ def upgrade() -> None:
     op.execute(
         "UPDATE feature_values SET value = 'on' WHERE key = 'agent_connections' AND value = 'ask'"
     )
+    op.execute("DELETE FROM connection_run_asks WHERE state = 'failed' AND account_id IS NOT NULL")
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute(
+        "UPDATE feature_values SET value = 'ask' WHERE key = 'agent_connections' AND value = 'on'"
+    )
     op.add_column(
         "task_continuations",
         sa.Column("own_turn", sa.Boolean(), server_default=sa.text("false"), nullable=False),

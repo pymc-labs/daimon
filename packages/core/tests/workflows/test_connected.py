@@ -15,7 +15,6 @@ from daimon.core.stores import (
     agent_tool_rules,
     connection_approvals,
     connection_moves,
-    connection_run_asks,
     workflow_proposals,
     workflows,
 )
@@ -30,6 +29,7 @@ from daimon.core.workflows.action_step import ActionStepExecutor, send_approved
 from daimon.core.workflows.agent_step import LISTED_ONLY, AgentStepExecutor, proposer, work_decider
 from daimon.core.workflows.polls import PollFailed
 from daimon.core.workflows.tool_client import McpPollClient, McpToolClient
+from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import (
@@ -166,9 +166,7 @@ async def test_a_run_asks_whoever_it_runs_for_once_and_goes_on_after_their_yes(
 
     async def asked() -> list[tuple[uuid.UUID | None, str]]:
         async with world.sm() as session:
-            rows = await connection_run_asks.list_for_task(
-                session, kind="workflow", place_id=str(world.workflow_id)
-            )
+            rows = await run_asks(session, kind="workflow", place_id=str(world.workflow_id))
         return [(row.account_id, row.state) for row in rows]
 
     for _ in range(2):
