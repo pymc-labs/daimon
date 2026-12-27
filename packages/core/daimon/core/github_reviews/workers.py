@@ -181,8 +181,7 @@ class NeonWorker:
                     # Which token categories the provider counts here is unverified.
                     "max_total_tokens": int(order.max_usd * 1_000_000 / price.input),
                 },
-                # The same honest tool request applies to both kinds of order. An empty
-                # tools list still lets the background agent run commands (live probe).
+                # Only a checked-out change reaches this agent; it needs the code tool.
                 "tools": [{"type": "code_execution"}],
                 "environment": environment,
                 "background": True,

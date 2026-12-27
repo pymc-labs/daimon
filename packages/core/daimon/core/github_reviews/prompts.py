@@ -93,8 +93,8 @@ RUN: Final = (
     "measured is worth more than an argument."
 )
 READ: Final = (
-    "Work from the change as text; no repository files are in the sandbox. You may run "
-    "commands in the empty sandbox, but do not claim to have run the pull request's code."
+    "Work from the change as text; no repository files are available. "
+    "You have no tools or sandbox and cannot run code."
 )
 
 EARLIER: Final = """- You reviewed an older version of this pull request. Your findings then are \

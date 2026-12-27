@@ -375,6 +375,7 @@ async def test_outsider_review_uses_plain_model_and_records_its_cost(world: Worl
     assert row.state == "done" and row.cost_usd > 0
     assert not google.environments and not google.requests and not google.uploads
     assert len(plain.calls) == 1 and len(world.github.reviews) == 1
+    assert "You have no tools or sandbox and cannot run code" in plain.calls[0][3]
     assert "without checking out its code" in world.github.reviews[0]["body"]
 
 
@@ -964,7 +965,7 @@ async def test_an_outsiders_code_is_not_checked_out(world: World) -> None:
     await world.drain(world.runner(model))
     assert model.orders[0].files is None, "the pull request goes in as text"
     assert "+two" in model.orders[0].prompt, "the text holds the change"
-    assert "You may run commands in the empty sandbox" in model.orders[0].prompt
+    assert "You have no tools or sandbox and cannot run code" in model.orders[0].prompt
     assert (await world.row(ask_id)).ran_code is False, "the record says so"
     assert "without checking out its code" in world.github.reviews[0]["body"]
 
