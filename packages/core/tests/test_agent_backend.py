@@ -17,8 +17,10 @@ import httpx
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from daimon.core._models import Account
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_configuration import configuration_refusal
+from daimon.core.agent_fork import copy_agent
 from daimon.core.authz import Subject
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import (
@@ -38,6 +40,7 @@ from daimon.core.channel_backend import (
     copy_host_rule,
     current_agent_backend,
     current_backend,
+    load_backend_agent,
     make_backend_service,
     resolve_turn_backend,
     set_channel_backend,
@@ -46,14 +49,27 @@ from daimon.core.config import TurnSettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import allowlist_patterns
-from daimon.core.stores import access_policy, mux_state, security_audit, thread_models
+from daimon.core.stores import (
+    access_policy,
+    agent_backends,
+    agent_owners,
+    mux_state,
+    security_audit,
+    thread_models,
+)
 from daimon.core.stores.domain import HostRule
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.migrations import load_migration
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef
 from mux.state.store import ConfigRevisionConflict
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    build_fake_anthropic,
+    make_fake_ma_handler,
+)
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -334,7 +350,6 @@ def test_factory_uses_existing_flags() -> None:
 
 
 async def test_public_loader_uses_actual_scoped_sdk_projection_and_never_updates(owned) -> None:
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma import list_response
@@ -758,7 +773,6 @@ async def test_clear_preview_uses_the_same_default_and_digest(owned):
 
 
 async def test_scoped_source_reuse_projects_actual_sdk_retrieve_without_extra_request(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
@@ -786,7 +800,6 @@ async def test_scoped_source_reuse_projects_actual_sdk_retrieve_without_extra_re
 async def test_scoped_source_reuse_refuses_unbound_or_inactive_source_without_extra_request(
     owned, invalid
 ):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -842,7 +855,6 @@ async def test_retained_and_disabled_resolution_need_no_fabricated_source(owned)
 
 
 async def test_source_loader_retains_full_sdk_intent_without_serializing_it(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -890,7 +902,6 @@ async def test_source_loader_retains_full_sdk_intent_without_serializing_it(owne
 
 
 async def test_source_projection_missing_unused_sdk_date_keeps_existing_preview(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -1517,3 +1528,82 @@ async def test_a_copy_of_a_held_agent_is_held_too(owned):
     assert (current.backend, current.model, current.hosts) == ("selfhosted", "gateway/a", rule)
     same = await service.set_backend(copied, "selfhosted", current.local, actor, model="gateway/a")
     assert same.hosts == rule, "starting it on the source's model keeps the rule"
+
+
+async def test_copying_a_held_agent_at_anthropic_holds_the_copy(owned):
+    """The whole copy, not only its rule's step: what it makes there is held here, and
+    says when its owner may not read its setup."""
+    _, _, _, sessions = owned
+    agent, rule = await _held(owned)
+    source = ma_agent(id="agent_src", name="shared", tenant_id=agent.tenant_id)
+    state = FakeMAState()
+    state.agents[source.id] = source.model_dump(mode="json")
+    async with sessions.begin() as session:
+        await copy_host_rule(
+            session,
+            tenant_id=agent.tenant_id,
+            source_id="sh_agent_a",
+            copy_id=source.id,
+            copy_name="shared",
+        )
+    client = build_fake_anthropic(make_fake_ma_handler(state))
+    made = await copy_agent(
+        client,
+        sessions,
+        tenant_id=agent.tenant_id,
+        source=source,
+        new_name="copy",
+        settings=None,
+        subject=Subject(is_admin=True),
+        default_agent_name="daimon",
+        hide_setup=True,
+        queue_face=False,
+    )
+    for name, hidden in (("shared", False), ("copy", True)):
+        loaded = await load_backend_agent(
+            client, sessions, tenant_id=agent.tenant_id, agent_name=name
+        )
+        assert loaded.setup_hidden is hidden, name
+    copy_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id=made.agent.id)
+    async with sessions() as session:
+        current = await agent_backends.current(session, agent.tenant_id, copy_id)
+    assert made.agent.id != source.id
+    assert current is not None
+    assert (current.model, current.hosts) == ("gateway/a", rule)
+
+
+@pytest.mark.parametrize("hidden", [True, False], ids=["hidden-setup", "own-setup"])
+async def test_only_an_admin_changes_the_hosts_of_a_copy_with_a_hidden_setup(owned, hidden):
+    """The hosts read the instructions its owner may not, so its owner can't let more in.
+    The owner of an agent with an open setup still can."""
+    service, _, admin, sessions = owned
+    agent, rule = await _held(owned)
+    agent = agent.model_copy(update={"setup_hidden": hidden})
+    async with sessions.begin() as session:
+        account = Account(tenant_id=agent.tenant_id)
+        session.add(account)
+        await session.flush()
+        member = BackendActor(agent.tenant_id, account.id, Subject(is_admin=False))
+        assert await agent_owners.record_creator(
+            session, tenant_id=agent.tenant_id, agent_id=agent.agent_id, account_id=account.id
+        )
+
+    high = await service.set_settings(agent, AgentSettings(effort="high"), 1, member)
+    assert (high.effort, high.hosts) == ("high", rule), "its other settings stay its owner's"
+    for hosts in (HostRule(), HostRule(only=("private",))):
+        change = AgentSettings(effort="high", hosts=hosts)
+        current = await service.current(agent)
+        assert current is not None
+        if hidden:
+            with pytest.raises(AgentBackendRefused) as refused:
+                await service.set_settings(agent, change, current.local, member)
+            assert refused.value.reason == "admin_required_for_hosts"
+            assert await service.current(agent) == current, "a refusal changes nothing"
+        else:
+            await service.set_settings(agent, change, current.local, member)
+    current = await service.current(agent)
+    assert current is not None
+    lifted = await service.set_settings(
+        agent, AgentSettings(hosts=HostRule()), current.local, admin
+    )
+    assert lifted.hosts is None, "an admin can"

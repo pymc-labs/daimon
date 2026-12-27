@@ -1671,6 +1671,9 @@ def _backend_switch_refusal(
                 "I couldn't match you to an account here. Send a message first, then retry."
             ),
             "admin_required_for_shared_threads": f"Sharing threads in every channel needs {admin}.",
+            "admin_required_for_hosts": (
+                f"Changing who runs the model of '{agent_name}' needs {admin}."
+            ),
             "feature_disabled": f"Choosing a model provider is turned off. Ask {admin}.",
             "provider_not_configured": f"{provider} isn't set up on this Daimon install yet.",
             "model_not_selectable": f"That model isn't available on {provider}. Pick another.",

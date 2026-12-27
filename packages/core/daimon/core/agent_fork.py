@@ -369,14 +369,6 @@ async def copy_agent(
                 hide_setup=hide_setup,
                 on_provider_create=remember,
             )
-        async with records.begin() as session:
-            await copy_host_rule(
-                session,
-                tenant_id=tenant_id,
-                source_id=source.id,
-                copy_id=made.agent.id,
-                copy_name=new_name,
-            )
     if queue_face:
         queue_agent_face(
             sessionmaker,
@@ -502,7 +494,8 @@ async def _copy_rules(
     copy_id: str,
     new_name: str,
 ) -> None:
-    """Copy rules before ownership. Failure goes through the create's cleanup guard."""
+    """Copy its tool rules and its hosts, in one step, before ownership. Failure goes
+    through the create's cleanup guard."""
     try:
         async with sessionmaker.begin() as session:
             await agent_tool_rules.copy_rules(
@@ -512,6 +505,13 @@ async def _copy_rules(
                 agent_id=copy_id,
                 agent_name=new_name,
                 set_by=f"copy-of:{source_id}",
+            )
+            await copy_host_rule(
+                session,
+                tenant_id=tenant_id,
+                source_id=source_id,
+                copy_id=copy_id,
+                copy_name=new_name,
             )
     except Exception as exc:
         _log.warning(

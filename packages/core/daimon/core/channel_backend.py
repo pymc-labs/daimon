@@ -45,6 +45,7 @@ from daimon.core.defaults.builtin_agent import (
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
+    MA_METADATA_KEY_SETUP_HIDDEN,
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.errors import DaimonError
@@ -1278,6 +1279,7 @@ def backend_refusal_causes(error: BaseException | None) -> list[dict[str, object
         "no_previous_revision",
         "owner_or_admin_required",
         "admin_required_for_shared_threads",
+        "admin_required_for_hosts",
         "profile_not_selectable",
         "effort_not_offered",
         *HOST_REFUSALS,
@@ -1640,6 +1642,25 @@ def backend_selection_enabled(settings: TurnSettings) -> bool:
 
 
 CaptureSource = Callable[[BackendAgent], Awaitable[BackendAgent]]
+
+
+def _refuse_admin_only_settings(
+    agent: BackendAgent,
+    current: AgentBackendRevision | None,
+    kept: AgentSettings,
+    wanted: AgentSettings,
+) -> None:
+    """Refuse the settings an agent's owner may not change without being an admin."""
+    if wanted.thread_mode == "shared" and kept.thread_mode != "shared":
+        # Sharing applies in every channel the agent answers in unpinned, so
+        # it stays an admin's call until a destination can consent to it.
+        # TODO: a per-channel setting allowing shared threads, then owners too.
+        raise AgentBackendRefused("admin_required_for_shared_threads")
+    held = current.hosts if current is not None else None
+    if agent.setup_hidden and held is not None and wanted.host_rule != held:
+        # The copy holds instructions its owner may not read; the hosts it was given with
+        # them are who else may.
+        raise AgentBackendRefused("admin_required_for_hosts")
 
 
 class _NoCapture:
@@ -2016,9 +2037,9 @@ class AgentBackendService:
             plan = await _plan_change(
                 session, agent, operation, backend, model, settings, expected_revision
             )
-        _, _, kept, _, _, wanted = plan
-        if wanted.thread_mode == "shared" and kept.thread_mode != "shared" and not admin:
-            raise AgentBackendRefused("admin_required_for_shared_threads")
+        current, _, kept, _, _, wanted = plan
+        if not admin:
+            _refuse_admin_only_settings(agent, current, kept, wanted)
         captured = None
         if plan[3] is not None and self._capture_source is not None:
             captured = await self._capture_source(agent)
@@ -2032,11 +2053,8 @@ class AgentBackendService:
             )
             current, _, kept, backend, model, settings = plan
             local = current.local if current else 0
-            if settings.thread_mode == "shared" and kept.thread_mode != "shared" and not admin:
-                # Sharing applies in every channel the agent answers in unpinned, so
-                # it stays an admin's call until a destination can consent to it.
-                # TODO: a per-channel setting allowing shared threads, then owners too.
-                raise AgentBackendRefused("admin_required_for_shared_threads")
+            if not admin:
+                _refuse_admin_only_settings(agent, current, kept, settings)
             model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
             settings = await _checked_effort(
                 session,
@@ -2500,6 +2518,7 @@ async def load_backend_agent(
             skills=skills,
             mcps=mcps,
             required_capabilities=_native_agent_requirements(actual.spec),
+            setup_hidden=(actual.spec.metadata or {}).get(MA_METADATA_KEY_SETUP_HIDDEN) == "true",
             source=actual,
         )
     actual = actual_agent
@@ -2532,6 +2551,7 @@ async def load_backend_agent(
         skills=skills,
         mcps=mcps,
         required_capabilities=("multiagent",) if actual.multiagent is not None else (),
+        setup_hidden=(actual.metadata or {}).get(MA_METADATA_KEY_SETUP_HIDDEN) == "true",
         source=source_agent_record(actual, resource_scope(tenant_id=str(tenant_id))),
     )
 

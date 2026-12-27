@@ -1542,6 +1542,8 @@ class BackendAgent(_Facts):
     mcps: tuple[CompatibilityItem, ...] = ()
     required_capabilities: tuple[Capability, ...] = ()
     shared_threads: bool = False
+    # A member's copy whose inherited setup its owner may not read, so may not loosen.
+    setup_hidden: bool = Field(default=False, exclude=True)
     # Owner-loaded preparation inputs are kept in memory, never in settings or logs.
     source: Agent | None = Field(default=None, exclude=True, repr=False)
     effective_spec: AgentSpec | None = Field(default=None, exclude=True, repr=False)
