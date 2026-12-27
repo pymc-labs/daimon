@@ -57,11 +57,7 @@ token), a bad timezone or cron expression, and an agent outside the tenant.
 
 ### Use a connection
 
-A routine uses its owner's [connections](connections.md#use-connections-through-an-agent) only with their yes. It asks once, by private message. The yes ends when they stop it, or the task, room or agent changes.
-
-<!-- knowledge: web -->
-The routine's page lists them, with **Stop**. The owner's own change there keeps the yes.
-<!-- /knowledge -->
+A routine uses its owner's [connections](connections.md#use-connections-through-an-agent) only with their yes, which counts everywhere. If it is missing, Daimon asks them once, by private message.
 
 ### Set a destination
 
