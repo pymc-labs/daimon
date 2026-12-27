@@ -28,6 +28,7 @@ from daimon.adapters.mcp.company_data_changes import (
     ChangeRefused,
     outcome,
 )
+from daimon.adapters.mcp.connection_tools import Found
 from daimon.adapters.mcp.door_transport import DoorRequest
 from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.personal_decision import (
@@ -162,8 +163,12 @@ def register_agent_company_data_tools(
         # transcript; a conversation without it is not private, whoever drives it now.
         stamp = (session.metadata or {}).get(MA_METADATA_KEY_PRIVATE_DM)
         if stamp != private_person_stamp(auth.account_id):
-            note("refused", "new_conversation")
-            raise ToolError(NEW_CONVERSATION)
+            # A new conversation helps only where the connections would answer in it.
+            if _targets(auth, await _looked(auth), None)[1]:
+                note("refused", "new_conversation")
+                raise ToolError(NEW_CONVERSATION)
+            note("refused", "connection")
+            raise ToolError(refusal_answer("connection")[1])
         driver = AgentChatDriver(
             auth.tenant_id,
             auth.account_id,
@@ -173,6 +178,27 @@ def register_agent_company_data_tools(
             datetime.fromtimestamp(access.expires_at, UTC),
         )
         return found.managed_session_id, driver, access.token, session.agent
+
+    async def _looked(auth: AuthIdentity) -> Found | None:
+        """What the connections let the agent use for this person now; None when off."""
+        try:
+            return await look(runtime, auth)
+        except ToolError:
+            return None
+
+    def _targets(
+        auth: AuthIdentity, found: Found | None, server: str | None
+    ) -> tuple[list[PersonalRegistration], list[PersonalRegistration]]:
+        """The workspace's company-data servers, and those the agent may use for them now."""
+        sources = () if found is None else found.sources
+        names = {source.reach.connection.signed_server for source in sources}
+        mine = [
+            target
+            for target in personal_registrations(runtime.settings)
+            if target.workspace_id == auth.external_id
+            and server in (None, target.registration.name)
+        ]
+        return mine, [target for target in mine if target.registration.name in names]
 
     async def _setup(
         ctx: Context, driver: AgentChatDriver, target: PersonalRegistration, agent_id: str
@@ -199,18 +225,7 @@ def register_agent_company_data_tools(
         auth: AuthIdentity, driver: AgentChatDriver, server: str | None
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
-        try:
-            sources = (await look(runtime, auth)).sources
-        except ToolError:
-            sources = ()
-        names = {source.reach.connection.signed_server for source in sources}
-        mine = [
-            target
-            for target in personal_registrations(runtime.settings)
-            if target.workspace_id == auth.external_id
-            and server in (None, target.registration.name)
-        ]
-        targets = [target for target in mine if target.registration.name in names]
+        mine, targets = _targets(auth, await _looked(auth), server)
         if len(targets) > 1:
             note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))

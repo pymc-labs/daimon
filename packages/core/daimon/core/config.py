@@ -734,6 +734,90 @@ class EnvironmentSettings(BaseModel):
     )
 
 
+class AllowedWorkspacesSettings(BaseModel):
+    """Which workspaces this deployment may set up or bring back, one list per platform.
+
+    A list that is not set allows every workspace of its platform. A list that is set
+    allows only its entries to be provisioned or have an archive cleared. A live
+    workspace that is not listed keeps working until it is archived.
+    """
+
+    discord: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Discord server ids this deployment may set up or bring back, comma-separated. "
+            "Not set: any server. Set: a server that is not listed is never set up, and an "
+            "archived one is never brought back. A live server that is not listed keeps working "
+            "until the bot leaves it."
+        ),
+    )
+    slack: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Slack workspace ids (T...) this deployment may set up or bring back, "
+            "comma-separated. Not set: any workspace. Set: the install page refuses a "
+            "workspace that is not listed, and an archived one is never brought back."
+        ),
+    )
+    teams: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Entra directory (tenant) ids this deployment may set up or bring back, "
+            "comma-separated. Not set: any. Set: an organisation that is not listed is never "
+            "set up, and an archived one is never brought back."
+        ),
+    )
+
+    @field_validator("discord", "slack", "teams", mode="before")
+    @classmethod
+    def _split(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None  # a blank variable is not set, never "allow nobody"
+        entries = _split_csv(value)
+        if not entries:
+            raise ValueError(
+                "DAIMON_ALLOWED_WORKSPACES: list at least one id, or unset the variable"
+            )
+        return entries
+
+    @field_validator("discord")
+    @classmethod
+    def _check_discord(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        for entry in value or ():
+            if not (
+                entry.isascii()
+                and entry.isdecimal()
+                and str(int(entry)) == entry
+                and int(entry) > 0
+            ):
+                raise ValueError(
+                    f"DAIMON_ALLOWED_WORKSPACES__DISCORD: {entry!r} is not a Discord server id"
+                )
+        return value
+
+    @field_validator("slack")
+    @classmethod
+    def _check_slack(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        for entry in value or ():
+            if not re.fullmatch(r"[A-Z0-9]+", entry):
+                raise ValueError(
+                    f"DAIMON_ALLOWED_WORKSPACES__SLACK: {entry!r} is not a Slack workspace id"
+                )
+        return value
+
+    @field_validator("teams")
+    @classmethod
+    def _check_teams(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        try:
+            return tuple(str(UUID(entry)) for entry in value)
+        except ValueError:
+            raise ValueError(
+                "DAIMON_ALLOWED_WORKSPACES__TEAMS must list Entra directory ids (UUIDs)"
+            ) from None
+
+
 class DiscordSettings(BaseModel):
     """Discord adapter config.
 
@@ -4321,6 +4405,10 @@ class Settings(BaseSettings):
     hub: HubSettings = Field(default_factory=HubSettings)
     agent_identity: AgentIdentitySettings = Field(default_factory=AgentIdentitySettings)
     environment: EnvironmentSettings = Field(default_factory=EnvironmentSettings)
+    allowed_workspaces: AllowedWorkspacesSettings = Field(
+        default_factory=AllowedWorkspacesSettings,
+        description="Workspaces that may be set up or brought back. See AllowedWorkspacesSettings.",
+    )
     discord: DiscordSettings | None = None
     features: dict[str, str] = Field(
         default_factory=dict[str, str],

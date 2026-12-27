@@ -1740,8 +1740,11 @@ def _events_since_last_turn_boundary(
     events: list[Any],
     *,
     tool_confirmation: ToolConfirmation,
+    past_pauses: bool = False,
 ) -> list[Any]:
     """Return only the events belonging to the current (most recent) turn.
+
+    `past_pauses`: go on past this turn's own `requires_action` pauses to its end.
 
     In a reused MA session the event log spans multiple turns. Folding the full
     log from TurnState() leaks prior-turn content into the current render state
@@ -1802,9 +1805,7 @@ def _events_since_last_turn_boundary(
             return True
         if not isinstance(event, BetaManagedAgentsSessionStatusIdleEvent):
             return False
-        return not (
-            _answers_in_turn(tool_confirmation) and event.stop_reason.type == "requires_action"
-        )
+        return not (_answers_in_turn(tool_confirmation) and _is_pause(event))
 
     current_start = max(
         (i for i, ev in enumerate(events) if getattr(ev, "type", None) == "user.message"),
@@ -1827,14 +1828,27 @@ def _events_since_last_turn_boundary(
     # A later termination notification is session lifecycle state, not a
     # second outcome for that already-finished turn.
     for i, ev in enumerate(current_events):
-        if _ends_turn(ev):
+        if _ends_turn(ev) and not (past_pauses and _is_pause(ev)):
             return current_events[: i + 1]
     return current_events
 
 
+def _is_pause(event: object) -> bool:
+    return (
+        isinstance(event, BetaManagedAgentsSessionStatusIdleEvent)
+        and event.stop_reason.type == "requires_action"
+    )
+
+
 def current_turn_events(events: list[SessionEvent]) -> list[SessionEvent]:
-    """Select the latest turn for startup recovery without replaying old answers."""
-    return _events_since_last_turn_boundary(events, tool_confirmation=_DEFAULT_TOOL_CONFIRMATION)
+    """Select the latest turn for startup recovery without replaying old answers.
+
+    A pause in an earlier turn still separates it from this one. A pause in this turn
+    does not end it: once a person approved, the answer comes after it.
+    """
+    return _events_since_last_turn_boundary(
+        events, tool_confirmation=_DEFAULT_TOOL_CONFIRMATION, past_pauses=True
+    )
 
 
 def _note_accepted(events: Sequence[object], accepted: set[str]) -> None:

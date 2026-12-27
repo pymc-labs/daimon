@@ -18,6 +18,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import revision_of
 from daimon.testing.factories import make_platform_principal, make_routine, make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -175,7 +176,7 @@ async def test_a_routine_s_fire_keeps_the_owner_and_room_it_began_with(
     runtime = cast(Any, SimpleNamespace(session_factory=db_session_factory))
 
     async with routine_execution(
-        db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=began
+        db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
     ):
         grant = current_intake_execution.get()
         assert grant is not None
