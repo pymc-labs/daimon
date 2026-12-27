@@ -602,8 +602,8 @@ What they show:
   personal client's change on a server that lists none (`personal-write`), or with no place
   (`personal-write-unplaced`), an observer's write (`observer-write`).
 - **Owner reads.** A private routine's read (`owner-read`) runs on a read tool. Unknown operations
-  (`unknown-read-operation`) and owner reads by a live caller, a watch, a routine without a
-  person or a routine in a room are refused. An owner read on a write is refused.
+  (`unknown-read-operation`) and owner reads by a live caller, a timer or continuation, a routine
+  without a person or a routine in a room are refused. An owner read on a write is refused.
 - **Writes.** On a card (`write-card`), without one by the operator, a saved allow or the
   approvals switch (`write-by-operator`, `write-by-rule`, `write-by-admin`), and by a routine, a
   workflow and a continuation (`routine-write`, `workflow-write`, `continuation-write`), each run
@@ -669,8 +669,8 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   - One decision per call, in this order: an explicit denial or disabled tool stops it; a write
     that needs a person needs a live person's fresh card, and every other caller is refused; an
     explicit `ask` needs approval (an unattended run stops, unless a workflow's exact approved
-    proposal satisfies it); an admitted read is `read`, except a proven private routine's Drive
-    search is `owner_read`; a live person's write under a permission
+    proposal satisfies it); an admitted read is `read`, except a proven private routine's private
+    read is `owner_read`; a live person's write under a permission
     is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted unattended write
     is `gate_off` by `routine`. After a card press, check denial and disabled status again before
     execution. The card belongs to the run that asked for it, is consumed once in that run, and

@@ -665,7 +665,7 @@ EXAMPLES = [
     example(97, "owner-read-live", "a live caller cannot carry a routine's owner read",
         refused("document", "document_unreadable"), signed=document(place=DM,
         operation={"kind": "owner_read"})),
-    example(98, "owner-read-watch", "a watch cannot carry a routine's owner read",
+    example(98, "owner-read-continuation", "a timer or continuation cannot carry a routine's owner read",
         refused("document", "document_unreadable"), signed=document(caller={"kind": "unattended",
         "entry": "turn", "person": IMPORTED}, place=DM, operation={"kind": "owner_read"})),
     example(99, "owner-read-without-person", "an owner read needs its person",

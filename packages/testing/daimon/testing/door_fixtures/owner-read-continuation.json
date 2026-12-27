@@ -17,7 +17,7 @@
     "tools_run": 0
   },
   "issuer": "daimon-examples",
-  "name": "owner-read-watch",
+  "name": "owner-read-continuation",
   "needs_a_person": [
     "records_share"
   ],
@@ -30,7 +30,7 @@
   "server_name": "acme-records",
   "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiWjUxT1FWZ3RHNm9SMHBwMXAzU19haHpobkRuZWU1SXRkRDJIZWlSSGcyQSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA5OCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.b26WKymYQrNPTsi7JOrMQB9lKCKzJjR7P7Bic-vxa7K-TgX08k72teTqftMwrkYW3r7lec5Auaw8BEs0_WeqCg",
   "verify_at": 1797206401,
-  "why": "a watch cannot carry a routine's owner read",
+  "why": "a timer or continuation cannot carry a routine's owner read",
   "workspace": "chat:workspace-1",
   "writes": [
     "records_add",
