@@ -29,6 +29,7 @@ import shutil
 import tarfile
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -72,6 +73,7 @@ from daimon.core.skills.service import (
     add_skill,
     refuse_shared_skill,
 )
+from daimon.core.skills.write_lock import skill_write_lock
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
@@ -265,6 +267,7 @@ async def add_agent_skill(
     recheck: AgentRecheck,
     attach: bool = True,
     dry: bool = False,
+    prewrite: Callable[[], Awaitable[None]] | None = None,
 ) -> SkillAddResult:
     """Upload `bundle` as `agent`'s own skill and attach it. Re-adding updates it.
 
@@ -281,6 +284,49 @@ async def add_agent_skill(
     upload recorded; adding the same skill again attaches it without
     uploading twice.
     """
+    # Agent-scoped uploads share this gate with web, CLI and saved confirmations.
+    # The caller's final version check runs while the gate is held through publication.
+    lock = (
+        nullcontext()
+        if dry
+        else skill_write_lock(
+            sessionmaker,
+            tenant_id=tenant_id,
+            skill_id=f"agent:{agent_name}/{bundle.preview.name}",
+        )
+    )
+    async with lock:
+        if prewrite is not None:
+            await prewrite()
+        return await _add_agent_skill_unlocked(
+            client,
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent=agent,
+            agent_name=agent_name,
+            bundle=bundle,
+            origin=origin,
+            added_by_account_id=added_by_account_id,
+            recheck=recheck,
+            attach=attach,
+            dry=dry,
+        )
+
+
+async def _add_agent_skill_unlocked(
+    client: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    agent_name: str,
+    bundle: SkillBundle,
+    origin: str,
+    added_by_account_id: uuid.UUID | None,
+    recheck: AgentRecheck,
+    attach: bool,
+    dry: bool,
+) -> SkillAddResult:
     if not dry:
         async with sessionmaker.begin() as session:
             await end_for_change(

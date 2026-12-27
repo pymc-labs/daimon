@@ -267,6 +267,8 @@ async def _save_skill_impl(
             skill_id=skill_id,
             version=target.base_version or version,
             files=files,
+            expected_head_version=target.head_version,
+            check_head=True,
         )
         try:
             await agent_changes.apply_change(

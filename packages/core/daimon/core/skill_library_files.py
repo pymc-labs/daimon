@@ -8,11 +8,9 @@ account, which is where a version's author comes from: the provider records none
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import uuid
-import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -28,7 +26,6 @@ from daimon.core.agent_skill_files import (
 )
 from daimon.core.agent_target import ChangeRecorder
 from daimon.core.anthropic_guard import anthropic_configured
-from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.mux_compat import create_skill, publish_skill_version
@@ -40,10 +37,10 @@ from daimon.core.skills.selfhosted import (
     add_library_version,
     library_skill_names,
 )
+from daimon.core.skills.write_lock import skill_write_lock
 from daimon.core.stores.server_skills import mirror_of_skill
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import BaseModel
-from sqlalchemy import text
 
 __all__ = [
     "SkillRef",
@@ -72,27 +69,11 @@ def slug_of(text: str) -> str:
     return _NAME.sub("-", text.strip().lower()).strip("-")
 
 
-_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
-
-
 @asynccontextmanager
 async def skill_lock(
     deps: AgentEditDeps, *, tenant_id: uuid.UUID, skill_id: str
 ) -> AsyncIterator[None]:
-    """Serialize publishing versions of one skill, until the block ends.
-
-    The version check and the publish are separate provider calls; held across both, a
-    second save sees the first's version and is refused as stale rather than overwriting it.
-    """
-    key = f"library_skill:{tenant_id}:{skill_id}"
-    # Advisory locks are held per connection, so two saves that share one connection both
-    # pass; the process lock orders them first, the advisory lock orders other processes.
-    local = _LOCKS.get(key) or _LOCKS.setdefault(key, asyncio.Lock())
-    async with local, deps.session_factory() as session, session.begin():
-        await allow_provider_lock_wait(session)
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
-        )
+    async with skill_write_lock(deps.session_factory, tenant_id=tenant_id, skill_id=skill_id):
         yield
 
 

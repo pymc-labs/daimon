@@ -8,6 +8,7 @@ when the draft is applied.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Final
 
 import anthropic
@@ -284,6 +285,7 @@ async def _add(
     bundle: SkillBundle,
     *,
     dry: bool,
+    prewrite: Callable[[], Awaitable[None]] | None = None,
 ) -> SkillAddResult:
     """Add the bundle as the agent's own skill, not pinned, or with `dry` only check it."""
 
@@ -303,6 +305,7 @@ async def _add(
             recheck=recheck,
             attach=False,
             dry=dry,
+            prewrite=prewrite,
         )
     except SkillIngestError as exc:
         raise _refused(exc) from exc
@@ -369,6 +372,8 @@ async def save_skill_files(
     skill_id: str | None,
     files: dict[str, str | None],
     version: str | None = None,
+    expected_head_version: str | None = None,
+    check_head: bool = False,
 ) -> SkillDoc:
     """Publish ``files`` as a new version of the agent's skill, or as a new skill.
 
@@ -382,7 +387,33 @@ async def save_skill_files(
         deps, actor=actor, agent=agent, skill_id=skill_id, version=version, files=files
     )
     name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
-    added = await _add(deps, actor, agent, name, bundle, dry=False)
+
+    async def prewrite() -> None:
+        # This runs under add_agent_skill's per-skill write lock, before any upload.
+        fresh = await save_target(
+            deps,
+            actor=actor,
+            ma_agent_id=ma_agent_id,
+            skill_id=skill_id,
+            version=version,
+            files=files,
+        )
+        if fresh.head_version != expected_head_version:
+            raise AgentEditError(
+                "This changed since it was shown, so nothing was changed. Call "
+                "save_agent_skill_files without content_hash to see it again.",
+                kind="stale",
+            )
+
+    added = await _add(
+        deps,
+        actor,
+        agent,
+        name,
+        bundle,
+        dry=False,
+        prewrite=prewrite if check_head else None,
+    )
     return SkillDoc(
         type="custom",
         skill_id=added.skill_id,

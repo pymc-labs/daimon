@@ -46,7 +46,8 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from mux.testing.isolated_sdk import build_async_anthropic
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity, discord_turn_origin
 from .test_skills import _SeedAuthMiddleware  # pyright: ignore[reportPrivateUsage]
@@ -111,7 +112,8 @@ class World:
 
 
 @pytest.fixture
-async def world(db_session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[World]:
+async def world(db_committing_engine: AsyncEngine, db_clean: None) -> AsyncIterator[World]:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
@@ -644,6 +646,64 @@ async def test_agent_skill_save_when_the_skill_moved_after_the_card_saves_nothin
     message = str(out.content)
     assert "nothing was changed" in message and "without content_hash" in message
     assert written == [], "no version was published"
+
+
+async def test_two_confirmed_skill_saves_from_one_version_publish_once(world: World) -> None:
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": "sk_h", "files": _JOURNAL}
+    async with _versions(world, latest="3") as written:
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+        confirm = arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]}
+        first_at_publish = asyncio.Event()
+        release_first = asyncio.Event()
+        second_at_publish = asyncio.Event()
+
+        def versions(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+            latest = "9" if written else "3"
+            return list_response(
+                [
+                    {
+                        "id": f"v{latest}",
+                        "version": latest,
+                        "skill_id": "sk_h",
+                        "type": "skill_version",
+                        "name": "journal",
+                        "directory": "/",
+                        "description": "",
+                        "created_at": _NOW,
+                    }
+                ]
+            )
+
+        world.router.routes.insert(0, ("GET", re.compile(r"/v1/skills/sk_h/versions"), versions))
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/v1/skills/sk_h/versions":
+                if not first_at_publish.is_set():
+                    first_at_publish.set()
+                    await release_first.wait()
+                else:
+                    second_at_publish.set()
+            return world.router.dispatch(request)
+
+        client = build_async_anthropic(transport=httpx.MockTransport(provider), api_key="test")
+        world.runtime = replace(world.runtime, client=client)
+        with world.pressed() as pressed:
+            first = asyncio.create_task(world.call(pressed, "save_agent_skill_files", **confirm))
+        await asyncio.wait_for(first_at_publish.wait(), 2)
+        with world.pressed() as pressed:
+            second = asyncio.create_task(world.call(pressed, "save_agent_skill_files", **confirm))
+        try:
+            await asyncio.wait_for(second_at_publish.wait(), 0.5)
+        except TimeoutError:
+            pass  # A serialized writer cannot reach the provider until the first finishes.
+        finally:
+            release_first.set()
+        first_result, second_result = await asyncio.gather(first, second)
+    assert not first_result.is_error, first_result.content
+    assert second_result.is_error and "changed since it was shown" in str(second_result.content)
+    assert len(written) == 1, "the stale confirmation must not publish"
 
 
 async def test_agent_skill_save_without_skill_id_still_binds_the_skill_it_replaces(
