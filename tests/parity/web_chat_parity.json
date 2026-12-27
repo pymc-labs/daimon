@@ -619,7 +619,7 @@
    "tool": "review_connection"
   },
   "PUT /api/integrations/connections/{connection_id}/tools": {
-   "tool": "review_connection"
+   "tool": "change_connection"
   },
   "PUT /api/support/channel": {
    "tool": "support_channel_set"

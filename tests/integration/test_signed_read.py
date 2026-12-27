@@ -31,14 +31,12 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import declared, review, standing
+from daimon.core.connections import declared, review
 from daimon.core.connections.agent_use import (
-    ASK_FIRST,
-    IN_A_RUN,
+    ASK_THEM,
     PRIVATE_ONLY,
     TRY_AGAIN,
     UNKNOWN,
-    YOUR_OWN,
 )
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.direct_messages import (
@@ -497,10 +495,9 @@ class World:
             await review.note_listing(db, self.connected, self.listed)
             for name, kind in tools:
                 level = levels.get(name, "full" if kind == "read" else "ask")
-                await connections.set_tool(
-                    db, tenant_id=tenant_id, connection_id=self.connected.id, name=name,
-                    level=level, by=None, now=datetime.now(UTC),
-                )  # fmt: skip
+                await connections.set_level(
+                    db, tenant_id=tenant_id, connection_id=self.connected.id, name=name, level=level
+                )
         place = FeaturePlace(tenant_id, "discord", agent_id=AGENT, channel_id=GENERAL)
         features = await resolve_features(self.sessions, self.settings, place)
         self.admission = replace(self.admission, features=features)
@@ -1157,12 +1154,12 @@ async def test_an_existing_thread_reads_only_in_an_eligible_turn(world, place):
     await world.start(management=True, guest=place == "guest")
     old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
     await world.connect()
-    admission, answer = world.admission, ASK_FIRST
+    admission, answer = world.admission, UNLISTED
     if place == "outside-space":
         await _set_spaces(world.room, {})
     elif place == "unattended":
         admission = replace(admission, grant=replace(admission.grant, human_invocation=False))
-        answer = YOUR_OWN
+        answer = REFUSE_ROOM_MENTION
     still_open = await world.bind(admission)
     if place == "outside-space":
         assert not still_open.reused and still_open.mapping_id != old.mapping_id
@@ -1780,7 +1777,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
             "edit-after": REFUSE_ROOM_MENTION,
             "wrong-parent": REFUSE_NO_ELIGIBLE_SPACE,
             "external": REFUSE_NO_ELIGIBLE_SPACE,
-        }.get(case, ASK_FIRST)
+        }.get(case, UNLISTED)
         told = [] if world.connected is None else [answer]
         assert [read["content"][0]["text"] for read in world.reads] == told
         named = case in {"wrong-parent", "external"}
@@ -1804,6 +1801,8 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
     assert [(space.name, space.standing) for space in place.spaces] == [("north", "member")]
 
 
+#: What a name its room does not list gets, whether the connection exists or not.
+UNLISTED = f"{UNKNOWN} If it is theirs and waits for their yes: {ASK_THEM}"
 READ = json.loads(relay.PROJECTED)["result"]
 CATALOGUE = (
     b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
@@ -2604,7 +2603,7 @@ async def _live_dm_draft(world, spaces):
     async with world.sessions.begin() as db:
         await db.execute(execution, {"helper": "helper", "human": False, "id": pin.origin_id})
     try:
-        await refused(YOUR_OWN)
+        await refused(REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     finally:
         async with world.sessions.begin() as db:
             await db.execute(execution, {"helper": None, "human": True, "id": pin.origin_id})
@@ -3114,11 +3113,6 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
             source_channel_id=GENERAL if scenario == "sourced" else None,
             source_provenance_known=True,
         )
-        if world.connected is not None:
-            await standing.allow(
-                db, tenant_id=tenant_id, account_id=world.admission.account_id, agent_id=AGENT,
-                kind="routine", place_id=str(routine.id), connection_ids=[world.connected.id],
-            )  # fmt: skip
     await run_now(
         RoutineEnv(world.sessions, world.deps.anthropic),
         RoutineCaller(
@@ -3204,7 +3198,7 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
         assert first != second
     if scenario not in ("read", "sourced"):
         nowhere = scenario != "not connected"  # Its answer has no private chat to go to.
-        assert told == [REFUSE_UNVERIFIED_ROUTINE_DESTINATION if nowhere else IN_A_RUN]
+        assert told == [REFUSE_UNVERIFIED_ROUTINE_DESTINATION if nowhere else UNKNOWN]
         assert world.asked() == 0
         return
 
