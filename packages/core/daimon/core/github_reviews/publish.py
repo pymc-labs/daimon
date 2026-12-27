@@ -196,8 +196,9 @@ def _render(text: str) -> str:
 
 
 class _Rendered(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, sentinel: str = _SENTINEL) -> None:
         super().__init__(convert_charrefs=True)
+        self.sentinel = sentinel
         self.code = 0
         self.ranges: set[int] = set()
         self.bad = False
@@ -229,7 +230,7 @@ class _Rendered(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self.code:
-            if _SENTINEL in data:
+            if self.sentinel in data:
                 self.sentinel_in_code = True
                 self.sentinel_start = self.pre_start
         elif _ACTIVE.search(data):
@@ -240,9 +241,9 @@ class _Rendered(HTMLParser):
             self.raw += 1
 
 
-def _parsed(text: str) -> tuple[str, _Rendered]:
+def _parsed(text: str, *, sentinel: str = _SENTINEL) -> tuple[str, _Rendered]:
     html = _render(text)
-    parsed = _Rendered()
+    parsed = _Rendered(sentinel)
     parsed.feed(html)
     return html, parsed
 
@@ -273,7 +274,10 @@ def _broken_fences(text: str) -> str:
 def _close_open_fence(text: str) -> str:
     """Ask GitHub's parser whether an appended paragraph stays inside code."""
     try:
-        _, probe = _parsed(text + "\n\n" + _SENTINEL)
+        sentinel = _SENTINEL
+        while sentinel in text:
+            sentinel += "_"
+        _, probe = _parsed(text + "\n\n" + sentinel, sentinel=sentinel)
         if not probe.sentinel_in_code:
             return text
         lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
@@ -286,7 +290,7 @@ def _close_open_fence(text: str) -> str:
                 opening[: marker.start()],
             )
             candidate = text + ("" if text.endswith("\n") else "\n") + prefix + marker[0]
-            _, checked = _parsed(candidate + "\n\n" + _SENTINEL)
+            _, checked = _parsed(candidate + "\n\n" + sentinel, sentinel=sentinel)
             if not checked.sentinel_in_code:
                 return candidate
     except Exception:

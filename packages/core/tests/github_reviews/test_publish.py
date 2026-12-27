@@ -628,6 +628,22 @@ def test_model_cannot_forge_a_sourcepos_code_block() -> None:
     assert_no_live_actions(posted, "forged source position")
 
 
+def test_quoted_probe_sentinel_does_not_break_closed_code() -> None:
+    code = '```python\n_SENTINEL = "DAIMON_END_OF_POST_9f4b1d6e"\n```'
+    body = str(
+        build_review(
+            Review(findings=[Finding(title="Quoted constant", body=code + "\n\nNormal prose.")]),
+            anchors={},
+            sha="a" * 40,
+            ask_id=ASK_ID,
+            ran_code=True,
+            moved=False,
+        ).payload()["body"]
+    )
+    assert code in body
+    assert_no_live_actions(body, "quoted sentinel")
+
+
 def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
     count = int(os.environ.get("GHFIX_STRESS_CASES", "2000"))
     rng = random.Random(20261226)
