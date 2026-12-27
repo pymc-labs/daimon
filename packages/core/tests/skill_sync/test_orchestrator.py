@@ -36,7 +36,12 @@ from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.skill_sync import orchestrator as orch_mod
-from daimon.core.skill_sync.orchestrator import sync_agent_skills
+from daimon.core.skill_sync.orchestrator import (
+    SourcePlan,
+    SyncGate,
+    SyncReport,
+    sync_agent_skills,
+)
 from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.user_skills import (
@@ -2941,3 +2946,84 @@ async def test_sync_never_reattaches_a_detached_upload(
     assert [body.get("skills") for body in updates] == [
         [{"type": "custom", "skill_id": "sk_new"}]
     ], "the detached upload sk_up is not attached again"
+
+
+async def test_a_gate_sees_the_source_before_anything_changes_and_can_stop_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The gate is told what the source adds, replaces and removes, with a hash of its files;
+    a gate that says no leaves the library, the ledger and the provider as they were."""
+    cli = await make_cli_principal(db_session, os_user="alice")
+    await db_session.commit()
+    async with db_session_factory() as s, s.begin():
+        await _upsert_user_skill(
+            s,
+            tenant_id=cli.tenant_id,
+            principal_id=cli.id,
+            name="gone",
+            source_repo_url="https://github.com/o/r",
+            content_hash="h",
+            anthropic_id="sk_gone",
+        )
+
+    def tarball(text: bytes) -> bytes:
+        return make_tarball({"r-main/SKILL.md": b"---\nname: r\ndescription: d\n---\n" + text})
+
+    served = [tarball(b"one")]
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=served[0]))
+    )
+    writes: list[httpx.Request] = []
+
+    def record(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        writes.append(req)
+        return httpx.Response(
+            200, json=skill_listed(id="sk_new", display_title="x").model_dump(mode="json")
+        )
+
+    router = MARouter()
+    router.add("GET", r"/v1/skills", lambda req, _m: list_response([]))
+    router.add("POST", r"/v1/skills", record)
+    router.add("DELETE", r"/v1/skills/[^/]+", record)
+    router.add("GET", r"/v1/skills/[^/]+/versions", lambda req, _m: list_response([]))
+    router.add("GET", r"/v1/agents", lambda req, _m: list_response([]))
+    client = build_fake_anthropic(router.dispatch)
+    seen: list[SourcePlan] = []
+
+    async def decline(plan: SourcePlan) -> bool:
+        seen.append(plan)
+        return False
+
+    async def sync(gate: SyncGate) -> SyncReport:
+        return await sync_agent_skills(
+            principal_id=cli.id,
+            tenant_id=cli.tenant_id,
+            agent_name="agent",
+            repos=[SkillRepo(url="https://github.com/o/r", branch="main", split=False)],
+            sessionmaker=db_session_factory,
+            fernet=make_fernet(),
+            http_client=http_client,
+            anthropic_client=client,
+            gate=gate,
+        )
+
+    report = await sync(decline)
+    assert report.declined and writes == [], "nothing was uploaded or deleted"
+    (first,) = seen
+    assert (first.adds, first.replaces, first.removes) == (("o-r",), (), ("gone",))
+    async with db_session_factory() as s, s.begin():
+        kept = await load_user_skill(
+            s, tenant_id=cli.tenant_id, principal_id=cli.id, agent_name="agent", name="gone"
+        )
+    assert kept is not None, "a declined sync deletes no ledger row"
+
+    served[0] = tarball(b"two")
+    await sync(decline)
+    assert seen[1].digest != first.digest, "the hash follows the files, not the branch name"
+
+    async def allow(_plan: SourcePlan) -> bool:
+        return True
+
+    report = await sync(allow)
+    assert report.synced == 1 and not report.declined and writes

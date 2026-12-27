@@ -895,7 +895,7 @@ async def test_personal_history_requires_matching_certified_parent(
 
 
 @pytest.mark.parametrize("missing", ["view", "history", "other bot"])
-async def test_personal_history_requires_certified_bot_access(
+async def test_personal_history_leaves_out_a_room_the_bot_cannot_read(
     certified_room, pinned_identity, missing
 ):
     room = certified_room
@@ -915,7 +915,12 @@ async def test_personal_history_requires_certified_bot_access(
         ),
     )
     room = await room.republish(raw, _ordinary(raw), bot=bot)
-    assert await _observe(room, replace(request, live=room.live())) == "unavailable"
+    scope = _candidate(await _observe(room, replace(request, live=room.live()))).scope
+    # The room goes, and its thread with it. The other bot reads no room at all; any other
+    # bot still reads the second room.
+    kept = () if missing == "other bot" else (_history_key(SMALL),)
+    assert scope.history == History(kept, (_history_key(THREAD),), (), "closed")
+    assert scope.thread_parents == ()
 
 
 @pytest.mark.parametrize("features", [(), ("DISCOVERABLE",), ("PREVIEW_ENABLED",)])

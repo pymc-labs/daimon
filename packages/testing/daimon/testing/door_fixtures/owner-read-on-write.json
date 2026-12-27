@@ -1,0 +1,39 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "3ABdHF_-Z5bWITU3xWKCAwsLt-iFa8cFGzM9JAfayAI",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-101",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"entry\":\"routine\",\"kind\":\"unattended\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"github_id\":null}},\"operation\":{\"kind\":\"owner_read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"private\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":\"checked\",\"reader_emails\":null,\"room\":null,\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "code": "needs_a_card",
+    "outcome": "refused",
+    "retryable": false,
+    "stage": "approval",
+    "tools_run": 0
+  },
+  "issuer": "daimon-examples",
+  "name": "owner-read-on-write",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_add\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"entry\\\":\\\"routine\\\",\\\"kind\\\":\\\"unattended\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"owner_read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"private\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":\\\"checked\\\",\\\"reader_emails\\\":null,\\\"room\\\":null,\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiM0FCZEhGXy1aNWJXSVRVM3hXS0NBd3NMdC1pRmE4Y0ZHek05SkFmYXlBSSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTEwMSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.fM4PzZi8nXjWPnpHyVCDOIrjvAv-_etUcg5zIHXk5L6fMJqurooLrefOiIn2FYAAF3oiV0HZyLFqCRpsofkMDg",
+  "verify_at": 1797206401,
+  "why": "an owner read runs only a read tool",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

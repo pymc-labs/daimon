@@ -1,0 +1,1 @@
+- **Background card updates respect archived workspaces.** After a restart, Slack recovery does not add answer messages to an archived workspace. If recovery starts while it is archived, the existing card explains an incomplete answer. An expired Discord credential card is edited in place, without a replacement post.

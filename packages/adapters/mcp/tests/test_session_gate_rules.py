@@ -473,6 +473,12 @@ async def test_recorded_pre_watch_cards_preserve_non_watch_actions_only(
 
 
 _SERVER_SKILL_CARDS = {"add_server_skill", "approve_server_skill_update"}
+_SKILL_IMPORT_CARDS = {
+    "sync_skills",
+    "save_agent_skill_files",
+    "resync_agent_skills",
+    "save_library_skill_files",
+}
 
 
 @pytest.mark.parametrize(
@@ -486,6 +492,11 @@ _SERVER_SKILL_CARDS = {"add_server_skill", "approve_server_skill_update"}
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_server_skill", False),
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "approve_server_skill_update", False),
         (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "make_change", False),
+        (_SKILL_IMPORT_CARDS, "add_skill", True),
+        (_SKILL_IMPORT_CARDS, "sync_skills", False),
+        (_SKILL_IMPORT_CARDS, "save_library_skill_files", False),
+        (_SKILL_IMPORT_CARDS | CONNECTION_CARD_TOOLS, "resync_agent_skills", False),
+        (_SKILL_IMPORT_CARDS | CONNECTION_CARD_TOOLS, "add_skill", True),
     ],
 )
 async def test_a_bind_from_before_new_carded_tools_proves_other_cards_never_theirs(

@@ -29,7 +29,7 @@ from daimon.core.permissions import (
     channel_rule,
     memory_writable,
 )
-from daimon.core.platform_words import PlatformWords, words_for
+from daimon.core.platform_words import PlatformWords, inside_meaning, words_for
 from daimon.core.roster import load_roster
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.scope import (
@@ -205,7 +205,7 @@ def render_here_card(card: HereCard) -> HereCardPresentation:
         )
     reading = {
         "any": "Any conversation",
-        "inside": "Conversations here only",
+        "inside": inside_meaning(card.platform),
         "own": "Own agents only",
     }.get(card.effective_readers)
     publishing = (

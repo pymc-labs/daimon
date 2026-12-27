@@ -53,6 +53,7 @@ from anthropic import AsyncAnthropic
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.blockkit import (
     INTERRUPTED_NOTICE,
+    error_blocks_from_text,
     notice_update_fields,
     to_interrupted_blocks,
 )
@@ -77,7 +78,11 @@ from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.scope import DeploymentDefault
 from daimon.core.slack_mrkdwn import notification_text
 from daimon.core.stores.domain import ThreadSessionRow, TurnCardIntentRow
-from daimon.core.stores.tenants import list_tenants_by_platform, set_provision_status
+from daimon.core.stores.tenants import (
+    get_tenant_liveness,
+    list_tenants_by_platform,
+    set_provision_status,
+)
 from daimon.core.stores.thread_sessions import (
     clear_active_turn_if_message_id,
     list_orphaned_turns,
@@ -718,6 +723,7 @@ async def stop_orphan_sessions(runtime: SlackRuntime, rows: Sequence[ThreadSessi
 
 
 _NOT_ASKED = OrphanTurn(finished=False, known=False)
+_INCOMPLETE_RECOVERY = "The answer could not be fully delivered.\nAsk an admin or an owner."
 
 
 class _Sweep:
@@ -728,6 +734,7 @@ class _Sweep:
         self._sleep = sleep
         self.done: set[uuid.UUID] = set()
         self.turns: dict[uuid.UUID, OrphanTurn] = {}
+        self.withheld: set[uuid.UUID] = set()
 
     def has_time(self) -> bool:
         """Whether new card work may start: the last seconds are left for writes under way."""
@@ -811,7 +818,14 @@ async def _retire_orphan_row(
                 decision.action == "deliver"
                 and decision.text
                 and not await _put_answer_on_card(
-                    client, channel_id, row.thread_id, message_id, decision.text, sweep
+                    runtime,
+                    row,
+                    client,
+                    channel_id,
+                    row.thread_id,
+                    message_id,
+                    decision.text,
+                    sweep,
                 )
             ):
                 decision = OrphanCardDecision("cut_off")
@@ -826,9 +840,13 @@ async def _retire_orphan_row(
                     ),
                 )
             log.info(
-                "slack.turn.orphan_resumed"
-                if decision.action == "deliver"
-                else "slack.turn.orphan_retired",
+                (
+                    "slack.turn.orphan_answer_withheld"
+                    if row.id in sweep.withheld
+                    else "slack.turn.orphan_resumed"
+                    if decision.action == "deliver"
+                    else "slack.turn.orphan_retired"
+                ),
                 thread_id=row.thread_id,
                 channel_id=channel_id,
                 status_ts=message_id,
@@ -853,6 +871,8 @@ async def _retire_orphan_row(
 
 
 async def _put_answer_on_card(
+    runtime: SlackRuntime,
+    row: ThreadSessionRow,
     client: AsyncWebClient,
     channel: str,
     thread_ts: str,
@@ -868,6 +888,21 @@ async def _put_answer_on_card(
     deliveries = await render_slack_tables(text, enabled=False, ping_people=False)
     if not text.strip() or not deliveries:
         return False
+    if len(deliveries) > 1 and not await _may_post_recovered_overflow(runtime, row):
+        await _retrying(
+            sweep,
+            partial(  # pyright: ignore[reportUnknownVariableType]
+                client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                channel=channel,
+                ts=card_ts,
+                **notice_update_fields(
+                    _INCOMPLETE_RECOVERY,
+                    blocks=error_blocks_from_text(_INCOMPLETE_RECOVERY),
+                ),
+            ),
+        )
+        sweep.withheld.add(row.id)
+        return True
     first, block = deliveries[0]
     await _retrying(
         sweep,
@@ -879,8 +914,25 @@ async def _put_answer_on_card(
             text=notification_text(first),
         ),
     )
+    posted = 0
     for chunk, overflow in deliveries[1:]:
         try:
+            if not await _may_post_recovered_overflow(runtime, row):
+                sweep.withheld.add(row.id)
+                if posted == 0:
+                    await _retrying(
+                        sweep,
+                        partial(  # pyright: ignore[reportUnknownVariableType]
+                            client.chat_update,  # pyright: ignore[reportUnknownMemberType]
+                            channel=channel,
+                            ts=card_ts,
+                            **notice_update_fields(
+                                _INCOMPLETE_RECOVERY,
+                                blocks=error_blocks_from_text(_INCOMPLETE_RECOVERY),
+                            ),
+                        ),
+                    )
+                break
             await _retrying(
                 sweep,
                 partial(  # pyright: ignore[reportUnknownVariableType]
@@ -891,9 +943,20 @@ async def _put_answer_on_card(
                     text=notification_text(chunk),
                 ),
             )
+            posted += 1
         except (*_SLACK_UPDATE_ERRORS, asyncio.CancelledError) as err:
             log.warning("slack.turn.orphan_overflow_failed", thread_id=thread_ts, error=repr(err))
             if isinstance(err, asyncio.CancelledError):
                 raise
             break
     return True
+
+
+async def _may_post_recovered_overflow(runtime: SlackRuntime, row: ThreadSessionRow) -> bool:
+    """Use the same workspace admission rule as background delivery before a new post."""
+    try:
+        tenant = await get_tenant_liveness(runtime.sessionmaker, row.tenant_id)
+    except SQLAlchemyError:
+        log.warning("slack.turn.orphan_tenant_unreadable", tenant_id=str(row.tenant_id))
+        return False
+    return tenant is not None and tenant.archived_at is None and tenant.retired_at is None
