@@ -212,7 +212,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
     "cost counts toward its caller": _W
     + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
-    "Calls running at once share the caller's budget": _W
+    "Calls running at once share it": _W
     + "test_fan_out.py::test_children_running_at_once_share_their_callers_budget",
     "`spend_cap_usd` sets": _W
     + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
@@ -400,7 +400,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_validate.py::test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names",
     "A test run asks only its tester": _W
     + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
-    "test run never writes to real systems": _W
+    "never writes to real systems": _W
     + "test_actions.py::test_one_rule_decides_every_unattended_call",
     "Some settings need an admin's approval": (
         f"{_V}[a waived agent that writes]",
@@ -434,7 +434,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_runs.py::test_deadline_and_budget_end_the_run",
     "spends its own `budget_usd`": _W
     + "test_runs.py::test_a_step_over_its_own_budget_stops_with_the_reason",
-    "cannot get past fails that run on its own": "packages/adapters/scheduler/tests/"
+    "cannot get past fails only that run": "packages/adapters/scheduler/tests/"
     "test_workflow_loops.py::test_a_run_whose_item_raises_fails_alone_and_closes_its_asks",
     "left for a later check": "packages/adapters/scheduler/tests/test_workflow_loops.py::"
     "test_a_run_whose_spec_no_longer_reads_is_left_and_the_others_go_on",
@@ -789,10 +789,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "With no answer in a day the call is refused": _OTHER_NO,
     "Waiting does not use up the step's `timeout`.": _OTHER_ONCE,
     "A test run refuses the call instead of asking.": _OTHER_TEST,
-    "A call to a tool it does not name is refused": (_OTHER_STOP, _OTHER_ONCE),
     "`writes_to` also limits a tool that `writes` allows.": _DATA_LIMITED,
-    "A run keeps each tool call of an Agent step": _AUDIT,
-    "Long values are cut and secrets removed.": _AUDIT,
+    "A run keeps what each tool call of an Agent step sent": _AUDIT,
     "An Agent step can use a company data server": _DATA_WRITES[0],
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],

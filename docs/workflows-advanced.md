@@ -131,7 +131,7 @@ In the web app, viewers see the State tab and editors clear it.
 
 An Agent step's `tools` lists the tools it may use, as `server/tool`, and its `writes` says
 which of them may change things. Publishing approves each listed tool that `writes` allows,
-so a call to it asks nobody, even where admins set the tool to Ask first. It still does not
+so a call to it asks nobody, even at Ask first. It still does not
 run at No access, on a paused connection, or once whoever published lost access. A test run
 changes nothing.
 
@@ -143,8 +143,8 @@ a step, or for every step under `defaults`:
 - `ask` sends whoever published the version a direct message with the exact call.
 
 Allow once lets that call through one time. Always allow also adds the tool to the step and
-publishes that, without the draft's other edits. If the step has changed since, it only allows
-the tool for this run. With no answer in a day the call is refused, and the step goes on.
+publishes only that. If the step has changed since, it allows the tool for this run. With no
+answer in a day the call is refused, and the step goes on.
 Waiting does not use up the step's `timeout`. A test run refuses the call instead of asking.
 
 ## Writes inside a scope
@@ -171,7 +171,7 @@ On an Agent step, `writes_to` also limits a tool that `writes` allows.
 ## Company data in a step
 
 An Agent step can use a company data server, a [connection](connections.md), when it works
-in a Discord channel or public thread, or with no place at all. List each tool in the step's
+in a Discord channel or public thread, or with no place. List each tool in the step's
 `tools`: publishing then gives your yes to use it. Its agent can run on Claude, OpenAI or
 Gemini. Self-hosted agents can't use company data. A step on OpenAI needs its built-in
 tools approved, which gives it a shell, so what it reads can reach whatever that shell can.
