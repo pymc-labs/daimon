@@ -122,8 +122,15 @@ class ReviewRequest:
 
 
 def clean(text: str, limit: int = 6000) -> str:
-    """Break live GitHub syntax in one piece, then cut it. Full repository commit
-    hashes stay linkable because they notify nobody."""
+    """Break live GitHub syntax in one piece, then cut it.
+
+    The command rule catches a line-start slash command or a named bot followed
+    by review, run, fix, resolve, approve, merge, or apply. It acts inside code
+    too because bots can read the raw comment. Hidden controls and HTML comments
+    are also removed inside code. Inline code may retain an invisible break after
+    @, #, <, :, &, GH, www, or ] before ( or :. Full repository commit hashes
+    stay linkable because they notify nobody.
+    """
     text = storable_text(text)
     raw_cut = len(text) > limit
     text = text[:limit]

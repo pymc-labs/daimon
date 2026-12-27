@@ -8,6 +8,7 @@ import random
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import cast
 
 import cmarkgfm
@@ -52,6 +53,12 @@ def test_storage_normalization_is_never_live() -> None:
     assert "\x00" not in clean(HOSTILE_NUL)
     assert "\ud800" not in clean("x\ud800y")
     assert "\ud800" not in read_review('{"summary":"\\ud800","findings":[]}').summary  # type: ignore[union-attr]
+
+
+def test_docs_name_changes_inside_code_blocks() -> None:
+    docs = (Path(__file__).resolve().parents[4] / "docs/github.md").read_text()
+    assert "code blocks keep their characters" not in docs
+    assert "bot commands" in docs and "code blocks" in docs
 
 
 @pytest.mark.parametrize("language", ["&#115;uggestion", "&#x73;uggestion", "suggestio&#110;"])

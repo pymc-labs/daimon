@@ -130,7 +130,9 @@ Only people who can push to the repository can ask. Daimon ignores everyone else
 and posts nothing. A review is always a comment: it never approves or blocks a
 merge. If you ask for another review later, it says which earlier findings are
 fixed and which are still open.
-Published inline code may contain an invisible character after `@`, `#` or `<`; code blocks keep their characters.
+Inline code may contain an invisible character after some punctuation. Inside code blocks,
+Daimon removes hidden characters and HTML comments, and breaks bot commands because
+bots read the raw comment.
 
 Daimon works from the repository's code and the pull request alone. It has no
 access to your chat, your agents or your company data there. It runs code in a
