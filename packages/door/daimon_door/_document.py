@@ -310,6 +310,11 @@ class Read:
 
 
 @dataclass(frozen=True, slots=True)
+class OwnerRead:
+    """A private routine reads as its owner; a receiver may widen only its own reads."""
+
+
+@dataclass(frozen=True, slots=True)
 class CardWrite:
     """The person approved exactly this write. From a live caller: on a card Daimon showed. From
     a person's own client: that client, signed in as the person, sent exactly this change.
@@ -363,7 +368,7 @@ class FileGrantWrite:
             raise ValueError("operation.until must be a positive whole number of seconds")
 
 
-Operation = Read | CardWrite | GateOff | FileGrantWrite
+Operation = Read | OwnerRead | CardWrite | GateOff | FileGrantWrite
 """What Daimon authorized this call to do."""
 
 
@@ -565,7 +570,9 @@ class Document:
     def __post_init__(self) -> None:
         _identifier(self.server, "server")
         _instance(self.caller, _CALLERS, "caller")
-        _instance(self.operation, (Read, CardWrite, GateOff, FileGrantWrite), "operation")
+        _instance(
+            self.operation, (Read, OwnerRead, CardWrite, GateOff, FileGrantWrite), "operation"
+        )
         _instance(self.place, (Off, Unreadable, Unplaced, Placed), "place")
         _caller_fits(self.caller, self.operation, self.place)
 
@@ -573,9 +580,16 @@ class Document:
 def _caller_fits(caller: Caller, operation: Operation, place: Place) -> None:
     """CONTRACT section 3's rules on who may be authorized for what, where."""
     placed = place if isinstance(place, Placed) else None
-    reads = isinstance(operation, Read)
+    reads = isinstance(operation, Read | OwnerRead)
     private = placed is not None and placed.kind == "private"
     private_read = reads and private
+    if isinstance(operation, OwnerRead) and not (
+        isinstance(caller, UnattendedCaller)
+        and caller.entry == "routine"
+        and caller.person is not None
+        and private
+    ):
+        raise ValueError("only a routine with a person in their private place reads as owner")
     if isinstance(operation, FileGrantWrite) and not (
         private and isinstance(caller, LiveCaller | PersonalCaller)
     ):
@@ -686,10 +700,12 @@ def _person(value: JsonValue) -> Person:
 
 
 def _operation(value: JsonValue) -> Operation:
-    kind = _tag(value, "operation", "kind", ("read", "card_write", "gate_off", "file_grant"))
-    if kind == "read":
+    kind = _tag(
+        value, "operation", "kind", ("read", "owner_read", "card_write", "gate_off", "file_grant")
+    )
+    if kind in ("read", "owner_read"):
         _exactly(value, "a read", "kind")
-        return Read()
+        return Read() if kind == "read" else OwnerRead()
     if kind == "card_write":
         fields = _exactly(value, "a card write", "kind", "id", "op")
         return CardWrite(_text(fields["id"], "operation.id"), _text(fields["op"], "operation.op"))
@@ -867,6 +883,8 @@ def _wire_operation(operation: Operation) -> dict[str, JsonValue]:
     match operation:
         case Read():
             return {"kind": "read"}
+        case OwnerRead():
+            return {"kind": "owner_read"}
         case CardWrite(id=card, op=op):
             return {"kind": "card_write", "id": card, "op": op}
         case GateOff(by=by, op=op):

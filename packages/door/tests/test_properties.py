@@ -1360,7 +1360,7 @@ def test_a_signed_document_reaches_the_tool_as_the_value_it_means(drawn: Drawn) 
     signed arguments; a file permission runs an edit of that file until it ends."""
     document_wire, meant = drawn
     operation = document_wire["operation"]
-    reads, edits = operation["kind"] == "read", operation["kind"] == "file_grant"
+    reads, edits = operation["kind"] in ("read", "owner_read"), operation["kind"] == "file_grant"
     tool = "records_search" if reads else "records_edit" if edits else "records_add"
     approved = {"file": operation["file"], "n": 1} if edits else {"n": 1}
     signed_arguments = json.dumps(approved, separators=(",", ":"))
@@ -1633,6 +1633,10 @@ ADMISSION = {
     ("read", "read"): None,
     ("read", "card"): "wrong_operation",
     ("read", "automatic"): "wrong_operation",
+    ("read", "owner_read"): None,
+    ("write", "owner_read"): "needs_a_card",
+    ("needs_a_person", "owner_read"): "needs_a_card",
+    ("file_edit", "owner_read"): "needs_a_card",
     ("write", "read"): "needs_a_card",
     ("write", "card"): None,
     ("write", "automatic"): None,
@@ -1653,11 +1657,33 @@ def test_call_and_recheck_share_kind_admission(kind: str, operation: str) -> Non
         "needs_a_person": "records_share",
         "file_edit": "records_edit",
     }[kind]
-    text = (
-        TEXT
-        if operation == "read"
-        else card("{}", tool=name, proof="card" if operation == "card" else "routine")
-    )
+    if operation == "owner_read":
+        private = {
+            **wire()["place"],
+            "kind": "private",
+            "room": None,
+            "spaces": [],
+            "history": {
+                "rooms": [],
+                "closed_threads": [],
+                "open_threads": [],
+                "unlisted_threads": "closed",
+            },
+            "private_coverage": "checked",
+        }
+        text = text_of(
+            wire(
+                caller={"kind": "unattended", "entry": "routine", "person": dict(NO_EMAIL)},
+                operation={"kind": "owner_read"},
+                place=private,
+            )
+        )
+    else:
+        text = (
+            TEXT
+            if operation == "read"
+            else card("{}", tool=name, proof="card" if operation == "card" else "routine")
+        )
     checking = door()
     meta = {"daimon/audience": text, "daimon/arguments": "{}"}
     identity = Identity("t", "daimon", NOW + 120, digest(text))
