@@ -4,23 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import gzip
+import hashlib
 import io
+import json
 import shutil
+import sqlite3
 import tarfile
+import tempfile
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
+import zstandard
 from daimon_harness.checkpoint_archive import restore_work
 from daimon_harness.checkpoints import Checkpoints, FileCheckpointStore, configured_checkpoints
-from daimon_harness.journal import BLOCK
+from daimon_harness.journal import BLOCK, Journal
 from daimon_harness.runtime import TurnContext
 from daimon_harness.service import create_app
 from mux.drivers.selfhosted.transport import DirectTransport, sandbox_id
+from mux.drivers.selfhosted.wire import TurnRequest
 from pydantic import JsonValue
 
 from .conftest import FakeModelAdapter, turn
@@ -214,23 +221,193 @@ async def test_failed_checkpoint_warns_without_blocking_polls_or_new_turns(tmp_p
         assert supervisor.checkpoint_pending is None
 
 
-async def test_restore_corruption_refuses_new_work_without_losing_remote_blob(tmp_path):
+def saved(blobs):
+    """The session's checkpoints a restore looks at, oldest first."""
+    names = [name for name in blobs.blobs if name.endswith(".tar.zst")]
+    return sorted(names, key=lambda name: int(name.rsplit("/", 1)[1].split(".")[0]))
+
+
+@pytest.mark.parametrize("damage", [lambda _: b"corrupt", lambda whole: whole[:-40]])
+@pytest.mark.parametrize("older", [True, False])
+async def test_an_unreadable_checkpoint_is_set_aside_and_the_conversation_goes_on(
+    tmp_path, damage, older
+):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        for number in (1, 2):
+            body = turn("tool", turn_id=f"turn-{number}", key=str(number))
+            await client.post("/v0/turns", json=body)
+            await supervisor.tasks[f"turn-{number}"]
+            await supervisor.flush_checkpoints()
+        before = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+    first, latest = saved(blobs)
+    if not older:
+        del blobs.blobs[first]
+    blobs.blobs[latest] = bad = damage(blobs.blobs[latest])
+    model = FakeModelAdapter()
+    async with harness(tmp_path / "new", blobs, model) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=body)).status_code == 202
+        assert model.calls == 0, "a turn it ran before never runs again"
+        workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
+        assert (workspace / "work/result.txt").exists() is older
+        reply = await client.post("/v0/turns", json=turn(turn_id="turn-3", key="3"))
+        assert reply.status_code == 202
+        await supervisor.tasks["turn-3"]
+        after = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+        assert any(event["type"] == "checkpoint_warning" for event in after)
+        await supervisor.flush_checkpoints()
+
+    def costs(events):
+        return [(e["seq"], e["data"]) for e in events if e["type"] == "usage"]
+
+    assert costs(after)[:-1] == costs(before), "each paid request is still billed once"
+    assert blobs.blobs[latest + ".unreadable"] == bad
+    assert latest not in blobs.blobs
+    async with harness(tmp_path / "third", blobs) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn(turn_id="4", key="4"))).status_code == 202
+        await supervisor.tasks["4"]
+
+
+async def run_turn(supervisor, client, number, status=202):
+    reply = await client.post("/v0/turns", json=turn(turn_id=f"turn-{number}", key=str(number)))
+    assert reply.status_code == status, reply.text
+    if status == 202:
+        await supervisor.tasks[f"turn-{number}"]
+        await supervisor.flush_checkpoints()
+    return reply
+
+
+async def warned_turns(client):
+    events = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+    return [event["turn_id"] for event in events if event["type"] == "checkpoint_warning"]
+
+
+@pytest.mark.parametrize("disk", ["kept", "lost"])
+async def test_every_loss_is_told_once_even_when_the_start_that_found_it_failed(
+    tmp_path, monkeypatch, disk
+):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        for number in (1, 2):
+            await run_turn(supervisor, client, number)
+    older, latest = saved(blobs)
+    blobs.blobs[latest] = b"corrupt"
+    download = blobs.download
+
+    def cut(name, target):
+        if name == older:
+            raise OSError("storage went away")
+        download(name, target)
+
+    async with harness(tmp_path / "kept", blobs) as (supervisor, client):
+        with monkeypatch.context() as patch:
+            patch.setattr(blobs, "download", cut)
+            await run_turn(supervisor, client, 3, 503)
+    assert latest not in blobs.blobs
+    async with harness(tmp_path / disk, blobs) as (supervisor, client):
+        for number in (3, 4):
+            await run_turn(supervisor, client, number)
+        assert await warned_turns(client) == ["turn-3"]
+    again = saved(blobs)[-1]
+    blobs.blobs[again] = b"corrupt"
+    async with harness(tmp_path / "third", blobs) as (supervisor, client):
+        for number in (5, 6):
+            await run_turn(supervisor, client, number)
+        assert await warned_turns(client) == ["turn-3", "turn-5"]
+    assert [name for name in blobs.blobs if name.endswith(".unreadable")] == [again + ".unreadable"]
+
+
+def repacked(blob, manifest=None, request=None, extra=None):
+    """The checkpoint as another harness version would have written it."""
+    raw = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(blob)).read()
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        files = {member.name: tar.extractfile(member).read() for member in tar}
+    if request is not None:
+        with tempfile.NamedTemporaryFile() as copy:
+            copy.write(files["turns.sqlite3"])
+            copy.flush()
+            with closing(sqlite3.connect(copy.name)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+                changed = json.dumps(request)
+                db.execute("UPDATE turns SET request=json_patch(request, ?)", (changed,))
+                db.commit()
+            files["turns.sqlite3"] = Path(copy.name).read_bytes()
+    body = json.loads(files["manifest.json"])
+    body["sha256"]["turns.sqlite3"] = hashlib.sha256(files["turns.sqlite3"]).hexdigest()
+    body.pop("layout", None)
+    files["manifest.json"] = json.dumps(body | (manifest or {})).encode()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for name, content in (files | (extra or {})).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return zstandard.ZstdCompressor().compress(out.getvalue())
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [
+        {"manifest": {"layout": 2}},
+        {"extra": {"notes.sqlite3": b"x"}},
+        {"request": {"a_newer_field": 1}},
+        "write-ahead",
+    ],
+)
+async def test_a_newer_harness_version_is_named_and_nothing_is_set_aside(tmp_path, newer):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 1)
+    (latest,) = saved(blobs)
+    whole = dict(blobs.blobs)
+    if newer == "write-ahead":
+        (name,) = [name for name in blobs.blobs if "/wal/" in name]
+        record = json.loads(blobs.blobs[name])
+        record["request"]["a_newer_field"] = 1
+        blobs.blobs[name] = json.dumps(record).encode()
+    else:
+        blobs.blobs[latest] = repacked(blobs.blobs[latest], **newer)
+    left = dict(blobs.blobs)
+    async with harness(tmp_path / "new", blobs) as (supervisor, client):
+        for _ in range(2):
+            refused = await run_turn(supervisor, client, 2, 503)
+            assert refused.json()["detail"]["kind"] == "checkpoint_newer"
+        assert blobs.blobs == left
+        # The version that knows it, or one written before layouts had a number, goes on.
+        blobs.blobs = whole | {latest: repacked(whole[latest])}
+        await run_turn(supervisor, client, 2)
+        assert await warned_turns(client) == []
+
+
+@pytest.mark.parametrize("damaged", [b"", b"{}", b"null", b"[]", b'{"request": 1'])
+async def test_a_damaged_write_ahead_record_is_not_named_a_newer_version(tmp_path, damaged):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 1)
+    (name,) = [name for name in blobs.blobs if "/wal/" in name]
+    blobs.blobs[name] = damaged
+    async with harness(tmp_path / "new", blobs) as (supervisor, client):
+        refused = await run_turn(supervisor, client, 2, 503)
+        assert refused.json()["detail"] == "Session restore unavailable"
+
+
+async def test_a_checkpoint_that_cannot_be_read_now_is_not_set_aside(tmp_path, monkeypatch):
     blobs = MemoryBlobs()
     async with harness(tmp_path / "old", blobs) as (supervisor, client):
         await client.post("/v0/turns", json=turn())
         await supervisor.tasks["turn-1"]
-
         await supervisor.flush_checkpoints()
-    latest = max(
-        (name for name in blobs.blobs if name.endswith(".tar.zst")),
-        key=lambda name: int(name.rsplit("/", 1)[1].split(".")[0]),
-    )
-    blobs.blobs[latest] = b"corrupt"
-    model = FakeModelAdapter()
-    async with harness(tmp_path / "new", blobs, model) as (supervisor, client):
-        assert (await client.post("/v0/turns", json=turn())).status_code == 503
-        assert model.calls == 0
-        assert blobs.blobs[latest] == b"corrupt"
+    kept = dict(blobs.blobs)
+
+    def full_disk(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    async with harness(tmp_path / "new", blobs) as (_, client):
+        with monkeypatch.context() as patch:
+            patch.setattr("daimon_harness.checkpoints.restore_work", full_disk)
+            assert (await client.post("/v0/turns", json=turn())).status_code == 503
+        assert blobs.blobs == kept
+        assert (await client.post("/v0/turns", json=turn())).status_code == 202
 
 
 @pytest.mark.parametrize(
@@ -1719,6 +1896,127 @@ async def test_conflicting_measured_wal_update_preserves_original_blob(tmp_path)
         journal.close()
 
 
+class EstimatingAdapter(FakeModelAdapter):
+    """Bills each request by an estimate that names its generation."""
+
+    async def run(self, context, history):
+        emit = context.emit
+
+        async def estimated(kind, data):
+            extra = {"estimated": True, "generation_id": "gen-1"} if kind == "usage" else {}
+            await emit(kind, data | extra)
+
+        context.emit = estimated
+        return await super().run(context, history)
+
+
+@pytest.mark.parametrize("unusable", [False, True])
+@pytest.mark.parametrize("sandbox_lost", [False, True])
+async def test_a_conversation_goes_on_after_an_estimate_is_settled(
+    tmp_path, sandbox_lost, unusable
+):
+    blobs, home = MemoryBlobs(), tmp_path / "home"
+    async with harness(home, blobs, EstimatingAdapter()) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn())).status_code == 202
+        await supervisor.tasks["turn-1"]
+        await supervisor.flush_checkpoints()
+        journal = supervisor.journal
+        ((request, estimate),) = await supervisor.io(journal.estimated, "session-1")
+        record = estimate.data | (
+            {"generation_id": None} if unusable else {"estimated": False, "cost_usd": "0.002"}
+        )
+        settled = await supervisor.io(journal.append, request, "usage", record)
+    if sandbox_lost:
+        shutil.rmtree(home)
+    async with harness(home, blobs) as (supervisor, client):
+        accepted = await client.post("/v0/turns", json=turn(turn_id="next", key="next"))
+        assert accepted.status_code == 202
+        await supervisor.tasks["next"]
+        events = await supervisor.io(supervisor.journal.events, "session-1")
+        assert [e for e in events if e.turn_id == "turn-1" and e.type == "usage"] == [
+            estimate,
+            settled,
+        ]
+
+
+CUT = {"kind": "usage_unavailable", "request_id": "r1", "message": "cut", "retryable": False}
+COST = {
+    "request_id": "r1",
+    "model": "m",
+    "input_tokens": 4,
+    "cached_input_tokens": 0,
+    "output_tokens": 2,
+    "reasoning_tokens": 0,
+}
+
+
+@pytest.mark.parametrize("second", ["measured", "estimate"])
+@pytest.mark.parametrize("first", ["measured", "estimate"])
+async def test_a_late_cost_reported_twice_around_a_lost_sandbox_is_kept_once(
+    tmp_path, first, second
+):
+    """The second report, refused by the remote record and never served, gives way to it."""
+    blobs, kept, home = MemoryBlobs(), tmp_path / "kept", tmp_path / "home"
+    request = TurnRequest.model_validate(turn())
+    estimate = {**COST, "estimated": True, "generation_id": "gen-1"}
+    reports = {"measured": COST, "estimate": estimate}
+
+    checkpoints = Checkpoints(blobs)
+
+    def commit(each):
+        record = checkpoints.write_ahead(journal, each)
+        checkpoints.upload_write_ahead("session-1", each.turn_id, record)
+
+    def refuse(_each):
+        raise ValueError("write-ahead changed an immutable event")
+
+    journal = Journal(home)
+    journal.claim(request)
+    journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})
+    journal.append(request, "error", CUT)
+    journal.append(request, "turn_ended", {"outcome": "interrupted"})
+    journal.close()
+    shutil.copytree(home, kept)
+    journal = Journal(home)
+    journal.commit_inventory = commit
+    journal.append(request, "usage", reports[first])
+    seq = journal.latest_seq("session-1")
+    journal.close()
+    shutil.rmtree(home)
+    kept.rename(home)
+    journal = Journal(home)
+    journal.commit_inventory = refuse
+    journal.record_cursor("session-1", seq)
+    with pytest.raises(ValueError, match="immutable"):
+        journal.append(request, "usage", reports[second])
+    journal.close()
+
+    async with harness(home, blobs) as (supervisor, client):
+        accepted = await client.post("/v0/turns", json=turn(turn_id="next", key="next"))
+        assert accepted.status_code == 202
+        await supervisor.tasks["next"]
+        events = await supervisor.io(supervisor.journal.events, "session-1")
+        kinds = [first, second] if (first, second) == ("estimate", "measured") else [first]
+        found = [e.data for e in events if e.turn_id == "turn-1" and e.type == "usage"]
+        assert found == [reports[kind] for kind in kinds]
+
+
+def test_a_start_never_reads_the_whole_conversation_for_a_turn_with_a_late_cost(
+    tmp_path, monkeypatch
+):
+    """Nearly every turn has one when a provider leaves costs out."""
+    checkpoints, journal = Checkpoints(MemoryBlobs()), Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    journal.claim(request)
+    journal.append(request, "error", CUT)
+    journal.append(request, "turn_ended", {"outcome": "completed"})
+    journal.append(request, "usage", COST)
+    record = checkpoints.write_ahead(journal, request)
+    checkpoints.upload_write_ahead("session-1", request.turn_id, record)
+    monkeypatch.setattr(Journal, "events", None)
+    assert checkpoints.restore(journal, "session-1") is journal
+
+
 @pytest.mark.parametrize("lost_ack", [False, True])
 @pytest.mark.parametrize("cleanup_timeout", [False, True])
 async def test_divergence_seals_appends_until_remote_merge_succeeds_in_same_process(
@@ -2023,6 +2321,12 @@ async def test_degraded_fifo_warning_survives_destroyed_home(tmp_path):
         warnings = [event for event in events if event["type"] == "checkpoint_warning"]
         assert len(warnings) == 1, "restored degraded checkpoint lost warning"
         assert warnings[0]["turn_id"] == "next"
+        # A lasting omission is told once, not after every lost sandbox.
+        os.mkfifo(sandbox / "work" / "omitted.fifo")
+        await supervisor.checkpoint("session-1")
+    async with harness(tmp_path / "again", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 3)
+        assert await warned_turns(client) == ["next"]
 
 
 async def test_output_delete_when_answered_then_checkpointed_and_not_restored(tmp_path):

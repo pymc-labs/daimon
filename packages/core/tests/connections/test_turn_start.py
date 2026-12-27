@@ -15,11 +15,16 @@ import httpx
 import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
-from daimon.core.connections.agent_use import AgentTurn
+from daimon.core.connections.agent_use import ASK_FOR_ONE, AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
 from daimon.core.connections.review import tool_notes
-from daimon.core.connections.turn_line import agent_chat_line, connections_line, routine_line
+from daimon.core.connections.turn_line import (
+    agent_chat_line,
+    connections_line,
+    line_of,
+    routine_line,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import create_routine
@@ -54,7 +59,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from .test_agent_use import DM
+from .test_agent_use import DM, ROOM
 
 AGENT = "ag_asker"
 LINE = "You have docs: use_tool, or make_change for one that asks first."
@@ -241,6 +246,30 @@ async def test_the_line_says_only_what_works_here(chat: Chat) -> None:
     assert await line(replace(DM, held="100")) == "", "people from outside read it"
     nobody = chat.turn(run, person=None)
     assert await connections_line(chat.sessions, chat.settings, nobody) == "", "for nobody"
+
+
+async def test_a_private_chat_reads_what_waits_for_a_yes(chat: Chat) -> None:
+    """Without it, an agent asked for one by name says there is none."""
+    async with chat.sessions.begin() as session:
+        await store.create_connection(
+            session, tenant_id=chat.tenant.id, key="mine", name="Mine", sign_in="none",
+            url="https://mine.example.com/mcp", signed_server=None, added_by=chat.writer.id,
+        )  # fmt: skip
+
+    async def line(place: CallPlace) -> str:
+        turn = chat.turn(place, conversation="t", own=True, asked=True)
+        return await connections_line(chat.sessions, chat.settings, turn)
+
+    waits = f"These wait for their yes: mine. {ASK_FOR_ONE}"
+    assert f"{LINE}\n{waits}\n</connections>" in await line(DM)
+    assert "mine" not in await line(ROOM), "others read it"
+
+
+async def test_the_line_says_where_the_rest_is(chat: Chat) -> None:
+    use = await agent_use(chat.sessions, chat.settings, chat.turn(), now=datetime.now(UTC))
+    assert isinstance(use, AgentUse)
+    many = replace(use, usable=use.usable * 10)
+    assert "docs and 2 more that what_can_i_use lists: use_tool" in line_of(many, attended=True)
 
 
 async def test_a_connections_tool_runs_under_the_title_an_admin_let_in(chat: Chat) -> None:

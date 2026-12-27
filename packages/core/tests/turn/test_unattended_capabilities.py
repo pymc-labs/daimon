@@ -28,7 +28,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn import unattended_capabilities as caps
 from daimon.core.turn.approvals import chat_tool_confirmation
 from daimon.core.turn.driver import run_turn, unattended_sends
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.posture import BillingExempt, PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.unattended import gate_session_snapshot, session_gate, unattended_posture
 from daimon.core.turn.unattended_capabilities import (
@@ -1662,7 +1662,7 @@ def test_native_hosted_bash_refuses_even_with_an_empty_agent_tool_readback():
     from mux.contracts.resources import AgentSpec
 
     spec = AgentSpec(name="hosted", model=ModelRef(provider="openai", id="gpt-6-astra"), tools=())
-    with pytest.raises(AdmissionDenied, match="Automatic sandbox or custom tools"):
+    with pytest.raises(AdmissionDenied, match=SHELL_UNATTENDED):
         require_native_unattended_capabilities(spec, profile_id="openai.persistent_workspace")
 
 

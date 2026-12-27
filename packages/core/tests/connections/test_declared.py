@@ -20,11 +20,13 @@ from daimon.core.connections import declared, requests
 from daimon.core.connections.access import list_shares, reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn
-from daimon.core.connections.calls import not_here
+from daimon.core.connections.calls import CallDeps, not_here
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Actor, Deps, Done, Person, Reach, Refused
 from daimon.core.connections.review import tool_notes, tool_standing
-from daimon.core.connections.views import listing
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connections.views import detail, listing
+from daimon.core.connector_relay import ToolsCache
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import agent_tool_rules, audience_facts
@@ -192,6 +194,20 @@ async def test_a_declaration_makes_a_row_in_the_workspaces_it_names_and_opens_no
         there = await store.list_connections(session, tenant_id=world.tenant_id)
     assert there == [], "another workspace has no row"
     assert await listing(world.deps.sessions, world.admin, now=NOW) == [], "nor reads a name"
+
+
+async def test_a_process_that_cannot_ask_the_data_server_shows_it_as_last_noted_without_a_warning(
+    place: Place,
+) -> None:
+    """The web app: nothing is wrong with the server, and nobody can do anything about it."""
+    conn = await _shared_with_north(place)
+    upstream = UpstreamDeps(place.deps.sessions, None, place.deps.identity, clock=lambda: NOW)
+    deps = CallDeps(upstream, make_settings(), ToolsCache(), None, place.deps)
+
+    for actor in (place.admin, Actor(place.member, admin=True)):
+        seen = await detail(deps, actor, conn.id)
+        assert seen is not None and [t.name for t in seen.tools] == ["book", "summary"]
+        assert seen.note is None
 
 
 async def test_a_reader_learns_of_the_shares_that_reach_them_and_no_others(place: Place) -> None:

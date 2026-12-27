@@ -45,6 +45,7 @@ from .pi_history import (
     from_responses_items,
     is_pi_history,
     open_tool_calls,
+    parse_line,
     to_jsonl,
 )
 from .providers import (
@@ -346,7 +347,7 @@ class PiProcess:
         assert self.process.stdout is not None
         try:
             while line := await self.process.stdout.readline():
-                message = json.loads(line)
+                message = parse_line(line.decode())
                 if not isinstance(message, dict):
                     raise ValueError("not an object")
                 message = cast(Message, message)

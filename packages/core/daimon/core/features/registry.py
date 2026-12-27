@@ -507,9 +507,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
 )
 
 _DM_PLATFORMS: Final = frozenset({"discord", "slack"})
-_DM_MEMORY_PLATFORMS: Final = frozenset({"discord", "slack", "teams", "web"})
+_CHAT_AND_WEB: Final = frozenset({*CHAT_PLATFORMS, "web"})
+"""The chat apps, and the web app that shows the same workspaces."""
 _DISCORD: Final = frozenset({"discord"})
-_CALL_GATE_PLATFORMS: Final = frozenset({"discord", "slack", "teams", "web"})
 _SETTINGS: Final = Authority(DelegatedAction.AGENT_SETTINGS)
 # Long jobs spend money in the background: server admins only, no delegation, no owners.
 _SERVER_ADMIN: Final = Authority(None, agent_owner=False)
@@ -975,7 +975,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             "Off refuses it. Self-hosted agents always ask; Off refuses only relayed connector "
             "asks."
         ),
-        platforms=_CALL_GATE_PLATFORMS,
+        platforms=_CHAT_AND_WEB,
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-other-providers",
     ),
@@ -993,7 +993,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             "the person's sign-in (agent-wide only in a shared thread); the provider gets "
             "their answers. Off: none."
         ),
-        platforms=_CALL_GATE_PLATFORMS,
+        platforms=_CHAT_AND_WEB,
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-other-providers",
     ),
@@ -1400,6 +1400,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace"),
         binds="session_mutable",
         doc="Shared tools, skills and knowledge.",
+        platforms=_CHAT_AND_WEB,
         authority=_ADMIN,
         page="connections.md#turn-connections-off",
     ),
@@ -1413,6 +1414,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("agent",),
         binds="session_mutable",
         doc="On counts only for admins' agents.",
+        platforms=_CHAT_AND_WEB,
         depends_on=("connections",),
         authority=Authority(DelegatedAction.CHANNEL_PERMISSIONS, owner_in_chat=True),
         server_admin_on=True,
@@ -1976,7 +1978,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=("Earlier direct messages each reply carries; more costs more. The smallest wins."),
-        platforms=_DM_MEMORY_PLATFORMS,
+        platforms=_CHAT_AND_WEB,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="direct-messages.md#settings-for-direct-messages",
     ),

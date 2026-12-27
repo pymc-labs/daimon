@@ -202,7 +202,7 @@ An outside server in an agent's definition becomes a [connection](connections.md
 The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url).
 
 1. Upgrade as usual.
-2. Read what would move and who has to do something. This changes nothing. A server marked `waits` stays with its agent until Daimon can tell who could ask it, at most 7 days:
+2. Read what would move and who has to do something. This changes nothing. Keep what it prints: the move messages nobody, so tell those people yourself. A server marked `waits` stays with its agent until Daimon can tell who could ask it, at most 7 days:
 
     ```bash
     docker compose run --rm init "daimon connections move --dry-run"
@@ -240,7 +240,7 @@ Who may use the connection follows from who could ask the agent on that day:
 | Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
 | Nobody can tell after 7 days, as where a list of people cannot be read to its end | Nobody until an admin picks |
 
-Admins get a message that lists what went where and what is left to do, and a card for each connection where they pick. Where agents wait, a second message can follow. People can use a connection from any agent and, except on Teams, from their coding tools.
+Where an admin picks, the open request waits for them: they ask an agent for the open connection requests. People can use a connection from any agent and, except on Teams, from their coding tools.
 
 <!-- knowledge: web -->
 In the web app, admins also decide on the Connections tab.
@@ -248,7 +248,9 @@ In the web app, admins also decide on the Connections tab.
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
 
-Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to, or in a private chat with someone named or signed in. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
+Routines, watches and workflows need no new yes from the person they run for. One whose person may not use the connection, or never signed in where each person does, stops using it, and nobody is asked. The dry run lists it. A workflow that someone else starts by a mention cannot use the connection in that run.
+
+An agent needs no new yes in the channels it is kept to, or in a private chat with someone named or signed in. Elsewhere an agent may ask a person once in each conversation.
 
 Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 
@@ -258,7 +260,7 @@ These need a person:
 
 - **A server on plain `http` that does not answer on `https`:** an admin adds it again once it has an `https` address.
 - **A key Daimon holds no copy of:** an admin enters it again.
-- **A sign-in Daimon holds no copy of:** the person signs in when the agent next needs it. The owner of a routine hears before its next run.
+- **A sign-in Daimon holds no copy of:** the person signs in when the agent next needs it. The owner of a routine asks that agent for something from the server before its next run, and signs in.
 
 ## Store charts and artifacts
 
