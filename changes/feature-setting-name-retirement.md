@@ -13,7 +13,7 @@
   `DAIMON_FEATURES__MCP_BRIEFING`. They still work with a warning in this
   release; use `on` or `off` for the new settings (the two mode settings also
   accept `disabled`); delete `DAIMON_TURN__PATH` because it has no effect;
-  the watch gate, long-job hard ceilings, tool safety, and outbound fallback
+  the watch gate, long-job hard ceilings, tool safety, and outbound
   limits are unchanged; the old sign-in switches
   `DAIMON_MCP__ALLOW_LEGACY_TOKENS` and
   `DAIMON_MCP__LEGACY_TOKEN_CUTOFF` stop working in the same later release,
