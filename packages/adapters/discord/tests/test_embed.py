@@ -18,6 +18,8 @@ from daimon.adapters.discord.embed import (
     card_lines,
     embed_fields,
     is_working_content,
+    is_working_headline,
+    status_text,
     summary_line,
     to_embed_data,
     update,
@@ -166,10 +168,12 @@ class TestToEmbedData:
             "> Reading the logs\n"
             "> Checking \\*the\\* logs\n"
             "**Plan**\n-# ☑️ Read\n"
-            "**Details**\n-# 🔍 Reading a file\n"
-            "-# 1m 5s\u2003\u2003Opus 5.5"
+            "**Details**\n-# 🔍 Reading a file"
         ), "the embed's parts, in order, as message text"
         assert is_working_content(content)
+        status = status_text(to_embed_data(state, now=165.0))
+        assert status == "-# 1m 5s\n-# Opus 5.5", "the time and the model go beside Stop"
+        assert is_working_content(status or ""), "a reader never takes them for an answer"
 
     def test_a_finished_card_is_its_body_over_the_summary(self) -> None:
         state = _make_state(phase=TurnPhase.DONE, agent_name="Atlas")
@@ -208,11 +212,14 @@ class TestToEmbedData:
             plan_lines=("☑️ " + "x" * 60,) * 6,
             tool_lines=("🔍 " + "y" * 90,) * 6,
         )
-        content = card_content(to_embed_data(state, now=101.0))
-        lines = content.split("\n")
-        assert len(content) <= CONTENT_LIMIT, "Discord refuses a message over 2,000 characters"
-        assert lines[0] == "**Working on it…**" and lines[-1].startswith("-# 1s")
-        assert is_working_content(content)
+        data = to_embed_data(state, now=101.0)
+        content = card_content(data)
+        status = status_text(data) or ""
+        assert len(with_summary(content, status)) <= CONTENT_LIMIT, (
+            "Discord refuses a message over 2,000 characters"
+        )
+        assert content.startswith("**Working on it…**") and status.startswith("-# 1s")
+        assert is_working_content(content) and is_working_content(status)
 
     def test_the_drafts_lead_then_the_plan_and_details_as_small_grey_lines(self) -> None:
         state = dataclasses.replace(
@@ -419,13 +426,25 @@ class TestHeadline:
         assert data.title == "Working on it…"
 
 
-def test_card_timer_puts_the_time_in_the_headline_and_the_model_in_the_footer() -> None:
-    """`card_timer` on: Thinking or Working with the time so far, and how to change the model."""
+def test_card_timer_says_thinking_or_working_and_the_time_and_model_stay_beside_stop() -> None:
+    """`card_timer` on: Thinking or Working; off: Working on it. The status row is the same."""
     state = dataclasses.replace(_make_state(started_at=100.0), timed=True, model_label="Opus 5.5")
     data = to_embed_data(state, now=112.0)
-    assert data.title == "Thinking  12s", "no tool runs yet"
-    assert data.footer == "Opus 5.5  /model to change", "the time moved to the headline"
+    assert data.title == "Thinking…", "no tool runs yet"
+    assert data.footer == "12s\nOpus 5.5", "the time is not in the headline"
     running = dataclasses.replace(state, phase=TurnPhase.TOOL_RUNNING, waiting=False)
-    assert to_embed_data(running, now=165.0).title == "Working  1m 5s"
+    assert to_embed_data(running, now=165.0).title == "Working…"
     waiting = dataclasses.replace(state, waiting=True)
-    assert to_embed_data(waiting, now=112.0).title == "Waiting for the AI service  12s"
+    assert to_embed_data(waiting, now=112.0).title == "Waiting for the AI service…"
+    plain = dataclasses.replace(state, timed=False)
+    assert to_embed_data(plain, now=112.0).footer == data.footer, "off keeps the time and model"
+
+
+def test_the_previous_releases_working_card_is_still_a_working_card() -> None:
+    """Cards posted before a deploy carry the time in the headline and `/model to change`."""
+    old = "**Thinking**\u2003\u200312s\n> a draft\n-# Opus 5.5\u2003\u2003/model to change"
+    assert is_working_content(old), "the headline with the time, the old footer line"
+    assert is_working_headline("**Working**\u2003\u20031m 5s")
+    assert is_working_headline("**Waiting for the AI service**\u2003\u20033s")
+    assert is_working_headline("**Thinking…**") and is_working_headline("**Working on it…**")
+    assert not is_working_content("-# 12s"), "a lone time is a finished card's summary"

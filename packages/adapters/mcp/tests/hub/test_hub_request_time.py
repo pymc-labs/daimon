@@ -14,6 +14,8 @@ import pytest
 from daimon.adapters.mcp.tools import _agent_chat_safety as safety
 from daimon.adapters.mcp.tools import _hub_budget, agent_chat, hub
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
@@ -50,8 +52,11 @@ async def time_up(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[asyncio.Even
     async def in_time_until_up(task: asyncio.Task[Any], budget: _hub_budget.Budget) -> bool:
         assert 0 < budget.left() <= hub.HUB_REQUEST_S
         waiting = asyncio.create_task(up.wait())
-        await asyncio.wait({task, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
-        waiting.cancel()
+        try:
+            async with hang_limit("the request to finish or run out of time"):
+                await asyncio.wait({task, waiting}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiting.cancel()
         return await in_time(task, _hub_budget.Budget(wait_until=0.0, answer_by=0.0))
 
     async def ask_briefly(*args: Any, deadline: float, **kwargs: Any) -> agent_chat.AskResult:
@@ -75,6 +80,28 @@ async def time_up(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[asyncio.Even
     yield up
     for task in expiring:
         task.cancel()
+
+
+async def test_time_up_waits_for_the_signal_after_ten_seconds_of_loop_time(
+    time_up: asyncio.Event,
+) -> None:
+    blocked = asyncio.Event()
+    task = asyncio.create_task(blocked.wait())
+    budget = _hub_budget.Budget(
+        wait_until=monotonic() + hub.HUB_REQUEST_S,
+        answer_by=monotonic() + hub.HUB_REQUEST_S,
+    )
+    try:
+        with stopped_clock() as clock:
+            waiting = asyncio.create_task(hub.in_time(task, budget))
+            await clock.advance(11)
+            assert not waiting.done(), "the fixture invented a timeout before the signal"
+            time_up.set()
+            assert await clock.finish(waiting) is False
+    finally:
+        time_up.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_ask_hands_back_the_handle_before_the_app_gives_up(
@@ -191,7 +218,8 @@ async def test_a_slow_start_or_send_outlives_the_response(
     finally:
         release.set()
         if work:
-            await asyncio.wait_for(asyncio.gather(*work), timeout=1)
+            async with hang_limit("the slow send to finish after release"):
+                await asyncio.gather(*work)
     assert len(work) == 1
 
 

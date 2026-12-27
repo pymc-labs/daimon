@@ -91,6 +91,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, fit_notice, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.turn.state import (
     ToolUseBlock,
@@ -166,6 +167,7 @@ class SlackTurnLifecycle(OutputGate):
         requester_foreign: bool = False,
         agent_name: str,
         model_id: str,
+        card_timer: bool = False,
         markup: Decimal = Decimal(1),
         register: Callable[[str, asyncio.Event, str], None],
         deregister: Callable[[str], None],
@@ -239,6 +241,8 @@ class SlackTurnLifecycle(OutputGate):
             agent_name=agent_name,
             header_customized=header_customized,
             started_at=self._clock(),
+            model_label=card_label(model_id) if model_id else "",
+            timed=card_timer,
         )
         # Seeded only by dead-session recovery, which hands over the card the
         # failed attempt already posted. Without this the recovery lifecycle
@@ -427,7 +431,7 @@ class SlackTurnLifecycle(OutputGate):
         else:
             cancel_key = self._status_ts
         blocks = await self._untag_blocks(to_blocks(self._state, now=now, cancel_key=cancel_key))
-        text = await self._untag(to_fallback_text(self._state, now=now))
+        text = await self._untag(to_fallback_text(self._state))
 
         if self._status_ts is None:
             # First flush — immediate, no debounce.

@@ -206,7 +206,9 @@ def file_tools(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-async def chat(read_setup: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Chat]:
+async def chat(
+    read_setup: Any, private_admission_budget: None, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Chat]:
     setup = read_setup
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
     save = grants.save_offer
@@ -243,6 +245,99 @@ async def chat(read_setup: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
 
 
 private = pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+
+
+@private
+async def test_the_private_admission_budget_outlasts_a_held_database_step(
+    read_setup: Any, chat: Chat
+) -> None:
+    from daimon.core.stores.discord_admission_kv import COLLECTION, DiscordAdmissionStore
+    from daimon.testing.hang_limit import hang_limit
+    from daimon.testing.stopped_clock import stopped_clock
+
+    from packages.core.tests.conftest import wait_for_pg_blocker
+
+    sessions = read_setup.sessions
+    tenant_id = read_setup.room.tenant_id
+    async with DiscordAdmissionStore(sessions).lock(tenant_id):
+        pass
+    work = None
+    try:
+        async with sessions.begin() as holder:
+            row = await holder.execute(
+                text(
+                    "SELECT key FROM hub_oauth_kv WHERE collection=:collection AND key=:key FOR UPDATE"
+                ),
+                {"collection": COLLECTION, "key": str(tenant_id)},
+            )
+            assert row.scalar_one() == str(tenant_id)
+            blocker = await holder.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(blocker, int)
+            work = asyncio.create_task(chat.call("doc_outline", file=FILE))
+            await wait_for_pg_blocker(
+                sessions, blocker=blocker, work=work, boundary="private read admission step"
+            )
+            with stopped_clock() as clock:
+                await clock.advance(3.5)
+        async with hang_limit("private read after admission unlock"):
+            result = await work
+        assert result == (False, "revision r1")
+    finally:
+        if work is not None and not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+
+@private
+async def test_the_private_admission_budget_outlasts_a_held_send_reservation(
+    read_setup: Any, chat: Chat
+) -> None:
+    from daimon.core.stores.discord_admission_kv import COLLECTION, DiscordAdmissionStore
+    from daimon.testing.hang_limit import hang_limit
+    from daimon.testing.stopped_clock import stopped_clock
+
+    from packages.core.tests.conftest import wait_for_pg_blocker
+
+    sessions = read_setup.sessions
+    tenant_id = read_setup.room.tenant_id
+    scan_started, resume_scan = asyncio.Event(), asyncio.Event()
+
+    async def before(request: httpx.Request) -> None:
+        if request.url.path == "/api/v10/users/@me":
+            scan_started.set()
+            await resume_scan.wait()
+
+    read_setup.discord.before = before
+    async with DiscordAdmissionStore(sessions).lock(tenant_id) as (row, _):
+        row.clear_snapshot()
+    work = asyncio.create_task(chat.call("doc_outline", file=FILE))
+    try:
+        async with hang_limit("private read to start its Discord scan"):
+            await scan_started.wait()
+        async with sessions.begin() as holder:
+            row = await holder.execute(
+                text(
+                    "SELECT key FROM hub_oauth_kv WHERE collection=:collection AND key=:key FOR UPDATE"
+                ),
+                {"collection": COLLECTION, "key": str(tenant_id)},
+            )
+            assert row.scalar_one() == str(tenant_id)
+            blocker = await holder.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(blocker, int)
+            resume_scan.set()
+            await wait_for_pg_blocker(
+                sessions, blocker=blocker, work=work, boundary="private read send reservation"
+            )
+            with stopped_clock() as clock:
+                await clock.advance(3.5)
+        async with hang_limit("private read after send reservation unlock"):
+            result = await work
+        assert result == (False, "revision r1")
+    finally:
+        resume_scan.set()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
 
 
 @private

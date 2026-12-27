@@ -1620,7 +1620,7 @@ async def test_a_turn_streams_calls_a_tool_and_survives_a_restart(
 
         start = len(d.http.posts)
         first = await d.say("find the launch notes")
-        assert first[0].startswith("**Thinking**"), f"the turn shows progress first: {first}"
+        assert first[0].startswith("**Thinking…**"), f"the turn shows progress first: {first}"
         # Uploading onto the answer edits the same Discord message once more.
         reply_posts = [
             text

@@ -1217,12 +1217,7 @@ async def test_orchestrate_first_turn_when_new_thread_creates_session_row_and_wr
         assert len(intents) == 1
         assert intents[0].status == "prepared"
         blocks = kwargs["json"]["blocks"]
-        button = next(
-            element
-            for block in blocks
-            if block.get("type") == "actions"
-            for element in block.get("elements", [])
-        )
+        button = _stop_button(blocks)
         assert button["value"] == intents[0].id.hex
         return CallbackResult(payload={"ok": True, "ts": "1000000000.000001", "channel": channel})
 
@@ -1246,12 +1241,7 @@ async def test_orchestrate_first_turn_when_new_thread_creates_session_row_and_wr
         post_body = fake_slack_web_client.mock.requests[
             ("POST", URL("https://slack.com/api/chat.postMessage"))
         ][0].kwargs["json"]
-        cancel_button = next(
-            element
-            for block in post_body["blocks"]
-            if block.get("type") == "actions"
-            for element in block.get("elements", [])
-        )
+        cancel_button = _stop_button(post_body["blocks"])
         assert cancel_button["value"] == intents[0].id.hex
 
         state = TurnState(
@@ -5333,6 +5323,16 @@ async def test_a_recovered_turn_keeps_editing_the_card_the_marker_points_at(
 # ---------------------------------------------------------------------------
 
 
+def _stop_button(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The working card's Stop button: beside the time and model, or alone in an actions block."""
+    return next(
+        element
+        for block in blocks
+        for element in [block.get("accessory"), *block.get("elements", [])]
+        if element and element.get("action_id") == "cancel_turn"
+    )
+
+
 def _make_block_actions_payload(
     *,
     action_id: str = "cancel_turn",
@@ -5381,13 +5381,7 @@ async def test_cancel_is_registered_while_visible_card_post_response_is_pending(
     async def hold_visible_post(url: URL, **kwargs: Any) -> CallbackResult:
         del url
         request_body: dict[str, Any] = kwargs["json"]
-        actions = [
-            element
-            for block in request_body["blocks"]
-            if block.get("type") == "actions"
-            for element in block.get("elements", [])
-        ]
-        action = actions[0]
+        action = _stop_button(request_body["blocks"])
         observed_cancel_keys.append(str(action.get("value") or ""))
         payload = _make_block_actions_payload(message_ts=status_ts)
         payload["actions"] = [action]
@@ -5450,12 +5444,7 @@ async def test_durable_intent_cancel_value_survives_updates_and_routes_by_status
     async def hold_visible_post(url: URL, **kwargs: Any) -> CallbackResult:
         del url
         blocks = kwargs["json"]["blocks"]
-        button = next(
-            element
-            for block in blocks
-            if block.get("type") == "actions"
-            for element in block.get("elements", [])
-        )
+        button = _stop_button(blocks)
         assert button["value"] == intent_id.hex
         assert intent_id.hex in app._cancel_registry  # pyright: ignore[reportPrivateUsage]
         payload = _make_block_actions_payload(message_ts=status_ts)
@@ -5502,12 +5491,7 @@ async def test_durable_intent_cancel_value_survives_updates_and_routes_by_status
         ("POST", URL("https://slack.com/api/chat.update"))
     ]
     updated_blocks = update_calls[-1].kwargs["json"]["blocks"]
-    updated_button = next(
-        element
-        for block in updated_blocks
-        if block.get("type") == "actions"
-        for element in block.get("elements", [])
-    )
+    updated_button = _stop_button(updated_blocks)
     assert updated_button["value"] == intent_id.hex, (
         "every nonterminal card edit must preserve the durable intent UUID"
     )
@@ -7291,8 +7275,10 @@ async def test_orchestrate_over_the_tenant_cap_queues_behind_the_ordinary_card(
         assert _slack_requests(fake_slack_web_client, "chat.postEphemeral") == [], (
             "no capacity notice: the queue is backstage"
         )
-        card = json.dumps(_slack_requests(fake_slack_web_client, "chat.postMessage"))
-        assert "Working on it" in card
+        card = json.dumps(
+            _slack_requests(fake_slack_web_client, "chat.postMessage"), ensure_ascii=False
+        )
+        assert "Thinking…" in card
         assert "slot" not in card.lower() and "queue" not in card.lower()
 
         if stop:

@@ -53,6 +53,7 @@ from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.slots import holding, wait_for_slot
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.stopped_clock import stopped_clock
 from microsoft_teams.api import AdaptiveCardActionCardResponse, MessageActivity
 from mux.errors import ProviderError
 from sqlalchemy import text
@@ -157,13 +158,32 @@ async def test_a_personal_chat_burst_waits_for_the_dm_wait_then_runs_as_one_turn
     async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         ran.append(inbound)
 
-    with patch.object(TeamsApp, "_run_turn", _turn):
+    with (
+        stopped_clock("daimon.core.dm_debounce.monotonic") as clock,
+        patch.object(TeamsApp, "_run_turn", _turn),
+    ):
         first = asyncio.create_task(teams._orchestrate(make_inbound("one"), TENANT))
-        while CONVERSATION_ID not in teams._processing:  # pyright: ignore[reportPrivateUsage]
-            await asyncio.sleep(0.01)
+        while (
+            (burst := teams._dm_bursts._open.get(CONVERSATION_ID)) is None  # pyright: ignore[reportPrivateUsage]
+            or burst.seconds is None
+        ):
+            if first.done():
+                first.result()
+                pytest.fail("the first message finished before its burst began waiting")
+            await clock.settle()
+        await clock.settle()
+        await clock.advance(0.15)
+        assert burst.reply is None, "the first quiet window has not ended"
+        assert ran == [], "the first message waits through part of the quiet window"
         await teams._orchestrate(make_inbound("two"), TENANT)
-        assert [i.text for i in ran] == [], "the first message waits for the rest of the burst"
-        await first
+        await clock.advance(0.16)
+        assert burst.reply is None, "the second message restarted the quiet window"
+        assert ran == [], "the second message restarts the quiet window"
+        await clock.advance(0.12)
+        assert burst.reply is None, "the restarted quiet window has not ended yet"
+        assert ran == [], "both messages still wait just before the restarted window ends"
+        await clock.advance(0.03)
+        await clock.finish(first)
     assert [i.text for i in ran] == ["one\n\ntwo"], "one turn answers the burst"
     assert wait.await_args.args[2:] == (TENANT, "teams"), "the Teams setting decides"
 
@@ -200,27 +220,66 @@ async def test_a_personal_chat_burst_shows_one_eyes_and_merges_what_comes_during
         acknowledge("done")
 
     one, two, three = make_inbound("one"), make_inbound("two"), make_inbound("three")
-    with (
-        patch.object(TeamsApp, "_run_turn", _turn),
-        patch.object(TeamsApp, "_say", new=AsyncMock()) as say,
-    ):
-        running = asyncio.create_task(teams._orchestrate(one, TENANT))
-        while CONVERSATION_ID not in teams._processing:  # pyright: ignore[reportPrivateUsage]
-            await asyncio.sleep(0.01)
-        await teams._orchestrate(two, TENANT)
-        await started.wait()
-        await teams._orchestrate(three, TENANT)
-        assert CONVERSATION_ID not in teams._pending, "it joins the burst, not the chat's queue"
-        release.set()
-        await running
-    await teams.drain(timeout=5)
-    say.assert_not_awaited()
-    assert [i.text for i in ran] == ["one\n\ntwo", "three"], "the next turn takes the rest"
 
     def on(message: TeamsInbound) -> list[tuple[str, bool]]:
         return [(r, add) for key, r, add in made if key == message.activity_id]
 
     eyes, check = reactions.EYES, reactions.CHECK
+    with (
+        stopped_clock("daimon.core.dm_debounce.monotonic") as clock,
+        patch.object(TeamsApp, "_run_turn", _turn),
+        patch.object(TeamsApp, "_say", new=AsyncMock()) as say,
+    ):
+
+        async def settle_reactions() -> None:
+            while teams._reactions._running:  # pyright: ignore[reportPrivateUsage]
+                await clock.finish(asyncio.gather(*list(teams._reactions._running)))  # pyright: ignore[reportPrivateUsage]
+                await clock.settle()
+
+        running = asyncio.create_task(teams._orchestrate(one, TENANT))
+        while (
+            (burst := teams._dm_bursts._open.get(CONVERSATION_ID)) is None  # pyright: ignore[reportPrivateUsage]
+            or burst.seconds is None
+        ):
+            if running.done():
+                running.result()
+                pytest.fail("the first message finished before its burst began waiting")
+            await clock.settle()
+        await clock.settle()
+        await clock.advance(0.1)
+        assert burst.reply is None, "the first quiet window has not ended"
+        assert ran == [], "the first message waits through part of the quiet window"
+        await teams._orchestrate(two, TENANT)
+        await clock.advance(0.09)
+        await settle_reactions()
+        assert on(two) == [(eyes, True)], "the second message shows 👀 while held"
+        assert burst.reply is None, "the original quiet window has not ended"
+        assert ran == [], "the first turn has not started just before the original window ends"
+        await clock.advance(0.02)
+        assert burst.reply is None, "the second message restarted the quiet window"
+        assert ran == [], "the second message restarts the quiet window"
+        await clock.advance(0.08)
+        assert burst.reply is None, "the restarted quiet window has not ended"
+        assert ran == [], "the restarted quiet window has not ended yet"
+        await clock.advance(0.02)
+        await clock.finish(started.wait())
+        await teams._orchestrate(three, TENANT)
+        await settle_reactions()
+        assert on(three) == [(eyes, True)], "the third message shows 👀 before the turn ends"
+        assert CONVERSATION_ID not in teams._pending, "it joins the burst, not the chat's queue"
+        release.set()
+        await clock.advance(0.21)
+        await clock.finish(running)
+        await settle_reactions()
+    await teams.drain(timeout=5)
+    say.assert_not_awaited()
+    assert [i.text for i in ran] == ["one\n\ntwo", "three"], "the next turn takes the rest"
+
+    assert {key for key, _, _ in made} == {
+        one.activity_id,
+        two.activity_id,
+        three.activity_id,
+    }, "only the three held messages receive reactions"
     assert on(one) == [(eyes, True), (eyes, False)], "the first message waited: 👀 until answered"
     for answered in (two, three):
         assert on(answered) == [(eyes, True), (check, True), (eyes, False)], (

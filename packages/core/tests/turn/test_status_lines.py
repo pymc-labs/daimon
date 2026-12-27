@@ -19,6 +19,7 @@ from daimon.core.turn.status_lines import (
     format_duration,
     format_headline,
     format_plan_lines,
+    format_status,
     format_summary,
     format_tool_lines,
     has_running_tool,
@@ -95,15 +96,20 @@ def test_format_duration_covers_seconds_minutes_and_hours() -> None:
 
 
 def test_format_headline_bolds_the_state_word_with_the_adapter_markup() -> None:
-    assert format_headline(is_working=False, elapsed_seconds=12, bold=lambda s: f"**{s}**") == (
-        "**Working on it…**"
-    )
-    assert format_headline(is_working=True, elapsed_seconds=None, bold=lambda s: f"*{s}*") == (
-        "*Working on it…*"
-    ), "without a clock the headline is the word alone"
-    assert format_headline(is_working=True, elapsed_seconds=None, bold=str, timed=True) == (
-        "Working"
-    ), "timed without a clock is the state word alone"
+    assert format_headline(is_working=False, bold=lambda s: f"**{s}**") == "**Working on it…**"
+    assert format_headline(is_working=True, bold=lambda s: f"*{s}*") == "*Working on it…*"
+    assert format_headline(is_working=False, bold=str, timed=True) == "Thinking…"
+    assert format_headline(is_working=True, bold=str, timed=True) == "Working…"
+    assert format_headline(is_working=True, bold=str, timed=True, waiting=True) == (
+        "Waiting for the AI service…"
+    ), "waiting says so, timed or not"
+
+
+def test_format_status_is_the_time_then_the_model_and_drops_what_is_unknown() -> None:
+    assert format_status(elapsed_seconds=65, model="Opus 5.5") == ("1m 5s", "Opus 5.5")
+    assert format_status(elapsed_seconds=None, model="Opus 5.5") == ("Opus 5.5",)
+    assert format_status(elapsed_seconds=12, model="") == ("12s",)
+    assert format_status(elapsed_seconds=None, model="") == ()
 
 
 def test_format_draft_flattens_whitespace_and_clips() -> None:

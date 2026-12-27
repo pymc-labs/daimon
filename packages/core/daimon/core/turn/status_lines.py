@@ -198,24 +198,23 @@ def format_summary(
 
 
 def format_headline(
-    *,
-    is_working: bool,
-    elapsed_seconds: float | None,
-    bold: Callable[[str], str],
-    waiting: bool = False,
-    timed: bool = False,
+    *, is_working: bool, bold: Callable[[str], str], waiting: bool = False, timed: bool = False
 ) -> str:
-    """One short working label; timing belongs in card details.
+    """One short working label; the time and the model sit by Stop (`format_status`).
 
-    With ``timed`` (Discord's `card_timer`) the label says Working while a tool
-    runs, else Thinking, followed by the time so far.
+    With ``timed`` (`card_timer`) the label says Working while a tool runs, else
+    Thinking.
     """
     if not timed:
         return bold("Waiting for the AI service…" if waiting else "Working on it…")
     word = "Waiting for the AI service" if waiting else "Working" if is_working else "Thinking"
-    if elapsed_seconds is None:
-        return bold(word)
-    return f"{bold(word)}{SUMMARY_GAP}{format_duration(elapsed_seconds)}"
+    return bold(f"{word}…")
+
+
+def format_status(*, elapsed_seconds: float | None, model: str) -> tuple[str, ...]:
+    """The lines beside Stop: the time so far, then the model; an unknown one drops out."""
+    elapsed = format_duration(elapsed_seconds) if elapsed_seconds is not None else ""
+    return tuple(line for line in (elapsed, model) if line)
 
 
 def format_draft(text: str) -> str:

@@ -123,6 +123,13 @@ def _card_body(sender: FakeSender, index: int) -> list[dict[str, Any]]:
     return _unwrapped(_raw_body(sender, index))
 
 
+def _status_lines(sender: FakeSender, index: int) -> list[str]:
+    """The small grey time and model, the card's last row beside Stop."""
+    row = _card_body(sender, index)[-1]
+    assert row["type"] == "ColumnSet", "the status row closes the card"
+    return [block["text"] for block in row["columns"][0]["items"]]
+
+
 def _has_stop_button(sender: FakeSender, index: int) -> bool:
     return card.CANCEL_VERB in _card_json(sender, index)
 
@@ -162,14 +169,28 @@ async def test_a_stop_click_edits_the_chat_card_to_stopping_without_any_render()
 
     await _settled(lifecycle)
     assert len(sender.sent) == 2 and sender.activities[1].id == "m-1", "one edit of the same card"
-    headline, elapsed = _card_body(sender, 1)
-    assert headline["text"] == f"**{card.STOPPING_HEADLINE}**" and elapsed["text"] == "1s"
+    assert _card_body(sender, 1)[0]["text"] == f"**{card.STOPPING_HEADLINE}**"
+    assert _status_lines(sender, 1) == ["1s"], "the time stays, Stop goes"
+    assert len(_card_body(sender, 1)[-1]["columns"]) == 1
     assert not _has_stop_button(sender, 1)
 
     clock.now += 5
     await lifecycle.on_render(TurnState(content=[_TOOL]))
     assert not _has_stop_button(sender, -1), "a later render keeps it stopping"
     assert _card_body(sender, -1)[0]["text"] == f"**{card.STOPPING_HEADLINE}**"
+
+
+async def test_the_time_and_model_sit_beside_stop_and_card_timer_words_the_headline() -> None:
+    sender, clock = FakeSender(), Clock()
+    lifecycle = await _posted(sender, clock, model_id="claude-opus-5-5", card_timer=True)
+    clock.now += 65
+    await lifecycle.on_render(TurnState())
+    body = _card_body(sender, -1)
+    assert body[0]["text"] == "**Thinking…**", "the time left the headline"
+    time, model = _status_lines(sender, -1)
+    assert (time, model) == ("1m 5s", "Opus 5.5")
+    (stop,) = body[-1]["columns"][1]["items"][0]["actions"]
+    assert stop["verb"] == card.CANCEL_VERB, "Stop is the auto-width column beside them"
 
 
 async def test_a_double_click_starts_one_edit() -> None:
@@ -357,9 +378,9 @@ async def test_renders_draw_the_turns_tool_lines_and_the_latest_draft() -> None:
     clock.now += 65
     await lifecycle.on_render(TurnState(content=[read, bash], finished_tool_ids=("t1",)))
 
-    headline, draft, details, tools, elapsed, _actions = _card_body(sender, -1)
+    headline, draft, details, tools, _row = _card_body(sender, -1)
     assert headline["text"] == "**Working on it…**"
-    assert (elapsed["text"], elapsed["isSubtle"]) == ("1m 5s", True), "elapsed time, quiet"
+    assert _status_lines(sender, -1) == ["1m 5s"], "elapsed time, quiet, beside Stop"
     assert details["text"] == "Details"
     assert tools["text"] == "☑️ Read a file\n\n⏳ Running a command", "one paragraph per line"
     assert tools["fontType"] == "Monospace", "a TextBlock draws no code fence"
@@ -1358,7 +1379,7 @@ async def test_unchanged_running_state_rerendered_moves_the_elapsed_time() -> No
 
     assert len(sender.activities) == 3
     assert all(activity.id == "m-1" for activity in sender.activities[1:])
-    assert [_card_body(sender, i)[-2]["text"] for i in (1, 2)] == ["12s", "24s"]
+    assert [_status_lines(sender, i) for i in (1, 2)] == [["12s"], ["24s"]]
 
 
 @pytest.mark.parametrize("ending", ["success", "interrupted", "error", "chunks", "attachment"])

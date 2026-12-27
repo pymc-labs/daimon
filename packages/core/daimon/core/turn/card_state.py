@@ -82,11 +82,11 @@ class CardState:
     notice: str = ""
     """Rendered termination notice; the ERROR card's body."""
     model_label: str = ""
-    """The model the turn runs on, in the working card's footer."""
+    """The model the turn runs on, shown beside Stop."""
     waiting: bool = False
     """The model is rate limited and the turn waits for it."""
     timed: bool = False
-    """`card_timer` is on: the headline carries the time so far, the footer the model."""
+    """`card_timer` is on: the headline says Thinking or Working, not Working on it."""
 
 
 _TERMINAL_PHASES = frozenset({TurnPhase.DONE, TurnPhase.ERROR})
