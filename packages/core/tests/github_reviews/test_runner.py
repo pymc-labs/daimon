@@ -862,6 +862,54 @@ async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     assert "Done:" in world.github.comments[100]
 
 
+@pytest.mark.parametrize("reason", ["stop", "budget"])
+async def test_slow_status_edit_does_not_hold_run_controls(world: World, reason: str) -> None:
+    ask_id = await world.ask()
+    world.github.comments[100] = "Working"
+    async with world.sm.begin() as db:
+        assert await store.note(db, ask_id, status_comment_id=100)
+    editing, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def github(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and "/issues/comments/" in request.url.path:
+            editing.set()
+            await release.wait()
+        return world.github(request)
+
+    google = FakeTransport()
+    google.responses = [{"id": "run-1", "status": "in_progress"}]
+    google.held_streams.add("run-1")
+    if reason == "budget":
+        google.streams["run-1"] = [
+            {"event_id": "1", "interaction": {"usage": {
+                "total_input_tokens": 100_000, "total_output_tokens": 2_000,
+            }}}
+        ]
+    original_cancel = google.cancel
+
+    async def terminal_cancel(run_id: str) -> dict[str, Any]:
+        cancelled.set()
+        google.saved[run_id] = {"id": run_id, "status": "cancelled"}
+        return await original_cancel(run_id)
+
+    google.cancel = terminal_cancel  # type: ignore[method-assign]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        world.http = http
+        runner = world.runner(Model([]), max_usd=Decimal("0.10") if reason == "budget" else Decimal(5))
+        runner.worker = NeonWorker(google, poll_s=0.005)
+        sweep = asyncio.create_task(world.drain(runner))
+        try:
+            await asyncio.wait_for(editing.wait(), 2)
+            if reason == "stop":
+                async with world.sm.begin() as db:
+                    assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+            await asyncio.wait_for(cancelled.wait(), 0.3)
+        finally:
+            release.set()
+            await asyncio.wait_for(sweep, 3)
+    assert google.cancelled == ["run-1"]
+
+
 async def test_settlement_writes_the_ask_and_workspace_once(world: World) -> None:
     ask_id = await world.ask()
     await world.drain(world.runner(Model([review_text()])))

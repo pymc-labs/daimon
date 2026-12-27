@@ -365,6 +365,7 @@ class NeonWorker:
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
         reading: asyncio.Task[dict[str, JsonValue]] | None = None
+        status_update: asyncio.Future[None] | None = None
         try:
             saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
@@ -387,7 +388,7 @@ class NeonWorker:
             saved.result()
             if cancelled:
                 raise asyncio.CancelledError
-            await order.started()
+            status_update = asyncio.ensure_future(order.started())
             run: dict[str, JsonValue] = {"status": "in_progress"}
             while True:
                 with suppress(TimeoutError):
@@ -461,6 +462,9 @@ class NeonWorker:
             if reading is not None:
                 reading.cancel()
                 await asyncio.gather(reading, return_exceptions=True)
+            if status_update is not None:
+                status_update.cancel()
+                await asyncio.gather(status_update, return_exceptions=True)
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         if not run.get("usage"):
