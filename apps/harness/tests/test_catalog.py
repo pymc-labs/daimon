@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -238,7 +239,8 @@ class Clock:
 
 def make_catalog(
     tmp_path: Path,
-    upstream: Callable[[httpx.Request], httpx.Response],
+    upstream: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Awaitable[httpx.Response]],
     clock: Callable[[], datetime],
 ) -> Catalog:
     registry = load_registry({"OPENROUTER_API_KEY": "sk-live-key"}, NOW)
@@ -419,6 +421,34 @@ async def test_a_gateways_hosts_are_listed_with_their_limits_and_refreshed(tmp_p
         await catalog.hosting
         found = {m.id: m for m in (await catalog.get()).models}["openrouter/acme/big"].hosts
         assert (found is not None) is kept, "an unread host list is trusted for six hours"
+    await catalog.close()
+
+
+async def test_a_list_that_lands_while_hosts_are_read_gets_its_hosts_too(tmp_path: Path) -> None:
+    listed, answer = [HOSTED], asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/models":
+            return httpx.Response(200, json={"data": listed})
+        await answer.wait()
+        if path == "/endpoints/zdr":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": {"endpoints": [endpoint("plain")]}})
+
+    clock = Clock()
+    catalog = make_catalog(tmp_path, upstream, clock)
+    await catalog.get()
+    listed.append({**HOSTED, "id": "acme/new"})
+    clock.now += timedelta(hours=2)
+    await catalog.get()
+    assert catalog.background is not None and catalog.hosting is not None
+    await catalog.background
+    assert (await catalog.get()).hosts_pending
+    answer.set()
+    await catalog.hosting
+    models = (await catalog.get()).models
+    assert [[h.slug for h in m.hosts or []] for m in models] == [["plain"], ["plain"]]
     await catalog.close()
 
 

@@ -390,7 +390,9 @@ class Catalog:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     background: asyncio.Task[None] | None = None
     saving: asyncio.Lock = field(default_factory=asyncio.Lock)
-    hosting: asyncio.Task[None] | None = None  # reading who runs the models just listed
+    unhosted: dict[str, Provider] = field(default_factory=dict)
+    """The gateways listed since their hosts were last read, by id."""
+    hosting: asyncio.Task[None] | None = None  # `add_hosts`, until `unhosted` is empty
 
     def __post_init__(self) -> None:
         try:
@@ -439,13 +441,16 @@ class Catalog:
         known = previous.hosts if previous is not None else {}
         return {entry.id: known[entry.id] for entry in models if entry.id in known}
 
-    async def add_hosts(self, fetched: list[tuple[Provider, CachedProvider]]) -> None:
-        """Read who runs the models of each gateway just listed, and serve them from then on."""
-        for provider, snapshot in fetched:
+    async def add_hosts(self) -> None:
+        """Read who runs the models of each gateway just listed, and serve them from then on.
+        A gateway listed again meanwhile is back in `unhosted`, so its newer list is read too."""
+        while self.unhosted:
+            _, provider = self.unhosted.popitem()
+            snapshot = self.snapshots[provider.id]
             hosts = await self.read_hosts(provider, snapshot)
-            if self.snapshots.get(provider.id) is snapshot:  # not replaced by a newer list
+            if self.snapshots[provider.id] is snapshot:
                 self.snapshots[provider.id] = snapshot.model_copy(update={"hosts": hosts})
-        await self.persist()
+                await self.persist()
 
     async def read_hosts(self, provider: Provider, snapshot: CachedProvider) -> dict[str, HostList]:
         """Who runs each model that takes tools, over what was known. These lists are public,
@@ -496,7 +501,6 @@ class Catalog:
         """Read each provider; one that fails keeps its previous list and is retried soon."""
         results = await asyncio.gather(*(self.fetch(p) for p in providers), return_exceptions=True)
         now = self.clock()
-        gateways: list[tuple[Provider, CachedProvider]] = []
         for provider, result in zip(providers, results, strict=True):
             if isinstance(result, BaseException):
                 # Only the error type: an upstream body can carry the operator's account id.
@@ -508,10 +512,10 @@ class Catalog:
             self.snapshots[provider.id] = result
             self.attempts[provider.id] = (now, True)
             if provider.host_choice:
-                gateways.append((provider, result))
+                self.unhosted[provider.id] = provider
         await self.persist()
-        if gateways and (self.hosting is None or self.hosting.done()):
-            self.hosting = asyncio.create_task(self.add_hosts(gateways))
+        if self.unhosted and (self.hosting is None or self.hosting.done()):
+            self.hosting = asyncio.create_task(self.add_hosts())
 
     def quiet_effort(self, model: str) -> str | None:
         """See `quiet_effort`; None for a model nothing is known about."""
