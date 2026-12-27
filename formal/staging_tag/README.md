@@ -1,17 +1,18 @@
 # Staging tag publication
 
-This model checks two deploy attempts for the same short commit tag. They can
-expect the same digest (rerun) or different digests (rebuilt candidate). Each
-runner looks up the tag, creates it if missing, then verifies the result. A
-second runner may create the tag between lookup and creation. The initial tag
-can also be absent or already point to either digest.
+This model checks two attempts of `scripts/ci/mark_promotable.sh` for the same
+full-SHA tag. They can expect the same digest (only the tag job is rerun) or
+different digests (the whole workflow is rerun and the deploy builds the image
+again). Each runner looks up the tag, creates it if missing, then verifies the
+result. A second runner may create the tag between lookup and creation. The
+initial tag can also be absent or already point to either digest.
 
 | Model action | Workflow and CLI boundary |
 | --- | --- |
-| `Lookup` | Final `deploy.yml` promotion step reads `gcloud artifacts tags list --filter=... --format=value(version)`. An equal digest succeeds; a different one fails. |
+| `Lookup` | `mark_promotable.sh`, run by `ci.yml` `mark-promotable`, reads `gcloud artifacts tags list --filter=... --format=value(version)`. An equal digest succeeds; a different one fails. |
 | `Create` | `gcloud artifacts tags create` creates a missing tag. Artifact Registry's `tags.create` is one POST request, modeled as an atomic create that refuses an existing tag. |
-| `ResolveCreateRace` | If create loses the race, the workflow reads the tag again and accepts only the expected digest. The unsafe variant instead replaces the tag, as `docker tags add` can do. |
-| `Verify` | After successful create, the workflow reads back the digest before succeeding. |
+| `ResolveCreateRace` | If create loses the race (its failure is ignored), the script reads the tag again and accepts only the expected digest. The unsafe variant instead replaces the tag, as `docker tags add` can do. |
+| `Verify` | After create, the script reads back the digest and fails unless it is the expected one. |
 
 The installed gcloud SDK's `lib/surface/artifacts/tags/create.yaml` describes
 `tags create` as failing if the tag exists. Its generated Artifact Registry v1
@@ -34,8 +35,7 @@ still be present. The model treats each registry create/read as one atomic
 action and does not model API outages, IAM, or registry consistency. A failed
 lookup is covered by the fake CLI test, which requires failure without a
 create call. `tests/test_staging_tag_promotion.py` also replays the model's
-same-digest and different-digest creation races against the actual workflow
-script. The first natural main CI run remains the deployment check.
+same-digest and different-digest creation races against the script. The first natural main CI run remains the deployment check.
 
 Run these small TLC configs sequentially from this directory, using the
 repository's pinned `TLA2TOOLS_JAR`:
