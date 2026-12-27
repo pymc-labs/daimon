@@ -11,18 +11,13 @@
         "anyOf": [
           {
             "enum": [
-              "share",
-              "review",
               "ownerless",
               "publish"
             ],
             "type": "string"
           },
           {
-            "enum": [
-              "answers",
-              "routines"
-            ],
+            "const": "routines",
             "type": "string"
           },
           {
@@ -30,7 +25,7 @@
           }
         ],
         "default": null,
-        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner), publish (requests to publish a workflow), answers (answers to the person's requests), routines (their own routines, watches and workflows)."
+        "description": "ownerless (tasks with no owner), publish (requests to publish a workflow), routines (their own routines, watches and workflows, with the answers to their publish requests)."
       },
       "on": {
         "anyOf": [

@@ -1,8 +1,8 @@
 {
   "description": [
-    "Change how a connection's skills are handled or where it works, or pause or resume",
-    "it. What its tools may do is set with review_connection. The person confirms on a",
-    "card."
+    "Change what a connection's tools may do, whether people are asked before their first",
+    "use, or where it works, or pause or resume it. Put all of it in one call: the person",
+    "confirms on one card, and it applies at once."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -35,21 +35,37 @@
         "default": null,
         "description": "True stops all use; false resumes."
       },
-      "skills": {
+      "preapproved": {
         "anyOf": [
           {
-            "enum": [
-              "review",
-              "free"
-            ],
-            "type": "string"
+            "type": "boolean"
           },
           {
             "type": "null"
           }
         ],
         "default": null,
-        "description": "review (new skills wait) or free. Admin only."
+        "description": "Admin only. True lets everyone who has it use it without being asked once first; false asks each person once."
+      },
+      "tools": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "enum": [
+                "none",
+                "ask",
+                "full"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Admin only. Each tool's name with what it may do: none (nobody uses it), ask (the person approves each use) or full (runs without asking). Server instructions take full or none."
       }
     },
     "required": [
