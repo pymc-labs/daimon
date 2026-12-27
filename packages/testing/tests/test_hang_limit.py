@@ -31,8 +31,9 @@ async def test_expired_hang_limit_names_the_wait() -> None:
         await clock.advance(1)
         with pytest.raises(
             AssertionError, match="Timed out after 60 seconds waiting for a stopped event"
-        ):
+        ) as raised:
             await clock.finish(task)
+        assert isinstance(raised.value.__cause__, TimeoutError)
 
 
 async def test_inner_timeout_error_passes_through_hang_limit() -> None:

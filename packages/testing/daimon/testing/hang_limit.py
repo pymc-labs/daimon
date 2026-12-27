@@ -17,9 +17,9 @@ async def hang_limit(wait: str) -> AsyncIterator[None]:
     try:
         async with guard:
             yield
-    except TimeoutError:
+    except TimeoutError as expired:
         if not guard.expired():
             raise
         raise AssertionError(
             f"Timed out after {HANG_LIMIT_S:g} seconds waiting for {wait}"
-        ) from None
+        ) from expired
