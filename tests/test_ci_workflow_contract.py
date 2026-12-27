@@ -452,6 +452,20 @@ def test_every_promote_ends_with_a_production_canary_judged_by_the_reply() -> No
     assert '--wait-for-deploys "$DEPLOY_REPO"' in run["run"]
 
 
+def test_only_migrations_that_ran_are_recorded_and_promote_can_find_them() -> None:
+    steps = _workflow("deploy.yml")["jobs"]["deploy"]["steps"]
+    (migrate,) = [s for s in steps if "gcloud run jobs execute" in str(s.get("run"))]
+    lines = migrate["run"].splitlines()
+    assert "execute" in lines[-2] and "--wait" in lines[-2]
+    assert 'migrated-sha=$SHA"' in lines[-1]
+    assert "steps.migrations.outputs.migrate == 'true'" in migrate["if"]
+    lookup = next(
+        s["run"] for s in _workflow("promote.yml")["jobs"]["validate"]["steps"]
+        if "promote.yml/runs" in str(s.get("run"))
+    )  # fmt: skip
+    assert f'.name == "{migrate["name"]}" and .conclusion == "success"' in lookup
+
+
 def test_canary_deploy_job_names_match_the_workflows() -> None:
     ci_name = _workflow("ci.yml")["jobs"]["deploy-gcp"]["name"]
     manual_name = _workflow("deploy.yml")["jobs"]["deploy"]["name"]

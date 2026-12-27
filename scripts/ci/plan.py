@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which CI jobs and legs a change needs, and which staging components a deploy refreshes.
+"""Which CI jobs and legs a change needs, and what a deploy refreshes and migrates.
 
 Each changed path maps to one area: FILES by exact path, then prose (*.md outside
 the code trees), then the first prefix in RULES that matches. A path nothing
@@ -8,6 +8,7 @@ Stdlib only: it runs before any setup step.
 
     plan.py tests [--base REV]   a pull request; no REV selects every job
     plan.py deploy [--base REV]  REV is the deployed commit; none or unreadable deploys all
+    plan.py migrate [--base REV] REV is the commit whose migrations ran last; none runs them
 
 Writes key=value lines to $GITHUB_OUTPUT when it is set, else to stdout.
 """
@@ -319,11 +320,11 @@ SERVICES = ("discord", "slack", "teams", "scheduler", "web")
 #: Staging components each area changes. "all" in workers means every compose service.
 COMPONENTS: dict[str, tuple[str, ...]] = {
     "core": ("daimon", "mcp", "workers:all"),
-    "migrations": ("daimon", "migrate", "mcp", "workers:all"),
+    "migrations": ("daimon", "mcp", "workers:all"),
     # The harness image builds the mux package as well.
     "mux": ("daimon", "mcp", "workers:all", "harness"),
     "door-runtime": ("daimon", "mcp", "workers:all"),
-    "deploy-workflow": ("daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"),
+    "deploy-workflow": ("daimon", "notebook", "report", "harness", "mcp", "workers:all"),
     "discord": ("daimon", "workers:discord"),
     "slack": ("daimon", "workers:slack"),
     "teams": ("daimon", "workers:teams"),
@@ -338,6 +339,7 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "host-lock-check": ("notebook", "report"),
     "harness": ("harness",),
 }
+VERSIONS = "packages/core/alembic/versions"
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 
@@ -351,9 +353,19 @@ def area(path: str) -> str:
     return next((name for prefix, name in RULES if path.startswith(prefix)), "all")
 
 
+def _fetched(rev: str) -> bool:
+    """Whether a commit is here; one that a shallow checkout lacks is fetched."""
+    here = ["git", "cat-file", "-e", f"{rev}^{{commit}}"]
+    fetch = ["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", rev]
+    return any(
+        subprocess.run(command, stderr=subprocess.DEVNULL, check=False).returncode == 0
+        for command in (here, fetch)
+    )
+
+
 def changed_paths(base: str | None, head: str) -> list[str] | None:
     """Paths that differ between two trees; None when either is unreadable."""
-    if not base:
+    if not base or not _fetched(base):
         return None
     result = subprocess.run(
         ["git", "diff", "--name-only", "--no-renames", base, head],
@@ -407,14 +419,14 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
     paths = None if paths is None else list(paths)
     full = paths is None or any(area(path) == "all" for path in paths)
     if paths is None or full:
-        parts = {"daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"}
+        parts = {"daimon", "notebook", "report", "harness", "mcp", "workers:all"}
     else:
         parts = {
             part for path in paths if _shipped(path) for part in COMPONENTS.get(area(path), ())
         }
     every = "workers:all" in parts
     refreshed = set(SERVICES) if every else {s for s in SERVICES if f"workers:{s}" in parts}
-    turn = {"migrate", "mcp"} & parts or {"discord", "slack", "teams", "scheduler"} & refreshed
+    turn = {"mcp"} & parts or {"discord", "slack", "teams", "scheduler"} & refreshed
 
     def flag(value: object) -> str:
         return "true" if value else "false"
@@ -426,7 +438,6 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
         "notebook_image": flag("notebook" in parts),
         "report_image": flag("report" in parts),
         "harness_image": flag("harness" in parts),
-        "migrate": flag("migrate" in parts),
         "mcp": flag("mcp" in parts),
         "workers": "all" if every else " ".join(s for s in SERVICES if s in refreshed),
         "reconcile": " ".join(s for s in ("discord", "slack", "teams") if s in refreshed),
@@ -435,19 +446,67 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
     }
 
 
+def plan_migrate(
+    applied: Mapping[str, str] | None, target: Mapping[str, str]
+) -> tuple[bool, list[str]]:
+    """Whether the target's migrations (path to blob) must run, and the applied ones it lacks.
+
+    An older target must not run them: Alembic refuses a database that is ahead of its files.
+    """
+    if applied is None:
+        return True, []
+    return not target.items() <= applied.items(), sorted(applied.keys() - target.keys())
+
+
+def _migrations(rev: str) -> dict[str, str]:
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", rev, "--", VERSIONS], capture_output=True, text=True, check=True
+    ).stdout
+    return {
+        path: meta.split()[2] for meta, path in (line.split("\t") for line in listed.splitlines())
+    }
+
+
+def _migrate_report(base: str, head: str) -> dict[str, str]:
+    applied = _migrations(base) if base and _fetched(base) else None
+    run, staying = plan_migrate(applied, _migrations(head))
+    if applied is None:
+        lines = ["No record of the migrations that ran last."]
+    else:
+        brings = "new ones" if run else "no new ones"
+        lines = [f"The migrations of `{base}` ran last; `{head}` brings {brings}."]
+    if staying:
+        lines.append(f"Applied, and not in `{head}`, so they stay applied:\n")
+    for path in staying:
+        source = subprocess.run(
+            ["git", "show", f"{base}:{path}"], capture_output=True, text=True, check=True
+        ).stdout
+        contract = re.search(r"^schema:\s*contract\b", source, re.MULTILINE)
+        mark = " **schema: contract, older code may not run on it**" if contract else ""
+        lines.append(f"- `{path.rsplit('/', 1)[-1]}`{mark}")
+    print("\n".join(lines), file=sys.stderr)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n\n")
+    return {"migrate": "true" if run else "false"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("mode", choices=("tests", "deploy"))
+    parser.add_argument("mode", choices=("tests", "deploy", "migrate"))
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="HEAD")
     args = parser.parse_args(argv)
-    paths = changed_paths(args.base, args.head)
-    if paths is not None:
-        areas = " ".join(sorted({area(path) for path in paths})) or "none"
-        print(f"plan: {len(paths)} changed paths, areas: {areas}", file=sys.stderr)
+    if args.mode == "migrate":
+        plan = _migrate_report(args.base, args.head)
     else:
-        print("plan: no comparable base, selecting everything", file=sys.stderr)
-    plan = plan_tests(paths) if args.mode == "tests" else plan_deploy(paths)
+        paths = changed_paths(args.base, args.head)
+        if paths is not None:
+            areas = " ".join(sorted({area(path) for path in paths})) or "none"
+            print(f"plan: {len(paths)} changed paths, areas: {areas}", file=sys.stderr)
+        else:
+            print("plan: no comparable base, selecting everything", file=sys.stderr)
+        plan = plan_tests(paths) if args.mode == "tests" else plan_deploy(paths)
     lines = "".join(f"{key}={value}\n" for key, value in plan.items())
     output = os.environ.get("GITHUB_OUTPUT")
     if output:

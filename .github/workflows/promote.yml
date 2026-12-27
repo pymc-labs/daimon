@@ -4,7 +4,8 @@ run-name: Promote ${{ inputs.sha }}
 # Production promote/rollback path. The ONLY way code reaches production:
 # an operator dispatches this workflow with a full commit SHA that has
 # already soaked on staging. Rollback is the same operation pointed at an
-# older SHA, and works only when no migration landed in between. The
+# older SHA: migrations that landed in between stay applied (this run's summary
+# lists them before approval), so the older code must be able to run on them. The
 # `production` GitHub Environment enforces the required reviewers before any
 # deploy authority is granted. The run name carries the SHA, so tools without
 # a checkout can read what production runs from the run list.
@@ -38,6 +39,7 @@ jobs:
     # fails fast without paging reviewers.
     environment: staging
     permissions:
+      actions: read
       contents: read
       id-token: write
     outputs:
@@ -69,6 +71,28 @@ jobs:
         run: |
           git merge-base --is-ancestor "$SHA" origin/main \
             || { echo "SHA $SHA is not an ancestor of origin/main — refusing to promote" >&2; exit 1; }
+
+      # Production's own record needs production access, which this job must not have. The
+      # newest promote whose migrate step passed, whatever its later steps did, names the
+      # same commit. Advice for the approver: a failed lookup says so and blocks nothing.
+      - name: List the migrations that would stay applied
+        continue-on-error: true
+        env:
+          SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions" migrated=""
+          runs=$(gh api "$api/workflows/promote.yml/runs?per_page=50" \
+            --jq '.workflow_runs[] | "\(.id) \(.display_title)"')
+          while read -r run _ sha; do
+            passed=$(gh api "$api/runs/$run/jobs" --jq '[.jobs[].steps[]?
+              | select(.name == "Run migrations (blocking gate)" and .conclusion == "success")] | length')
+            if [ "$passed" != 0 ]; then
+              migrated="$sha"
+              break
+            fi
+          done <<< "$runs"
+          python3 scripts/ci/plan.py migrate --base "$migrated" --head "$SHA"
 
       - id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0

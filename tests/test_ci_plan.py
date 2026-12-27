@@ -542,7 +542,6 @@ _NO_DEPLOY = {
     "notebook_image": "false",
     "report_image": "false",
     "harness_image": "false",
-    "migrate": "false",
     "mcp": "false",
     "workers": "",
     "reconcile": "",
@@ -556,7 +555,7 @@ _NO_DEPLOY = {
     [
         (["packages/door/daimon_door/_door.py"], {
             "daimon_image": "true", "notebook_image": "false", "report_image": "false",
-            "migrate": "false", "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
+            "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
             "smoke": "true", "notebook_vm": "false",
         }),
         (["docs/examples/fastmcp_server.py"], _NO_DEPLOY),
@@ -567,31 +566,31 @@ _NO_DEPLOY = {
             "daimon_image": "false", "workers": "", "smoke": "false", "notebook_vm": "false",
         }),
         (["packages/adapters/web/daimon/adapters/web/app.py", "web/src/App.tsx"], {
-            "daimon_image": "true", "migrate": "false", "mcp": "false", "workers": "web",
+            "daimon_image": "true", "mcp": "false", "workers": "web",
             "reconcile": "", "smoke": "false",
         }),
         (["packages/adapters/slack/daimon/adapters/slack/app.py"], {
             "workers": "slack", "reconcile": "slack", "smoke": "true", "notebook_vm": "false",
         }),
         (["packages/adapters/mcp/daimon/adapters/mcp/server.py"], {
-            "mcp": "true", "migrate": "false", "workers": "", "smoke": "true",
+            "mcp": "true", "workers": "", "smoke": "true",
         }),
         (["packages/core/daimon/core/x.py"], {
-            "migrate": "false", "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
+            "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
             "notebook_image": "false",
         }),
         (["packages/core/daimon/core/evals/sandbox/kubernetes.py"], {
-            "daimon_image": "true", "migrate": "false", "mcp": "false", "workers": "all",
+            "daimon_image": "true", "mcp": "false", "workers": "all",
         }),
         (["packages/core/alembic/versions/0100_x.py"], {
-            "migrate": "true", "mcp": "true", "workers": "all", "smoke": "true",
+            "mcp": "true", "workers": "all", "smoke": "true",
         }),
         ([".github/workflows/deploy.yml"], {
-            "full": "false", "migrate": "true", "workers": "all", "notebook_vm": "true",
+            "full": "false", "workers": "all", "notebook_vm": "true",
             "report_image": "true", "harness_image": "true",
         }),
         (["tests/test_ci_plan.py", ".github/workflows/docs.yml", "deploy/azure/main.bicep"], {
-            "daimon_image": "false", "migrate": "false", "workers": "", "notebook_vm": "false",
+            "daimon_image": "false", "workers": "", "notebook_vm": "false",
         }),
         (["apps/report-host/src/report_host/app.py"], {
             "report_image": "true", "notebook_image": "false", "daimon_image": "false",
@@ -611,6 +610,74 @@ def test_deploy_refreshes_only_changed_components(
     result = plan.plan_deploy(paths)
     assert result["full"] == "false"
     assert result == result | expected
+
+
+_OLD, _NEW = "versions/0001_a.py", "versions/0002_b.py"
+
+
+@pytest.mark.parametrize(
+    ("applied", "target", "run", "staying"),
+    [
+        ({_OLD: "1"}, {_OLD: "1"}, False, []),
+        ({_OLD: "1"}, {_OLD: "1", _NEW: "2"}, True, []),
+        ({_OLD: "1"}, {_OLD: "changed"}, True, []),
+        ({_OLD: "1", _NEW: "2"}, {_OLD: "1"}, False, [_NEW]),
+        ({_OLD: "1", _NEW: "2"}, {_OLD: "1", "versions/0002_c.py": "3"}, True, [_NEW]),
+        (None, {_OLD: "1"}, True, []),
+    ],
+    ids=["same", "new", "changed", "rollback", "both", "no-record"],
+)
+def test_migrations_run_only_for_a_target_that_brings_some(
+    applied: dict[str, str] | None, target: dict[str, str], run: bool, staying: list[str]
+) -> None:
+    assert plan.plan_migrate(applied, target) == (run, staying)
+
+
+def test_a_rollback_in_a_shallow_checkout_names_the_migrations_that_stay(tmp_path: Path) -> None:
+    def git(*args: str, cwd: Path) -> str:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.test")
+        return subprocess.run(
+            ["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    origin = tmp_path / "origin"
+    versions = origin / plan.VERSIONS
+    versions.mkdir(parents=True)
+    git("init", "-q", "-b", "main", cwd=origin)
+    git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
+    shas = []
+    for name, schema in (
+        ("0001_a.py", "expand"),
+        ("0002_b.py", "expand"),
+        ("0003_c.py", "contract"),
+    ):
+        (versions / name).write_text(f'"""x\n\nschema: {schema}\n"""\n')
+        git("add", "-A", cwd=origin)
+        git("commit", "-qm", name, cwd=origin)
+        shas.append(git("rev-parse", "HEAD", cwd=origin))
+    git("clone", "-q", "--depth=1", origin.as_uri(), "clone", cwd=tmp_path)
+    git("fetch", "-q", "--depth=1", "origin", shas[0], cwd=tmp_path / "clone")
+
+    def decide(base: str) -> tuple[str, str]:
+        output, summary = tmp_path / "output", tmp_path / "summary"
+        output.write_text("")
+        summary.write_text("")
+        subprocess.run(
+            [sys.executable, str(_ROOT / "scripts/ci/plan.py"), "migrate", "--base", base,
+             "--head", shas[0]],
+            cwd=tmp_path / "clone", check=True, capture_output=True,
+            env={**os.environ, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)},
+        )  # fmt: skip
+        return output.read_text(), summary.read_text()
+
+    # The middle commit is in neither the shallow clone nor its fetch.
+    output, summary = decide(shas[1])
+    assert output == "migrate=false\n"
+    assert "- `0002_b.py`\n" in summary and "0003_c.py" not in summary
+    output, summary = decide(shas[2])
+    assert output == "migrate=false\n"
+    assert "- `0003_c.py` **schema: contract" in summary
+    assert decide("")[0] == decide("f" * 40)[0] == "migrate=true\n"
 
 
 def _executable(path: Path, body: str) -> None:

@@ -198,7 +198,7 @@ jobs:
             bash scripts/ci/deploy_plan.sh "$WORKERS_VM" "$ZONE"
           else
             printf '%s\n' full=true daimon_image=true notebook_image=true report_image=true \
-              harness_image=true migrate=true mcp=true workers=all "reconcile=discord slack teams" \
+              harness_image=true mcp=true workers=all "reconcile=discord slack teams" \
               smoke=true notebook_vm=true | tee -a "$GITHUB_OUTPUT"
           fi
 
@@ -489,12 +489,28 @@ jobs:
           done
           cleared || { echo "Could not clear deployed-sha on $WORKERS_VM" >&2; exit 1; }
 
-      - name: Run migrations (blocking gate)
-        if: (steps.plan.outputs.migrate == 'true') && steps.fresh.outputs.superseded != 'true'
+      # The migrate job's label names the commit whose migrations ran last. A deploy that
+      # brings none, a rollback above all, skips them; without a readable label they run.
+      - name: Decide whether migrations run
+        if: steps.fresh.outputs.superseded != 'true'
+        id: migrations
+        env:
+          SHA: ${{ inputs.sha }}
         run: |
-          gcloud run jobs update ${{ vars.GCP_AR_REPO }}-migrate --region "$REGION" \
-            --image "${{ steps.images.outputs.daimon }}"
-          gcloud run jobs execute ${{ vars.GCP_AR_REPO }}-migrate --region "$REGION" --wait
+          applied=$(gcloud run jobs describe "$REPO-migrate" --region "$REGION" --format=json \
+            | jq -r '.metadata.labels["migrated-sha"] // ""') || applied=""
+          python3 scripts/ci/plan.py migrate --base "$applied" --head "$SHA"
+
+      # promote.yml finds the last production migrations by this step's name.
+      - name: Run migrations (blocking gate)
+        if: (steps.migrations.outputs.migrate == 'true') && steps.fresh.outputs.superseded != 'true'
+        env:
+          SHA: ${{ inputs.sha }}
+          DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
+        run: |
+          gcloud run jobs update "$REPO-migrate" --region "$REGION" --image "$DAIMON_IMAGE"
+          gcloud run jobs execute "$REPO-migrate" --region "$REGION" --wait
+          gcloud run jobs update "$REPO-migrate" --region "$REGION" --update-labels "migrated-sha=$SHA"
 
       # MCP itself mints vault credentials (agent-chat, hub and OAuth).
       # Update it before any drain, using a bounded compatibility window on
