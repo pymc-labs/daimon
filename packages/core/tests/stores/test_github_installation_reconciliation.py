@@ -10,7 +10,9 @@ from daimon.core._models import GitHubAppInstallation, GitHubInstallationReconci
 from daimon.core.stores import github_app_installations as installation_store
 from daimon.core.stores import github_installation_reconciliation as store
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
-from sqlalchemy import update
+from daimon.testing.eventually import eventually
+from daimon.testing.hang_limit import hang_limit
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -320,8 +322,23 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
                 suspended_at=None,
             )
             installation_locked.set()
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
             await worker_started.wait()
-            await asyncio.sleep(0.05)
+            async with sessions() as watcher:
+
+                async def worker_is_blocked() -> bool:
+                    return bool(
+                        await watcher.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))"
+                            ),
+                            {"p": pid},
+                        )
+                    )
+
+                assert await eventually(worker_is_blocked), (
+                    "reconciliation never waited for confirmation"
+                )
             assert await store.enqueue(
                 session,
                 installation_id=installation_id,
@@ -344,7 +361,8 @@ async def test_confirmation_and_reconcile_same_installation_complete_without_dea
                 now=now + timedelta(seconds=2),
             )
 
-    confirmed, finished = await asyncio.wait_for(asyncio.gather(confirm(), reconcile()), timeout=10)
+    async with hang_limit("installation confirmation and reconciliation"):
+        confirmed, finished = await asyncio.gather(confirm(), reconcile())
     assert confirmed is None and not finished
     async with sessions() as session:
         current = await store.get(session, installation_id=installation_id)
