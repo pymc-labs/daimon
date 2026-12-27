@@ -214,7 +214,7 @@ class World:
 
     async def drain(self, runner: ReviewRunner) -> None:
         await runner.sweep()
-        await asyncio.gather(*runner.tasks.values())
+        await runner.wait()
 
     async def delivered(self, runner: ReviewRunner, ask_id: uuid.UUID) -> None:
         """A short delivery lease can leave the post for the following sweep."""
@@ -2251,14 +2251,15 @@ async def test_failed_cleanup_stays_pending_until_confirmed(world: World) -> Non
     assert (await world.row(ask_id)).cleanup_pending
     model = Model([], clear_ok=False)
     runner = world.runner(model)
-    await world.drain(runner)
-    assert (await world.row(ask_id)).cleanup_pending
+    world.github.fail_comments = 2
     await world.drain(runner)
     assert (await world.row(ask_id)).cleanup_pending
     assert model.cleared == [("e", None)]
+    assert (await world.row(ask_id)).state == "delivering"
     model.clear_ok = True
     await world.drain(runner)
     assert not (await world.row(ask_id)).cleanup_pending
+    assert (await world.row(ask_id)).state == "delivering"
     assert model.cleared == [("e", None), ("e", None)]
 
 

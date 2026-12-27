@@ -114,6 +114,9 @@ class ReviewRunner:
     tasks: dict[uuid.UUID, asyncio.Task[None]] = field(
         default_factory=dict[uuid.UUID, asyncio.Task[None]]
     )
+    _cleanup_tasks: dict[uuid.UUID, asyncio.Task[None]] = field(
+        default_factory=dict[uuid.UUID, asyncio.Task[None]]
+    )
     closing: bool = False
     _running: dict[uuid.UUID, asyncio.Event] = field(default_factory=dict[uuid.UUID, asyncio.Event])
     """The asks this process works on, each with what stops it."""
@@ -145,6 +148,9 @@ class ReviewRunner:
         if self.closing:
             return
         self.tasks = {key: task for key, task in self.tasks.items() if not task.done()}
+        self._cleanup_tasks = {
+            key: task for key, task in self._cleanup_tasks.items() if not task.done()
+        }
         async with self.sm.begin() as db:
             lost = await store.take_lost(db, now=self.clock(), markup=self.settings.billing.markup)
             waiting = await store.queued(db, limit=50)
@@ -160,8 +166,10 @@ class ReviewRunner:
                 self._quietly(ask, self._say(ask, _failed(ask)))
             )
         for ask in cleanup:
-            if ask.id not in self.tasks:
-                self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._cleanup(ask)))
+            if ask.id not in self._cleanup_tasks:
+                self._cleanup_tasks[ask.id] = asyncio.create_task(
+                    self._quietly(ask, self._cleanup(ask))
+                )
         full = len(self._running) >= self.settings.github_reviews.max_running
         for ask in waiting:
             if ask.id not in self.tasks and (ask.kind == "stop" or not full):
@@ -169,14 +177,19 @@ class ReviewRunner:
 
     async def wait(self) -> None:
         """Until every ask that started has ended."""
-        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        await asyncio.gather(
+            *self.tasks.values(), *self._cleanup_tasks.values(), return_exceptions=True
+        )
 
     async def close(self) -> None:
         self.closing = True
-        for task in self.tasks.values():
+        for task in (*self.tasks.values(), *self._cleanup_tasks.values()):
             task.cancel()
-        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        await asyncio.gather(
+            *self.tasks.values(), *self._cleanup_tasks.values(), return_exceptions=True
+        )
         self.tasks.clear()
+        self._cleanup_tasks.clear()
 
     async def _quietly(self, ask: GithubAskRow, step: Awaitable[object]) -> None:
         """A step the ask does not need must not end it."""
