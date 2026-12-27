@@ -21,13 +21,11 @@ from typing import Final, Literal, Protocol, cast
 
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import Settings
 from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_price_on
 from daimon.core.stores.github_asks import RunCost, Step
 from mux.drivers.gemini import EnvironmentTransport, Transport
 from mux.errors import ProviderError
 from pydantic import JsonValue
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -127,8 +125,6 @@ class NeonWorker:
 
     transport: Transport | None
     """None: the deployment has no Gemini key."""
-    sm: async_sessionmaker[AsyncSession]
-    settings: Settings
     poll_s: float = 5.0
     usage_gap_s: float = USAGE_EVENT_GAP_S
     unreadable_s: float = USAGE_UNREADABLE_S
@@ -209,8 +205,6 @@ class NeonWorker:
         assert isinstance(transport, EnvironmentTransport)
         try:
             return await self._follow(transport, order, environment, run_id, time.monotonic())
-        except asyncio.CancelledError:
-            raise
         finally:
             task = asyncio.current_task()
             if task is None or not task.cancelling():

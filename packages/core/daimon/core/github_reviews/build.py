@@ -30,4 +30,4 @@ def build_runner(
         from mux.drivers.gemini import configured_transport
 
         transport = configured_transport(api_key=key)
-    return ReviewRunner(sm, settings, http, NeonWorker(transport, sm, settings))
+    return ReviewRunner(sm, settings, http, NeonWorker(transport))

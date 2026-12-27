@@ -56,6 +56,11 @@ def run(status: str, **more: Any) -> dict[str, Any]:
     return {"id": "run-1", "status": status, **more}
 
 
+def test_worker_keeps_only_inputs_it_reads() -> None:
+    assert "sm" not in NeonWorker.__dataclass_fields__
+    assert "settings" not in NeonWorker.__dataclass_fields__
+
+
 # The counts are synthetic; their names and places are observed (probes/manual).
 USAGE: dict[str, JsonValue] = {
     "total_input_tokens": 100_000,
@@ -75,7 +80,7 @@ async def test_a_run_answers_and_reports_its_cost_for_settlement(
         run("in_progress"),
         run("completed", usage={**USAGE, "total_thought_tokens": 1_000}, steps=SAID),
     ]
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+    answer = await NeonWorker(google, poll_s=0.01).run(
         replace(await order(sm), step=step)
     )
     assert (answer.outcome, answer.text) == ("done", "Because."), "the last message is the answer"
@@ -106,7 +111,7 @@ async def test_neon_is_cancelled_with_its_stream_closed(
     google.held_streams.add("run-1")
     google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
     given = await order(sm, max_usd=max_usd)
-    work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given))
+    work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(given))
     if stop:
         await attached(google)
         assert not work.done(), "it runs until it is stopped"
@@ -125,7 +130,7 @@ async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress", usage=USAGE)]
     google.held_streams.add("run-1")
-    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01, usage_gap_s=0.01)
+    worker = NeonWorker(google, poll_s=0.01, usage_gap_s=0.01)
     answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
     agent_config = google.requests[0]["agent_config"]
@@ -138,7 +143,7 @@ async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
     google.reads["run-1"] = [run("completed", usage=USAGE, steps=SAID)]
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+    answer = await NeonWorker(google, poll_s=0.01).run(
         await order(sm, max_usd="0.10")
     )
     assert answer.outcome == "over_budget"
@@ -150,7 +155,7 @@ async def test_a_neon_run_survives_its_worker_for_reattachment(
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("in_progress")]
     google.held_streams.add("run-1")
-    work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm)))
+    work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(await order(sm)))
     await attached(google)
     work.cancel()
     await asyncio.wait({work}, timeout=5)
@@ -166,7 +171,7 @@ async def test_a_neon_worker_reattaches_without_creating_a_second_run(
         run("in_progress"),
         run("completed", usage=USAGE, steps=SAID),
     ]
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+    answer = await NeonWorker(google, poll_s=0.01).resume(
         await order(sm), "environment-1", "run-1"
     )
     assert (answer.outcome, answer.text, answer.cost.native_id) == ("done", "Because.", "run-1")
@@ -181,7 +186,7 @@ async def test_a_retryable_first_resume_read_keeps_the_live_run(
         ProviderError("overloaded", retryable=True),
         run("completed", usage=USAGE, steps=SAID),
     ]
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+    answer = await NeonWorker(google, poll_s=0.01).resume(
         await order(sm), "environment-1", "run-1"
     )
     assert (answer.outcome, answer.cost.native_id) == ("done", "run-1")
@@ -192,7 +197,7 @@ async def test_a_gone_provider_run_is_estimated_without_starting_another(
     committing_sessionmaker: Sessions,
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).resume(
+    answer = await NeonWorker(google, poll_s=0.01).resume(
         await order(sm), "environment-1", "gone"
     )
     assert (answer.outcome, answer.cost.cost_usd, answer.cost.cost_estimated) == (
@@ -212,7 +217,7 @@ async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
         await order(sm),
         deadline=datetime.now(UTC) + timedelta(milliseconds=200),
     )
-    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01)
+    worker = NeonWorker(google, poll_s=0.01)
     worker.usage_gap_s = 0.01
     worker.unreadable_s = 0.02
     answer = await asyncio.wait_for(worker.run(given), 1)
@@ -224,7 +229,7 @@ async def test_outsider_text_gets_code_tool_but_no_network_or_files(
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("completed")]
-    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm, files=None))
+    answer = await NeonWorker(google, poll_s=0.01).run(await order(sm, files=None))
     assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
     assert google.requests[0]["tools"] == [{"type": "code_execution"}]
     assert not google.uploads, "no files go in"
@@ -256,7 +261,7 @@ async def test_a_run_google_refuses_before_the_model_starts_is_free(
     else:
         google.responses = [error]
     with pytest.raises(NotStarted) as raised:
-        await NeonWorker(google, sm, SETTINGS).run(await order(sm))
+        await NeonWorker(google).run(await order(sm))
     assert raised.value.later is later, "a busy provider is tried again"
     assert await ledger(sm) == [], "no model ran, nothing is charged"
     assert google.deleted_environments == ["environment-1"], "the sandbox is deleted"
@@ -268,7 +273,7 @@ async def test_a_start_google_may_have_taken_is_not_free(
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [ProviderError("transient_network", retryable=True)]
     with pytest.raises(ProviderError):
-        await NeonWorker(google, sm, SETTINGS).run(await order(sm))
+        await NeonWorker(google).run(await order(sm))
     assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
 
 
@@ -304,12 +309,12 @@ async def test_create_boundary_is_after_upload_and_before_provider_create(
 
     google.upload_errors = [ProviderError("overloaded", retryable=True)]
     with pytest.raises(NotStarted):
-        await NeonWorker(google, sm, SETTINGS).run(replace(await order(sm), creating=async_create))
+        await NeonWorker(google).run(replace(await order(sm), creating=async_create))
     assert calls == []
     google.upload_errors = []
     google.responses = [ProviderError("transient_network", retryable=True)]
     with pytest.raises(ProviderError):
-        await NeonWorker(google, sm, SETTINGS).run(replace(await order(sm), creating=async_create))
+        await NeonWorker(google).run(replace(await order(sm), creating=async_create))
     assert calls == ["create"]
 
 
@@ -324,7 +329,7 @@ async def test_a_stop_gets_through_while_google_answers_no_reads(
     ]
     given = await order(sm)
     given.stop.set()
-    work = NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(given)
+    work = NeonWorker(google, poll_s=0.01).run(given)
     answer = await asyncio.wait_for(work, 5)
     assert (answer.outcome, google.cancelled) == ("stopped", ["run-1"]), "it is cancelled at once"
 
@@ -343,7 +348,7 @@ async def test_what_a_dead_process_left_is_cleared_by_its_ids(
         if run_id is not None:
             raise asyncio.CancelledError  # the last thing the process did
 
-    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01)
+    worker = NeonWorker(google, poll_s=0.01)
     with pytest.raises(asyncio.CancelledError):
         await worker.run(replace(await order(sm), holds=holds))
     assert held == [("environment-1", None), ("environment-1", "run-1")], "both ids are handed over"
@@ -370,7 +375,7 @@ async def test_shutdown_before_create_deletes_its_sandbox(
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+        await NeonWorker(google, poll_s=0.01).run(
             replace(await order(sm), holds=holds)
         )
     assert google.requests == []
@@ -393,7 +398,7 @@ async def test_shutdown_after_create_waits_for_the_run_id_to_be_saved(
             saved.append(run_id)
 
     work = asyncio.create_task(
-        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+        NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
     await asyncio.wait_for(holding.wait(), 1)
     work.cancel()
@@ -418,7 +423,7 @@ async def test_stalled_run_id_save_has_a_bounded_shutdown(
             await release.wait()
 
     work = asyncio.create_task(
-        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+        NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
     await asyncio.wait_for(holding.wait(), 1)
     work.cancel()
@@ -445,7 +450,7 @@ async def test_slow_run_id_save_without_shutdown_waits_for_the_database(
             await release.wait()
 
     task = asyncio.create_task(
-        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+        NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
     await asyncio.wait_for(entered.wait(), 1)
     await asyncio.sleep(0.03)
@@ -466,7 +471,7 @@ async def test_failed_run_id_save_cancels_the_provider_run(
             raise RuntimeError("database refused save")
 
     with pytest.raises(RuntimeError, match="database refused save"):
-        await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+        await NeonWorker(google, poll_s=0.01).run(
             replace(await order(sm), holds=holds)
         )
     assert google.cancelled == ["run-1"]

@@ -8,7 +8,7 @@ Provider runs and saved publication payloads survive process restarts."""
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -450,7 +450,11 @@ async def note(
         # A saved provider id resolves the uncertain-create mark atomically.
         context = values.get("run_context")
         values["run_context"] = (
-            {key: value for key, value in context.items() if key != "create_sent"}
+            {
+                key: value
+                for key, value in cast(Mapping[str, object], context).items()
+                if key != "create_sent"
+            }
             if isinstance(context, dict)
             else GithubAsk.run_context.op("-")("create_sent")
         )

@@ -314,11 +314,15 @@ class ReviewRunner:
             if not isinstance(expected, int):
                 raise ValueError("bad saved review allowance")
             safe_comments: list[dict[str, object]] = []
-            for item in comments:
-                if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+            for candidate in cast(list[object], comments):
+                if not isinstance(candidate, dict):
+                    raise ValueError("bad saved line comment")
+                item = cast(dict[str, object], candidate)
+                comment_body = item.get("body")
+                if not isinstance(comment_body, str):
                     raise ValueError("bad saved line comment")
                 safe_comments.append(
-                    {**item, "body": checked_body(item["body"], raw=0, hidden=False)}
+                    {**item, "body": checked_body(comment_body, raw=0, hidden=False)}
                 )
             return {
                 **value,
@@ -474,6 +478,7 @@ class ReviewRunner:
             current = await store.get(db, ask.id)
             if current is None or current.state not in ("queued", "running"):
                 return
+            running = current.state == "running"
             if current.run_id is not None:
                 deadline = (current.started_at or self.clock()) + timedelta(
                     minutes=self.settings.github_reviews.max_minutes
@@ -492,7 +497,6 @@ class ReviewRunner:
                     await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
                 again = not expired_run
             else:
-                running = current.state == "running"
                 again = error is None or (
                     (passing(error) or (isinstance(error, NotStarted) and error.later))
                     and self.clock() - ask.created_at < _RETRY_FOR
