@@ -462,6 +462,16 @@ _REFUSE = _ASK + "    if waiting:\n        raise RuntimeError('Run `daimon conne
         "    for table in ('widgets', 'agent_mcp_credentials'):\n        op.drop_table(table)\n",
         "    op.execute('DROP TABLE IF EXISTS agent_mcp_credentials CASCADE')\n",
         "    op.execute(sa.text('ALTER TABLE tenants DROP COLUMN x, DROP servers_open_until'))\n",
+        "    op.execute('DROP TABLE connector_tokens, agent_mcp_credentials')\n",
+        "    op.execute('DELETE FROM agent_mcp_credentials')\n",
+        "    op.execute('TRUNCATE agent_mcp_credentials')\n",
+        "    op.execute('UPDATE tenants SET servers_held = false, servers_open_until = NULL')\n",
+        "    op.rename_table('agent_mcp_credentials', 'old_credentials')\n",
+        "    op.execute('ALTER TABLE tenants DROP COLUMN x, DROP COLUMN servers_held')\n",
+        "    for table in ('agent_mcp_credentials', 'widgets'):\n"
+        "        op.execute(f'DROP TABLE {table}')\n",
+        "    op.drop_column('agent_mcp_credentials', 'encrypted_token')\n",
+        "    op.execute(sa.text('DROP TABLE ' + 'agent_mcp_credentials'))\n",
     ],
 )
 def test_what_the_move_needs_is_dropped_only_after_a_refusal(tmp_path: Path, drop: str) -> None:
@@ -472,16 +482,27 @@ def test_what_the_move_needs_is_dropped_only_after_a_refusal(tmp_path: Path, dro
     for before in ("", _ASK, lone, drop + _REFUSE):
         path.write_text(_expand(before + drop, "contract"), encoding="utf-8")
         rules = {f.rule for f in lint_migrations.lint_file(path)}
-        assert rules == {"migrations/drops-server-move"}, before
+        assert rules == {"migrations/touches-server-move"}, before
     for before in (_REFUSE, "    op.execute(\"SET LOCAL lock_timeout = '5s'\")\n" + _REFUSE):
         path.write_text(_expand(before + drop, "contract"), encoding="utf-8")
         assert lint_migrations.lint_file(path) == [], before
 
 
-def test_another_change_to_the_agents_keys_needs_no_refusal(tmp_path: Path) -> None:
+def test_only_what_the_move_needs_wants_a_refusal(tmp_path: Path) -> None:
+    """Other tables need none, and neither does reading what the move needs."""
     path = tmp_path / "0303_x.py"
-    body = "    op.drop_column('agent_mcp_credentials', 'x')\n    op.drop_table('widgets')\n"
+    body = (
+        "    op.drop_column('widgets', 'x')\n"
+        "    op.drop_table('widgets')\n"
+        "    op.execute('SELECT count(*) FROM agent_mcp_credentials')\n"
+    )
     path.write_text(_expand(body, "contract"), encoding="utf-8")
+    assert lint_migrations.lint_file(path) == []
+
+
+def test_a_migration_before_the_move_is_history(tmp_path: Path) -> None:
+    path = tmp_path / "0298_x.py"
+    path.write_text(_expand("    op.drop_table('agent_mcp_credentials')\n", "contract"))
     assert lint_migrations.lint_file(path) == []
 
 
