@@ -1135,21 +1135,30 @@ _SQLALCHEMY_SESSION_FILE = AsyncSession.__aexit__.__code__.co_filename
 _reported_exits: WeakSet[asyncio.Task[Any]] = WeakSet()
 
 
+def is_sqlalchemy_exit_task(task: asyncio.Task[Any]) -> bool:
+    """Whether `task` is a SQLAlchemy exit that runs on after its cancelled caller.
+
+    `sessionmaker.begin()` shields `go()`, which ends the transaction and then awaits its own
+    session close; `async with session` and a connection shield their `close()`; a streaming
+    connection shields `result.close()`."""
+    coroutine = task.get_coro()
+    if not isinstance(coroutine, CoroutineType):
+        return False
+    code = coroutine.cr_code
+    return code in _SQLALCHEMY_EXIT_COROUTINES or (
+        code.co_filename == _SQLALCHEMY_SESSION_FILE
+        and code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go"
+    )
+
+
 async def _wait_for_sqlalchemy_exits() -> None:
     """Wait for shielded SQLAlchemy exits that can outlive their cancelled callers."""
     closing: dict[asyncio.Task[Any], str] = {}
     for task in asyncio.all_tasks():
-        coroutine = task.get_coro()
-        if not isinstance(coroutine, CoroutineType) or task in _reported_exits:
+        if task in _reported_exits or not is_sqlalchemy_exit_task(task):
             continue
-        code = coroutine.cr_code
-        # sessions.begin() shields go(), which ends the transaction and then
-        # awaits its own session close. A streaming connection shields result.close().
-        if code in _SQLALCHEMY_EXIT_COROUTINES or (
-            code.co_filename == _SQLALCHEMY_SESSION_FILE
-            and code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go"
-        ):
-            closing[task] = f"{task.get_name()} ({code.co_qualname})"
+        coroutine = cast("CoroutineType[Any, Any, Any]", task.get_coro())
+        closing[task] = f"{task.get_name()} ({coroutine.cr_code.co_qualname})"
     if not closing:
         return
     _, pending = await asyncio.wait(closing, timeout=_SQLALCHEMY_EXIT_TIMEOUT_S)
