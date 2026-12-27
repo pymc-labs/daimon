@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import subprocess
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -21,6 +23,7 @@ from daimon.adapters.scheduler.workflows import (
     WorkflowEngine,
     run_once,
 )
+from daimon.core._models import WorkflowRun, WorkflowWait
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
     REFUSE_STEP_AUTHOR,
@@ -53,10 +56,12 @@ from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.posture import ToolConfirmationResult
-from daimon.core.workflows import engine, runs, waits
+from daimon.core.workflows import engine, runs, service, waits
 from daimon.core.workflows.access import who_of
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.always_allow import always_allow
+from daimon.core.workflows.catalog import tenant_agents
+from daimon.core.workflows.code_step import CodeJob, CodeResult, CodeStepExecutor
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.taint import catalog_of
@@ -70,6 +75,7 @@ from daimon.testing.factories import (
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import ObserverCaller, UnattendedCaller, read_document
 from pydantic import SecretStr
+from sqlalchemy import select
 from sqlalchemy import text as sql
 
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
@@ -769,6 +775,141 @@ async def test_always_allow_lets_the_same_step_go_on_and_later_runs_ask_nobody(
     _script(world, calls, tool="other_item", **_ARGS)
     await flow.start()
     assert await flow.step_status() == "succeeded" and got[2:] == [_OK, _OK], f"unasked: {got}"
+
+
+_PICK = """import json
+said = json.load(open("input.json"))["said"]
+json.dump({"count": sum(a["route"] == "approve" for a in said)}, open("output.json", "w"))
+"""
+
+
+def _reviews(people: Sequence[UUID]) -> dict[str, Any]:
+    """Every 2 weeks: ask each person by DM, count the answers in code, then let an agent with
+    no place of its own read the data and change it."""
+    given = {"people": [f"person:{account}" for account in people]}
+    every = {"cron": "0 9 * * 1", "every_weeks": 2, "anchor": "2026-01-05", "with": given}
+    ask = {"kind": "approval", "approvers": ["${{ item }}"], "deliver": "dm", "show": "Ready?"}
+    said = {"said": "${{ steps.ask.output }}"}
+    act = _step(
+        tools=["tools/read", _WRITE], writes="allow", other_tools="ask", builtins="none",
+        inputs={"count": "${{ steps.count.output.count }}"},
+    )  # fmt: skip
+    del act["at"]
+    return {
+        "schema": "daimon.workflow/v1",
+        "name": "Fortnightly",
+        "start": "ask",
+        "inputs": {
+            "type": "object",
+            "properties": {"people": {"type": "array"}},
+            "required": ["people"],
+        },
+        "triggers": [{"id": "fortnight", "kind": "schedule", **every}],
+        "nodes": {
+            "ask": {
+                "kind": "for_each",
+                "items": "${{ inputs.people }}",
+                "concurrency": 50,
+                "do": ask,
+                "next": "count",
+            },
+            "count": {
+                "kind": "code",
+                "source": _PICK,
+                "inputs": said,
+                "output": {"count": {"type": "integer"}},
+                "next": "a",
+            },
+            "a": act,
+            "end": {"kind": "finish"},
+        },
+    }
+
+
+async def test_a_schedule_asks_people_then_changes_data_with_the_publishers_yes(
+    world: World, tmp_path: Path
+) -> None:
+    """Published by someone who is no admin; a co-editor then changes only who is asked."""
+    flow = await _flow(world)
+    sm, settings, tenant_id = world.sessions, world.deps.settings, world.room.tenant_id
+    settings.features["workflow_code"] = "on"
+    me = world.admission.account_id
+    async with sm.begin() as db:
+        tenant = await get_tenant(db, tenant_id)
+        assert tenant is not None, "the room's workspace exists"
+        account = await make_account(db, tenant=tenant)
+        editor = account.id
+        await make_platform_principal(
+            db, tenant=tenant, account=account, platform="discord", external_id=OTHER
+        )
+        await workflows.set_access(
+            db, tenant_id=tenant_id, workflow_id=flow.id, role="editor", granted_by=me,
+            account_id=editor,
+        )  # fmt: skip
+        people = {one: await who_of(db, tenant_id, one) for one in (me, editor)}
+    assert all(who and not who.admin for who in people.values()), "neither is an admin"
+
+    async def published(by: UUID, asked: Sequence[UUID]) -> tuple[Any, list[Any], Any]:
+        who = people[by]
+        assert who is not None, "they are in the workspace"
+        agents = tenant_agents(world.deps.anthropic, tenant_id, sm)
+        env = service.Env(sm, settings, who, datetime.now(UTC), agents)
+        draft = await service.get_draft(env, flow.id)
+        spec = _reviews(asked)
+        await service.save_draft(env, flow.id, base_revision=draft.revision, spec=spec)
+        checked = await service.validate(env, flow.id, spec)
+        number = (await service.publish(env, flow.id, "")).live_version
+        async with sm() as db:
+            version = await workflows.get_version(
+                db, tenant_id=tenant_id, workflow_id=flow.id, number=number
+            )
+            grants = await workflow_runs.live_grants(db, workflow_id=flow.id, version=number)
+        return version, grants, checked
+
+    first, given, checked = await published(me, [me])
+    assert not checked.errors and "rule_of_two" in {w.code for w in checked.warnings}, checked
+    approved = {(g.kind, g.approved_by_account_id) for g in given}
+    assert {by for _, by in approved} == {me} == {first.maker_account_id}, "all in their name"
+
+    second, kept, _ = await published(editor, [me, editor])
+    assert second.published_by_account_id == editor, "the co-editor published it"
+    assert second.maker_account_id == me, "and it keeps its maker"
+    assert {(g.kind, g.approved_by_account_id) for g in kept} == approved, "and the approvals"
+
+    async def local(_work: runs.StepWork, job: CodeJob) -> CodeResult:
+        command = job.command.replace("/mnt/session/outputs", str(tmp_path))
+        subprocess.run(command, shell=True, check=True, capture_output=True)
+        return CodeResult((tmp_path / f"workflow-code-{job.nonce}.json").read_bytes())
+
+    flow.engine.executors |= {"code": CodeStepExecutor(sm, local), **waits.executors(sm)}
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    async with sm.begin() as db:
+        await db.execute(sql("UPDATE workflow_triggers SET next_fire_at = now()"))
+    for _ in range(4):
+        await run_once(flow.engine)
+    async with sm() as db:
+        (run,) = await db.scalars(select(WorkflowRun).where(WorkflowRun.workflow_id == flow.id))
+        opened = select(WorkflowWait).where(WorkflowWait.run_id == run.id)
+        asked = (await db.scalars(opened)).all()
+    flow.run_id = run.id
+    assert (run.trigger_kind, run.run_as_account_id, len(asked)) == ("schedule", me, 2), run
+    for wait in asked:
+        (person,) = wait.addressees
+        answer = waits.Answer(route=waits.APPROVE)
+        await waits.decide_wait(
+            sm, settings, people[UUID(person)], wait.id, answer, via="web", now=datetime.now(UTC)
+        )
+    for _ in range(6):
+        await run_once(flow.engine)
+    async with sm() as db:
+        later = (await db.scalars(opened)).all()
+    assert got == [_OK, _OK], f"it reads and changes: {got}"
+    assert await flow.step_status() == "succeeded" and len(later) == 2, "and asks nobody else"
 
 
 @pytest.mark.parametrize("change", [_step_ends, _left_space, _operator_denies])
