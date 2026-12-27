@@ -101,6 +101,15 @@ class RunRow(_Row):
     ended_at: datetime | None
     created_at: datetime
 
+    @property
+    def started_by(self) -> uuid.UUID | None:
+        """The person who started it, when one did."""
+        raw = self.triggered_by.get("account_id")
+        try:
+            return uuid.UUID(raw) if isinstance(raw, str) else None
+        except ValueError:
+            return None
+
 
 class StepRow(_Row):
     id: uuid.UUID
