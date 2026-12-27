@@ -526,6 +526,30 @@ async def test_unconfirmed_cancel_keeps_resources_for_cleanup(
     release.set()
 
 
+@pytest.mark.parametrize("failure", ["timeout", "provider"])
+async def test_unconfirmed_cancel_uses_one_attempt_set_and_keeps_sandbox(
+    committing_sessionmaker: Sessions, failure: str
+) -> None:
+    given = await order(committing_sessionmaker)
+    given.stop.set()
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    attempts = 0
+
+    async def refused(_run_id: str) -> dict[str, JsonValue]:
+        nonlocal attempts
+        attempts += 1
+        if failure == "timeout":
+            raise TimeoutError
+        raise ProviderError("overloaded", retryable=True)
+
+    google.cancel = refused  # type: ignore[method-assign]
+    with pytest.raises(workers.CancellationUnconfirmed):
+        await NeonWorker(google, poll_s=0.001).run(given)
+    assert attempts == (1 if failure == "timeout" else 6)
+    assert google.deleted_environments == []
+
+
 @pytest.mark.parametrize("stage", ["create_environment", "upload_archive", "create"])
 async def test_provider_create_calls_have_a_short_bound(
     committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch, stage: str

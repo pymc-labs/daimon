@@ -449,7 +449,7 @@ class NeonWorker:
                     reading = None
                 if run.get("status") not in _GOING:
                     break
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, CancellationUnconfirmed):
             raise
         except BaseException:
             # Nobody will read this run, so it must not go on spending.
@@ -497,7 +497,7 @@ class NeonWorker:
         """Cancel, and try again while Google still counts the closed stream as attached."""
         try:
             return await _cancel_run(transport, run_id, poll_s=self.poll_s)
-        except TimeoutError as error:
+        except (TimeoutError, ProviderError) as error:
             raise CancellationUnconfirmed from error
 
 
