@@ -1649,7 +1649,10 @@ async def _admit_gates(
         )
     selfhosted_harness_id: str | None = None
     if daimon_record:
-        from daimon.core.turn.selfhosted_records import resolve_records
+        from daimon.core.turn.selfhosted_records import (
+            add_environment_record,
+            resolve_records,
+        )
 
         resolve = partial(
             resolve_records,
@@ -1661,22 +1664,31 @@ async def _admit_gates(
         )
         try:
             agent, environment = await resolve()
-        except MAResolverMissError:
-            # A keyless install seeds its defaults as Daimon records on first use.
-            if selfhosted or keyed or dm_agent_name is not None:
+        except MAResolverMissError as first_miss:
+            # What the turn needs is made on first use: the defaults as Daimon records on a
+            # keyless install, the environment's record on a keyed one.
+            if dm_agent_name is not None:
                 raise
-            await reconcile_tenant_defaults(
+            if not keyed:
+                await reconcile_tenant_defaults(
+                    deps.anthropic,
+                    deps.sessionmaker,
+                    deps.defaults_root,
+                    tenant_id=tenant_id,
+                    public_url=deps.public_url,
+                    settings=deps.settings,
+                )
+            elif first_miss.kind != "environment" or not await add_environment_record(
                 deps.anthropic,
                 deps.sessionmaker,
-                deps.defaults_root,
                 tenant_id=tenant_id,
-                public_url=deps.public_url,
-                settings=deps.settings,
-            )
+                name=config.environment_name,
+            ):
+                raise
             try:
                 agent, environment = await resolve()
             except MAResolverMissError as miss:
-                if miss.kind != "agent":
+                if miss.kind != "agent" or selfhosted:
                     raise
                 # Not a Daimon record, so a Managed Agents one the key would reach.
                 raise AdmissionDenied(

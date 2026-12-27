@@ -3,8 +3,12 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import httpx
 import pytest
+from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaLimitedNetwork
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.channel_backend import channel_ref
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.selfhosted_setup import DEPLOYMENT_TOKEN, HARNESS_URL, deployment_setup
@@ -19,9 +23,11 @@ from daimon.core.turn.admission import AdmissionDenied, admit
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_account, make_tenant, make_tenant_config
+from daimon.testing.ma_models import ma_environment
 from daimon.testing.turn_fakes import deps_for_pinned_mux
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.profiles.selfhosted import LOOP
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
 from ..stores.test_selfhosted_resources import agent_spec, environment_spec, scope
 
@@ -37,13 +43,20 @@ async def test_admits_without_anthropic_key_or_calls(
     db_session,
     db_session_factory,
     monkeypatch,
+    tmp_path,
     agent_backends,
     sealed,
 ):
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Anthropic access during selfhosted admission: {request.url}")
+
+    # A keyed install looks a name no record holds up at Anthropic; this one has no key.
+    keyless = AsyncAnthropic(
+        api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(forbidden)),
+    )
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    # A keyed install looks a name no record holds up at Anthropic; this one has no key.
-    monkeypatch.setattr("daimon.core.turn.admission.anthropic_configured", lambda _client: False)
     # Nobody set this team up: the deployment's settings alone serve it.
     monkeypatch.setenv(HARNESS_URL, "https://harness.example")
     monkeypatch.setenv(DEPLOYMENT_TOKEN, "deployment-token")
@@ -76,7 +89,8 @@ async def test_admits_without_anthropic_key_or_calls(
     )
 
     deps = replace(
-        deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory),
+        deps_for_pinned_mux(keyless, db_session_factory),
+        defaults_root=tmp_path,
         channel_backends=True,
         agent_backends=agent_backends,
     )
@@ -368,4 +382,69 @@ async def test_a_step_runs_its_own_model_on_a_selfhosted_channel_pin(
     assert result.backend_revision is not None and result.backend_revision_origin == "channel"
     assert result.backend_revision.model == ASTRA["id"], "the step's model, not the pin's"
     assert result.backend_revision.local != lane.local, "a revision of its own"
+    await drain_outcomes()
+
+
+@pytest.mark.parametrize("network", ["unrestricted", "limited"])
+async def test_a_converted_agents_first_turn_makes_its_environment_record(
+    db_session, db_session_factory, monkeypatch, network
+):
+    """On a keyed install the workspace's environment is at Anthropic, and nobody ran a setup.
+    A network limit has no place on a record, so that environment is never opened up."""
+    monkeypatch.setenv(HARNESS_URL, "https://harness.example")
+    monkeypatch.setenv(DEPLOYMENT_TOKEN, "deployment-token")
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await make_tenant_config(
+        db_session, tenant=tenant, agent_name="daimon", environment_name="default"
+    )
+    await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    revision = ConfigRevision.create(
+        channel_ref(tenant.id, "discord", "channel"),
+        1,
+        resolve_default(
+            BackendConfig(backend=LOOP.provider, profile="selfhosted.loop", model="gpt-6-luna")
+        ),
+    )
+    await mux_state.put_config_revision(db_session, revision)
+    await db_session.commit()
+    authorized = scope(str(tenant.id), str(account.id))
+    await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
+    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id)
+    assert at_anthropic.config.type == "cloud"
+    if network == "limited":
+        at_anthropic.config.networking = BetaLimitedNetwork(
+            type="limited",
+            allowed_hosts=["example.com"],
+            allow_mcp_servers=False,
+            allow_package_managers=False,
+        )
+    router = MARouter()
+    router.add_environment_list(at_anthropic)
+    router.add_environment(at_anthropic)
+    deps = replace(
+        deps_for_pinned_mux(build_fake_anthropic(router.dispatch), db_session_factory),
+        channel_backends=True,
+        agent_backends=True,
+    )
+
+    async def ask():
+        return await admit(
+            deps,
+            origin="chat",
+            tenant_id=tenant.id,
+            requester_org=RequesterOrg.HOST,
+            platform="discord",
+            external_user_id="caller",
+            channel_id="channel",
+            now=datetime.now(UTC),
+        )
+
+    if network == "limited":
+        with pytest.raises(MAResolverMissError):
+            await ask()
+        return
+    first, second = await ask(), await ask()
+    assert first.environment.id == second.environment.id, "one record, made once"
+    assert first.environment.name == "default"
     await drain_outcomes()
