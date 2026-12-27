@@ -460,11 +460,11 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Sync an agent's repo skills now from their recorded repos; an unchanged skill is
         skipped. Only an owner of the agent or an admin.
 
-        A call without ``content_hash`` syncs nothing: it returns ``plan``, what each repo
-        would add, replace and remove, and a ``content_hash``. Show the plan to the person; once
-        they agree, call again with that ``content_hash``, the ``plan`` as ``preview`` and your
-        ``origin_context_id``. They approve it on a card. A repo that changed since the preview
-        is not synced."""
+        A call without ``content_hash`` syncs nothing: it returns ``plan``, what each
+        repository would add, replace and remove, and a ``content_hash``. Show the plan to the
+        person; once they agree, call again with that ``content_hash``, the ``plan`` as
+        ``preview`` and your ``origin_context_id``. They approve it on a card. A repository
+        that changed since the preview is not synced."""
         auth = await _auth(ctx)
         blocked = await is_confirmed_write(
             runtime,
