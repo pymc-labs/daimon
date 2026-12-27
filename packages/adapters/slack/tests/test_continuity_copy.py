@@ -534,7 +534,7 @@ async def test_replaced_leaves_the_reply_as_the_agents_text(
     assert _final_answer_text(fake_slack_web_client) == _ANSWER, (
         "the reply must be exactly the agent's text, with no replacement summary"
     )
-    assert _posted_texts(fake_slack_web_client) == ["Working on it…"], (
+    assert _posted_texts(fake_slack_web_client) == ["Thinking…"], (
         "only the status card is posted, no summary"
     )
 
@@ -599,7 +599,7 @@ async def test_replaced_with_no_answer_posts_no_summary_message(
 
         await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
 
-    assert _posted_texts(fake_slack_web_client) == ["Working on it…"], (
+    assert _posted_texts(fake_slack_web_client) == ["Thinking…"], (
         "only the status card is posted, no summary"
     )
 
@@ -679,7 +679,7 @@ async def test_outcome_replaced_after_loss_leaves_the_reply_as_the_agents_text(
     assert _final_answer_text(fake_slack_web_client) == _ANSWER, (
         "the reply must be exactly the agent's text, with no system line"
     )
-    assert _posted_texts(fake_slack_web_client) == ["Working on it…"], (
+    assert _posted_texts(fake_slack_web_client) == ["Thinking…"], (
         "only the status card is posted, no system message"
     )
 

@@ -7275,8 +7275,10 @@ async def test_orchestrate_over_the_tenant_cap_queues_behind_the_ordinary_card(
         assert _slack_requests(fake_slack_web_client, "chat.postEphemeral") == [], (
             "no capacity notice: the queue is backstage"
         )
-        card = json.dumps(_slack_requests(fake_slack_web_client, "chat.postMessage"))
-        assert "Working on it" in card
+        card = json.dumps(
+            _slack_requests(fake_slack_web_client, "chat.postMessage"), ensure_ascii=False
+        )
+        assert "Thinking…" in card
         assert "slot" not in card.lower() and "queue" not in card.lower()
 
         if stop:

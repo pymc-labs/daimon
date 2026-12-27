@@ -453,10 +453,7 @@ async def test_accepted_post_with_lost_response_is_reconciled_after_restart(
 
     assert len(accepted) == 1
     accepted_key = next(
-        element["value"]
-        for block in accepted[0]["blocks"]
-        if block.get("type") == "actions"
-        for element in block.get("elements", [])
+        block["accessory"]["value"] for block in accepted[0]["blocks"] if "accessory" in block
     )
     assert accepted_key == intent.id.hex
     unresolved = await _remaining_intents(db_session_factory)
