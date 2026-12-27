@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from daimon.testing.hang_limit import hang_limit
 from daimon_harness import runtime as runtime_module
 from daimon_harness.disk_exec import ENTRY_MIN, count, written
 from daimon_harness.errors import HarnessError, ToolErrorResult
@@ -93,7 +94,7 @@ async def test_a_writer_in_a_session_of_its_own_stops_its_conversations_command_
     fill = "exec 3>f; rm f; for i in $(seq 256); do [ -e done ] && break; head -c 1M /dev/zero >&3"
     detached = f"setsid sh -c '{fill}; sleep 0.01; done' >/dev/null 2>&1 &"
     try:
-        async with asyncio.timeout(60):
+        async with hang_limit("the disk limited command to finish"):
             with pytest.raises(ToolErrorResult) as stopped:
                 await runtime.bash(f"{detached} until [ -e done ]; do sleep 0.05; done")
         assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
@@ -122,7 +123,7 @@ async def test_a_writer_the_helper_cannot_read_stops_its_conversations_command(
     (runtime.work / "fill.py").write_text(fill)
     writer = f"{prefix}{sys.executable} fill.py >/dev/null 2>&1 &"
     try:
-        async with asyncio.timeout(60):
+        async with hang_limit("the disk limited command to finish"):
             with pytest.raises(ToolErrorResult) as stopped:
                 await runtime.bash(f"{writer} until [ -e done ]; do sleep 0.05; done")
         assert str(stopped.value.output).startswith("The command was stopped. The disk has ")

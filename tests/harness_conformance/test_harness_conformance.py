@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from daimon.testing.hang_limit import hang_limit
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.runner import serve_app
 from mux.testing.harness_conformance import CASES, FakeProvider, HarnessTarget, run_conformance
@@ -109,7 +110,7 @@ class HarnessProcess:
                 env={**offline_environment(), **self.extra_env},
             )
         assert self.process.stdout is not None
-        async with asyncio.timeout(60):
+        async with hang_limit("the harness to start"):
             line = (await self.process.stdout.readline()).decode().strip()
         assert line.startswith("PORT="), f"harness did not start; see {self.log}"
         return f"http://127.0.0.1:{line.removeprefix('PORT=')}"
