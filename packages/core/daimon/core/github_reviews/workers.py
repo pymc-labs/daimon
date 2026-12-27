@@ -58,6 +58,8 @@ def create_may_have_started(error: ProviderError) -> bool:
 USAGE_EVENT_GAP_S: Final = 20.0
 """A saved healthy stream's longest usage gap was 4s; allow 16s more."""
 USAGE_UNREADABLE_S: Final = 120.0
+PROVIDER_CALL_TIMEOUT_S: Final = 60.0
+"""Maximum time for any single provider call made by the review worker."""
 RUN_ID_SAVE_GRACE_S: Final = 5.0
 """Maximum time to finish saving an accepted run id during shutdown."""
 
@@ -115,6 +117,14 @@ class NotStarted(Exception):
         self.later = later
 
 
+class CancellationUnconfirmed(Exception):
+    """The provider did not confirm stopping; keep the sandbox for cleanup."""
+
+
+async def _bounded[T](call: Awaitable[T]) -> T:
+    return await asyncio.wait_for(call, timeout=PROVIDER_CALL_TIMEOUT_S)
+
+
 @dataclass
 class NeonWorker:
     """Gemini reports no cost to a plain read until a run ends, so its event stream is
@@ -146,15 +156,17 @@ class NeonWorker:
         keep_environment = False
         create_started = False
         try:
-            environment = await transport.create_environment({"network": network})
+            environment = await _bounded(transport.create_environment({"network": network}))
         except ProviderError as error:
             raise _unpaid(error) from error
         try:
             await order.holds(environment, None)
             if order.files is not None:
                 try:
-                    await transport.upload_archive(
-                        environment, "/workspace", order.files, overwrite=False
+                    await _bounded(
+                        transport.upload_archive(
+                            environment, "/workspace", order.files, overwrite=False
+                        )
                     )
                 except ProviderError as error:
                     raise _unpaid(error) from error
@@ -185,7 +197,7 @@ class NeonWorker:
             try:
                 await order.creating()
                 create_started = True
-                made = await transport.create(request)
+                made = await _bounded(transport.create(request))
             except ProviderError as error:
                 if create_may_have_started(error):
                     raise
@@ -193,6 +205,9 @@ class NeonWorker:
             return await self._follow(transport, order, environment, str(made["id"]), started)
         except asyncio.CancelledError:
             keep_environment = create_started
+            raise
+        except CancellationUnconfirmed:
+            keep_environment = True
             raise
         finally:
             if not keep_environment:
@@ -203,11 +218,15 @@ class NeonWorker:
         if transport is None:
             raise NotStarted("the deployment has no Gemini key")
         assert isinstance(transport, EnvironmentTransport)
+        unconfirmed = False
         try:
             return await self._follow(transport, order, environment, run_id, time.monotonic())
+        except CancellationUnconfirmed:
+            unconfirmed = True
+            raise
         finally:
             task = asyncio.current_task()
-            if task is None or not task.cancelling():
+            if not unconfirmed and (task is None or not task.cancelling()):
                 await self._delete(transport, environment)
 
     async def clear(self, environment: str, run_id: str | None) -> bool:
@@ -231,7 +250,7 @@ class NeonWorker:
             after: str | None = None
             while True:
                 try:
-                    async for event in await transport.open_stream(run_id, after=after):
+                    async for event in await _bounded(transport.open_stream(run_id, after=after)):
                         inner = event.get("interaction")
                         usage = event.get("usage") or (
                             inner.get("usage") if isinstance(inner, dict) else None
@@ -249,6 +268,7 @@ class NeonWorker:
 
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
+        reading: asyncio.Task[dict[str, JsonValue]] | None = None
         try:
             saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
@@ -272,26 +292,10 @@ class NeonWorker:
             if cancelled:
                 raise asyncio.CancelledError
             await order.started()
+            run: dict[str, JsonValue] = {"status": "in_progress"}
             while True:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(order.stop.wait(), self.poll_s)
-                try:
-                    run = await transport.get(run_id)
-                except ProviderError as error:
-                    if error.category == "not_found":
-                        # The provider confirms the saved id is gone; settle its reserved cost.
-                        run = {"status": "failed"}
-                        break
-                    if not error.retryable:
-                        raise
-                    log.warning(
-                        "github_reviews.poll_failed",
-                        run_id=run_id,
-                        causes=backend_refusal_causes(error),
-                    )
-                    run = {"status": "in_progress"}  # unknown; a stop must still get through
-                if run.get("status") not in _GOING:
-                    break
                 now = time.monotonic()
                 unreadable = False
                 if now - last_usage_at > self.usage_gap_s:
@@ -313,9 +317,40 @@ class NeonWorker:
                     else None
                 )
                 if why is not None:
+                    if reading is not None:
+                        reading.cancel()
+                        await asyncio.gather(reading, return_exceptions=True)
+                        reading = None
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
                     run = await self._cancel(transport, run_id)
+                    break
+                if reading is None:
+                    reading = asyncio.create_task(_bounded(transport.get(run_id)))
+                    continue
+                if not reading.done():
+                    continue
+                try:
+                    run = reading.result()
+                except ProviderError as error:
+                    if error.category == "not_found":
+                        # The provider confirms the saved id is gone; settle its reserved cost.
+                        run = {"status": "failed"}
+                        break
+                    if not error.retryable:
+                        raise
+                    log.warning(
+                        "github_reviews.poll_failed",
+                        run_id=run_id,
+                        causes=backend_refusal_causes(error),
+                    )
+                    run = {"status": "in_progress"}
+                except TimeoutError:
+                    log.warning("github_reviews.poll_timed_out", run_id=run_id)
+                    run = {"status": "in_progress"}
+                finally:
+                    reading = None
+                if run.get("status") not in _GOING:
                     break
         except asyncio.CancelledError:
             raise
@@ -327,6 +362,9 @@ class NeonWorker:
                 await self._cancel(transport, run_id)
             raise
         finally:
+            if reading is not None:
+                reading.cancel()
+                await asyncio.gather(reading, return_exceptions=True)
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         if not run.get("usage"):
@@ -360,7 +398,10 @@ class NeonWorker:
 
     async def _cancel(self, transport: Transport, run_id: str) -> dict[str, JsonValue]:
         """Cancel, and try again while Google still counts the closed stream as attached."""
-        return await _cancel_run(transport, run_id, poll_s=self.poll_s)
+        try:
+            return await _cancel_run(transport, run_id, poll_s=self.poll_s)
+        except TimeoutError as error:
+            raise CancellationUnconfirmed from error
 
 
 async def clear_provider_resources(
@@ -370,10 +411,13 @@ async def clear_provider_resources(
     assert isinstance(transport, EnvironmentTransport)
     if run_id is not None:
         try:
-            if (await transport.get(run_id)).get("status") in _GOING:
+            if (await _bounded(transport.get(run_id))).get("status") in _GOING:
                 ended = await _cancel_run(transport, run_id, poll_s=poll_s)
                 if ended.get("status") in _GOING:
                     return False
+        except TimeoutError:
+            log.warning("github_reviews.cleanup_read_timed_out", run_id=run_id)
+            return False
         except ProviderError as error:
             if error.category != "not_found":
                 log.warning(
@@ -390,8 +434,11 @@ async def _delete_environment(
 ) -> bool:
     for again in (True, True, False):
         try:
-            await transport.delete_environment(environment)
+            await _bounded(transport.delete_environment(environment))
             return True
+        except TimeoutError:
+            log.warning("github_reviews.sandbox_delete_timed_out", environment=environment)
+            return False
         except ProviderError as error:
             if error.category == "not_found":
                 return True
@@ -408,7 +455,7 @@ async def _delete_environment(
 async def _cancel_run(transport: Transport, run_id: str, *, poll_s: float) -> dict[str, JsonValue]:
     for wait_s in (1, 2, 4, 8, 16):
         try:
-            await transport.cancel(run_id)
+            await _bounded(transport.cancel(run_id))
             break
         except ProviderError as error:
             log.warning(
@@ -416,10 +463,23 @@ async def _cancel_run(transport: Transport, run_id: str, *, poll_s: float) -> di
                 run_id=run_id,
                 causes=backend_refusal_causes(error),
             )
+            try:
+                observed = await _bounded(transport.get(run_id))
+                if observed.get("status") not in _GOING:
+                    return observed
+            except (ProviderError, TimeoutError):
+                pass
             await asyncio.sleep(min(wait_s, poll_s))
     else:
-        await transport.cancel(run_id)
-    return await transport.get(run_id)
+        await _bounded(transport.cancel(run_id))
+    for _ in range(3):
+        try:
+            return await _bounded(transport.get(run_id))
+        except ProviderError as error:
+            if not error.retryable:
+                raise
+            await asyncio.sleep(poll_s)
+    return await _bounded(transport.get(run_id))
 
 
 def _unpaid(error: ProviderError) -> NotStarted:

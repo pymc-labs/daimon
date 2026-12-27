@@ -330,6 +330,116 @@ async def test_a_stop_gets_through_while_google_answers_no_reads(
     assert (answer.outcome, google.cancelled) == ("stopped", ["run-1"]), "it is cancelled at once"
 
 
+@pytest.mark.parametrize("reason", ["stop", "deadline", "budget"])
+async def test_stalled_provider_read_does_not_block_limits(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.2, raising=False)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    if reason == "budget":
+        google.held_streams.add("run-1")
+        google.streams["run-1"] = [{"event_id": "1", "interaction": {"usage": USAGE}}]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_get = google.get
+
+    async def stalled_get(run_id: str) -> dict[str, JsonValue]:
+        entered.set()
+        if not google.cancelled:
+            await release.wait()
+        return await original_get(run_id)
+
+    google.get = stalled_get  # type: ignore[method-assign]
+    given = await order(sm, max_usd="0.10" if reason == "budget" else "5")
+    if reason == "deadline":
+        given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
+    work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(given))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if reason == "stop":
+            given.stop.set()
+        answer = await asyncio.wait_for(work, 0.15)
+        assert (
+            answer.outcome
+            == {"stop": "stopped", "deadline": "timed_out", "budget": "over_budget"}[reason]
+        )
+        assert google.cancelled == ["run-1"]
+    finally:
+        release.set()
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+
+async def test_unconfirmed_cancel_keeps_resources_for_cleanup(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.02)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    release = asyncio.Event()
+
+    async def stalled_cancel(_run_id: str) -> dict[str, JsonValue]:
+        await release.wait()
+        return run("cancelled")
+
+    google.cancel = stalled_cancel  # type: ignore[method-assign]
+    given = await order(sm)
+    given.stop.set()
+    worker = NeonWorker(google, poll_s=0.005)
+    with pytest.raises(workers.CancellationUnconfirmed):
+        await asyncio.wait_for(worker.run(given), 0.2)
+    assert google.deleted_environments == []
+    assert not await asyncio.wait_for(worker.clear("environment-1", "run-1"), 0.2)
+    assert google.deleted_environments == []
+    release.set()
+
+
+@pytest.mark.parametrize("stage", ["create_environment", "upload_archive", "create"])
+async def test_provider_create_calls_have_a_short_bound(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.02)
+    sm, google = committing_sessionmaker, FakeTransport()
+    release = asyncio.Event()
+
+    async def stalled(*_args: object, **_kwargs: object) -> object:
+        await release.wait()
+        raise AssertionError("the provider was released after the bound")
+
+    setattr(google, stage, stalled)
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(NeonWorker(google, poll_s=0.005).run(await order(sm)), 0.2)
+    finally:
+        release.set()
+    assert google.deleted_environments == (
+        [] if stage == "create_environment" else ["environment-1"]
+    )
+
+
+async def test_stalled_stream_open_is_bounded_while_plain_reads_finish(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.02)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [run("in_progress"), run("completed", usage=USAGE, steps=SAID)]
+    release = asyncio.Event()
+
+    async def stalled_stream(*_args: object, **_kwargs: object) -> object:
+        await release.wait()
+        raise AssertionError("the stream was released after the bound")
+
+    google.open_stream = stalled_stream  # type: ignore[method-assign]
+    try:
+        answer = await asyncio.wait_for(NeonWorker(google, poll_s=0.01).run(await order(sm)), 0.2)
+    finally:
+        release.set()
+    assert answer.outcome == "done" and answer.text == "Because."
+
+
 @pytest.mark.parametrize(
     ("status", "cancelled"), [("in_progress", ["run-1"]), ("completed", list[str]())]
 )
