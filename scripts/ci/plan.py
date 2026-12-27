@@ -348,13 +348,9 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 
-def _is_dockerfile(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1]
-    return (
-        name == "Dockerfile"
-        or name.startswith("Dockerfile.")
-        or name.endswith((".Dockerfile", ".dockerfile"))
-    )
+def is_dockerfile_name(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
 
 
 def area(path: str) -> str:
@@ -390,7 +386,7 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
-        if _is_dockerfile(path):
+        if is_dockerfile_name(path):
             suites.add("core")
     if paths is None:
         suites.update(ALL_SUITES)

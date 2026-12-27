@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from scripts.dockerfile_lines import logical_lines
+from scripts.ci.plan import is_dockerfile_name
+from scripts.dockerfile_lines import read_dockerfile
 
 ROOT = Path(__file__).parents[1]
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -18,7 +20,10 @@ UV_PIN = re.compile(
     re.IGNORECASE,
 )
 FROM_LINE = re.compile(r"^\s*(?:ONBUILD\s+)?FROM\s+(.+)$", re.IGNORECASE)
-FROM_VALUE = re.compile(r"\bfrom\s*=\s*(\"[^\"]+\"|'[^']+'|[^,\s]+)", re.IGNORECASE)
+IMAGE_VALUE = r"""("[^"]+"|'[^']+'|[^,\s]+)"""
+COPY_FROM = re.compile(r"--from\s*=\s*" + IMAGE_VALUE, re.IGNORECASE)
+MOUNT_OPTION = re.compile(r"""--mount=(?:[^\s"']|"[^"]*"|'[^']*')+""", re.IGNORECASE)
+VERB = re.compile(r"^\s*(?:ONBUILD\s+)?([a-z]+)\b", re.IGNORECASE)
 STAGE_NAME = re.compile(r"\bAS\s+(\S+)", re.IGNORECASE)
 
 
@@ -32,12 +37,7 @@ def _dockerfiles(root: Path = ROOT) -> tuple[Path, ...]:
     return tuple(
         root / name
         for name in sorted(set(listed))
-        if (root / name).is_file()
-        and (
-            Path(name).name == "Dockerfile"
-            or Path(name).name.startswith("Dockerfile.")
-            or Path(name).name.endswith((".Dockerfile", ".dockerfile"))
-        )
+        if (root / name).is_file() and is_dockerfile_name(name)
     )
 
 
@@ -60,7 +60,19 @@ def _image_sources(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
                 sources.append(args[0])
                 if name := STAGE_NAME.search(from_line[1]):
                     stage = name[1]
-        sources.extend(match[1].strip("\"'") for match in FROM_VALUE.finditer(line))
+        if verb := VERB.match(line):
+            if verb[1].upper() in {"COPY", "ADD"}:
+                sources.extend(match[1].strip("\"'") for match in COPY_FROM.finditer(line))
+            elif verb[1].upper() == "RUN":
+                for mount in MOUNT_OPTION.finditer(line):
+                    options = shlex.shlex(mount[0].partition("=")[2], posix=True)
+                    options.whitespace = ","
+                    options.whitespace_split = True
+                    options.commenters = ""
+                    for option in options:
+                        name, separator, value = option.partition("=")
+                        if separator and name.lower() == "from":
+                            sources.append(value)
         images.extend(
             (number, source)
             for source in sources
@@ -77,12 +89,18 @@ def _problems(paths: tuple[Path, ...]) -> list[str]:
     problems: list[str] = []
     uv_images: list[tuple[Path, int, str, str]] = []
     for path in paths:
-        lines = logical_lines(path)
+        directives, lines = read_dockerfile(path)
+        for number, key, value in directives:
+            if key == "syntax" and not IMAGE_DIGEST.search(value):
+                problems.append(f"{path}:{number}: syntax image has no digest: {value}")
+            elif key == "escape":
+                problems.append(f"{path}:{number}: escape directive is not supported")
         for number, source in _image_sources(lines):
             where = f"{path}:{number}:"
             if not IMAGE_DIGEST.search(source):
                 problems.append(f"{where} image source has no digest: {source}")
-        for number, line in lines:
+        uv_lines = lines + [(number, value) for number, key, value in directives if key == "syntax"]
+        for number, line in uv_lines:
             for mention in UV_MENTION.finditer(line):
                 pin = UV_PIN.match(line, mention.end())
                 if pin is None:
@@ -116,11 +134,15 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
     (tmp_path / "new.Dockerfile").touch()
     (tmp_path / "new.dockerfile").touch()
     (tmp_path / "Dockerfile.dev").touch()
+    (tmp_path / "dockerfile").touch()
+    (tmp_path / "dockerfile.dev").touch()
     (tmp_path / "ignored.dockerfile").touch()
     (tmp_path / ".gitignore").write_text("ignored.dockerfile\n")
     assert _dockerfiles(tmp_path) == (
         tmp_path / "Dockerfile",
         tmp_path / "Dockerfile.dev",
+        tmp_path / "dockerfile",
+        tmp_path / "dockerfile.dev",
         tmp_path / "new.Dockerfile",
         tmp_path / "new.dockerfile",
     )
@@ -155,7 +177,9 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
         ("FROM --platform=$BUILDPLATFORM\\\n  python:3.12-slim", "python:3.12-slim"),
         ("COPY --chmod=755\\\n  --from=alpine:3 /x /x", "alpine:3"),
         ("ONBUILD COPY --from=alpine:3 /x /x", "alpine:3"),
+        ("ADD --from=alpine:3 /x /x", "alpine:3"),
         ("ONBUILD RUN --mount=type=bind,from=alpine:3,source=/x,target=/x echo ok", "alpine:3"),
+        ("RUN --mount=from=alpine:3 echo ok", "alpine:3"),
         (
             'RUN --mount=type=bind,source="/a b",from=alpine:3,target=/x echo ok',
             "alpine:3",
@@ -209,5 +233,59 @@ def test_comment_naming_uv_image_is_not_an_image_reference(tmp_path: Path) -> No
     dockerfile.write_text(
         "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
         "# ghcr.io/astral-sh/uv:0.14.0 is a comment\n"
+    )
+    assert not (problems := _problems((dockerfile,))), problems
+
+
+@pytest.mark.parametrize(
+    ("directive", "expected"),
+    [
+        ("# syntax=docker/dockerfile:1", "docker/dockerfile:1"),
+        ("# escape=", "escape directive"),
+    ],
+)
+def test_unpinned_or_unsupported_leading_directive_is_reported(
+    tmp_path: Path, directive: str, expected: str
+) -> None:
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        directive + "\nCOPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
+    )
+    report = "\n".join(_problems((dockerfile,)))
+    assert f"{dockerfile}:1:" in report
+    assert expected in report
+
+
+def test_pinned_syntax_directive_is_accepted(tmp_path: Path) -> None:
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "# syntax=docker/dockerfile:1@sha256:" + "a" * 64 + "\n"
+        "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
+    )
+    assert not (problems := _problems((dockerfile,))), problems
+
+
+@pytest.mark.parametrize(
+    "shell_command",
+    ["RUN echo mail-from=foo", "RUN git format-patch --from=alice"],
+)
+def test_shell_from_values_are_not_images(tmp_path: Path, shell_command: str) -> None:
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:"
+        + "b" * 64
+        + " /uv /uv\n"
+        + shell_command
+        + "\n"
+    )
+    assert not (problems := _problems((dockerfile,))), problems
+
+
+def test_from_text_inside_a_quoted_mount_option_is_not_an_image(tmp_path: Path) -> None:
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM python:3.12-slim@sha256:" + "a" * 64 + " AS builder\n"
+        "COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:" + "b" * 64 + " /uv /uv\n"
+        'RUN --mount=type=bind,source="/a,from=foo",from=builder,target=/x echo ok\n'
     )
     assert not (problems := _problems((dockerfile,))), problems

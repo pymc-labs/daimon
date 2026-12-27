@@ -129,14 +129,7 @@ def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
         check=True,
     ).stdout.splitlines()
     dockerfiles = {
-        path
-        for path in listed
-        if (_ROOT / path).is_file()
-        and (
-            Path(path).name == "Dockerfile"
-            or Path(path).name.startswith("Dockerfile.")
-            or Path(path).name.endswith((".Dockerfile", ".dockerfile"))
-        )
+        path for path in listed if (_ROOT / path).is_file() and plan.is_dockerfile_name(path)
     }
     assert dockerfiles and "Dockerfile" in dockerfiles
     for path in sorted(dockerfiles):
@@ -150,7 +143,15 @@ def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
         assert plan.plan_deploy([path]) == plan.plan_deploy([sibling]), path
 
 
-@pytest.mark.parametrize("path", ["apps/harness/Dockerfile.dev", "web/Dockerfile"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/harness/Dockerfile.dev",
+        "apps/harness/dockerfile",
+        "apps/harness/dockerfile.dev",
+        "web/Dockerfile",
+    ],
+)
 def test_new_dockerfile_names_run_the_image_source_contract(path: str) -> None:
     suites, _ = _tests([path])
     assert "core" in suites
