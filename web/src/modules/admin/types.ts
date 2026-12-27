@@ -59,27 +59,20 @@ export type Access = {
   others: number
 }
 
-export type Providers = {
-  offered: { id: string; label: string }[]
-  allowed: string[]
-  /** Whether the list follows the deployment default (`default_enabled_backends`). */
-  followed: boolean
-  /** The harness's current models and the ones offered (null: every model); null when it lists none. */
-  /** `allowed` is the admin's list as saved: model ids and `*` patterns; null offers every model. */
-  selfhosted: { models: { id: string; label: string; group: string }[]; allowed: string[] | null } | null
-}
+/** The harness's current models and the admin's list as saved: model ids and `*` patterns;
+ * null offers every model. */
+export type SelfHostedModels = { models: { id: string; label: string; group: string }[]; allowed: string[] | null }
 
 export type WorkspaceSettings = {
   default_agent: string
   access: Access
-  /** Null where choosing providers is switched off. */
-  providers: Providers | null
+  /** Null where the workspace has no self-hosted models. */
+  selfhosted_models: SelfHostedModels | null
 }
 
 export type SettingsPatch = {
   default_agent?: string
   invokers?: { everyone: boolean; people: string[] }
-  providers?: string[] | "default"
   selfhosted_models?: string[] | "all"
 }
 
