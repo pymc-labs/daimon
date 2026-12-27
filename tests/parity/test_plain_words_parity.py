@@ -9,8 +9,8 @@ from __future__ import annotations
 import anthropic
 import httpx
 import pytest
+from daimon.adapters.discord import credential_repo_bind as discord_repo_bind
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
-from daimon.adapters.discord.agent_setup import authz as discord_authz
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.errors import error_lines as discord_error_lines
 from daimon.adapters.slack import agent_policy as slack_policy
@@ -59,7 +59,6 @@ TEAMS_CODING_TOOLS = (
 def test_starting_agent_refusal_is_the_same_everywhere() -> None:
     assert {
         slack_policy.MANAGED_AGENT_MESSAGE,
-        discord_authz._SYSTEM_AGENT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         discord_add_skill.BUILT_IN_MESSAGE,
         teams_add_skill.BUILT_IN,
     } == {STARTING}
@@ -68,11 +67,11 @@ def test_starting_agent_refusal_is_the_same_everywhere() -> None:
 def test_shared_agent_refusals_are_the_same_everywhere() -> None:
     assert {
         slack_policy.SHARED_AGENT_MESSAGE,
-        discord_authz._SHARED_AGENT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         teams_requests._SHARED_AGENT,  # pyright: ignore[reportPrivateUsage]
     } == {SHARED}
     assert {
         slack_policy.SHARED_AGENT_SKILLS_MESSAGE,
+        discord_repo_bind._SHARED_AGENT_SKILLS_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         teams_requests._SHARED_AGENT_SKILLS,  # pyright: ignore[reportPrivateUsage]
     } == {SHARED_SKILLS}
 

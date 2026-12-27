@@ -5,12 +5,11 @@ This module holds the shell halves of the chat-initiated repo bind: the
 click-time gate below, and the clone-credential resolution the write itself
 needs (`resolve_repo_binding_credential`).
 
-`refuse_if_shared_and_not_admin_for_request` re-derives the panel gate's
-(`refuse_if_shared_and_not_admin`) decision from primitives rather than
-reusing it: a `credential_requests` row carries only a derived agent uuid,
-not the roster-entry value the panel gate expects, so there is nothing to
-hand it. The branch ORDER below is load-bearing and mirrors the panel
-gate's order exactly — reordering it changes who can bind a repo to what.
+`refuse_if_shared_and_not_admin_for_request` checks the live interaction
+against the request's tenant and operation. A `credential_requests` row
+carries a derived agent uuid, which this gate resolves before it reads
+the agent's current reachability. The branch order is load-bearing:
+reordering it changes who can bind a repo to what.
 
 The gate is called from two different response states and must work
 correctly from both:
@@ -151,29 +150,19 @@ async def refuse_if_shared_and_not_admin_for_request(
        before any database read. This ordering is what keeps an admin able
        to bind a repo to the seeded agent — the first-run onboarding step
        this whole path exists to enable.
-    3. Resolve the MA agent the row's derived uuid points at. No match ->
-       refuse, fail closed (the agent may have been archived or deleted
-       since the row was minted).
-    4. The resolved agent is defaults-managed
-       (`metadata.get(MA_METADATA_KEY_MANAGED) == "true"`) -> refuse; it
-       belongs to the deployment and every member of the install shares it.
-    5. Otherwise, read reachability fresh from the database and refuse when
-       the agent currently resolves for some channel or the workspace outside
-       the channels the clicker administers.
-    6. Otherwise allow.
-
-    Steps 2, 4, and 5 are `refuse_if_shared_and_not_admin`'s steps 2, 3, and
-    4 in the same order, driven off primitives instead of a roster entry.
-
-    The two shared-agent refusals (4 and 5) carry the same message on
-    purpose, exactly as in the panel gate: which limb fired is not
-    actionable, and the fix is the same either way — ask an admin, or bind
-    to a private agent instead.
+    3. A delegated skills admin -> allow a skill-repo connection.
+    4. A repo bind by anyone else -> refuse with the platform-admin message.
+    5. For a skill-repo connection, resolve the MA agent the row's derived
+       uuid points at. No match -> refuse, fail closed (the agent may have
+       been archived or deleted since the row was minted).
+    6. Read the managed flag and current reachability, then apply the shared
+       operation policy. A managed or otherwise restricted target -> refuse
+       with the skill-repo message; otherwise allow.
 
     This function never acks the interaction — see the module docstring.
-    Steps 4-6's decision itself is `daimon.core.operation_policy.decide_operation`'s
-    (`"repo_bind"`); steps 1-3 stay here because they are identity and
-    existence checks, not policy.
+    The skill-repo decision itself comes from
+    `daimon.core.operation_policy.decide_operation`; the identity and
+    existence checks stay here.
     """
     if interaction.guild_id is None or (
         derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id)) != tenant_id
