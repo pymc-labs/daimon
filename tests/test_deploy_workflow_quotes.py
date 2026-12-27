@@ -89,7 +89,17 @@ def _unquoted_ssh_matches(text: str) -> list[re.Match[str]]:
             else:
                 match = _SSH.match(text, index)
                 prefix = _TIMEOUT_PREFIX.sub("", text[command_start:index].strip()).strip()
-                if match and prefix in {"", "if", "then", "do", "else", "elif", "!"}:
+                if match and prefix in {
+                    "",
+                    "if",
+                    "then",
+                    "until",
+                    "while",
+                    "do",
+                    "else",
+                    "elif",
+                    "!",
+                }:
                     matches.append(match)
                     index = match.end()
                     continue
@@ -159,8 +169,8 @@ def test_deploy_workflow_remote_scripts() -> None:
     scripts = 0
     for workflow in sorted((*_WORKFLOWS.glob("*.yml"), *_WORKFLOWS.glob("*.yaml"))):
         scripts += _check_workflow(workflow.name, workflow.read_text())
-    # deploy.yml's smoke turn, settle wait and defaults check; on_vm.sh quotes the rest.
-    assert scripts == 3, f"expected exactly 3 remote scripts, found {scripts}"
+    # deploy.yml's smoke turn and defaults check; on_vm.sh quotes the rest.
+    assert scripts == 2, f"expected exactly 2 remote scripts, found {scripts}"
 
 
 def test_self_hosting_workflow_uses_placeholder_configuration() -> None:
