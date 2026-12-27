@@ -156,6 +156,8 @@ All `/v0/*` calls require bearer authentication. `POST /v0/turns` normally retur
 SSE, or `202 {"accepted":true,"turn_id":"..."}` when the caller requests
 `Accept: application/json`. Poll `/v0/sessions/{id}/events?after_seq=N` for all
 subsequent records until `turn_ended`; polling also recovers a dropped stream.
+With `&wait_s=N` (up to 5, capability `events_wait`), a read that finds nothing while a
+turn runs answers at the next record or after N seconds.
 Sequence numbers are per session and strictly increase. Repeating a key with
 the same request replays records; conflicting key/turn payloads return 409.
 Only one turn runs per session.
@@ -284,6 +286,7 @@ when the provider reported none, its estimate.
 | Variable | Purpose |
 | --- | --- |
 | `HARNESS_POOL_MAX_RUNNING` | Containers at once (default 4); an idle one is evicted, else 503 `pool_full` |
+| `HARNESS_POOL_SPARE` | Containers kept started for new conversations (1; 0 is off); see below |
 | `HARNESS_POOL_IDLE_S` | Idle seconds before removal (900) |
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | Per-container limits (2048, 1, 512) |
 | `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
@@ -292,6 +295,12 @@ when the provider reported none, its estimate.
 | `HARNESS_DAIMON_MCP_URL` | Optional pin of Daimon's own MCP address, passed to every container |
 | `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
 | `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
+
+A spare starts under a random key, with its own volume, token and socket like any
+container, and holds no conversation's data. A new conversation takes it for good:
+the manager writes `homes/<conversation key>`, holding the spare's key, on both of
+its volumes before the first call goes in. Spares fill free places only, up to
+`HARNESS_POOL_MAX_RUNNING` less one, and give way to a conversation that needs one.
 
 Each container sets `HARNESS_CHECKPOINT_DIR` (checkpoints as files; setting it
 with the Blob variables is refused) and `HARNESS_EGRESS_SOCKET`, which starts a

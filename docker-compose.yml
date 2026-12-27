@@ -236,6 +236,7 @@ services:
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
       HARNESS_DEFAULT_PROVIDER: ${HARNESS_DEFAULT_PROVIDER:-}
       HARNESS_POOL_MAX_RUNNING: ${HARNESS_POOL_MAX_RUNNING:-4}
+      HARNESS_POOL_SPARE: ${HARNESS_POOL_SPARE:-1}
       # Comma-separated host:port pairs a conversation may reach beyond public addresses.
       HARNESS_POOL_EGRESS_ALLOW: ${HARNESS_POOL_EGRESS_ALLOW:-}
     volumes:
