@@ -71,6 +71,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import auth_identity
@@ -836,6 +837,7 @@ async def test_a_private_job_lists_the_skill_loader_where_it_has_skills_to_load(
         _chat(
             monkeypatch, tenant_id, account, grant,
             routine_id=str(routine_id), execution_id=str(execution),
+            routine_started_private=private,
         )  # fmt: skip
         async with Client(mcp) as client:
             listed = {t.name for t in await client.list_tools()}
@@ -858,13 +860,79 @@ async def test_a_private_job_calls_no_tool_off_its_list_whatever_started_it(
     routine_id, execution = await _routine_of(sessionmaker, tenant_id, private=private)
     run = auth_identity(
         account, tenant_id, role=Role.USER, platform="discord", chat_agent_id=uuid.uuid4(),
-        routine_id=routine_id, execution_id=execution,
+        routine_id=routine_id, execution_id=execution, routine_started_private=private,
     )  # fmt: skip
     for tool in ("report_routine_problem", "memory_create", "search_tools", "call_tool"):
         assert await _gate(sessionmaker, run, tool) == (ONLY_TO_OWNER if private else "ran"), tool
     assert await _gate(sessionmaker, run, "where_am_i") == "ran"
     expired = replace(run, execution_id=uuid.uuid4())
-    assert await _gate(sessionmaker, expired, "where_am_i") == RUN_UNAVAILABLE
+    assert await _gate(sessionmaker, expired, "where_am_i") == (
+        RUN_UNAVAILABLE if private else "ran"
+    )
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared-start", "private-start"])
+@pytest.mark.parametrize("change", ["edited", "deleted", "kind"])
+async def test_a_routine_keeps_its_starting_kind_after_a_change(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    private: bool,
+    change: str,
+) -> None:
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    routine_id, execution = await _routine_of(sessionmaker, tenant_id, private=private)
+    run = auth_identity(
+        account, tenant_id, role=Role.USER, platform="discord", chat_agent_id=uuid.uuid4(),
+        routine_id=routine_id, execution_id=execution, routine_started_private=private,
+    )  # fmt: skip
+    async with sessionmaker() as session, session.begin():
+        if change == "edited":
+            await session.execute(
+                text("UPDATE routines SET trigger_message = 'Edited' WHERE id = :id"),
+                {"id": routine_id},
+            )
+        elif change == "deleted":
+            await session.execute(text("DELETE FROM routines WHERE id = :id"), {"id": routine_id})
+        else:
+            await set_routine_private(session, routine_id, private=not private)
+    assert await _gate(sessionmaker, run, "where_am_i") == (RUN_UNAVAILABLE if private else "ran")
+    assert await _gate(sessionmaker, run, "send_message") == (
+        RUN_UNAVAILABLE if private else "ran"
+    ), "a shared run keeps its message tool"
+    mcp = await _app(sessionmaker)
+    _chat(
+        monkeypatch, tenant_id, account, "grant-a",
+        routine_id=str(routine_id), execution_id=str(execution),
+        routine_started_private=private,
+    )  # fmt: skip
+    async with Client(mcp) as client:
+        listed = {tool.name for tool in await client.list_tools()}
+    assert bool(listed) is not private
+
+
+@pytest.mark.parametrize("change", ["unchanged", "edited", "private", "deleted"])
+async def test_an_older_routine_credential_needs_an_unchanged_shared_row(
+    sessionmaker: async_sessionmaker[AsyncSession], change: str
+) -> None:
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    routine_id, execution = await _routine_of(sessionmaker, tenant_id, private=False)
+    run = auth_identity(
+        account, tenant_id, role=Role.USER, platform="discord", chat_agent_id=uuid.uuid4(),
+        routine_id=routine_id, execution_id=execution,
+    )  # fmt: skip
+    async with sessionmaker() as session, session.begin():
+        if change == "edited":
+            await session.execute(
+                text("UPDATE routines SET trigger_message = 'Edited' WHERE id = :id"),
+                {"id": routine_id},
+            )
+        elif change == "private":
+            await set_routine_private(session, routine_id)
+        elif change == "deleted":
+            await session.execute(text("DELETE FROM routines WHERE id = :id"), {"id": routine_id})
+    assert await _gate(sessionmaker, run, "where_am_i") == (
+        "ran" if change == "unchanged" else RUN_UNAVAILABLE
+    )
 
 
 async def test_the_loader_serves_only_the_calling_sessions_skills(

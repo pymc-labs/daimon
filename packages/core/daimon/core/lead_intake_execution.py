@@ -23,6 +23,18 @@ def lane_grant(run_id: UUID, lane: str) -> UUID:
 current_intake_execution: ContextVar[tuple[UUID, UUID] | None] = ContextVar(
     "lead_intake_execution", default=None
 )
+current_routine_start_private: ContextVar[bool | None] = ContextVar(
+    "routine_start_private", default=None
+)
+
+
+def routine_start_private(execution: tuple[UUID, UUID] | None) -> bool | None:
+    """The scheduler's starting kind, only for this exact routine fire."""
+    return (
+        current_routine_start_private.get()
+        if execution is not None and execution == current_routine_fire()
+        else None
+    )
 
 
 def current_routine_fire() -> tuple[UUID, UUID] | None:

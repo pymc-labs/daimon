@@ -43,6 +43,11 @@ ONLY_TO_OWNER: Final = (
     "This is a private job: it reports only to its owner. To send to other people, its owner "
     "can say 'make it a shared job'; it then stops reading their mail and closed rooms."
 )
+NEEDS_OWNER_YES: Final = (
+    "This connection needs the owner's yes before this private job can use it. "
+    "Ask the owner to open it in a private chat with Daimon and say yes once, "
+    "then run the job again."
+)
 
 
 def private_tools(*, builtins: bool) -> StepTools:
@@ -93,6 +98,7 @@ def tools_digest(settings: Settings | None) -> str:
 
 __all__ = [
     "ONLY_TO_OWNER",
+    "NEEDS_OWNER_YES",
     "PRIVATE_DAIMON_TOOLS",
     "attached_reads",
     "private_tools",

@@ -10,6 +10,7 @@ A1 exact-claim-set assertion, and store-row-readable verification.
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import uuid
 from dataclasses import replace
@@ -30,6 +31,7 @@ from daimon.core.mcp_auth import (
     coding_key_ttl_days,
     coding_token_channel,
     mint_agent_mcp_token,
+    mint_chat_mcp_token,
     mint_cli_mcp_token,
     mint_jwt,
     mint_operator_mcp_token,
@@ -1075,6 +1077,12 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
     assert not admitted(signed({**claims, start_kind: 1}))
     assert not admitted(signed({**claims, start_kind: False, "other_claim": True}))
     assert not admitted(signed({k: v for k, v in claims.items() if k != "execution_id"}))
+    original = pyjwt.encode({**claims, start_kind: False}, secret, algorithm="HS256")
+    changed = pyjwt.encode({**claims, start_kind: True}, secret, algorithm="HS256")
+    original_parts, changed_parts = original.split("."), changed.split(".")
+    altered = ".".join((original_parts[0], changed_parts[1], original_parts[2]))
+    with pytest.raises(pyjwt.InvalidSignatureError):
+        pyjwt.decode(altered, secret, algorithms=["HS256"], options=_NO_EXP)
 
     other = await mint(surface="provider_turn")
     other_row = await get_mcp_token(db_session, jti=uuid.UUID(other["jti"]))
@@ -1082,6 +1090,43 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
     assert not registered_agent_claims_match(
         other_row, signed({**other, start_kind: False}), now=now, chat_execution=True
     )
+
+    from daimon.core.lead_intake_execution import (
+        current_intake_execution,
+        current_routine_start_private,
+    )
+
+    for private in (False, True):
+        fire_token = current_intake_execution.set(fire)
+        kind_token = current_routine_start_private.set(private)
+        try:
+            provider = await mint(surface="provider_turn", routine_fire=fire)
+            vault_token, _, _ = await mint_chat_mcp_token(
+                db_session, account_id=account_id, agent_id=uuid.uuid4(), secret=secret,
+                now=now, chat_session_id="routine-session", routine_execution=fire,
+            )  # fmt: skip
+        finally:
+            current_routine_start_private.reset(kind_token)
+            current_intake_execution.reset(fire_token)
+        vault = pyjwt.decode(vault_token, secret, algorithms=["HS256"], options=_NO_EXP)
+        assert provider[start_kind] is private
+        assert vault[start_kind] is private
+
+
+def test_every_production_routine_grant_binds_its_starting_kind() -> None:
+    """Both credential minters read the fire context; every production binder must set it."""
+    root = Path(__file__).resolve().parents[1] / "daimon" / "core"
+    found: list[str] = []
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id not in {"bind_routine_execution", "routine_execution"}:
+                continue
+            found.append(f"{path.relative_to(root)}:{node.lineno}")
+            assert any(k.arg == "started_private" for k in node.keywords), found[-1]
+    assert found, "a production routine grant was found"
 
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:

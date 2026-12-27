@@ -88,11 +88,19 @@ async def _routine_place(
 
 
 async def routine_privacy(runtime: McpRuntime, auth: AuthIdentity) -> bool | None:
-    """A live routine's verified private fact, or None when its place is gone."""
+    """The signed starting kind, or None when an unverified run must be refused."""
     if auth.routine_id is None:
         return False
+    if auth.routine_started_private is False:
+        return False
     place = await call_place(runtime, auth)
-    return place.private_job if place.known else None
+    if not place.known:
+        return None
+    if auth.routine_started_private is True:
+        return True if place.private_job else None
+    # Older credentials have no claim: nobody could save a private job before this
+    # code was live, but the gate does not infer shared from an edited or missing row.
+    return False if not place.private_job else None
 
 
 async def web_origin(

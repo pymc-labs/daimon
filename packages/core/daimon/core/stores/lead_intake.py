@@ -49,6 +49,7 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
+    current_routine_start_private,
     lane_grant,
 )
 from daimon.core.stores.identity import find_platform_principal
@@ -1134,6 +1135,7 @@ async def bind_routine_execution(
     *,
     lifetime_s: float,
     revision: RevisionReader | None = None,
+    started_private: bool | None = None,
 ) -> AsyncIterator[None]:
     """Issue a known grant and bind it to the turn. Its caller owns retirement. `revision`
     reads the routine's revision in the transaction that writes the grant: one connection, and
@@ -1150,9 +1152,11 @@ async def bind_routine_execution(
             )
         )
     token = current_intake_execution.set((routine_id, execution_id))
+    private_token = current_routine_start_private.set(started_private)
     try:
         yield
     finally:
+        current_routine_start_private.reset(private_token)
         current_intake_execution.reset(token)
 
 
@@ -1177,6 +1181,7 @@ async def routine_execution(
     *,
     lifetime_s: float,
     revision: RevisionReader | None = None,
+    started_private: bool | None = None,
 ) -> AsyncIterator[None]:
     """A standalone routine grant. Dispatched fires retire it with their outcome."""
     identity = uuid4()
@@ -1189,6 +1194,7 @@ async def routine_execution(
             identity,
             lifetime_s=lifetime_s,
             revision=revision,
+            started_private=started_private,
         ):
             yield
         completed = True

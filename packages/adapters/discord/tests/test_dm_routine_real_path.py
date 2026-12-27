@@ -5,17 +5,18 @@ and Discord."""
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.sessions.beta_managed_agents_agent_mcp_tool_use_event import (
@@ -1137,7 +1138,9 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
         revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
         return replace(admission, backend_revision=revision, backend_revision_origin="agent")
 
-    monkeypatch.setattr(direct_messages, "admit", native_admit)
+    monkeypatch.setattr(
+        direct_messages, "admit", native_admit
+    )  # patch-ok: the real admission runs; only its backend revision changes because this MA harness has no native agent
     row = await _routine_row(harness)
     await harness.fire(row)
     assert opened == []
@@ -2344,13 +2347,27 @@ async def _private_row(harness: Harness) -> RoutineRow:
 
 
 async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness: Harness):
-    """The digest was recorded by this test on the release before private jobs."""
+    """A readable record of the shared session before private jobs."""
     _bash_agent(harness)
     reply = await harness.routine()
-    held = json.dumps(_session_arrays(harness, reply.session_id), sort_keys=True)
-    assert hashlib.sha256(held.encode()).hexdigest() == (
-        "099c681ba1fd7e07c13740841350d23b507b83b54fbeab143618968ca36ce9a7"
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "shared-routine-session.json").read_text()
     )
+    assert _session_arrays(harness, reply.session_id) == expected
+    assert _routine_credential_kinds(harness, reply.session_id) == {False}
+
+
+def _routine_credential_kinds(harness: Harness, session_id: str) -> set[bool]:
+    return {
+        jwt.decode(
+            harness.upstream.crypto.decrypt(harness.upstream.encrypted_tokens[credential["id"]]),
+            b"t" * 32,
+            algorithms=["HS256"],
+        )["routine_started_private"]
+        for vault in harness.upstream.state.sessions[session_id].vault_ids
+        for credential in harness.upstream.credentials[vault].values()
+        if credential["metadata"].get("daimon_routine_execution")
+    }
 
 
 @pytest.mark.parametrize("rebuilt", [False, True], ids=["first-session", "rebuilt-session"])
@@ -2388,6 +2405,7 @@ async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
     assert after is not None and after.last_error is None, after
     assert after.last_result_tail == "private answer"
     assert len(upstream.state.sessions) == (2 if rebuilt else 1)
+    assert _routine_credential_kinds(harness, next(iter(upstream.state.sessions))) == {True}
 
     allowed = private_tools(builtins=True).tool_allowlist
     assert allowed is not None
@@ -2481,7 +2499,9 @@ async def test_a_private_job_is_told_only_of_the_attached_server(
         async def offline_open(token: str, user_id: str) -> str:
             return await open_discord_dm(token, user_id, transport=httpx.MockTransport(_opened()))
 
-        monkeypatch.setattr("daimon.adapters.scheduler.main.open_discord_dm", offline_open)
+        monkeypatch.setattr(
+            "daimon.adapters.scheduler.main.open_discord_dm", offline_open
+        )  # patch-ok: the scheduler factory binds this opener by module name; the wrapper calls the real opener at an offline HTTP edge
     harness.settings, harness.deps = settings, replace(harness.deps, settings=settings)
     server = FakeServer([listed_tool("summary", reads=True)])
     for name in ("docs",) if private else ("docs", "library"):
@@ -2528,6 +2548,10 @@ async def test_a_private_job_is_told_only_of_the_attached_server(
                 db, tenant_id=harness.tenant.id, target=FeatureTarget("workspace"), key="spaces",
                 value="on", set_by=None, surface="cli",
             )  # fmt: skip
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, target=FeatureTarget("workspace"),
+                key="self_knowledge", value="on", set_by=None, surface="cli",
+            )  # fmt: skip
         async with harness.factory() as db:
             shares = await list_shares(db, tenant_id=harness.tenant.id)
             assert any(s.connection_id == records.id for s in shares), shares
@@ -2558,6 +2582,9 @@ async def test_a_private_job_is_told_only_of_the_attached_server(
     sent = json.dumps(harness.upstream.events(sid, "user.message"))
     told = "records" if private else "docs, library, private_a, private_b and slack"
     assert f"You have {told}: use_tool" in sent, sent.partition("<connections>")[2][:200] or sent
+    if private:
+        assert "read_daimon_docs" in sent and "what_can_i_use" in sent
+        assert "search_tools finds" not in sent and "with call_tool" not in sent
     assert harness.upstream.message_titles[-1] is not None
     if private:
         assert harness.upstream.message_titles[-1].get("records") == {"summary": "Read records"}

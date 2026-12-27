@@ -51,6 +51,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
+from daimon.core.private_job import NEEDS_OWNER_YES
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import connection_approvals, mux_state
 from daimon.core.stores import connections as store
@@ -484,11 +485,21 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
         assert row is not None
         began = await revision_now(session, row)
     async with routine_execution(
-        scene.sessions, tenant.id, routine, lifetime_s=60, revision=revision_of(began)
+        scene.sessions,
+        tenant.id,
+        routine,
+        lifetime_s=60,
+        revision=revision_of(began),
+        started_private=row.private,
     ):
         grant = current_intake_execution.get()
         assert grant is not None
-        yield scene.turns.auth(routine_id=routine, execution_id=grant[1], is_chat_execution=True)
+        yield scene.turns.auth(
+            routine_id=routine,
+            execution_id=grant[1],
+            is_chat_execution=True,
+            routine_started_private=row.private,
+        )
 
 
 async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
@@ -590,8 +601,11 @@ async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
         assert found.sources == []
         shown = await scene.call("what_can_i_use", identity=run)
         assert "tracker" not in shown.lower() and "wait" not in shown.lower(), shown
-        with pytest.raises(ToolError, match="This is a private job"):
+        with pytest.raises(ToolError) as refused:
             await scene.call("use_tool", READ, identity=run)
+        assert str(refused.value) == (
+            NEEDS_OWNER_YES if destination == "dm" else connection_use.ONLY_TO_OWNER
+        )
     async with scene.sessions() as session:
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
     assert scene.server.called == []

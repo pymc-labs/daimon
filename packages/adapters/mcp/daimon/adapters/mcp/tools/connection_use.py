@@ -39,7 +39,7 @@ from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_use
+from daimon.core.private_job import NEEDS_OWNER_YES, ONLY_TO_OWNER, attached_reads, private_use
 from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
@@ -109,6 +109,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
+    before_private = use
     policy, listed = runtime.settings.tool_safety, None
     # The same verified place decided the run's private fact and its revision.
     private = asking.turn.place.private_job
@@ -138,6 +139,15 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
 
     async def by_name(wanted: str) -> Connection | Refused:
         # A private run may refuse a name, but must never leave a first-use ask for anyone.
+        if private:
+            waiting = before_private.named(wanted)
+            if (
+                isinstance(waiting, Reach)
+                and waiting.needs_yes
+                and asking.turn.place.kind == "dm"
+                and attached.get(waiting.connection.signed_server or "")
+            ):
+                return Refused(NEEDS_OWNER_YES)
         found = (
             use.find(wanted)
             if private

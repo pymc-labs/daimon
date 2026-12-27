@@ -858,6 +858,7 @@ async def _run_admitted_dm_turn(
             web=prepared.admission.web,
             features=prepared.admission.features,
             daimon_tools=prepared.admission.toolset.daimon_tools,
+            private=origin == "routine" and dm_private_run.get(),
         )
         user_message = f"{controls}\n{prompt}"
 
