@@ -694,6 +694,60 @@ async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World
     assert "failed" in world.github.comments[100]
 
 
+@pytest.mark.parametrize("prior_cost", [Decimal(0), Decimal("0.005")])
+async def test_lost_preparation_saves_retryable_notice_without_changing_cost(
+    world: World, prior_cost: Decimal
+) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    world.github.comments[100] = "Working"
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(db, ask_id, owner=owner, status_comment_id=100)
+        if prior_cost:
+            assert await store.mark_create_sent(db, ask_id, owner=owner, needs_environment=False)
+            assert await store.record_run(
+                db,
+                ask_id,
+                tenant_id=world.tenant_id,
+                owner=owner,
+                run=RunCost(
+                    step="review",
+                    provider="gemini",
+                    model="gemini-4-neon",
+                    native_id="plain:one",
+                    outcome="done",
+                    cost_usd=prior_cost,
+                ),
+            )
+    world.now += store.LEASE + timedelta(seconds=1)
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now)
+    row = await world.row(ask_id)
+    assert (row.state, row.delivery_kind, row.cost_usd) == ("delivering", "notice", prior_cost)
+    del world.github.comments[100]
+    world.github.fail_comments = 1
+    runner = world.runner(Model([]))
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "delivering", "a failed post stays saved"
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", prior_cost)
+    assert "failed on our side" in world.github.comments[100]
+    assert f"<!-- daimon-ask:{ask_id} -->" in world.github.comments[100]
+
+
 async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
@@ -738,7 +792,10 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     row = await world.row(ask_id)
     assert row.cost_usd == Decimal("0.005") and not row.cost_estimated
-    assert row.state == "failed"
+    assert row.state == "delivering" and row.delivery_kind == "notice"
+    await world.drain(world.runner(Model([])))
+    assert (await world.row(ask_id)).state == "failed"
+    assert "failed on our side" in world.github.comments[100]
 
 
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
@@ -895,6 +952,7 @@ async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
 
 @pytest.mark.parametrize("reason", ["stop", "budget"])
 async def test_slow_status_edit_does_not_hold_run_controls(world: World, reason: str) -> None:
+    world.now = datetime.now(UTC)
     ask_id = await world.ask()
     world.github.comments[100] = "Working"
     async with world.sm.begin() as db:
@@ -2172,7 +2230,7 @@ async def test_stopping_a_missing_provider_run_settles_and_says_stopped(world: W
     assert "Stopped" in world.github.comments[100]
 
 
-async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None:
+async def test_failed_cleanup_stays_pending_until_confirmed(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
     async with world.sm.begin() as db:
@@ -2195,6 +2253,9 @@ async def test_failed_cleanup_stays_queued_until_confirmed(world: World) -> None
     runner = world.runner(model)
     await world.drain(runner)
     assert (await world.row(ask_id)).cleanup_pending
+    await world.drain(runner)
+    assert (await world.row(ask_id)).cleanup_pending
+    assert model.cleared == [("e", None)]
     model.clear_ok = True
     await world.drain(runner)
     assert not (await world.row(ask_id)).cleanup_pending

@@ -763,31 +763,33 @@ async def take_lost(
             ask.lease_owner = None
             ask.lease_expires_at = None
             continue
+        notice = (
+            f"The {'review' if ask.kind == 'review' else 'answer'} failed "
+            "on our side. Ask again to retry."
+        )
+        assert ask.lease_owner is not None
         if ask.run_context and ask.run_context.get("create_sent") is True:
-            assert ask.lease_owner is not None
             await charge_reserve(session, ask.id, owner=ask.lease_owner, markup=markup)
             await save_delivery(
                 session,
                 ask.id,
                 owner=ask.lease_owner,
                 kind="notice",
-                payload={
-                    "body": f"The {'review' if ask.kind == 'review' else 'answer'} failed "
-                    "on our side. Ask again to retry."
-                },
+                payload={"body": notice},
                 result_state="failed",
                 now=now,
             )
             continue
-        ask.state = "failed"
-        ask.cleanup_pending = ask.environment_id is not None
         ask.note = "the process running it went away"
-        ask.question = ""
-        ask.run_context = None
-        ask.reserved_usd = Decimal(0)
-        ask.finished_at = now
-        ask.lease_owner = None
-        ask.lease_expires_at = None
+        await save_delivery(
+            session,
+            ask.id,
+            owner=ask.lease_owner,
+            kind="notice",
+            payload={"body": notice},
+            result_state="failed",
+            now=now,
+        )
     await session.flush()
     return [GithubAskRow.model_validate(row) for row in rows if row.state == "failed"]
 
