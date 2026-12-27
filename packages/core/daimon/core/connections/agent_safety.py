@@ -17,15 +17,16 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.admin_authority import resolve_authority
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
     UNCHECKED,
-    YOUR_OWN,
     AgentTurn,
     AgentUse,
     agent_use,
+    ask_in_person,
     for_yes,
     pick,
     turn_on_record,
@@ -229,7 +230,7 @@ async def connection_card(
     no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
-            return Refused(YOUR_OWN)
+            return Refused(ask_in_person(settings, turn))
         return await manage_card(
             sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
         )
@@ -335,7 +336,10 @@ def connection_card_lookup(
     client: AsyncAnthropic | None,
     admin: bool,
 ) -> ConnectionCardFor:
-    """`connection_card` for the turn a decider serves, from the turn's own record."""
+    """`connection_card` for the turn a decider serves, from the turn's own record.
+
+    `admin` is what admitting the turn found. A web chat is admitted as the web app, where
+    nobody has the workspace's own admin role, so there it is read as the tool reads it."""
 
     async def lookup(call: ToolCall) -> ConnectionCard | OwnCard | str:
         if settings is None or origin_id is None:
@@ -353,8 +357,22 @@ def connection_card_lookup(
         if found is None:
             return UNCHECKED
         origin, turn = found
+        stands = admin
+        if (
+            platform == "web"
+            and held is None
+            and turn.person is not None
+            and call.tool_name in CONNECTION_MANAGE_TOOLS
+        ):
+            authority = await resolve_authority(
+                sessions,
+                settings,
+                tenant_id=tenant_id,
+                platform_user_id=turn.person.platform_user_id,
+            )
+            stands = authority.daimon_admin
         card = await connection_card(
-            sessions, settings, turn, origin.responder_name, call, client=client, admin=admin
+            sessions, settings, turn, origin.responder_name, call, client=client, admin=stands
         )
         return card.text if isinstance(card, Refused) else card
 

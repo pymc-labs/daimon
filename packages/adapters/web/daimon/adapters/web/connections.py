@@ -47,6 +47,7 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
+from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.requests import ConnectionStatus
 from daimon.core.credential_requests import read_button_value
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -521,7 +522,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Listing(
             connections=[known.row(e) for e in entries],
             pending=pending,
-            hub_address=connection_deps.hub_address(deps().settings, actor.person.platform),
+            hub_address=hub_address(deps().settings, actor.person.platform),
         )
 
     @router.post(base, status_code=201)
