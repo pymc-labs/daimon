@@ -51,6 +51,14 @@ FILES: dict[str, str] = {
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",
     "scripts/ci/clock_ahead.py": "repo",
+    "scripts/dockerfile_lines.py": "repo",
+    # These image files also run the repository test that checks every image source.
+    "Dockerfile": "all",
+    "apps/compute-session/Dockerfile": "compute-session-image-contract",
+    "apps/eval-sandbox/Dockerfile": "eval-sandbox-image-contract",
+    "apps/harness/Dockerfile": "harness-image-contract",
+    "apps/notebook-host/Dockerfile": "notebook-host",
+    "apps/report-host/Dockerfile": "report-host",
     # The core contract reads both mixed-clock test IDs from their real JUnit reports.
     "apps/harness/tests/test_repository_git.py": "harness-clock-contract",
     "packages/core/tests/artifacts/test_azurite.py": "core",
@@ -234,6 +242,9 @@ SUITES: dict[str, tuple[str, ...]] = {
 }
 # A change to this harness test also runs the core JUnit-ID contract that reads it.
 SUITES["harness-clock-contract"] = (*SUITES["harness"], "core")
+SUITES["compute-session-image-contract"] = (*SUITES["compute-session"], "core")
+SUITES["eval-sandbox-image-contract"] = (*SUITES["eval-sandbox"], "core")
+SUITES["harness-image-contract"] = (*SUITES["harness"], "core")
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
@@ -344,6 +355,9 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "host-lock-check": ("notebook", "report"),
     "harness": ("harness",),
 }
+COMPONENTS["compute-session-image-contract"] = COMPONENTS.get("compute-session", ())
+COMPONENTS["eval-sandbox-image-contract"] = COMPONENTS.get("eval-sandbox", ())
+COMPONENTS["harness-image-contract"] = COMPONENTS["harness"]
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 

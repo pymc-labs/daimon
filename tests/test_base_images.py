@@ -12,8 +12,11 @@ from scripts.dockerfile_lines import logical_lines
 
 ROOT = Path(__file__).parents[1]
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
-UV_IMAGE = re.compile(r"ghcr\.io/astral-sh/uv:([^@]+)@(sha256:[0-9a-f]{64})$")
-UV_NAME = re.compile(r"^ghcr\.io/astral-sh/uv(?=[:@]|$)")
+UV_MENTION = re.compile(r"(?i)(?<![a-z0-9._-])[a-z0-9._:-]+/astral-sh/uv(?=[:@\s,]|$)")
+UV_PIN = re.compile(
+    r":(?P<version>[0-9]+(?:\.[0-9]+){2})@sha256:(?P<digest>[0-9a-f]{64})(?=[\s,]|$)",
+    re.IGNORECASE,
+)
 
 
 def _dockerfiles(root: Path = ROOT) -> tuple[Path, ...]:
@@ -29,6 +32,7 @@ def _dockerfiles(root: Path = ROOT) -> tuple[Path, ...]:
         if (root / name).is_file()
         and (
             Path(name).name == "Dockerfile"
+            or Path(name).name.startswith("Dockerfile.")
             or Path(name).name.endswith((".Dockerfile", ".dockerfile"))
         )
     )
@@ -48,6 +52,7 @@ def _image_sources(path: Path) -> list[tuple[int, str]]:
             continue
         instruction = parts[0].upper()
         sources: list[str] = []
+        stage: str | None = None
         if instruction == "FROM":
             args = parts[1:]
             while args and args[0].startswith("--"):
@@ -56,7 +61,7 @@ def _image_sources(path: Path) -> list[tuple[int, str]]:
                 continue
             sources.append(args[0])
             if len(args) >= 3 and args[1].upper() == "AS":
-                stages.add(args[2])
+                stage = args[2]
         elif instruction == "COPY":
             sources.extend(
                 part.partition("=")[2] for part in parts[1:] if part.startswith("--from=")
@@ -73,6 +78,8 @@ def _image_sources(path: Path) -> list[tuple[int, str]]:
             for source in sources
             if source != "scratch" and not _is_stage(source, stages)
         )
+        if stage is not None:
+            stages.add(stage)
     return images
 
 
@@ -84,12 +91,14 @@ def _problems(paths: tuple[Path, ...]) -> list[str]:
             where = f"{path}:{number}:"
             if not IMAGE_DIGEST.search(source):
                 problems.append(f"{where} image source has no digest: {source}")
-            if UV_NAME.match(source):
-                match = UV_IMAGE.fullmatch(source)
-                if match is None:
-                    problems.append(f"{where} uv must have tag and digest: {source}")
-                else:
-                    uv_images.append((path, number, match[1], match[2]))
+        source_text = path.read_text()
+        for mention in UV_MENTION.finditer(source_text):
+            number = source_text.count("\n", 0, mention.start()) + 1
+            pin = UV_PIN.match(source_text, mention.end())
+            if pin is None:
+                problems.append(f"{path}:{number}: uv must have tag and digest")
+            else:
+                uv_images.append((path, number, pin["version"], pin["digest"].lower()))
     if not uv_images:
         problems.append(f"{paths[0]}:1: no tagged uv image found")
     else:
@@ -116,10 +125,12 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
     subprocess.run(["git", "-C", str(tmp_path), "add", "Dockerfile"], check=True)
     (tmp_path / "new.Dockerfile").touch()
     (tmp_path / "new.dockerfile").touch()
+    (tmp_path / "Dockerfile.dev").touch()
     (tmp_path / "ignored.dockerfile").touch()
     (tmp_path / ".gitignore").write_text("ignored.dockerfile\n")
     assert _dockerfiles(tmp_path) == (
         tmp_path / "Dockerfile",
+        tmp_path / "Dockerfile.dev",
         tmp_path / "new.Dockerfile",
         tmp_path / "new.dockerfile",
     )
@@ -145,6 +156,19 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
             "python:3.12-slim",
         ),
         ("RUN --mount=type=bind,from=alpine:3,source=/x,target=/x echo ok", "alpine:3"),
+        ("FROM alpine AS alpine", "alpine"),
+        ("FROM --platform=$BUILDPLATFORM python AS python", "python"),
+        ("COPY \\\n# skipped comment\n  --from=alpine:3 /x /x", "alpine:3"),
+        ("# skipped comment \\\nCOPY --from=alpine:3 /x /x", "alpine:3"),
+        ("COPY \\   \n  --from=alpine:3 /x /x", "alpine:3"),
+        (
+            "COPY --from=mirror.gcr.io/astral-sh/uv:0.14.0@sha256:" + "a" * 64 + " /uv /uv",
+            "uv versions differ",
+        ),
+        (
+            "COPY --from=GHCR.IO/ASTRAL-SH/UV:0.14.0@sha256:" + "a" * 64 + " /uv /uv",
+            "uv versions differ",
+        ),
         (
             "RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:0.14.0,source=/uv,target=/uv echo ok",
             "uv must have tag and digest",
@@ -165,7 +189,7 @@ def test_invalid_image_sources_are_reported(tmp_path: Path, image_line: str, exp
         + "\n"
     )
     report = "\n".join(_problems((dockerfile,)))
-    assert f"{dockerfile}:2:" in report
+    assert re.search(rf"{re.escape(str(dockerfile))}:\d+:", report)
     assert expected in report
 
 
