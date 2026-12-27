@@ -292,7 +292,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     )
     assert private.primary == "Connect and add"
     assert not private.names_repos
-    assert "example/first" not in private.text
+    assert "example/second" not in private.text
     admin = admin_card(
         second,
         connected_names=(),
@@ -301,7 +301,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
         ability="write",
     )
     assert admin.primary == "Connect and add"
-    assert "example/first" not in admin.text
+    assert "example/second" not in admin.text
     assert admin.secondary == ("Decline", "Hide for me")
     connected = requester_card(
         second,

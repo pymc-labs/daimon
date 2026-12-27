@@ -1455,7 +1455,7 @@ _TAKES_SKILLS = {
 }
 
 #: Register functions that need more than a runtime to run here, so their tools are not read.
-#: Each registers tools that take no skill (chat turns, company data, hub, evals, uploads of
+#: Each registers tools that take no skill (chat turns, company data, hub, uploads of
 #: other files, repo memory); a new entry must be looked at by a person before it is listed.
 _NOT_READ = {
     "agent_chat.register_agent_chat_tools",

@@ -96,6 +96,12 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
     assert "private/connected" in str(view["blocks"])
     assert "private/unconnected" not in str(view["blocks"])
     assert "1 other repo(s) not connected yet" in str(view["blocks"])
+    assert {
+        element["text"]["text"]
+        for block in view["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+    } == {"Approve", "Decline", "Connect and add"}
     assert view["private_metadata"]
     assert "private/connected" not in str(payload)
     client.views_update = AsyncMock()

@@ -108,7 +108,9 @@ async def test_shared_review_requires_live_admin_and_returns_ephemeral_detail(
     labels = {
         item.label for item in sent["view"].walk_children() if isinstance(item, discord.ui.Button)
     }
-    assert labels >= {"Approve", "Decline"}, "the decisions ride inside the private card"
+    assert labels >= {"Approve", "Decline", "Connect and add"}, (
+        "the decisions ride inside the private card"
+    )
     sync.assert_awaited_once()
 
 
