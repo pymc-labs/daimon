@@ -252,7 +252,7 @@ _CORE = (
 MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
-        *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("mcp", 3, "packages/adapters/mcp", **{"fetch-depth": 1}),
         *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
         # These suites have had intermittent failures in the database job.
         *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
