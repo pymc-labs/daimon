@@ -16,6 +16,7 @@ import httpx
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.connection_cards import retire_lapsed_sign_ins
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
@@ -389,6 +390,13 @@ class _Chat:
             "\n".join(i.content for i in items if isinstance(i, discord.ui.TextDisplay)),
             tuple(str(i.label) for i in items if isinstance(i, discord.ui.Button)),
         )
+
+    async def lapse(self) -> None:
+        client = self.scene.interaction(MEMBER).client
+        await retire_lapsed_sign_ins(client, self.scene.runtime)
+        card = client.get_partial_messageable.return_value.get_partial_message.return_value
+        edits = card.edit.call_args_list
+        self.drawn = edits[-1].kwargs["view"] if edits else self.drawn
 
     async def press(
         self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None

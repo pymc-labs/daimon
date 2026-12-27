@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+import aiohttp
 import structlog
 from daimon.adapters.slack.admin import resolve_admin_status
 from daimon.adapters.slack.credential_forms import build_credential_modal
@@ -33,6 +34,7 @@ from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_not
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows.views import obj, seq
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -123,14 +125,34 @@ async def answer(
     if step.row is not None:
         await edit_posted_card(client, row=step.row, state=step.state)
     if step.link is not None:
-        await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel_id,
-            user=user_id,
-            thread_ts=thread,
-            **_link_blocks(connect.LINK_FOR.format(server=row.target), step.link),
-        )
+        try:
+            await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel_id,
+                user=user_id,
+                thread_ts=thread,
+                **_link_blocks(connect.LINK_FOR.format(server=row.target), step.link),
+            )
+        except (SlackApiError, aiohttp.ClientError) as err:
+            log.warning("connection.link_not_sent", err_type=type(err).__name__)
+            await say(connect.LINK_NOT_SENT, error=True)
     elif step.text:
         await say(step.text, error=step.kind == "refused")
+
+
+async def retire_lapsed_sign_ins(runtime: SlackRuntime) -> None:
+    """Draw as expired the connection cards whose sign-in link ran out unused."""
+    if (deps := runtime.connections) is None:
+        return
+    for row in await connect.lapsed(deps, "slack"):
+        async with runtime.sessionmaker() as session:
+            tenant = await get_tenant(session, row.tenant_id)
+        client = (
+            None
+            if tenant is None
+            else await resolve_web_client(runtime, team_id=tenant.external_id)
+        )
+        if client is not None:
+            await edit_posted_card(client, row=row, state="expired")
 
 
 async def press_connection_card(
@@ -255,6 +277,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
 __all__ = [
     "is_request_card_action",
     "press_connection_card",
+    "retire_lapsed_sign_ins",
     "press_request_card",
     "run_connect_submission",
 ]

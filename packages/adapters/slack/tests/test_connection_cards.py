@@ -19,6 +19,7 @@ from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.connection_cards import (
     press_connection_card,
     press_request_card,
+    retire_lapsed_sign_ins,
     run_connect_submission,
 )
 from daimon.adapters.slack.credential_forms import build_credential_modal
@@ -408,6 +409,9 @@ class _Chat:
             tuple(button["text"]["text"] for button in _buttons(blocks)),
         )
 
+    async def lapse(self) -> None:
+        await retire_lapsed_sign_ins(self.scene.runtime)
+
     async def press(
         self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
     ) -> Told:
@@ -611,6 +615,25 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     assert await scene.goes_on() == [(scene.accounts[MEMBER], _THREAD, _WORK)]
     assert [request.kind for request in await scene.open_requests()] == ["tools"]
     assert await scene.admin_cards() == [], "it waits, and messages nobody"
+
+
+async def test_a_sign_in_link_slack_would_not_take_is_told_to_the_presser(scene: Scene) -> None:
+    """Only the message with the link fails; the presser is told, not left waiting."""
+    mock = scene.slack.mock
+    for key, found in list(mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if str(getattr(found, "url_or_pattern", "")) == str(_EPHEMERAL_URL):
+            del mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+
+    def post(_url: Any, **kwargs: Any) -> CallbackResult:
+        has_link = "url" in json.dumps(kwargs.get("json") or {})
+        return CallbackResult(
+            payload={"ok": False, "error": "channel_not_found"} if has_link else {"ok": True}
+        )
+
+    mock.post(_EPHEMERAL_URL, callback=post, repeat=True)
+    scene.server.wants = "person"
+    await scene.press(MEMBER, await scene.card(MEMBER))
+    assert connect.LINK_NOT_SENT in scene.private()
 
 
 async def test_a_card_that_ran_out_is_marked_and_never_opens_the_form(scene: Scene) -> None:

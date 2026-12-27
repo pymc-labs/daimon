@@ -210,6 +210,9 @@ class Scene:
         async with self.deps.upstream.sessions() as session:
             return await store.list_connections(session, tenant_id=TENANT)
 
+    async def lapse(self) -> None:
+        await self.round()
+
     async def round(self) -> None:
         """One round of the cards this process sends and of the presses it finishes."""
         once = self.service.turns._run_cards  # pyright: ignore[reportPrivateUsage]

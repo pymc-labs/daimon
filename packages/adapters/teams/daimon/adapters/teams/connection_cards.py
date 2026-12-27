@@ -126,7 +126,8 @@ class TeamsConnectionCards:
         return WORKING
 
     async def resume(self) -> int:
-        """Answer the presses that were kept by a process that died."""
+        """Answer the presses that were kept by a process that died, and draw as expired the cards
+        whose sign-in link ran out unused."""
         if (deps := self._runtime.connections) is None:
             return 0
         kept = await connect.held(deps, "teams")
@@ -138,7 +139,10 @@ class TeamsConnectionCards:
             await self._draw(step, SERVICE_URL)
             if step.row is None:
                 await connect.let_go(deps, row)
-        return len(kept)
+        lapsed = await connect.lapsed(deps, "teams")
+        for row in lapsed:
+            await self._edit(row, "expired", SERVICE_URL)
+        return len(kept) + len(lapsed)
 
     async def press_request_card(
         self, activity: AdaptiveCardInvokeActivity, clicker: Clicker, custom_id: str

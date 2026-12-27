@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import structlog
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import guild_admin_of
+from daimon.adapters.discord.posted_controls.edit import edit_posted_card
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.connections import chat_cards
+from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
 from daimon.core.stores import connection_requests as queue
@@ -56,6 +57,14 @@ async def _presser(
     if admin is None:
         return None
     return Presser(tenant.id, "discord", str(user), tenant.external_id, admin)
+
+
+async def retire_lapsed_sign_ins(client: discord.Client, runtime: DiscordRuntime) -> None:
+    """Draw as expired the connection cards whose sign-in link ran out unused."""
+    if (deps := runtime.connections) is None:
+        return
+    for row in await connect.lapsed(deps, "discord"):
+        await edit_posted_card(client, row=row, state="expired")
 
 
 async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
@@ -118,4 +127,4 @@ class ConnectionCardControl(
         await press_card(interaction, self.item.custom_id or "")
 
 
-__all__ = ["ConnectionCardControl", "press_card"]
+__all__ = ["ConnectionCardControl", "press_card", "retire_lapsed_sign_ins"]

@@ -83,6 +83,7 @@ from daimon.adapters.slack.boot_sweep import (
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
 from daimon.adapters.slack.channel_reads import load_channel_read_policy
+from daimon.adapters.slack.connection_cards import retire_lapsed_sign_ins
 from daimon.adapters.slack.context import (
     build_channel_context_xml,
     build_context_xml,
@@ -900,6 +901,7 @@ class SlackApp:
                 platform="slack",
                 post=self._post_github_request_expiry,
                 should_stop=lambda: self.draining,
+                retire_sign_ins=lambda: retire_lapsed_sign_ins(self.runtime),
             )
         )
 
