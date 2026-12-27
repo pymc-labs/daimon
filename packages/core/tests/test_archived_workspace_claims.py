@@ -235,6 +235,7 @@ _FILTERED = {
     ],
     "stores/workflow_waits.py": ["open_event_waits"],
     "stores/workflow_deliveries.py": ["claim_deliveries"],
+    "stores/selfhosted_catalog.py": ["list_own_setups"],
     "stores/routines.py": ["claim_routine_deliveries", "take_owner_notices", "claim_due_fireable"],
     "stores/watches.py": ["claim_import_notice"],
 }

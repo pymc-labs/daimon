@@ -40,7 +40,7 @@ class _Backends:
         return ModelOffer(policy, None)
 
     async def current(self, _agent: BackendAgent) -> Any:
-        return None if self.on is None else SimpleNamespace(backend=self.on, local=4)
+        return None if self.on is None else SimpleNamespace(backend=self.on, local=4, hosts=None)
 
     async def may_edit(self, *_: Any) -> bool:
         return True

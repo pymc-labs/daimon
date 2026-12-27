@@ -18,9 +18,11 @@ from daimon.core._models import (
     SelfHostedEnvironmentRecord,
     SelfHostedHarnessModel,
     SelfHostedSetup,
+    Tenant,
 )
-from daimon.core.selfhosted_setup import deployment_record, deployment_setup
+from daimon.core.selfhosted_setup import deployment_setup
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
+from daimon.core.stores.selfhosted_deployment_records import deployment_record
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted import HarnessConfig
 from mux.errors import ScopeViolation
@@ -79,7 +81,13 @@ async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None
 
 
 async def list_own_setups(session: AsyncSession) -> list[SelfHostedSetupRow]:
-    rows = await session.scalars(select(SelfHostedSetup).order_by(SelfHostedSetup.tenant_id))
+    """Every setup `daimon selfhosted init` saved for a live tenant."""
+    rows = await session.scalars(
+        select(SelfHostedSetup)
+        .join(Tenant, Tenant.id == SelfHostedSetup.tenant_id)
+        .where(Tenant.archived_at.is_(None))
+        .order_by(SelfHostedSetup.tenant_id)
+    )
     return [SelfHostedSetupRow.model_validate(row) for row in rows]
 
 

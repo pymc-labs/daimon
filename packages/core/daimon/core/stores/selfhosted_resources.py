@@ -25,8 +25,8 @@ from daimon.core._models import (
     SelfHostedResourceOperation,
     Tenant,
 )
-from daimon.core.selfhosted_setup import deployment_record
 from daimon.core.stores.privacy_session_deletes import lock_account
+from daimon.core.stores.selfhosted_deployment_records import deployment_record
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.receipts import DeletionReceipt, Operation
 from mux.contracts.resources import (

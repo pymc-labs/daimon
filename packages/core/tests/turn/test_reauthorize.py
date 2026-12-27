@@ -343,9 +343,11 @@ async def test_discord_membership_refusal_at_both_checks(
         code = 10007 if lookup == "unknown_member" else 10004
         return httpx.Response(404, json={"code": code})
 
+    session = AsyncMock()
+    session.__aenter__.return_value.get.return_value = None  # no harness setup of its own
     deps = plain_turn_deps(
         MagicMock(),
-        MagicMock(return_value=AsyncMock()),
+        MagicMock(return_value=session),
         membership_resolver=DiscordRestMembershipResolver(
             "test-token", transport=httpx.MockTransport(discord)
         ),
