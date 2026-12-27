@@ -348,10 +348,9 @@ async def check_interleaving(tmp_path, monkeypatch, trace):
                 await asyncio.gather(waiting, return_exceptions=True)
 
         async def settle():
-            changed = supervisor.changed
             for turn_id, task in list(supervisor.tasks.items()):
                 while not task.done():
-                    changed.clear()
+                    changed = supervisor.changed
                     context = supervisor.contexts.get(turn_id)
                     if context and any(
                         not decision.done() for decision in context.pending.values()
