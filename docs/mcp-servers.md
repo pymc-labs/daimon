@@ -186,8 +186,8 @@ Set `channel_scoped: false` when the server checks the asker and place on every 
 When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
 Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
-[Stricter rules](outside-people.md#signed-servers-on-openai-and-gemini) apply on OpenAI
-and Gemini.
+[Stricter rules](outside-people.md#signed-servers-on-other-providers) apply to agents
+off Claude.
 
 ### Prepare and check a signed receiver
 

@@ -159,6 +159,9 @@ A code step's inputs and result hold up to 4 MiB each, set by
 `DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`. A run's step results hold up to 64 MiB in all, set
 by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
 
+Code runs in Anthropic's sandbox whichever provider answers, so a workspace needs an
+Anthropic key and at least one agent on Claude.
+
 ## Read a chat window
 
 An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.

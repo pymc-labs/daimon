@@ -200,6 +200,7 @@ from daimon.core.stores.identity import (
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import clear_agent_references
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import get_thread_session_at
 from daimon.core.thread_models import (
@@ -239,7 +240,7 @@ from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend,
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
-from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
 from mux.state.store import StateStore
@@ -654,7 +655,7 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
         and (
             admission.backend_revision is None
             or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
-            or admission.backend_revision.backend in DAIMON_RECORD_PROVIDERS
+            or admission.backend_revision.backend in OWNED_PROVIDERS
         )
     )
 

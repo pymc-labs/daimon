@@ -808,7 +808,11 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
             place,
             BackendConfig(backend=backend, profile=selected.profile, model=selected.model),
         )
-        assert await choose(loads, 60) == "too_many", f"{backend}: a pinned deployment, as On"
+        pinned = await choose(loads, 60)
+        if backend == "selfhosted":
+            assert not isinstance(pinned, str), "it opens every skill only when needed"
+        else:
+            assert pinned == "too_many", f"{backend}: a pinned deployment, as On"
         await clear_channel_backend(db_session, place)
         assert not isinstance(await choose(loads, 60), str), "a cleared pin runs on Claude again"
 
@@ -816,11 +820,6 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
 def _selection(backend: Provider) -> ResolvedBackend:
     """`backend`'s default selection; an open backend (self-hosted) names a model."""
     return backend_selection(backend, "gateway/m" if open_models(backend) else None)
-
-
-_LOADS_ON_ITS_OWN_TEMPLATE = {"gemini": True, "openai": True, "selfhosted": False}
-"""Whether a person's own conversation on an agent switched to each backend loads channel
-skills: Gemini's and OpenAI's default template mounts Daimon's tools; self-hosted has none."""
 
 
 async def _switch(
@@ -856,13 +855,13 @@ def _template_without_tools(
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
 
 
-@pytest.mark.parametrize("backend", sorted(_LOADS_ON_ITS_OWN_TEMPLATE))
+@pytest.mark.parametrize("backend", ["gemini", "openai", "selfhosted"])
 async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
 ) -> None:
     """An agent on Gemini or OpenAI's default template leaves a channel's Dynamic skills to
-    the loader, as on Claude; a template without Daimon's tools, channel skills On, a pinned
-    deployment and self-hosted attach them, at 50."""
+    the loader, as on Claude; a template without Daimon's tools, channel skills On and a pinned
+    deployment attach them, at 50. A self-hosted one takes 200 whatever the setting."""
     tenant = await make_tenant(db_session)
     title = tenant_scoped_display_title(tenant_id=tenant.id, name="pdf-tools")
     client = _client([_skill("skill_lib", title)])
@@ -896,14 +895,14 @@ async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
             surface="chat",
         )
 
-    assert await choose(60) == "too_many", "nothing at Dynamic: the same 50 as ever"
-    await channel_skills(DYNAMIC)
-    if not _LOADS_ON_ITS_OWN_TEMPLATE[backend]:
-        assert await choose(60) == "too_many", f"{backend}: no loader, so On"
-        return
+    if backend != "selfhosted":
+        assert await choose(60) == "too_many", "nothing at Dynamic: the same 50 as ever"
+        await channel_skills(DYNAMIC)
     assert not isinstance(await choose(60), str), f"{backend}: past 50"
     assert not isinstance(await choose(LOADABLE_SKILL_CAP - 1), str), "the 200th"
     assert await choose(LOADABLE_SKILL_CAP) == "too_many_loadable", "the 201st"
+    if backend == "selfhosted":
+        return
     monkeypatch.delenv(DEFAULT_KEY_ENV[backend])
     assert not isinstance(await choose(60), str), (
         "a process without the key decides as the turn's host, which has it"
@@ -1017,6 +1016,8 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
 
     for profile in hosted_profiles():
         backend = get_profile(profile).provider
+        if backend == "selfhosted":
+            continue  # its reply carries every skill (`switched_skills`): nothing to split
         tenant = await make_tenant(db_session)
         await _switch(db_session, monkeypatch, tenant.id, backend)
         await set_feature_value(

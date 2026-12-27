@@ -9,7 +9,7 @@ Subcommands:
   * sweep-credentials  — delete+recreate stale is_admin creds (defense-in-depth).
   * identity-keygen, identity-public-key — the key for signed MCP caller identities.
   * identity-entry, identity-check-tools — prepare and check a signed receiver declaration.
-  * signed-pairs       — which agents reach which signed server on OpenAI or Gemini.
+  * signed-pairs       — which agents reach which signed server off Claude.
   * identity-erasure-pending, identity-erasure-acknowledge — review outstanding erasure requests.
 
 No `serve` subcommand; deployment invokes uvicorn against

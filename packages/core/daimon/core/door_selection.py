@@ -42,11 +42,13 @@ from daimon.core.relay_scope import scoped_relay_names
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
-from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
+from mux.profiles import MANAGED_AGENTS
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -448,14 +450,15 @@ def _receiver_declared_for(declaration: DoorServer, workspace: str | None) -> bo
 
 
 def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> bool:
-    """Keep local records off Claude's lookup and allow hosted agent records on hosted turns."""
+    """Keep Daimon's records off Claude's lookup and allow them on the hosts that run them,
+    when the record's id is the kind its own provider gets."""
     if not agent.id.startswith(DAIMON_ID_PREFIXES):
         return True
-    return (
-        provider in DAIMON_RECORD_PROVIDERS
-        and agent.id.startswith("dm_agent_")
-        and "model" in agent.model_fields_set
-        and (agent.model.model_extra or {}).get("provider") in DAIMON_RECORD_PROVIDERS
+    if provider not in OWNED_PROVIDERS or "model" not in agent.model_fields_set:
+        return False
+    saved = (agent.model.model_extra or {}).get("provider")
+    return saved in OWNED_PROVIDERS and agent.id.startswith(
+        "sh_agent_" if saved == LOOP.provider else "dm_agent_"
     )
 
 

@@ -134,7 +134,12 @@ def test_selection_requires_explicit_current_registrations() -> None:
         ("dm_agent_reader", "gemini", "gemini", True),
         ("dm_agent_reader", "openai", "anthropic", False),
         ("dm_agent_reader", "anthropic", "gemini", False),
+        ("sh_agent_reader", "selfhosted", "selfhosted", True),
+        ("sh_agent_reader", "selfhosted", "openai", True),
+        ("dm_agent_reader", "openai", "selfhosted", True),
+        ("sh_agent_reader", "selfhosted", "anthropic", False),
         ("sh_agent_reader", "openai", "gemini", False),
+        ("dm_agent_reader", "selfhosted", "selfhosted", False),
     ],
 )
 def test_receiver_record_kind_requires_the_callers_provider(

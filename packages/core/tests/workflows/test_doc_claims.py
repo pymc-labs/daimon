@@ -671,6 +671,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "An approval left unable to reach enough people fails": _TOO_FEW,
     "A code step's inputs and result hold up to 4 MiB": _W
     + "test_code_step.py::test_a_megabyte_travels_in_and_out_as_files",
+    "a workspace needs an Anthropic key and at least one agent on Claude": (
+        "packages/adapters/scheduler/tests/test_workflow_agent_lookup.py::"
+        "test_a_code_step_runs_on_a_claude_agent_where_the_teams_default_is_a_daimon_record"
+    ),
     "reads Discord as the person the run is for": (
         _W
         + "test_tool_client.py::test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential",

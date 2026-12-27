@@ -2037,15 +2037,6 @@ FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
 
 
-_LOADS_SKILLS: Final = frozenset({_ANTHROPIC, _GEMINI, _OPENAI})
-"""The backends whose conversations can load skills, for every skill feature."""
-
-
-def loads_skills_on(backend: str | None) -> bool:
-    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
-    return backend is None or backend in _LOADS_SKILLS
-
-
 def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:
     """What `spec` needs on `backend` (unknown: Claude's). Gemini and OpenAI never open a
     skill's files with the read tool, so there the skill features need no `tool.read`."""

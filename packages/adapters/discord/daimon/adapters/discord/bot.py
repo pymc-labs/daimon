@@ -235,6 +235,7 @@ from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
     get_tenant_liveness,
@@ -331,7 +332,7 @@ from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllow
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
-from mux.profiles import DAIMON_RECORD_PROVIDERS, get_profile
+from mux.profiles import get_profile
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -7099,9 +7100,7 @@ class DaimonBot(commands.Bot):
 
         receiver_settings = self.runtime.turn_deps.settings
         revision = admission.backend_revision
-        hosted_receiver_backend = (
-            revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
-        )
+        hosted_receiver_backend = revision is not None and revision.backend in OWNED_PROVIDERS
         opening_receiver_channel_mention = (
             not is_thread_mention
             and content_override is None
