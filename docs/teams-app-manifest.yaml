@@ -21,7 +21,7 @@
 #    (group chats: a chat member, when adding the app to the chat).
 #    Channel files optionally need the Graph application permission
 #    Files.ReadWrite.All with admin consent (docs/teams.md), and
-#    DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED the tenant-wide Graph
+#    DAIMON_FEATURES__PRIVATE_CHANNEL_MESSAGES=on needs the tenant-wide Graph
 #    application permission ChannelMessage.Read.All with admin consent;
 #    this manifest stays the same either way.
 # 2. Azure portal → Create a resource → Azure Bot:

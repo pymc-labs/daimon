@@ -388,7 +388,7 @@ async def test_on_message_creates_thread_under_generated_title_only_when_there_i
 ) -> None:
     """The title is generated with the turn's tenant, author and settings and
     the thread is created under it — no rename, so no "renamed the thread"
-    notice. With ``DAIMON_THREAD_NAMING__ENABLED`` off, or a mention that
+    notice. With ``DAIMON_FEATURES__THREAD_NAMING=off``, or a mention that
     carries no text (attachment-only), the metered call is skipped and the
     message-derived title is used (never the agent name). Attached file names are titled too, so a mention
     with only a file still gets a name.

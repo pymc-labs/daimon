@@ -86,7 +86,7 @@ sent to the agent's MCP servers. That covers servers connected with a shared
 token that offer a context tool. The message goes without mentions and with an
 opaque id for its thread. Their answers go into the message the agent receives,
 like a tool result. This is on by default. An operator turns it off with
-[`DAIMON_MCP_CONTEXT__ENABLED`](docs/configuration.md#daimon_mcp_context__enabled).
+`DAIMON_FEATURES__MCP_BRIEFING=off`.
 
 ## How long it is kept
 
