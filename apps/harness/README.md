@@ -83,6 +83,10 @@ web_search_tool = { type = "acme:web_search" }
 web_search_price = "0.01"
 ```
 
+A reply that names no effort runs without thinking when the gateway's model list says
+thinking is optional. For a gateway whose list does not say, add
+`quiet_efforts = { "<model>" = "none" }` to the provider.
+
 MCP `headers_env` values
 are operator credential references, captured in memory before connecting. All
 tools default to automatic execution; `tool_policy: {"write": "ask"}` requests
