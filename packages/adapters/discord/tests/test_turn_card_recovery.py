@@ -397,12 +397,15 @@ async def test_recovery_defers_webhook_card_without_resolved_parent() -> None:
     )
 
 
-def _fetched_message(message_id: int, *turn_ids: UUID, card: bool = False) -> discord.Message:
+def _fetched_message(
+    message_id: int, *turn_ids: UUID, card: bool = False, row_in_card: bool = False
+) -> discord.Message:
     """Build the SDK model from a Discord REST message payload.
 
-    ``card`` posts it as today's working card: the Stop row inside the card's
-    container, under its text. Otherwise the row is top-level, as on a card
-    posted before cards became boxes.
+    ``card`` posts it as today's working card: the time and model with Stop as
+    the accessory beside them, under the card's text. ``row_in_card`` is the
+    release before's card, Stop in an action row of the container. Otherwise the
+    row is top-level, as on a card posted before cards became boxes.
     """
     channel = MagicMock()
     channel.id = 456
@@ -429,12 +432,17 @@ def _fetched_message(message_id: int, *turn_ids: UUID, card: bool = False) -> di
         "author": {"id": "123", "username": "Daimon", "discriminator": "0"},
         "components": components,
     }
-    if card:
+    if card or row_in_card:
         text = {"type": 10, "content": _plain_card(TurnPhase.THINKING)}
+        stop = components
+        if card and turn_ids:
+            (row,) = components
+            status = {"type": 10, "content": "-# 1m 5s\n-# Opus 5.5"}
+            stop = [{"type": 9, "components": [status], "accessory": row["components"][0]}]
         payload.update(
             content="",
             flags=1 << 15,
-            components=[{"type": 17, "components": [text, {"type": 14}, *components]}],
+            components=[{"type": 17, "components": [text, {"type": 14}, *stop]}],
         )
     return discord.Message(state=MagicMock(), channel=channel, data=payload)  # type: ignore[arg-type]
 
@@ -445,8 +453,13 @@ def _posted(
     embeds: Sequence[dict[str, Any]] = (),
     v2: bool = False,
     card: str | None = None,
+    status: str | None = None,
 ) -> Any:
-    """A fetched Daimon message, built from its REST payload; ``card`` is a card's text."""
+    """A fetched Daimon message, built from its REST payload; ``card`` is a card's text.
+
+    ``status`` puts the time and model beside Stop, as a section; without it Stop
+    is an action row, as the release before posted it.
+    """
     payload: dict[str, Any] = {
         "id": "901",
         "type": 0,
@@ -467,6 +480,13 @@ def _posted(
                 {"type": 2, "style": 2, "label": "Stop", "custom_id": turn_card_custom_id(_TURN_ID)}
             ],
         }
+        if status is not None:
+            section = {
+                "type": 9,
+                "components": [{"type": 10, "content": status}],
+                "accessory": stop["components"][0],
+            }
+            stop = section
         payload["flags"] = 1 << 15
         payload["components"] = [
             {"type": 17, "components": [{"type": 10, "content": card}, {"type": 14}, stop]}
@@ -503,6 +523,7 @@ def _plain_card(phase: TurnPhase, **fields: Any) -> str:
         ),
         _posted(fallback_name_prefix("Research", _plain_card(TurnPhase.THINKING, timed=True))),
         _posted(card=_plain_card(TurnPhase.THINKING)),
+        _posted(card=_plain_card(TurnPhase.THINKING), status="-# 1m 5s\n-# Opus 5.5"),
         _posted(
             card=_plain_card(
                 TurnPhase.TOOL_RUNNING,
@@ -521,6 +542,7 @@ def _plain_card(phase: TurnPhase, **fields: Any) -> str:
         "plain-full",
         "plain-under-name-line",
         "card",
+        "card-with-status-beside-stop",
         "card-full",
     ],
 )
@@ -611,9 +633,13 @@ def test_a_long_recovered_reply_is_attached_where_the_card_shows_it(card: bool) 
         assert kwargs["content"] == "Recovered reply attached." and kwargs["view"] is None
 
 
-@pytest.mark.parametrize("card", [False, True], ids=["top-level-row", "inside-card"])
-def test_fetched_message_exposes_custom_id_through_action_row_button(card: bool) -> None:
-    message = _fetched_message(900, _TURN_ID, card=card)
+@pytest.mark.parametrize(
+    "shape",
+    [{}, {"row_in_card": True}, {"card": True}],
+    ids=["top-level-row", "row-in-card", "section-accessory"],
+)
+def test_fetched_message_exposes_custom_id_through_the_stop_button(shape: dict[str, bool]) -> None:
+    message = _fetched_message(900, _TURN_ID, **shape)
 
     assert turn_card_ids_from_message(message) == frozenset({_TURN_ID}), (
         "discord.py should retain a posted button custom_id when rebuilding Message from REST data"

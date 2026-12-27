@@ -296,20 +296,24 @@ def _turn_id_from_custom_id(custom_id: str | None) -> UUID | None:
 
 
 def _buttons(components: Sequence[object]) -> Iterator[Button]:
-    """Every button in ``components``, in a top-level action row or inside a card."""
+    """Every button in ``components``, in an action row, inside a card or beside a section."""
     for component in components:
         if isinstance(component, Button):
             yield component
         children: object = getattr(component, "children", None)
         if isinstance(children, list | tuple):
             yield from _buttons(cast(Sequence[object], children))
+        accessory: object = getattr(component, "accessory", None)
+        if accessory is not None:
+            yield from _buttons([accessory])
 
 
 def turn_card_ids_from_message(message: discord.Message) -> frozenset[UUID]:
     """Extract turn IDs from the Stop button on a fetched message.
 
-    The working card holds its Stop inside its container; a card posted before
-    cards became boxes holds it in a top-level action row.
+    The working card holds its Stop inside its container, beside its status; the
+    release before held it in an action row there, and a card posted before cards
+    became boxes in a top-level one.
     """
     turn_ids: set[UUID] = set()
     for button in _buttons(getattr(message, "components", None) or []):
