@@ -7,7 +7,7 @@ from daimon.core import web_roles_rules
 from daimon.core.config import Settings
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores import web_audit
-from daimon.core.stores.connections import create_connection
+from daimon.core.stores.connections import Level, create_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -118,7 +118,8 @@ async def test_a_connections_rules_are_kept_and_listed_with_tool_safety_off(
                 connection_store.ToolNote("review", "change", {}),
             ],
         )  # fmt: skip
-        for name, level in (("read", "full"), ("write", "ask"), ("wipe", "none")):
+        levels: dict[str, Level] = {"read": "full", "write": "ask", "wipe": "none"}
+        for name, level in levels.items():
             await connection_store.set_level(
                 session, tenant_id=owner.tenant_id, connection_id=made_one.id, name=name,
                 level=level,

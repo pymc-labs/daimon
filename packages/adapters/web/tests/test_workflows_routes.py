@@ -37,10 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import Workspace, build_turns, funded_workspace, one_session, signed_in
 from .conftest import PUBLIC_URL, WebClientFactory, discord_settings, web_settings
-from .test_routines_routes import (  # pyright: ignore[reportPrivateUsage]
-    _member,
-    _seed,
-)
+from .test_routines_routes import _member, _seed  # pyright: ignore[reportPrivateUsage]
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _DEFAULTS = Path(__file__).parents[4] / "defaults"
