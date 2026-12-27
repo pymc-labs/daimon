@@ -243,14 +243,12 @@ Who may use the connection follows from who could ask the agent on that day:
 Nobody is asked before their first use of a moved connection. People can use a connection from any agent and, except on Teams, from their coding tools.
 
 <!-- knowledge: web -->
-In the web app, admins also decide on the Connections tab.
+In the web app, an admin shares it on the Connections tab.
 <!-- /knowledge -->
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
 
 Routines, watches and workflows go on for the person they run for. One whose person may not use the connection, or never signed in where each person does, stops using it, and nobody is asked. The dry run lists it. A workflow that someone else starts by a mention cannot use the connection in that run.
-
-An agent needs no new yes in the channels it is kept to, or in a private chat with someone named or signed in. Elsewhere an agent may ask a person once in each conversation.
 
 Tools a server lists within 7 days keep what each could do before, and a tool that was off stays off. One it lists later, or changes, has [the level of any other tool](connections.md#say-what-each-tool-may-do). One that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 

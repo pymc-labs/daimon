@@ -16,8 +16,8 @@ signed token naming the person asking and the channel. A server that signs
 each person in separately cannot serve skills to Daimon.
 
 From a [connection](connections.md#use-connections-through-an-agent) everyone here has,
-ask the agent that should get the skill. It can add only skills an admin approved on the
-connection, and none from a connection where each person signs in.
+ask the agent that should get the skill. It cannot add one from a connection where each
+person signs in.
 
 <!-- knowledge: web -->
 ### Follow a server's skills in the web app
