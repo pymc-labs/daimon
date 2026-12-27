@@ -92,6 +92,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/ci/plan.py", "all"),
         ("scripts/lint_anti_patterns.sh", "repo"),
         ("scripts/check_test_patches.py", "repo"),
+        ("scripts/check_new_sleeps.py", "repo"),
         ("scripts/never_patch.txt", "repo"),
         ("scripts/ci/tests_ran.py", "repo"),
         ("scripts/ci/tests_changed.py", "repo"),
@@ -135,8 +136,8 @@ def test_delete_place_names_runs_both_readers() -> None:
     paths = ["web/src/mock/fixtures/delete-place-names.json"]
     suites, jobs = _tests(paths)
     assert suites == {"spa", "web", "door"}
-    assert jobs == {"web", "pytest-db", "pytest-light"}
-    legs = json.loads(plan.plan_tests(paths)["pytest-db"])["include"]
+    assert jobs == {"web", "pytest-db-settled", "pytest-light"}
+    legs = json.loads(plan.plan_tests(paths)["pytest-db-settled"])["include"]
     assert [leg["suite"] for leg in legs] == ["web"]
 
 
@@ -147,6 +148,7 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     assert jobs == {
         "lint",
         "pytest-db",
+        "pytest-db-settled",
         "pytest-light",
         "shard-check",
         "docker-build",
@@ -155,7 +157,8 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     # Only the selected legs start, and the door's whatever the change.
     result = plan.plan_tests(paths)
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
-    assert [leg["suite"] for leg in legs["pytest-db"]] == ["web", "parity"]
+    assert [leg["suite"] for leg in legs["pytest-db"]] == ["parity"]
+    assert [leg["suite"] for leg in legs["pytest-db-settled"]] == ["web"]
     assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 
 
@@ -249,6 +252,7 @@ def test_jobs_match_ci_yml() -> None:
         "tests-changed",
         "journeys-offline",
         "tests-ran",
+        "settled-tests",
         "docker-publish-candidate",
         "staging-quiet",
         "deploy-gcp",
@@ -1148,7 +1152,10 @@ def test_tests_ran_cli_reports_bad_xml_alongside_other_findings(tmp_path: Path, 
     needs = {
         "changes": {
             "result": "success",
-            "outputs": {"jobs": '["pytest-light", "pytest-db"]', "suites": '["door", "core"]'},
+            "outputs": {
+                "jobs": '["pytest-light", "pytest-db"]',
+                "suites": '["door", "core"]',
+            },
         },
         "pytest-light": {"result": "success"},
         "pytest-db": {"result": "skipped"},

@@ -44,6 +44,7 @@ FILES: dict[str, str] = {
     "scripts/setup-test-db.sh": "repo",
     "scripts/lint_anti_patterns.sh": "repo",
     "scripts/check_test_patches.py": "repo",
+    "scripts/check_new_sleeps.py": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tests_changed.py": "repo",
@@ -252,16 +253,18 @@ _CORE = (
 MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
-        *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("mcp", 3, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
+        # These suites have had intermittent failures in the database job.
+        *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
+        *_shards("slack", 1, "packages/adapters/slack", **{"fetch-depth": 1}),
+        *_shards("teams", 1, "packages/adapters/teams", **{"fetch-depth": 1}),
+    ],
+    "pytest-db-settled": [
         *(
             leg
             for suite, paths in (
-                ("slack", "packages/adapters/slack"),
-                ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
-                ("parity", "tests/parity"),
-                # Whole turns on each provider, from a fresh install, over faked HTTP.
-                ("simulated", "tests/simulated"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
                 # telemetry baselines; their conftests name the tests known to fail.
                 ("recorded", "tests/golden tests/judge tests/baselines"),
@@ -274,9 +277,11 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "harness", "paths": "apps/harness"},
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "eval-sandbox", "paths": "apps/eval-sandbox"},
-        {"suite": "mux", "paths": "packages/mux"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
         {"suite": "door", "paths": "packages/door"},
+    ],
+    "pytest-light-settled": [
+        {"suite": "mux", "paths": "packages/mux"},
     ],
 }
 

@@ -189,7 +189,7 @@ class SlackTurnLifecycle(OutputGate):
         ma_agent_id: str | None = None,
         reply_people_cap: int | None = DEFAULT_MAX_PEOPLE,
     ) -> None:
-        # Other people the answer may ping, besides the author (`DAIMON_OUTBOUND__MAX_PEOPLE`);
+        # Other people the answer may ping, besides the author (`DAIMON_FEATURES__OUTBOUND_PEOPLE`);
         # None for unattended turns or with the budget off.
         self._reply_people_cap = reply_people_cap
         self._trigger_ts = trigger_ts

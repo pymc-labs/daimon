@@ -268,8 +268,11 @@ def _runtime(
     *,
     router: MARouter,
     thread_naming: ThreadNamingSettings,
+    thread_naming_feature: str | None = None,
 ) -> DiscordRuntime:
     settings = mock_settings()
+    if thread_naming_feature is not None:
+        settings.features["thread_naming"] = thread_naming_feature
     settings.mcp = McpSettings()
     settings.defaults_root = MagicMock()
     settings.billing.markup = Decimal("1.0")
@@ -388,7 +391,7 @@ async def test_on_message_creates_thread_under_generated_title_only_when_there_i
 ) -> None:
     """The title is generated with the turn's tenant, author and settings and
     the thread is created under it — no rename, so no "renamed the thread"
-    notice. With ``DAIMON_THREAD_NAMING__ENABLED`` off, or a mention that
+    notice. With ``DAIMON_FEATURES__THREAD_NAMING=off``, or a mention that
     carries no text (attachment-only), the metered call is skipped and the
     message-derived title is used (never the agent name). Attached file names are titled too, so a mention
     with only a file still gets a name.
@@ -414,9 +417,8 @@ async def test_on_message_creates_thread_under_generated_title_only_when_there_i
     runtime = _runtime(
         db_session_factory,
         router=resolved_agent_env_router(),
-        thread_naming=ThreadNamingSettings(
-            enabled=enabled, max_input_chars=321, timeout_seconds=2.5
-        ),
+        thread_naming=ThreadNamingSettings(max_input_chars=321, timeout_seconds=2.5),
+        thread_naming_feature="on" if enabled else "off",
     )
     bot = _bot(runtime)
     message = _channel_message(guild_id=int(guild_id), content=content)
