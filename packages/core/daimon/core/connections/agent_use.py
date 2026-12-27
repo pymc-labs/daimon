@@ -29,7 +29,7 @@ from daimon.core.channel_audience import ChannelAudience, connection_audience
 from daimon.core.config import Settings
 from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
-from daimon.core.connections.model import Person, Reach, Refused, own_account
+from daimon.core.connections.model import Person, Reach, Refused, free_key, own_account
 from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
@@ -665,7 +665,7 @@ async def _read(
         own = await moved.signed_in(session, rows, None if person is None else person.account_id)
     how = _how(settings, turn)
     if person is None:
-        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, how), how=how)
+        return AgentUse(room, _called(guests, rows, own, room), _closed(turn, room, how), how=how)
     kept = await _kept(sessions, turn)
     have = await reached(sessions, person, now=now)
     # None of the tools of one kept to its Spaces works there (`door_selection.tool_fit`).
@@ -684,7 +684,7 @@ async def _read(
     mine = [reach for reach in have.reaches if reach.connection.id in answers]
     more = [reach for reach in guests if reach.connection.id not in answers]
     # Named among themselves: a number on a name would tell of one that is hidden here.
-    for reach in _called((*mine, *more), rows, own):
+    for reach in _called((*mine, *more), rows, own, room):
         answer = answers.get(reach.connection.id, "listed")
         if answer is None:
             elsewhere.append(reach)
@@ -719,12 +719,25 @@ def _app(platform: str) -> str:
 
 
 def _called(
-    reaches: Sequence[Reach], rows: Sequence[MoveRow], signed_in: Collection[uuid.UUID]
+    reaches: Sequence[Reach], rows: Sequence[MoveRow], signed_in: Collection[uuid.UUID], room: Room
 ) -> tuple[Reach, ...]:
-    """These under the names the agent knew them by before they were connections."""
+    """These under the names the agent knew them by before they were connections. Where people
+    from outside read, or nobody can say, the rest go by their names, numbered only among these:
+    a key like `crm-2` would tell of a `crm` that is hidden there."""
     keys = {reach.connection.id: reach.connection.key for reach in reaches}
     words = moved.handles(rows, keys, signed_in)
-    return tuple(replace(reach, called=words.get(reach.connection.id)) for reach in reaches)
+    found = tuple(replace(reach, called=words.get(reach.connection.id)) for reach in reaches)
+    if room.kind not in ("outsiders", "unreadable"):
+        return found
+    taken = {reach.called for reach in found if reach.called}
+    shown: list[Reach] = []
+    for reach in found:
+        if reach.called is None:
+            name = free_key(reach.connection.name, taken)
+            taken.add(name)
+            reach = replace(reach, shown=name)
+        shown.append(reach)
+    return tuple(shown)
 
 
 def ask_in_person(settings: Settings, turn: AgentTurn) -> str:

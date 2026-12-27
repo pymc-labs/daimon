@@ -79,7 +79,7 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         call = ToolCall(
             tool_use_id="connection",
-            server_name=reach.handle,
+            server_name=reach.rule_name,
             tool_name=tool.name,
             input=dict(arguments),
         )
@@ -100,7 +100,7 @@ def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Of
         and not conn.kept_to_spaces
         and any(
             unattended_write_listed(policy, server_name=name, tool_name=tool.name)
-            for name in (reach.handle, conn.key)
+            for name in (reach.rule_name, conn.key)
         )
     )
 
@@ -138,7 +138,7 @@ async def safety_of(
         names = await names_of(sessions, reach)
     except Exception:  # named boundary: as a rule that cannot be read, it refuses or asks
         log.warning("connection.names_read_failed", exc_info=True)
-        names, unread = [reach.handle], True
+        names, unread = [reach.rule_name], True
     found = [
         await _judged(
             sessions,
@@ -162,7 +162,7 @@ async def names_of(sessions: Sessions, reach: Reach) -> list[str]:
         rows = await connection_moves.list_moves(
             session, tenant_id=conn.tenant_id, connection_id=conn.id
         )
-    return list(dict.fromkeys((reach.handle, conn.key, *(row.name for row in rows))))
+    return list(dict.fromkeys((reach.rule_name, conn.key, *(row.name for row in rows))))
 
 
 async def _judged(

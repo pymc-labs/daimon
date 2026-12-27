@@ -11,8 +11,8 @@ from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import ConnectionCard
 from daimon.core.connections import manage, manage_card, openings
-from daimon.core.connections.agent_use import AgentTurn, usable_in_room
-from daimon.core.connections.model import Done, Refused
+from daimon.core.connections.agent_use import AgentTurn, agent_use, usable_in_room
+from daimon.core.connections.model import Done, Reach, Refused
 from daimon.core.connections.openings import set_outside
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.connection_openings import Channel
@@ -121,3 +121,56 @@ async def test_a_refusal_names_only_what_is_usable_where_people_from_outside_rea
     assert isinstance(done, Done)
     assert await named() == {docs.id}, "only the one opened there"
     assert await named(dm=True) is None, "a private chat hides nothing"
+
+
+async def test_a_room_people_from_outside_read_numbers_names_only_among_what_is_there(
+    world: World,
+) -> None:
+    """`crm-2` would tell a client that there is another `crm`."""
+    url = "https://crm.example.com/mcp"
+    first, second = [
+        (
+            await manage.add(world.deps, world.member, name="CRM", url=url, sign_in="none")
+        ).connection  # type: ignore[union-attr]
+        for _ in range(2)
+    ]  # fmt: skip
+    assert first is not None and second is not None
+    assert (first.key, second.key) == ("crm", "crm-2")
+    for conn in (first, second):
+        assert isinstance(
+            await manage.share(world.deps, world.admin, conn.id, audience="everyone"), Done
+        )
+        assert isinstance(
+            await manage.set_preapproved(world.deps, world.admin, conn.id, preapproved=True), Done
+        )
+    await rooms_on(world.deps.sessions, world.tenant_id)
+    async with world.deps.sessions.begin() as session:
+        await set_feature_value(
+            session, target=FeatureTarget("workspace"), key="connections", value="on",
+            set_by=None, surface="cli", tenant_id=world.tenant_id,
+        )  # fmt: skip
+        await publish_facts(
+            session, tenant_id=world.tenant_id, now=NOW, fresh_until=NOW + timedelta(minutes=3),
+            rooms={CHANNEL: StoredRoom(RoomFacts(contained=True, narrow=False))},
+        )  # fmt: skip
+    done = await set_outside(world.deps, world.admin, second.id, channel=HERE, outside=True)
+    assert isinstance(done, Done)
+    person = world.other_member.person
+
+    async def use(*, dm: bool = False):
+        place = CallPlace(
+            world.tenant_id, "turn", "discord", "dm" if dm else "channel", person.account_id,
+            person.platform_user_id, None if dm else CHANNEL, attended=True,
+        )  # fmt: skip
+        turn = AgentTurn(place, "agent_x", person, present=True, asked=True)
+        found = await agent_use(world.deps.sessions, make_settings(), turn, now=datetime.now(UTC))
+        assert not isinstance(found, Refused)
+        return found
+
+    here = await use()
+    assert [reach.handle for reach in here.usable] == ["crm"], "numbered among what is here"
+    assert isinstance(here.find("crm"), Reach), "found by the name shown"
+    assert second.key not in here.missing
+
+    private = await use(dm=True)
+    assert [reach.handle for reach in private.usable] == ["crm", "crm-2"], "elsewhere as before"

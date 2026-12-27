@@ -77,7 +77,7 @@ def _reach_refusal(reach: Reach | None) -> Decision | None:
             "needs_yes",
             f"{reach.shared_by or 'Somebody else'} shared {reach.connection.name}. Ask the person "
             "first whether to use it, then call use_my_connections with "
-            f"'{reach.connection.key}'.",
+            f"'{reach.shown or reach.connection.key}'.",
         )
     return None
 

@@ -165,13 +165,16 @@ class Reach:
     """A connection a person reaches. `needs_yes`: they never said yes to it, so nothing uses it
     for them and an agent knows only its name; `shared_by` is then who added it, where that is
     known. `shares` are the shares that name the person. `called` is an agent's older name for it,
-    where it had one. `reads_only`: guests read the answer, so nothing is changed."""
+    where it had one. `shown` is its name in a room people from outside read, numbered only among
+    what is there, so a key never tells of a connection that is hidden. `reads_only`: guests read
+    the answer, so nothing is changed."""
 
     connection: ConnectionRow
     shares: tuple[ShareRow, ...] = ()
     needs_yes: bool = False
     shared_by: str = ""
     called: str | None = None
+    shown: str | None = None
     reads_only: bool = False
 
     @property
@@ -181,8 +184,12 @@ class Reach:
 
     @property
     def handle(self) -> str:
-        """The one name that is only its own for whoever reaches it. Tool rules and call records
-        go by it."""
+        """The one name that is only its own for whoever reaches it, as a caller says it."""
+        return self.shown or self.rule_name
+
+    @property
+    def rule_name(self) -> str:
+        """The name tool rules go by: never the room's, which may be another connection's key."""
         return self.called or self.connection.key
 
     @property

@@ -24,7 +24,7 @@ Daimon asks the server how people sign in, then posts one card with the server's
 | **Only for me** | It is connected for that person alone. |
 | **Cancel** | Nothing is connected. |
 
-If the server needs a key or a sign-in, the form or the link follows. A form for a shared key says when others will use the key too. The same press is [your yes](#use-connections-through-an-agent), and the agent goes on. Where people from outside read there is no card: ask in a private chat.
+If the server needs a key or a sign-in, the form or the link follows. A form for a shared key says when others will use the key too. The same press is [your yes](#use-connections-through-an-agent), and the agent goes on. Where people from outside read there is no card, except to open or close a connection there: ask in a private chat.
 
 A server they can already use needs no card. A server someone else added for themselves alone gets its own card.
 
@@ -127,7 +127,7 @@ Where people from outside read, a connection works only if an admin opened it in
 | You alone or named people | Does not work | Works for those who have it |
 | Only a Space | Does not work | Cannot be opened |
 
-Nobody there is told of a connection that is not opened in that channel. So a client's connection stays in that client's channel. Where each person signs in, people from outside cannot use it, and nobody lends them an account. [Company data](#add-a-connection) follows its Spaces there. Where Daimon cannot check who reads, only an opened connection that everyone here has works.
+Nobody there is told of a connection that is not opened in that channel, and the connections there go by their names, numbered only among those. So a client's connection stays in that client's channel. Where each person signs in, people from outside cannot use it, and nobody lends them an account. [Company data](#add-a-connection) follows its Spaces there. Where Daimon cannot check who reads, only an opened connection that everyone here has works.
 
 An admin opens or closes a connection by asking an agent in the channel. It counts for the channel and its threads.
 
