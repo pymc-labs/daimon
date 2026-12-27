@@ -31,5 +31,7 @@ def build_runner(
         from mux.drivers.gemini import configured_completions, configured_transport
 
         transport = configured_transport(api_key=key)
-        completions = configured_completions(api_key=key)
+        completions = configured_completions(
+            api_key=key, timeout_s=settings.github_reviews.max_minutes * 60
+        )
     return ReviewRunner(sm, settings, http, NeonWorker(transport, completions))

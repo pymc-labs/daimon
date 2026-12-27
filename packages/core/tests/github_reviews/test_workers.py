@@ -291,6 +291,26 @@ async def test_cancelling_plain_worker_cancels_the_provider_call(
     assert len(plain.results) == 1, "the provider call did not keep running"
 
 
+async def test_plain_call_uses_the_ask_deadline_instead_of_control_timeout(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "PROVIDER_CALL_TIMEOUT_S", 0.01)
+    given = replace(
+        await order(committing_sessionmaker, files=None),
+        deadline=datetime.now(UTC) + timedelta(seconds=1),
+    )
+    plain = FakeCompletions(
+        [CompletionResult(text="okay", usage=CompletionUsage(input_tokens=10, output_tokens=1))]
+    )
+    plain.release = asyncio.Event()
+    work = asyncio.create_task(NeonWorker(FakeTransport(), plain).run(given))
+    await asyncio.wait_for(plain.entered.wait(), 1)
+    await asyncio.sleep(0.03)
+    plain.release.set()
+    answer = await asyncio.wait_for(work, 1)
+    assert answer.outcome == "done" and answer.text == "okay"
+
+
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
 async def test_plain_model_call_stops_with_its_reserve_and_no_sandbox(
     committing_sessionmaker: Sessions, reason: str

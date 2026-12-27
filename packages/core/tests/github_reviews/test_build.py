@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -39,6 +39,11 @@ async def test_the_worker_uses_the_key_chat_turns_use(environ: dict[str, str], r
     assert runner is not None, "reviews are on"
     assert isinstance(runner.worker, NeonWorker)
     assert (runner.worker.transport is not None) is ready
+    if ready:
+        assert runner.worker.completions is not None
+        assert vars(runner.worker.completions)["_timeout_s"] == (
+            settings.github_reviews.max_minutes * 60
+        )
     if not ready:
         order = Order(
             ask_id=uuid.uuid4(),
@@ -47,7 +52,7 @@ async def test_the_worker_uses_the_key_chat_turns_use(environ: dict[str, str], r
             prompt="",
             files=None,
             max_usd=Decimal(5),
-            deadline=datetime.now(UTC),
+            deadline=datetime.now(UTC) + timedelta(minutes=1),
             stop=asyncio.Event(),
         )
         with pytest.raises(NotStarted) as raised:

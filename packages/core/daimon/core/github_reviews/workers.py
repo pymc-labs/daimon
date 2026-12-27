@@ -238,9 +238,7 @@ class NeonWorker:
         call_id = f"plain:{uuid.uuid4()}"
         await order.creating()
         assert order.prompt is not None
-        call = asyncio.create_task(
-            _bounded(completions.complete(scope, MODEL, "", order.prompt, max_tokens))
-        )
+        call = asyncio.create_task(completions.complete(scope, MODEL, "", order.prompt, max_tokens))
         stopped = asyncio.create_task(order.stop.wait())
         result: CompletionResult | None = None
         try:

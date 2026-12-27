@@ -134,14 +134,16 @@ def _sdk_client(
 
 
 @asynccontextmanager
-async def _owned_client(api_key: str) -> AsyncIterator[genai.Client]:
+async def _owned_client(api_key: str, *, timeout_s: float = 60) -> AsyncIterator[genai.Client]:
     """A client for one call or stream: built, and closed with both HTTP clients, here."""
     _require_clean_environment()
     # Validate request policy before constructor imports or TLS/HTTP allocation.
     context = isolated_ssl_context()
-    with httpx.Client(trust_env=False, timeout=60, verify=context, proxy=None) as synchronous:
+    with httpx.Client(
+        trust_env=False, timeout=timeout_s, verify=context, proxy=None
+    ) as synchronous:
         async with httpx.AsyncClient(
-            trust_env=False, timeout=60, verify=context, proxy=None
+            trust_env=False, timeout=timeout_s, verify=context, proxy=None
         ) as asynchronous:
             client = _sdk_client(api_key, synchronous, asynchronous, context)
             try:
@@ -241,11 +243,11 @@ class _ConfiguredTransport:
         )
 
     @asynccontextmanager
-    async def _client(self) -> AsyncIterator[genai.Client]:
+    async def _client(self, *, timeout_s: float = 60) -> AsyncIterator[genai.Client]:
         if self._clients is not None:
             yield self._clients.get(self._api_key)
             return
-        async with _owned_client(self._api_key) as client:
+        async with _owned_client(self._api_key, timeout_s=timeout_s) as client:
             yield client
 
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
@@ -338,6 +340,10 @@ class _ConfiguredCatalogTransport(_ConfiguredTransport):
 
 
 class _ConfiguredCompletions(_ConfiguredTransport):
+    def __init__(self, api_key: str, *, timeout_s: float = 60) -> None:
+        super().__init__(api_key)
+        self._timeout_s = timeout_s
+
     async def complete(
         self,
         scope: Scope,
@@ -349,16 +355,16 @@ class _ConfiguredCompletions(_ConfiguredTransport):
     ) -> CompletionResult:
         from mux.drivers.gemini.completions import GeminiCompletions
 
-        async with self._client() as client:
+        async with self._client(timeout_s=self._timeout_s) as client:
             completions = GeminiCompletions(client)
             return await completions.complete(scope, model, system, prompt, max_tokens, effort)
 
 
-def configured_completions(*, api_key: str) -> Completions:
+def configured_completions(*, api_key: str, timeout_s: float = 60) -> Completions:
     """Side-call completions on a deployment key; each call owns its client."""
     if not api_key.strip():
         raise ValueError("explicit Gemini credential is required")
-    return _ConfiguredCompletions(api_key)
+    return _ConfiguredCompletions(api_key, timeout_s=timeout_s)
 
 
 def configured_catalog_transport(
