@@ -106,7 +106,7 @@ async def test_saving_the_policy_leaves_the_stored_list_to_the_previous_release(
 
 def test_nothing_reads_the_stored_provider_list() -> None:
     """The columns stay for the previous release; only the model that maps them, and the
-    migrations, name them."""
+    migrations, name them. The CLI names the key once, to drop it from an older snapshot."""
     root = Path(__file__).parents[4]
     named = re.compile(r"enabled_backends|backends_explicit")
     sources = (
@@ -116,5 +116,10 @@ def test_nothing_reads_the_stored_provider_list() -> None:
         for path in (root / tree).rglob(suffix)
         if not {"tests", "alembic", "node_modules", ".venv"} & set(path.parts)
     )
-    found = {str(p.relative_to(root)) for p in sources if named.search(p.read_text("utf-8"))}
+    dropped = '_RETIRED_SNAPSHOT_KEYS = frozenset({"enabled_backends", "explicit"})'
+    found = {
+        str(p.relative_to(root))
+        for p in sources
+        if named.search(p.read_text("utf-8").replace(dropped, ""))
+    }
     assert found == {"packages/core/daimon/core/_models.py"}
