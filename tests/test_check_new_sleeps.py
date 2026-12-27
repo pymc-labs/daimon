@@ -1,8 +1,10 @@
 """The new test timing guard checks additions without blocking existing lines."""
 
 import os
+import random
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -267,6 +269,127 @@ def test_new_wait_in_one_function_is_not_paid_by_reindent_in_another(repo: Path)
     result = check(repo, base, blocking=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert f"{TEST}:3:" in result.stdout
+
+
+def test_renamed_function_keeps_its_untouched_wait_credit(repo: Path) -> None:
+    old = "import time\ndef test_f():\n    time.sleep(1)\n    marker()\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import time\ndef test_g():\n    time.sleep(1)\n    marker()\n"
+        "def test_f():\n    time.sleep(1)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:6:" in result.stdout
+
+
+def test_new_function_above_untouched_wait_keeps_its_credit(repo: Path) -> None:
+    old = "import asyncio\nasync def test_a():\n    marker()\n    await asyncio.wait_for(step_one(), 5)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_a():\n    await asyncio.wait_for(new_work(), 5)\n"
+        "    marker()\nasync def test_b():\n    await asyncio.wait_for(step_one(), 5)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:3:" in result.stdout
+
+
+def test_moved_exact_call_can_release_local_timing_credit(repo: Path) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    old = "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(a=1), 5)\n"
+    commit(
+        repo,
+        {
+            TEST: old,
+            other: "import asyncio\nasync def test_h():\n    await asyncio.wait_for(work(b=1), 5)\n",
+        },
+    )
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(b=1), 5)\n"
+        "    await asyncio.wait_for(work(a=2), 5)\n"
+    )
+    commit(repo, {TEST: new, other: None})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_identical_moved_call_can_release_local_timing_credit(repo: Path) -> None:
+    old = (
+        "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(a=1), 5)\n"
+        "async def test_h():\n    await asyncio.wait_for(work(a=1), 5)\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(a=1), 5)\n"
+        "    await asyncio.wait_for(work(a=2), 5)\n"
+        "async def test_h():\n    pass\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_unpaid_maximizes_matches_against_brute_force() -> None:
+    sys.path.insert(0, str(SCRIPT.parent))
+    from check_new_sleeps import Call, unpaid
+
+    def edge(left: Call, right: Call) -> bool:
+        return left.kind == right.kind and (
+            left.exact == right.exact
+            or (
+                left.path == right.path
+                and left.scope == right.scope
+                and left.timing == right.timing
+            )
+        )
+
+    def brute_force(old: list[Call], new: list[Call]) -> tuple[int, int]:
+        @cache
+        def optimum(index: int, used: int) -> tuple[int, int]:
+            if index == len(new):
+                return 0, 0
+            answer = optimum(index + 1, used)
+            for old_index, previous in enumerate(old):
+                if not used & (1 << old_index) and edge(previous, new[index]):
+                    rest = optimum(index + 1, used | (1 << old_index))
+                    candidate = (
+                        rest[0] + (new[index].changed_line is None),
+                        rest[1] + (new[index].changed_line is not None),
+                    )
+                    answer = max(answer, candidate)
+            return answer
+
+        return optimum(0, 0)
+
+    rng = random.Random(217)
+    for _ in range(400):
+
+        def call(index: int, *, touched: bool) -> Call:
+            return Call(
+                path=rng.choice(("test_a.py", "test_b.py")),
+                line=index + 1,
+                end_line=index + 1,
+                exact=rng.choice(("alpha()", "beta()", "gamma()")),
+                kind=rng.choice(("asyncio.sleep", "asyncio.wait_for")),
+                timing=rng.choice(("1", "5")),
+                scope=(rng.choice(("test_f", "test_h")),),
+                changed_line=index + 1 if touched else None,
+            )
+
+        old = [call(index, touched=False) for index in range(rng.randrange(6))]
+        new = [call(index, touched=bool(rng.randrange(2))) for index in range(rng.randrange(6))]
+
+        missing = unpaid(old, new)
+        assert all(new[index].changed_line is not None for index in missing)
+        paid_changed = sum(item.changed_line is not None for item in new) - len(missing)
+        assert paid_changed == brute_force(old, new)[1], (old, new, missing)
 
 
 def test_reindent_without_a_new_wait_is_quiet(repo: Path) -> None:

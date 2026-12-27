@@ -42,14 +42,15 @@ _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
-class Finding:
+class Call:
     path: str
     line: int
     end_line: int
     exact: str
     kind: str
-    match: str
+    timing: str
     scope: tuple[str, ...]
+    changed_line: int | None = None
 
 
 def git(root: Path, *args: str) -> str:
@@ -99,14 +100,14 @@ def argument(call: ast.Call, position: int | None, keywords: tuple[str, ...]) ->
     return next((word.value for word in call.keywords if word.arg in keywords), None)
 
 
-def scan(path: str, source: str) -> list[Finding]:
+def scan(path: str, source: str) -> list[Call]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []  # Python syntax is checked separately by ruff.
     lines = source.splitlines()
     bindings = imports(tree, "", False)
-    found: list[Finding] = []
+    found: list[Call] = []
 
     def resolved(node: ast.expr) -> str:
         raw = dotted(node)
@@ -201,7 +202,7 @@ def scan(path: str, source: str) -> list[Finding]:
         def add(self, call: ast.Call, name: str, timing: ast.expr) -> None:
             if not any(_OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]):
                 found.append(
-                    Finding(
+                    Call(
                         path,
                         call.lineno,
                         call.end_lineno or call.lineno,
@@ -255,7 +256,7 @@ def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str
     return ranges
 
 
-def added_line(item: Finding, ranges: list[range]) -> int | None:
+def added_line(item: Call, ranges: list[range]) -> int | None:
     for lines in ranges:
         first = max(item.line, lines.start)
         if first <= item.end_line and first < lines.stop:
@@ -263,7 +264,64 @@ def added_line(item: Finding, ranges: list[range]) -> int | None:
     return None
 
 
-def added(root: Path, base: str, head: str) -> list[Finding]:
+def unpaid(old: list[Call], new: list[Call]) -> list[int]:
+    """Find changed calls left after maximizing old-call matches, preserving untouched calls."""
+
+    def priority(previous: Call, item: Call) -> int | None:
+        if previous.kind != item.kind:
+            return None
+        same_place = previous.path == item.path and previous.scope == item.scope
+        if same_place and previous.exact == item.exact:
+            return 0
+        if same_place and previous.timing == item.timing:
+            return 1
+        return 2 if previous.exact == item.exact else None
+
+    edges: list[list[int]] = []
+    best: list[int] = []
+    for item in new:
+        choices = sorted(
+            (rank, index)
+            for index, previous in enumerate(old)
+            if (rank := priority(previous, item)) is not None
+        )
+        edges.append([index for _, index in choices])
+        best.append(choices[0][0] if choices else 3)
+    order = sorted(
+        range(len(new)),
+        key=lambda index: (
+            new[index].changed_line is not None,
+            best[index] if new[index].changed_line is not None else 0,
+            new[index].path,
+            new[index].line,
+            index,
+        ),
+    )
+    owner = [-1] * len(old)
+
+    def augment(new_index: int, seen: list[bool]) -> bool:
+        for old_index in edges[new_index]:
+            if seen[old_index]:
+                continue
+            seen[old_index] = True
+            previous = owner[old_index]
+            if previous < 0 or augment(previous, seen):
+                owner[old_index] = new_index
+                return True
+        return False
+
+    for index in order:
+        augment(index, [False] * len(old))
+    paid = [False] * len(new)
+    for index in owner:
+        if index >= 0:
+            paid[index] = True
+    return [
+        index for index, item in enumerate(new) if item.changed_line is not None and not paid[index]
+    ]
+
+
+def added(root: Path, base: str, head: str) -> list[Call]:
     paths = sorted(
         path
         for path in git(
@@ -274,40 +332,14 @@ def added(root: Path, base: str, head: str) -> list[Finding]:
     old = [item for path in paths for item in scan(path, read(root, base, path))]
     ranges = added_ranges(root, base, head, paths)
     new = [
-        (item, added_line(item, ranges.get(path, [])))
+        replace(item, changed_line=added_line(item, ranges.get(path, [])))
         for path in paths
         for item in scan(path, read(root, head, path))
     ]
-    used_old = [False] * len(old)
-    matched_new = [False] * len(new)
-    # Within each pass, leave existing lines their old-call credit first.
-    order = sorted(
-        range(len(new)),
-        key=lambda index: (new[index][1] is not None, new[index][0].path, new[index][0].line),
-    )
-    for pass_number in (1, 2, 3):
-        for new_index in order:
-            if matched_new[new_index]:
-                continue
-            item, _ = new[new_index]
-            for old_index, previous in enumerate(old):
-                if used_old[old_index] or previous.kind != item.kind:
-                    continue
-                same_place = previous.path == item.path and previous.scope == item.scope
-                if pass_number == 1:
-                    matches = same_place and previous.exact == item.exact
-                elif pass_number == 2:
-                    matches = same_place and previous.match == item.match
-                else:
-                    matches = previous.exact == item.exact
-                if matches:
-                    used_old[old_index] = True
-                    matched_new[new_index] = True
-                    break
     found = [
-        replace(item, line=line)
-        for index, (item, line) in enumerate(new)
-        if not matched_new[index] and line is not None
+        replace(new[index], line=line)
+        for index in unpaid(old, new)
+        if (line := new[index].changed_line) is not None
     ]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
 
