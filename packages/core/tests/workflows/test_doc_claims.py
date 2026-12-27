@@ -837,7 +837,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Waiting does not use up the step's `timeout`.": _OTHER_ONCE,
     "A test run refuses the call instead of asking.": _OTHER_TEST,
     "`writes_to` also limits a tool that `writes` allows.": _DATA_LIMITED,
-    "A run keeps what each tool call of an Agent step sent": _AUDIT,
+    "A run keeps what each tool call of an Action or Agent step sent": (
+        _AUDIT,
+        _W + "test_actions.py::test_a_run_keeps_what_an_action_sent_and_who_approved_it",
+    ),
     "An Agent step can use a company data server": _DATA_WRITES[0],
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],

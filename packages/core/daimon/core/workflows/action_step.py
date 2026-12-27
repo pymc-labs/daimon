@@ -13,11 +13,14 @@ from typing import Any, Final, Protocol
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
+from daimon.core.stores.workflow_runs import ApprovedHow, CallOutcome
+from daimon.core.tool_safety import classify_tool
 from daimon.core.workflows import asks, engine, gate, people
 from daimon.core.workflows.access import Who, rights_of
 from daimon.core.workflows.expressions import ExpressionError, render
 from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of, maker_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
+from daimon.core.workflows.step_calls import call_text
 from daimon.core.workflows.taint import NOT_CONNECTED
 from daimon.core.workflows.unattended import (
     CREATED,
@@ -194,21 +197,23 @@ async def record_created(
 
 async def _approved_calls(
     session: AsyncSession, run_id: uuid.UUID, approval: str
-) -> dict[str, Any]:
-    """The calls the latest approval of `approval` covers, when its digest still holds."""
+) -> tuple[dict[str, Any], uuid.UUID | None]:
+    """The calls the latest approval of `approval` covers, when its digest still holds, and
+    who answered it."""
     steps = [
         s
         for s in await workflow_runs.list_steps(session, run_id)
         if s.node_id == approval and s.status == "succeeded"
     ]
     if not steps:
-        return {}
+        return {}, None
     latest = max(steps, key=lambda s: s.visit)
     decided = [w for w in await workflow_waits.waits_of_step(session, latest.id) if w.shown_hash]
     if not decided:
-        return {}
+        return {}, None
     calls: dict[str, Any] = (decided[-1].shown or {}).get("binds") or {}
-    return calls if call_hash("binds", calls) == decided[-1].shown_hash else {}
+    holds = call_hash("binds", calls) == decided[-1].shown_hash
+    return calls if holds else {}, decided[-1].decided_by_account_id
 
 
 @dataclass(frozen=True)
@@ -230,9 +235,10 @@ class ActionStepExecutor:
             return engine.Failed("fatal", str(err))
         assert isinstance(args, dict)
         approved = False
+        said: tuple[uuid.UUID | None, ApprovedHow] | None = None
         if (approval := bound_by(work.spec, work.step.node_id)) is not None:
             async with self.sm() as s:
-                calls = await _approved_calls(s, work.run.id, approval)
+                calls, by = await _approved_calls(s, work.run.id, approval)
             entry: dict[str, Any] = calls.get(work.step.node_id) or {}
             if entry.get("hash") != call_hash(node.tool, args):
                 return engine.Failed(
@@ -241,6 +247,7 @@ class ActionStepExecutor:
                     reason="approval_mismatch",
                 )
             approved = True
+            said = by, "once"
         scopes = await step_scopes(self.sm, self.settings, work, node)
         waiver = waived(work)
         decision = decide_unattended_call(
@@ -275,9 +282,29 @@ class ActionStepExecutor:
         if url is None:
             return engine.Failed("fatal", NOT_CONNECTED.format(server=server))
         again = may_run_again(self.settings.tool_safety, node)
-        if not again:
+        reads = classify_tool(self.settings.tool_safety, server_name=server, tool_name=tool)
+        if said is None and reads != "read":
+            async with self.sm() as s:
+                said = await maker_of(s, work.run), "publish"
+
+        async def keep(outcome: CallOutcome | None) -> None:
+            """Save the call for the run page: before it goes out, then how it went."""
             async with self.sm.begin() as s:
-                await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
+                if outcome is None and not again:
+                    await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
+                await workflow_runs.save_call(
+                    s,
+                    tenant_id=work.run.tenant_id,
+                    step_id=work.step.id,
+                    call_id=str(work.attempt),
+                    tool=node.tool,
+                    arguments=call_text(args),
+                    outcome=outcome,
+                    approved=said,
+                    now=self.clock(),
+                )
+
+        await keep(None)
         try:
             result = await self.tools.call(
                 work,
@@ -289,6 +316,7 @@ class ActionStepExecutor:
                 channel=_origin_channel(work),
             )
         except ToolFailed as err:
+            await keep("failed")
             # Nothing went out before `tools/call`; a read or idempotent call can run again.
             if again or not err.sent:
                 message = f"{err} {err.step}".strip()
@@ -296,6 +324,7 @@ class ActionStepExecutor:
             if waiver is not None and decision.reason == "waived":
                 await record_waived(self.sm, work, [], waiver, self.clock(), maybe=[node.tool])
             return engine.Unknown(f"{err} It may have gone out; check before running again.")
+        await keep("done")
         ids = created_ids(created_paths(work.spec).get(node.tool, ()), result)
         await record_created(self.sm, work, node.tool, ids, self.clock())
         # Recorded once it went out, so a retried call is not recorded twice.

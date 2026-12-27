@@ -1,4 +1,4 @@
-"""What a workflow run keeps of each tool call a step's agent made: the tool, what it sent and
+"""What a workflow run keeps of each tool call a step made: the tool, what it sent and
 how it went. The run page shows it, so anyone can check what a step did."""
 
 from __future__ import annotations
@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Final, cast
 
 from daimon.core.observability import redact_text
@@ -17,6 +18,7 @@ from pydantic import JsonValue
 
 #: The most of a call's arguments the run keeps.
 MAX_ARGUMENTS: Final = 2000
+_VALUE_LEAST: Final = 40
 #: What the agent reads as the result of a call that a step's rules held back.
 NOT_RUN: Final = "The tool call did not run."
 ASKED: Final = (
@@ -32,11 +34,33 @@ def recorded_text(number: int) -> str:
     return f"{RECORDED} {number}. {_LATER}"
 
 
+def cut_values(value: JsonValue, room: int) -> JsonValue:
+    """`value` in about `room` characters: long parts are cut and say so, names all stay."""
+    if isinstance(value, str) and len(value) > room:
+        return f"{value[:room]}... ({len(value) - room:,} more characters)"
+    if len(json.dumps(value)) <= room:
+        return value
+    if isinstance(value, dict):
+        each = max(_VALUE_LEAST, room // len(value))
+        return {k: cut_values(v, each) for k, v in value.items()}
+    if isinstance(value, list):
+        fit = max(1, room // _VALUE_LEAST)
+        each = max(_VALUE_LEAST, room // min(fit, len(value)))
+        left = [f"... ({len(value) - fit:,} more)"] if len(value) > fit else []
+        return [*(cut_values(v, each) for v in value[:fit]), *left]
+    return value
+
+
 def call_text(arguments: Mapping[str, object]) -> str:
-    """The arguments as the run keeps them: the same call always reads the same."""
+    """The arguments as the run keeps them: the same call always reads the same, and a long
+    value never cuts another argument off."""
     value = redact_turn_origin_ids(cast("JsonValue", dict(arguments)))
     text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
     text = redact_text(text.encode(errors="replace").decode())
+    if len(text) > MAX_ARGUMENTS:
+        with suppress(ValueError):  # redacted text may not parse
+            short = cut_values(json.loads(text), MAX_ARGUMENTS // 2)
+            text = json.dumps(short, sort_keys=True, ensure_ascii=False)
     return text if len(text) <= MAX_ARGUMENTS else f"{text[: MAX_ARGUMENTS - 1]}…"
 
 

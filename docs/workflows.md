@@ -191,8 +191,8 @@ A test run asks only its tester and never writes to real systems.
 
 ## Runs
 
-A run keeps what each tool call of an Agent step sent, how it went and who approved it,
-without secrets.
+A run keeps what each tool call of an Action or Agent step sent, how it went and who
+approved it, without secrets.
 
 You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.

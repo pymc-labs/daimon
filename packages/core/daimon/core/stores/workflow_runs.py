@@ -946,7 +946,7 @@ async def save_call(
     approved: tuple[uuid.UUID | None, ApprovedHow] | None,
     now: datetime,
 ) -> None:
-    """A tool call of the step's agent: one row each, settled once when the call ends. A step
+    """A tool call of a step: one row each, settled once when the call ends. A step
     has one worker, which saves one at a time."""
     mine = WorkflowStepActivity.step_id == step_id
     by, how = approved or (None, None)

@@ -3,6 +3,7 @@ of whoever published it."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -391,7 +392,9 @@ async def test_a_run_shows_what_each_call_sent_and_who_approved_it(
 
     async def agent(lane: Lane, work: StepWork, message: str) -> None:
         secret = "https://x.test/?token=hunter2"
-        await _tries(lane, _call("search", q=secret), _call(id=1, note="x" * 9000), _call("drop"))
+        await _tries(
+            lane, _call("search", q=secret), _call(note="x" * 9000, zone="north"), _call("drop")
+        )
         await completes(None)(lane, work, message)
 
     await _drive(world, run.id, Lane(world, [agent]))
@@ -399,7 +402,8 @@ async def test_a_run_shows_what_each_call_sent_and_who_approved_it(
     assert search[2:] == ("done", None, None), "a read needs nobody's yes"
     assert "hunter2" not in search[1], f"no secret is kept: {search}"
     assert update[2:] == ("done", "publish", str(world.owner)), "publishing was the yes"
-    assert len(update[1]) == MAX_ARGUMENTS, "and what it sent is cut"
+    assert len(update[1]) <= MAX_ARGUMENTS and "more characters" in update[1], "what it sent is cut"
+    assert json.loads(update[1])["zone"] == "north", "and still names every argument"
     assert drop == ("crm/drop", "{}", "refused", None, None)
 
 

@@ -194,6 +194,11 @@ async def test_3_inbound_lead_sends_exactly_the_approved_email(db_session: Async
     assert wait is not None and wait.shown_hash, "the approval records what it covers"
     async with world.sm() as s:
         [ask] = await workflow_deliveries.deliveries_of_wait(s, approved[0])
+        page = await run_views.step_detail(s, done, "send", None, now=NOW)
+    assert page is not None and page.input == sent
+    [call] = page.activity
+    assert (call.outcome, call.approved_how) == ("done", "once"), "its approval let it go out"
+    assert call.approved_by is not None and call.approved_by.id == str(world.owner)
     text = str(ask.payload["text"])
     assert "Exactly what runs on approval" in text and "lead@example.com" in text, (
         f"the chat ask shows the call as the inbox does: {text}"
@@ -1175,3 +1180,45 @@ async def test_a_lost_worker_runs_a_read_action_again_but_asks_about_a_write(
             world.sm, world.settings, step_id=claimed.step.id, now=NOW + timedelta(minutes=10)
         )
         assert (await world.steps(run.id))["a"].status == status, tool
+
+
+@pytest.mark.parametrize(
+    ("tool", "failure", "outcome"),
+    [
+        (READ, None, "done"),
+        (WRITE, None, "done"),
+        (READ, ToolFailed("Refused."), "failed"),
+        (WRITE, ToolFailed("Dropped.", transient=True), "failed"),
+    ],
+    ids=["read", "write", "failed read", "unknown write"],
+)
+async def test_a_run_keeps_what_an_action_sent_and_who_approved_it(
+    db_session: AsyncSession, tool: str, failure: Exception | None, outcome: str
+) -> None:
+    """The run page shows the stored call, never the arguments worked out again later."""
+    args = {"text": "x" * 3000, "at": "${{ now() }}", "link": "https://x.test/?token=hunter2"}
+    nodes = _one_action(tool, args=args)
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, nodes, "a", spec_fields=sealed)
+    await world.grant_all()
+    tools = FakeTools() if failure is None else Failing(failure=failure)
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(world.owner)})
+    claimed = await world.claim(run.id, "a")
+    real = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"action": real}, claimed, clock=lambda: NOW)
+
+    later = NOW + timedelta(days=1)
+    async with world.sm() as s:
+        page = await run_views.step_detail(s, run, "a", None, now=later)
+        other = await run_views.step_detail(s, run, "a", None, now=later, private=True)
+    assert page is not None and other is not None, "the step has run"
+    assert (other.input, other.activity) == ({}, []), "a sealed run shows them to nobody else"
+    [call] = page.activity
+    by = None if tool == READ else str(world.owner)
+    assert (call.tool, call.outcome) == (tool, outcome)
+    assert (call.approved_by and call.approved_by.id, call.approved_how) == (
+        by, None if tool == READ else "publish",
+    )  # fmt: skip
+    assert page.input["at"].startswith(NOW.date().isoformat()), "as it was then"
+    assert "more characters" in page.input["text"], "long values are cut one by one"
+    assert "hunter2" not in str(page), "and no secret is kept"

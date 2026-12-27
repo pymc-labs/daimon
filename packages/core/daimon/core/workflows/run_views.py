@@ -7,6 +7,7 @@ The ledger holds account ids, not names; names and display sentences are added a
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Collection, Mapping, Sequence
@@ -1173,7 +1174,7 @@ async def step_detail(
         secret = private and node_id in secret_steps(parsed)
     except ValueError:
         context = None
-    shown: dict[str, Any] = {}
+    shown: Any = {}
     for name, text in exprs.items():
         try:
             shown[name] = render(text, context, now=now) if context is not None else text
@@ -1200,6 +1201,8 @@ async def step_detail(
     route = step.route
     way = obj(node.get("routes")).get(route) if route else None
     activity = await _answered(session, step.id, await runs_store.list_activity(session, step.id))
+    if node.get("kind") == "action" and (kept := [a.arguments for a in activity if a.arguments]):
+        shown = _sent_args(kept[-1], exprs)
     plans = [p for a in activity if a.kind == "note" and (p := _plan_of(a.text))]
     names = await people_of(session, run.tenant_id, [a.approved_by_account_id for a in activity])
     return StepDetail(
@@ -1304,6 +1307,14 @@ def _in_order(output: object, schema: dict[str, Any]) -> object:
         return cast(object, output)
     fields = cast(dict[str, object], output)
     return {k: fields[k] for k in schema if k in fields} | fields
+
+
+def _sent_args(kept: str, order: dict[str, Any]) -> object:
+    """What an Action sent, as the run kept it, not rendered again; its text when cut short."""
+    try:
+        return _in_order(cast(object, json.loads(kept)), order)
+    except ValueError:
+        return kept
 
 
 def _refs(text: str) -> list[Ref]:
