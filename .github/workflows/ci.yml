@@ -833,13 +833,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: daimon
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-daimon')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: Dockerfile
           cache-from: type=gha,scope=daimon
@@ -847,6 +845,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-notebook-host')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/notebook-host/Dockerfile
           cache-from: type=gha,scope=notebook-host
@@ -854,6 +853,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-report-host')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/report-host/Dockerfile
           cache-from: type=gha,scope=report-host
@@ -861,6 +861,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-compute-session')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/compute-session/Dockerfile
           cache-from: type=gha,scope=compute-session
@@ -892,11 +893,9 @@ jobs:
       DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: Dockerfile
           cache-from: type=gha,scope=daimon
@@ -992,12 +991,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: harness
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/harness/Dockerfile
           cache-from: type=gha,scope=harness
@@ -1013,6 +1010,7 @@ jobs:
       - name: pi arm64 archive checksum
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/harness/Dockerfile
           target: pi
