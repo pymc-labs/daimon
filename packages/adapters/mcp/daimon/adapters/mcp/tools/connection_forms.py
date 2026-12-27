@@ -222,7 +222,7 @@ async def _in_use(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | 
     reach = named_for_yes(use, name)
     if isinstance(reach, Refused):
         return reach
-    hidden = use.room.kind != "private" and reach not in use.usable
+    hidden = use.room.kind != "private" and reach not in (*use.usable, *use.waiting)
     if hidden and reach.connection.sign_in != "person":
         # No card follows, so its answer must not tell the room that they have it.
         return Refused(PRIVATE_ONLY)
