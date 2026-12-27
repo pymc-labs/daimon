@@ -40,6 +40,7 @@ from daimon.core.channel_visibility import (
 )
 from daimon.core.config import TeamsSettings
 from daimon.core.connections.calls import CallDeps
+from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.member_reloads import MemberState
 from daimon.core.permissions import (
@@ -49,6 +50,7 @@ from daimon.core.permissions import (
     channel_permissions,
     run_refusal,
 )
+from daimon.core.scope import DeploymentDefault, pick_agent
 from daimon.core.stores import turn_outcomes, workspace_members
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import list_platform_user_ids
@@ -56,6 +58,7 @@ from daimon.core.stores.audience_facts import settle_facts
 from daimon.core.stores.discord_raw_facts import RawFacts, raw_facts_in
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.platform_names import get_channel_row
+from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.core.teams_destination import BOT_SCOPE
@@ -83,7 +86,9 @@ class CouldAsk:
     the member list that "everyone here" is read from was never loaded. `channels` are those the
     agent is kept to, each with the people who read it (None: everyone here). `open_in` are the
     channels people from outside read where it goes on: those it is kept to, or, where it can be
-    asked anywhere, those it answered in before. They ask it themselves in `guest_channels`."""
+    asked anywhere, those it answered in before, where it is the one that answers there today.
+    `left_out` are channels it answered in that another agent answers now: it gets no opening
+    there. They ask it themselves in `guest_channels`."""
 
     people: frozenset[str] | None = None
     ready: bool = True
@@ -92,6 +97,7 @@ class CouldAsk:
     )
     guest_channels: frozenset[str] = frozenset()
     open_in: frozenset[str] = frozenset()
+    left_out: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,13 +187,21 @@ async def _read(
     if limited:
         team = await chat.team()
         people = _within_limits(policy, roles, team, team.keys() if people is None else people)
+    left_out: frozenset[str] = frozenset()
     async with sessions() as session:
         if not kept:
-            rooms = [
+            answered = [
                 room
                 for room in await _answered_in(session, tenant, str(agent.id))
                 if _runs(policy, rights, room)
             ]
+            # Where another agent answers now, an old answer opens nothing: the channel may be
+            # another client's.
+            default = parse_deployment_default(deps.settings.defaults_root)
+            rooms = await _still_answering(session, tenant, answered, names, default)
+            left_out = await _with_outsiders(
+                session, tenant, [room for room in answered if room not in rooms]
+            )
         open_in = await _with_outsiders(session, tenant, rooms)
     return CouldAsk(
         people,
@@ -198,6 +212,7 @@ async def _read(
         },
         guest_channels=open_in if kept and not limited else frozenset(),
         open_in=open_in,
+        left_out=left_out,
     )
 
 
@@ -283,6 +298,23 @@ async def _answered_in(session: AsyncSession, tenant: TenantRow, agent_id: str) 
         category = row.parent_id if row and tenant.platform == "discord" else None
         rooms.append(_Room(channel_id, category=category))
     return rooms
+
+
+async def _still_answering(
+    session: AsyncSession,
+    tenant: TenantRow,
+    rooms: Sequence[_Room],
+    names: Collection[str | None],
+    default: DeploymentDefault,
+) -> list[_Room]:
+    """The rooms where the agent, by any of its names, is the one that answers today."""
+    workspace, channels = await list_propagations_for_tenant(session, tenant_id=tenant.id)
+    rows = {row.channel_id: row for row in channels}
+    return [
+        room
+        for room in rooms
+        if pick_agent(rows.get(room.channel), workspace, default)[0] in {n for n in names if n}
+    ]
 
 
 async def _with_outsiders(

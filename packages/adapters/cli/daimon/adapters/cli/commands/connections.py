@@ -72,6 +72,11 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
             lines.append(f"  who may use it: an admin picks{', after that' if each.waits else ''}")
         where = ", ".join(each.open_in) or "no channel"
         lines.append(f"  opened where people from outside read: {where}")
+        if each.left_out:
+            lines.append(
+                f"  not opened where another agent answers now: {', '.join(each.left_out)}"
+                "; an admin can open it there"
+            )
         if each.sign_in == "signed":
             lines.append("  tools: listed when someone first uses it")
         elif each.tools is None:

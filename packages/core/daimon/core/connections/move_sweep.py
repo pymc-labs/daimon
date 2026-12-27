@@ -357,6 +357,9 @@ class Planned:
     open_in: tuple[str, ...]
     """The channels people from outside read where it goes on, by name, or by id where Daimon knows
     none. It works in no other one they read."""
+    left_out: tuple[str, ...]
+    """The channels people from outside read where it answered before and another agent answers
+    now, named as `open_in` is: it is not opened there, and an admin may open it."""
     waits: bool
     """The agent keeps it for now: who could ask the agent cannot be said yet."""
     sign_in_again: tuple[str, ...]
@@ -494,11 +497,12 @@ async def _planned(
         ]
         stops = await _stops(place, agent, asked, saved)
         opens = place.opens(asked)
+        left_out = asked.left_out if place.on_claude else frozenset()
         names = await get_channel_names(
             session,
             tenant_id=tenant_id,
             platform=place.tenant.platform,
-            channel_ids=sorted(opens),
+            channel_ids=sorted(opens | left_out),
         )
     if server.declared is not None:  # only a call for a person can ask it
         look = Look(None, "signed")
@@ -549,6 +553,9 @@ async def _planned(
         open_in=()
         if never_opened
         else tuple(sorted(names.get(channel) or channel for channel in opens)),
+        left_out=()
+        if never_opened
+        else tuple(sorted(names.get(channel) or channel for channel in left_out)),
         waits=wait,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)

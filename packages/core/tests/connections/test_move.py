@@ -34,6 +34,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mux_backend import resource_scope
 from daimon.core.posted_controls import PostedCard
+from daimon.core.scope import TenantScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import (
     agent_backends,
@@ -52,6 +53,7 @@ from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, Role
+from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.crypto import make_fernet
 from daimon.testing.db import sibling_nullpool_engine
@@ -115,6 +117,13 @@ class Install:
         async with self.sessions.begin() as session:
             tenant = await make_tenant(session, platform=self.platform)
             self.tenant, self.tenant_id = tenant, tenant.id
+            # The agent answers wherever no channel is kept to another one.
+            await set_fields(
+                session,
+                scope=TenantScopeRef(tenant_id=tenant.id),
+                tenant_id=tenant.id,
+                agent_name=AGENT_ID,
+            )
             self.people: list[Person] = []
             for name in PEOPLE:
                 account = await make_account(session, tenant=tenant)

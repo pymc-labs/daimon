@@ -575,8 +575,9 @@ class Place:
         held: Collection[uuid.UUID | None],
     ) -> ConnectionRow | None:
         """A connection an earlier move made that is this one too: the same server and key, for
-        the same people, with every tool the same, and as the move left it. Where people sign in
-        themselves only the server has to be the same. Two managers leave it to the admins."""
+        the same people, with every tool the same, open in exactly the channels this agent would
+        open, and as the move left it. Where people sign in themselves only the server has to be
+        the same, as it is open nowhere. Two managers leave it to the admins."""
         session, tenant_id = self.session, self.tenant_id
         if self.late:
             return None
@@ -586,6 +587,10 @@ class Place:
             if conn.id in held or conn.paused or not conn.preapproved:
                 continue
             if (conn.url, conn.sign_in) != (url, sign_in):
+                continue
+            # One key may be each client's: what works in one client's channel stays out of the
+            # next one's.
+            if not own_account(conn) and await self._opened_in(conn) != self.askers.open_in:
                 continue
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
             tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
@@ -605,6 +610,12 @@ class Place:
                     await store.leave_to_admins(session, tenant_id=tenant_id, connection_id=conn.id)
                 return conn
         return None
+
+    async def _opened_in(self, conn: ConnectionRow) -> frozenset[str]:
+        channels = await connection_openings.list_channels(
+            self.session, tenant_id=self.tenant_id, connection_id=conn.id
+        )
+        return frozenset(channel.channel_id for channel in channels)
 
     async def _relevel(self, conn: ConnectionRow, *, loosen: bool) -> None:
         """Tools that are listed already, by what every agent's server said of them now. What an
