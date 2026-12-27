@@ -871,9 +871,11 @@ async def test_a_schedule_asks_people_then_changes_data_with_the_publishers_yes(
     approved = {(g.kind, g.approved_by_account_id) for g in given}
     assert {by for _, by in approved} == {me} == {first.maker_account_id}, "all in their name"
 
-    second, kept, _ = await published(editor, [me, editor])
+    second, kept, checked = await published(editor, [me, editor])
     assert second.published_by_account_id == editor, "the co-editor published it"
     assert second.maker_account_id == me, "and it keeps its maker"
+    said = " ".join(w.message for w in checked.warnings)
+    assert "your access" not in said, f"it is not the co-editor's access: {said}"
     assert {(g.kind, g.approved_by_account_id) for g in kept} == approved, "and the approvals"
 
     async def local(_work: runs.StepWork, job: CodeJob) -> CodeResult:

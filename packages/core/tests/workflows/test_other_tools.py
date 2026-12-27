@@ -258,7 +258,7 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
         draft = kept.draft_spec | {"name": "Edited", "nodes": _nodes(instructions="New words")}
         await workflows.save_draft(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
-            base_revision=kept.draft_revision, spec=draft, account_id=world.owner,
+            base_revision=kept.draft_revision, spec=draft, account_id=other,
         )  # fmt: skip
         if since:
             changed = since == "the step changed"
@@ -290,6 +290,7 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     edited_step = after.draft_spec["nodes"]["a"]
     assert edited_step["tools"] == ["crm/search", _WRITE], "the draft has it too"
     assert edited_step["instructions"] == "New words", "and keeps its own edits"
+    assert after.draft_updated_by_account_id == other, "and who made them"
 
 
 async def test_a_run_shows_what_each_call_sent_and_who_approved_it(

@@ -234,8 +234,11 @@ async def test_publishing_warns_once_who_sees_company_data_and_who_uses_your_acc
         await db_session.commit()
         await service.patch(env, world.workflow_id, service.Patch(editors=[str(editor.id)]))
         by_editor = replace(env, who=Who(world.tenant_id, editor.id))
-        said = {p.code for p in (await _validated(by_editor, world)).warnings}
-        assert said & {"data_shown", "runs_as_you"}, f"its owner can run what they publish: {said}"
+        spec = (await service.get_draft(env, world.workflow_id)).spec
+        spec["triggers"] = [{"id": "go", "kind": "manual"}]  # a change that makes it theirs
+        said = await service.validate(by_editor, world.workflow_id, spec)
+        said = [p.message for p in said.warnings if "uses your access" in p.message]
+        assert len(said) == 1, f"its owner can run what they publish: {said}"
     found = (await _validated(env, world)).warnings
     shown = [p.message for p in found if p.code in ("data_shown", "runs_as_you")]
     assert len(shown) == warned, f"{seen_by}: {found}"

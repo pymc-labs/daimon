@@ -445,7 +445,8 @@ async def publish_checks(
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
         warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
-        warnings += await _access_warnings(session, homed, spec, catalog, by)
+        maker = by if by == (publisher or env.who.account_id) else None
+        warnings += await _access_warnings(session, homed, spec, catalog, maker)
         home = place.workflow.home_channel_id
         if (
             block := await spend_block(
@@ -602,14 +603,20 @@ async def _admission_refusals(
 
 
 async def _access_warnings(
-    session: AsyncSession, workflow: WorkflowRow, spec: Spec, catalog: Catalog, by: uuid.UUID
+    session: AsyncSession,
+    workflow: WorkflowRow,
+    spec: Spec,
+    catalog: Catalog,
+    maker: uuid.UUID | None,
 ) -> list[Refusal]:
     """Who else reaches the publisher's access: people named to run the workflow use it, and
-    all who can open its runs see what a company data step read. Admins always can, unsaid."""
+    all who can open its runs see what a company data step read. Admins always can, unsaid.
+    `maker` is None when this publish leaves another person's access in use."""
     access = await store.list_access(session, tenant_id=workflow.tenant_id, workflow_id=workflow.id)
     shared = workflow.visibility == "shared"
-    runs = workflow.owner_account_id not in (None, by) or (
-        shared and any(r.role != "viewer" and r.account_id != by for r in access)
+    runs = maker is not None and (
+        workflow.owner_account_id not in (None, maker)
+        or (shared and any(r.role != "viewer" and r.account_id != maker for r in access))
     )
     known = data_tools(catalog).keys()
     steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
@@ -1372,7 +1379,8 @@ async def publish(
                     workflow_id=kept.id,
                     base_revision=kept.draft_revision,
                     spec=change(kept.draft_spec, False),
-                    account_id=env.who.account_id,
+                    # The rest of it stays its last editor's words (`step_data._author`).
+                    account_id=kept.draft_updated_by_account_id,
                 )
         fresh, access, _ = await _load(session, env, workflow_id)
         return await _view(env, session, fresh, access=access, budget=budget)
