@@ -28,6 +28,7 @@ from daimon.testing.coordination import wait_parked
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import event, select, text
@@ -526,44 +527,45 @@ async def test_cleanup_lock_timeout_does_not_dispatch_an_elapsed_slot(
                 )
             return rows
 
-    try:
-        await tick(NOW, dispatcher)
-        task = dispatcher._tasks[routine.id]
-        with capture_logs() as logs:
-            await wait_parked(locked_after_finish, task, "post-result cleanup row lock")
-            if exit_path == "shutdown":
-                await dispatcher.close()
-                assert task.cancelled()
-            else:
-                await task
+    with stopped_clock():
+        try:
+            await tick(NOW, dispatcher)
+            task = dispatcher._tasks[routine.id]
+            with capture_logs() as logs:
+                await wait_parked(locked_after_finish, task, "post-result cleanup row lock")
+                if exit_path == "shutdown":
+                    await dispatcher.close()
+                    assert task.cancelled()
+                else:
+                    await task
 
-        [delivery] = await claim_delivery(finish, settle=True)
-        assert delivery.id == routine.id
-        assert delivery.last_fired_slot == routine.next_fire_at
-        await tick(finish, restarted)
-        await restarted.drain()
-        timeout_logs = [e for e in logs if e["event"] == "scheduler.completion_skip_failed"]
-        assert fired == [routine.next_fire_at], f"PostgreSQL cleanup errors: {timeout_logs}"
-        assert not timeout_logs
-        assert delivery.last_finished_at == finish
-        assert delivery.last_finished_claim_at == NOW
-        assert delivery.last_error is None
-        assert delivery.last_problem == "missing_input"
-        assert delivery.last_skipped_from == NOW + timedelta(minutes=1)
-        assert delivery.last_skipped_until == finish
-        next_slot = finish + timedelta(minutes=1)
-        assert delivery.next_fire_at == next_slot
-        assert await claim_delivery(finish, settle=False) == []
-        await drain_owner_notices(timeout_s=0)
-        assert len(notices) == (0 if exit_path == "lost_reply" else 1)
+            [delivery] = await claim_delivery(finish, settle=True)
+            assert delivery.id == routine.id
+            assert delivery.last_fired_slot == routine.next_fire_at
+            await tick(finish, restarted)
+            await restarted.drain()
+            timeout_logs = [e for e in logs if e["event"] == "scheduler.completion_skip_failed"]
+            assert fired == [routine.next_fire_at], f"PostgreSQL cleanup errors: {timeout_logs}"
+            assert not timeout_logs
+            assert delivery.last_finished_at == finish
+            assert delivery.last_finished_claim_at == NOW
+            assert delivery.last_error is None
+            assert delivery.last_problem == "missing_input"
+            assert delivery.last_skipped_from == NOW + timedelta(minutes=1)
+            assert delivery.last_skipped_until == finish
+            next_slot = finish + timedelta(minutes=1)
+            assert delivery.next_fire_at == next_slot
+            assert await claim_delivery(finish, settle=False) == []
+            await drain_owner_notices(timeout_s=0)
+            assert len(notices) == (0 if exit_path == "lost_reply" else 1)
 
-        await tick(next_slot, restarted)
-        await restarted.drain()
-        assert fired == [routine.next_fire_at, next_slot]
-    finally:
-        await dispatcher.close()
-        await restarted.close()
-        await blocker_engine.dispose()
+            await tick(next_slot, restarted)
+            await restarted.drain()
+            assert fired == [routine.next_fire_at, next_slot]
+        finally:
+            await dispatcher.close()
+            await restarted.close()
+            await blocker_engine.dispose()
 
 
 async def test_tick_returns_dispatcher_without_waiting_for_a_fire(
