@@ -60,7 +60,7 @@ describe("reviewDiff", () => {
     s.defaults = { ...s.defaults, other_tools: "ask" }
     s.nodes.research = { ...s.nodes.research!, other_tools: "stop" }
     const r = reviewDiff(live, s)
-    expect(r.nodes.find((n) => n.id === "research")!.changes).toContainEqual({ label: "Other tools", from: null, to: "Stop the run" })
+    expect(r.nodes.find((n) => n.id === "research")!.changes).toContainEqual({ label: "Other tools", from: null, to: "Stop the step" })
     expect(r.access).toContainEqual({ label: "Other tools", from: null, to: "Ask whoever published it" })
   })
 

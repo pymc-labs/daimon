@@ -7,7 +7,7 @@ export const RULES: Choices<WriteRule> = [["refuse", "Refuse"], ["ask", "Ask"], 
 /** With the one-word settings a spec may still carry, as a review reads them back. */
 export const WRITES: Choices = [...RULES, ["propose", "Propose"], ["policy", "As the server allows"]]
 /** What a call outside a step's approved tools does. */
-export const OTHER_TOOLS: Choices<OtherTools> = [["refuse", "Refuse"], ["stop", "Stop the run"], ["ask", "Ask whoever published it"]]
+export const OTHER_TOOLS: Choices<OtherTools> = [["refuse", "Refuse"], ["stop", "Stop the step"], ["ask", "Ask whoever published it"]]
 export const SESSION: Choices = [["main", "Main lane"], ["fresh", "Fresh"]]
 export const BUILTINS: Choices<NonNullable<Node["builtins"]>> = [["none", "None"], ["read", "Read"], ["all", "All"]]
 export const NETWORK: Choices<NonNullable<Node["network"]>> = [["off", "Off"], ["on", "On"]]
