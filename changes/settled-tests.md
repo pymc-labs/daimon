@@ -1,0 +1,1 @@
+- **Pull request test check.** The new `settled-tests` check reports whether every selected clean test job succeeded, including jobs cancelled or skipped after selection. It is advisory while its results are checked on live pull requests.

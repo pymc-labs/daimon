@@ -252,13 +252,15 @@ MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
         *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
+    ],
+    "pytest-db-settled": [
         *(
             leg
             for suite, paths in (
                 ("slack", "packages/adapters/slack"),
                 ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
-                ("parity", "tests/parity"),
                 # Whole turns on each provider, from a fresh install, over faked HTTP.
                 ("simulated", "tests/simulated"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
@@ -273,9 +275,11 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "harness", "paths": "apps/harness"},
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "eval-sandbox", "paths": "apps/eval-sandbox"},
-        {"suite": "mux", "paths": "packages/mux"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
+    ],
+    "pytest-light-settled": [
         {"suite": "door", "paths": "packages/door"},
+        {"suite": "mux", "paths": "packages/mux"},
     ],
 }
 
