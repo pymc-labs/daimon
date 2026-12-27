@@ -174,6 +174,13 @@ class ConfirmationPrompt(BaseModel):
     # upload, a file in a notebook) or opens a page beyond the team: never
     # answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
+    # What the two buttons say, yes first, where not the usual words.
+    buttons: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @property
+    def answers(self) -> tuple[str, str]:
+        """What the two buttons say on every platform, yes first."""
+        return self.buttons or ("Confirm" if self.admin else "Approve", "Deny")
 
     @model_validator(mode="after")
     def _aware_expiry(self) -> ConfirmationPrompt:
@@ -259,12 +266,13 @@ class ConnectionCard:
     """What a card about connections says of Daimon's own facts, read from the database and
     never from the call: `title` asks, `note` says all that the press sets off or whose access
     is used, `denied` is the answered card's line. `values` is for a call whose own values
-    matter too: they are added when the card is made."""
+    matter too: they are added when the card is made. `buttons` are its own words for yes and no."""
 
     title: str
     note: str
     denied: str
     values: bool = False
+    buttons: tuple[str, str] | None = None
 
 
 #: The most a change's values may take on its card, as `exact_json` writes them. They fit both
@@ -320,6 +328,86 @@ def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
 def _short(value: object, *, limit: int = 80) -> str:
     text = str(value)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_PLAN_ON_CARD = 700
+
+#: Title, refusal and consequence of the cards whose detail is a plan the tool made.
+_SKILL_PLAN_CARDS = {
+    "sync_skills": ("Import skills from GitHub", "Skills not imported", ""),
+    "resync_agent_skills": (
+        "Refresh an agent's skills from GitHub",
+        "Skills not refreshed",
+        "The agent's skills are replaced by what its repos hold now.",
+    ),
+    "save_agent_skill_files": (
+        "Save a change to an agent's skill",
+        "Skill not changed",
+        "The agent follows the new text from its next reply.",
+    ),
+    "save_library_skill_files": (
+        "Save a change to a shared skill",
+        "Skill not changed",
+        "Every agent that has this skill follows the new text.",
+    ),
+}
+
+
+def _plan_on_card(plan: object) -> str:
+    """The plan as the card shows it. It opens with its own totals, so a cut loses only names."""
+    text = _one_line(plan or "")
+    if not text:
+        return "No plan came with this call, so approving it changes nothing."
+    if len(text) <= _PLAN_ON_CARD:
+        return text
+    shown = text[:_PLAN_ON_CARD].rsplit(" ", 1)[0]
+    return f"{shown} ... The full list is in the agent's message above."
+
+
+def _skill_plan_parts(
+    tool_name: str, data: Mapping[str, object]
+) -> tuple[str, str, str, tuple[str, ...]]:
+    """What the card of a skill change says: its question, its refusal, what follows, and the
+    lines of detail. The one place the Claude card and the OpenAI and Gemini card both read."""
+    action, denied_action, consequence = _SKILL_PLAN_CARDS[tool_name]
+    agent = _one_line(data.get("agent_name") or "", limit=64)
+    source: tuple[str, ...] = ()
+    if tool_name == "sync_skills":
+        consequence = (
+            f"These skills become text {agent} follows."
+            if agent
+            else "These skills join the shared skill library."
+        )
+        source = (
+            f"Repo: {_one_line(data.get('url') or '', limit=200)}",
+            f"Branch: {_one_line(data.get('branch') or 'main', limit=100)}",
+            f"Folder: {_one_line(data.get('path') or '', limit=200) or 'top of the repo'}",
+            f"Agent: {agent or 'none, library only'}",
+        )
+    return (
+        action,
+        denied_action,
+        consequence,
+        (
+            *source,
+            f"What it does: {_plan_on_card(data.get('preview'))}",
+        ),
+    )
+
+
+def skill_plan_card(tool_name: str, data: Mapping[str, object]) -> ConnectionCard:
+    """The same card for a host that posts it (OpenAI, Gemini): a title and plain words, never
+    the call's values, which for a skill's files can be far longer than a card holds."""
+    action, denied, consequence, lines = _skill_plan_parts(tool_name, data)
+    return ConnectionCard(
+        title=f"{action}?",
+        note="\n".join((*lines, *((consequence,) if consequence else ()))),
+        denied=denied,
+    )
+
+
+#: The tools whose card is a plan the tool wrote.
+SKILL_PLAN_TOOLS: Final = frozenset(_SKILL_PLAN_CARDS)
 
 
 def is_control_or_format(char: str) -> bool:
@@ -892,6 +980,11 @@ def prompt_for_tool_call(
             f"Agent: {_short(agent)}",
             f"Source: {source_label}",
         )
+    elif call.tool_name in _SKILL_PLAN_CARDS and own_server:
+        skill_card = skill_plan_card(call.tool_name, data)
+        title, denied_action = skill_card.title, skill_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = skill_card.note, (skill_card.note,)
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server
@@ -974,6 +1067,7 @@ def prompt_for_tool_call(
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,
+        buttons=None if connection_card is None else connection_card.buttons,
     )
 
 

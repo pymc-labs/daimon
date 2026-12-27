@@ -38,10 +38,12 @@ async def test_audience_facts_migration_down_up_matches_the_models(
     module = migration()
     # It adds a column to workspace_members after this one, so it is cycled too.
     later = migration("0298_connections")
+    newest = migration("0301_connections_first_use")  # what it leaves behind 0298 takes away
 
     def cycle(sync: Connection) -> None:
         here = sync.scalar(text("SELECT current_schema()"))
         with Operations.context(MigrationContext.configure(sync)):
+            newest.downgrade()
             later.downgrade()
             module.downgrade()
             inspector = inspect(sync)
@@ -51,6 +53,7 @@ async def test_audience_facts_migration_down_up_matches_the_models(
             }
             module.upgrade()
             later.upgrade()
+            newest.upgrade()
             inspector = inspect(sync)
             for table in (*_TABLES, "workspace_members"):
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]

@@ -312,8 +312,8 @@ interactive workers on their recorded images. Skip the deploy refresh to keep
 the scheduler stopped. Match names and digests in the MCP and Discord
 `door.declaration` logs. Repoint incoming events as needed.
 
-Once MCP is up, an admin [reviews the receiver's tools](connections.md#say-what-each-tool-may-do).
-Nobody can use one before that. Then open conversations reach it from their next message.
+Once MCP is up, an admin [shares the receiver](connections.md#share-a-connection).
+Nobody can use it before that. Then open conversations reach it from their next message.
 If a restart interrupts an answer, retry in the same thread.
 
 <!-- step check -->

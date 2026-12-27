@@ -18,7 +18,7 @@ from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.connections import review
-from daimon.core.connections.agent_use import ASK_FIRST
+from daimon.core.connections.agent_use import UNKNOWN
 from daimon.core.door_approval import WRITE_ALREADY_DONE
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.ops_events import drain_ops_events
@@ -103,10 +103,9 @@ class Chat:
     async def level(self, level: str) -> None:
         room = self.both.setup.room
         async with room.sessions.begin() as db:
-            await connections.set_tool(
-                db, tenant_id=room.tenant_id, connection_id=self.both.id, name="revise",
-                level=level, by=self.both.setup.origin.account_id, now=datetime.now(UTC),
-            )  # fmt: skip
+            await connections.set_level(
+                db, tenant_id=room.tenant_id, connection_id=self.both.id, name="revise", level=level
+            )
 
     async def rows(self) -> list[WriteProofRow]:
         return await _rows(self.both.setup)
@@ -472,7 +471,7 @@ async def test_a_tool_or_space_closed_after_the_press_sends_nothing(chat: Chat, 
     await chat.turn(("make_change", FIRST), after_press=close)
     assert chat.both.sent() == []
     (answer,) = chat.results
-    why = "An admin gave this tool no access." if level == "none" else ASK_FIRST
+    why = "An admin gave this tool no access." if level == "none" else UNKNOWN
     assert answer["isError"] and answer["content"][0]["text"].startswith(why)
 
 

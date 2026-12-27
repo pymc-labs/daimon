@@ -1,5 +1,5 @@
-"""Connections: unique keys, shares and requests that stay single, tools that
-wait again when they change, and what erasing an account and deleting a workspace leave."""
+"""Connections: unique keys, shares that stay single, levels that hold by name, yeses that stay
+one per person, and what erasing an account and deleting a workspace leave."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 from daimon.core._models import Tenant
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
-from daimon.core.stores import connection_requests as requests
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionTaken, ToolNote
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -62,122 +62,49 @@ async def test_a_key_in_use_is_refused_and_an_address_is_not(db_session: AsyncSe
     await _connection(db_session, other.id)
 
 
-async def test_a_share_asked_twice_is_one_row_approved_once(db_session: AsyncSession) -> None:
+async def test_a_share_made_twice_is_one_row(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     admin = await make_account(db_session, tenant=tenant)
-    connection = await _connection(db_session, tenant.id)
-    ask = {"tenant_id": tenant.id, "connection_id": connection.id, "audience": "everyone"}
-    first = await store.add_share(db_session, **ask, state="pending", requested_by=admin.id)  # type: ignore[arg-type]
-    again = await store.add_share(db_session, **ask, state="pending", requested_by=None)  # type: ignore[arg-type]
+    ids = {"tenant_id": tenant.id, "connection_id": (await _connection(db_session, tenant.id)).id}
+    first = await store.add_share(db_session, **ids, audience="everyone", requested_by=admin.id)
+    again = await store.add_share(db_session, **ids, audience="everyone", requested_by=None)
     assert again.id == first.id, "the same share is one row"
-
-    approved = await store.approve_share(
-        db_session, tenant_id=tenant.id, share_id=first.id, by=admin.id, now=NOW
-    )
-    assert approved is not None and approved.state == "approved", "a pending share is approved"
-    assert (
-        await store.approve_share(
-            db_session, tenant_id=tenant.id, share_id=first.id, by=admin.id, now=NOW
-        )
-        is None
-    ), "a decided share is not decided again"
     assert [s.id for s in await store.list_shares(db_session, tenant_id=tenant.id)] == [first.id]
 
 
-async def test_a_new_wording_waits_and_a_known_one_keeps_its_decision(
-    db_session: AsyncSession,
-) -> None:
+async def test_a_level_holds_by_name_through_every_new_wording(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
-    admin = await make_account(db_session, tenant=tenant)
-    connection = await _connection(db_session, tenant.id)
-    ids = {"tenant_id": tenant.id, "connection_id": connection.id}
+    ids = {"tenant_id": tenant.id, "connection_id": (await _connection(db_session, tenant.id)).id}
 
-    def note(name: str, digest: str) -> ToolNote:
-        return ToolNote(name, digest, "read", {"description": name})
+    async def listed(*names: str, words: str) -> dict[str, tuple[str | None, object]]:
+        notes = [ToolNote(name, "read", {"description": words}) for name in names]
+        await store.note_tools(db_session, **ids, listed=notes)
+        found = await store.list_tools(db_session, **ids)
+        return {tool.name: (tool.level, tool.snapshot["description"]) for tool in found}
 
-    def of(tools: list[store.ConnectionToolRow], name: str) -> dict[str, str | None]:
-        return {t.digest: t.level for t in tools if t.name == name}
-
-    assert await store.note_tools(
-        db_session, **ids, listed=[note("find", "a"), note("save", "a")]
-    ) == ["find", "save"], "both are new"
-    for name in ("find", "save"):
-        await store.set_tool(db_session, **ids, name=name, level="ask", by=admin.id, now=NOW)
-    assert await store.note_tools(
-        db_session, **ids, listed=[note("find", "a"), note("save", "b")]
-    ) == ["save"], "only the new wording waits"
-    assert await store.note_tools(db_session, **ids, listed=[note("save", "a")]) == []
-    tools = await store.list_tools(db_session, **ids)
-    assert of(tools, "find") == {"a": "ask"}
-    assert of(tools, "save") == {"a": "ask", "b": None}, "the decided wording stays"
-
-    await store.set_tool(db_session, **ids, name="save", level="none", by=admin.id, now=NOW)
-    assert await store.note_tools(db_session, **ids, listed=[note("save", "c")]) == []
-    assert set(of(await store.list_tools(db_session, **ids), "save").values()) == {"none"}, (
-        "no access holds for every wording, and a new one arrives with none"
-    )
-
-    for n in range(store.WORDINGS + 2):
-        await store.note_tools(db_session, **ids, listed=[note("find", f"f{n}")])
-    kept = of(await store.list_tools(db_session, **ids), "find")
-    assert len(kept) == store.WORDINGS and kept["a"] == "ask", (
-        "a tool keeps at most WORDINGS wordings, the waiting ones going first"
-    )
+    assert await listed("find", "save", words="a") == {"find": (None, "a"), "save": (None, "a")}
+    await store.set_level(db_session, **ids, name="save", level="none")
+    found = await listed("find", "save", words="b")
+    assert found == {"find": (None, "b"), "save": ("none", "b")}, "through a new wording"
 
 
-async def test_one_request_is_open_per_subject_and_decided_once(db_session: AsyncSession) -> None:
+async def test_one_yes_per_person_until_they_take_it_back(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
-    admin = await make_account(db_session, tenant=tenant)
+    ana, ben = [await make_account(db_session, tenant=tenant) for _ in range(2)]
     connection = await _connection(db_session, tenant.id)
-    ask = {"tenant_id": tenant.id, "kind": "tools", "connection_id": connection.id}
-    first = await requests.open_request(
-        db_session,
-        **ask,
-        payload={"tools": ["find"]},
-        requested_by=None,  # type: ignore[arg-type]
-    )
-    claimed = await requests.claim_uncarded(db_session, platform="discord", now=NOW)
-    assert [r.id for r in claimed] == [first.id], "an open request is carded once"
 
-    same = await requests.open_request(
-        db_session,
-        **ask,
-        payload={"tools": ["find", "save"]},
-        requested_by=None,  # type: ignore[arg-type]
-    )
-    assert same.id != first.id and same.payload == {"tools": ["find", "save"]}
-    assert same.carded_at is None, "a changed request is carded again, as a new one"
-    assert await requests.get_request(db_session, tenant_id=tenant.id, request_id=first.id) is None
-    first = same
-    assert await requests.count_pending(db_session, tenant_id=tenant.id) == 1
-
-    decided = await requests.decide_request(
-        db_session,
-        tenant_id=tenant.id,
-        request_id=first.id,
-        state="approved",
-        by=admin.id,
-        now=NOW,
-    )
-    assert decided is not None and decided.state == "approved"
-    assert (
-        await requests.decide_request(
-            db_session,
-            tenant_id=tenant.id,
-            request_id=first.id,
-            state="declined",
-            by=admin.id,
-            now=NOW,
+    async def yeses(account_id: uuid.UUID) -> set[uuid.UUID]:
+        return await connection_approvals.of_person(
+            db_session, tenant_id=tenant.id, account_id=account_id
         )
-        is None
-    ), "a decided request is not decided again"
-    reopened = await requests.open_request(
-        db_session,
-        **ask,
-        payload={"tools": ["save"]},
-        requested_by=None,  # type: ignore[arg-type]
-    )
-    assert reopened.id != first.id, "a decided request does not block a new one"
+
+    yes = {"account_id": ana.id, "connection_id": connection.id}
+    for _ in range(2):
+        await connection_approvals.approve(db_session, tenant_id=tenant.id, **yes)
+    assert await yeses(ana.id) == {connection.id} and await yeses(ben.id) == set()
+    assert await connection_approvals.stop(db_session, **yes) is True
+    assert await connection_approvals.stop(db_session, **yes) is False, "nothing is left to stop"
+    assert await yeses(ana.id) == set()
 
 
 async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_setup(
@@ -190,7 +117,7 @@ async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_
     )
     ben = await make_account(db_session, tenant=tenant)
     connection = await _connection(db_session, tenant.id, added_by=ana.id)
-    shared = {"tenant_id": tenant.id, "connection_id": connection.id, "state": "approved"}
+    shared = {"tenant_id": tenant.id, "connection_id": connection.id}
     await store.add_share(
         db_session,
         **shared,
@@ -198,60 +125,28 @@ async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_
         person_id=ana.id,
         requested_by=ana.id,  # type: ignore[arg-type]
     )
-    kept = await store.add_share(
+    await store.add_share(
         db_session,
         **shared,
         audience="person",
         person_id=ben.id,
         requested_by=ana.id,  # type: ignore[arg-type]
     )
-    by_ana = {"requested_by": ana.id, "requester_platform": "discord"}
-    open_one = await requests.open_request(
-        db_session,
-        tenant_id=tenant.id,
-        kind="tools",
-        connection_id=connection.id,
-        payload={"tools": {}},
-        requester_platform_user_id="730000000000000021",
-        **by_ana,
-    )
-    decided = await requests.open_request(
-        db_session,
-        tenant_id=tenant.id,
-        kind="share",
-        connection_id=connection.id,
-        share_id=kept.id,
-        payload={},
-        requester_platform_user_id="730000000000000021",
-        **by_ana,
-    )
-    await requests.decide_request(
-        db_session,
-        tenant_id=tenant.id,
-        request_id=decided.id,
-        state="approved",
-        by=ben.id,
-        now=NOW,
-    )
+    for person in (ana, ben):
+        await connection_approvals.approve(
+            db_session, tenant_id=tenant.id, account_id=person.id, connection_id=connection.id
+        )
     await db_session.flush()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
     report = (
         await purge_account(sm=db_session_factory, account_id=ana.id, doors=(), confirmation=None)
     ).db
-    assert (preview.connection_shares.count, preview.connection_requests.count) == (1, 2)
-    assert (report.connection_shares, report.connection_requests) == (1, 2)
+    assert (preview.connection_shares.count, preview.connection_approvals.count) == (1, 1)
+    assert (report.connection_shares, report.connection_approvals) == (1, 1)
 
-    assert (
-        await requests.get_request(db_session, tenant_id=tenant.id, request_id=open_one.id) is None
-    ), "an open request of the person is deleted"
-    left = await requests.get_request(db_session, tenant_id=tenant.id, request_id=decided.id)
-    assert left is not None
-    assert (left.requested_by, left.requester_platform, left.requester_platform_user_id) == (
-        None,
-        None,
-        None,
-    ), "a decided request loses who asked"
+    left = await connection_approvals.list_people(db_session, tenant_id=tenant.id)
+    assert left == {ben.id}, "their yes goes, nobody else's"
     assert [s.person_id for s in await store.list_shares(db_session, tenant_id=tenant.id)] == [
         ben.id
     ], "the share made to the person is deleted"
@@ -293,34 +188,21 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
     tenant = await make_tenant(db_session)
     admin = await make_account(db_session, tenant=tenant)
     connection = await _connection(db_session, tenant.id)
-    share = await store.add_share(
+    await store.add_share(
         db_session,
         tenant_id=tenant.id,
         connection_id=connection.id,
         audience="everyone",
-        state="pending",
         requested_by=admin.id,
     )
-    await store.note_skills(
-        db_session,
-        tenant_id=tenant.id,
-        connection_id=connection.id,
-        listed=[store.SkillNote("skill://a", "A", "d")],
-    )
-    await requests.open_request(
-        db_session,
-        tenant_id=tenant.id,
-        kind="share",
-        connection_id=connection.id,
-        share_id=share.id,
-        payload={},
-        requested_by=admin.id,
+    await connection_approvals.approve(
+        db_session, tenant_id=tenant.id, account_id=admin.id, connection_id=connection.id
     )
     await store.note_tools(
         db_session,
         tenant_id=tenant.id,
         connection_id=connection.id,
-        listed=[ToolNote("find", "a", "read", {})],
+        listed=[ToolNote("find", "read", {})],
     )
     await db_session.flush()
 
@@ -329,8 +211,7 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connections",
         "connection_shares",
         "connection_tools",
-        "connection_skills",
-        "connection_requests",
+        "connection_approvals",
         "connection_consents",
     ):
         assert await _count(db_session, table) == 0, f"{table} goes with the workspace"

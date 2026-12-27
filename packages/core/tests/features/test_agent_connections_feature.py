@@ -1,5 +1,4 @@
-"""Only a server admin turns `agent_connections` On (claim 9), wherever the
-change comes from. Whoever may change it otherwise chooses Ask first or Blocked."""
+"""An agent may use connections until whoever may change it turns that off (`agent_connections`)."""
 
 from __future__ import annotations
 
@@ -23,10 +22,8 @@ KEY = "agent_connections"
 
 def _actor(who: str, tenant_id: uuid.UUID, surface: ChangeSurface) -> FeatureActor:
     async def admin_for(action: DelegatedAction | None) -> bool:
-        if who == "unreadable" and action is None:
-            raise RuntimeError("no admin state")
         return who in ("server admin", "agent key") or (
-            who in ("daimon admin", "unreadable") and action is not None
+            who == "daimon admin" and action is not None
         )
 
     async def owns(_: str) -> bool:
@@ -40,23 +37,21 @@ def _actor(who: str, tenant_id: uuid.UUID, surface: ChangeSurface) -> FeatureAct
 
 @pytest.mark.parametrize("surface", get_args(ChangeSurface))
 @pytest.mark.parametrize(
-    ("who", "may_on", "may_block"),
+    ("who", "may"),
     [
-        ("server admin", True, True),
-        ("daimon admin", False, True),
-        ("owner", False, True),
-        ("unreadable", False, True),
-        ("agent key", False, False),
-        ("member", False, False),
+        ("server admin", True),
+        ("daimon admin", True),
+        ("owner", True),
+        ("agent key", False),
+        ("member", False),
     ],
 )
-async def test_who_may_choose_which_value(
+async def test_who_may_turn_it_on_and_off(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     surface: ChangeSurface,
     who: str,
-    may_on: bool,
-    may_block: bool,
+    may: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     await set_feature_value(
@@ -67,15 +62,15 @@ async def test_who_may_choose_which_value(
     settings, actor = _settings(), _actor(who, tenant.id, surface)
     place = FeaturePlace(tenant.id, "discord", agent_id="agent_1")
     found = await feature_in(db_session, settings, place, KEY)
-    assert (found.value, found.on) == ("ask", True), "an agent asks first until it is changed"
+    assert (found.value, found.on) == ("on", True), "until it is changed"
 
-    for value, allowed in (("on", may_on), ("off", may_block), (DEFAULT, may_block)):
+    for value in ("off", "on", DEFAULT):
         change = {"key": KEY, "tier": "agent", "value": value, "place": place}
         early = await change_refusal(db_session_factory, settings, actor, **change)  # type: ignore[arg-type]
-        assert (early is None) is allowed, f"{who} told early about {value}"
-        if allowed:
+        assert (early is None) is may, f"{who} told early about {value}"
+        if may:
             await change_feature(db_session_factory, settings, actor, **change)  # type: ignore[arg-type]
-            wanted = "ask" if value == DEFAULT else value
+            wanted = "on" if value == DEFAULT else value
             assert (await feature_in(db_session, settings, place, KEY)).value == wanted
             continue
         with pytest.raises(ChannelChangeRefused, match="Ask ") as refused:

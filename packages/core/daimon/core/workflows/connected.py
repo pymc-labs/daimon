@@ -2,8 +2,8 @@
 
 A step or an Action names a tool `server/tool`, wherever the server is kept. For a connection
 the run's record keeps `address_of` in place of a server's URL, and every call goes through
-`connections.calls` for the account the run runs as, so a pause, a review and the call record
-hold in a run as they do in chat.
+`connections.calls` for the account the run runs as, so a pause, a tool's level and the call
+record hold in a run as they do in chat.
 """
 
 from __future__ import annotations
@@ -16,12 +16,13 @@ from typing import Final, cast
 from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
-from daimon.core.connections import review
 from daimon.core.connections.agent_safety import runs_alone, safety_of
-from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn, pick
+from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn
+from daimon.core.connections.calls import find_here
 from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
-from daimon.core.connections.model import Level, Offered, Refused
+from daimon.core.connections.model import Offered, Refused
+from daimon.core.connections.review import level_of
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
 from daimon.core.stores import identity, tenants, workflows
@@ -157,7 +158,8 @@ def behind_of(
         use = await agent_use(sm, settings, turn, now=datetime.now(UTC))
         if isinstance(use, Refused):
             return use.text
-        reach = pick(use.usable, str(call.input.get("connection") or ""), missing=use.missing)
+        wanted = str(call.input.get("connection") or "")
+        reach = await find_here(sm, turn, use, wanted)
         if isinstance(reach, Refused):
             return reach.text
         name, sent = str(call.input.get("tool") or ""), call.input.get("arguments")
@@ -167,16 +169,8 @@ def behind_of(
                 session, tenant_id=turn.place.tenant_id, connection_id=reach.connection.id
             )
         rows = within(settings.mcp_identity, reach.connection, noted)
-        had = [row for row in review.usable(reach, rows) if row.name == name]
-        tool: Offered | None = None
-        if had or any(row.name == name for row in rows):
-            # Worded differently for different people, it is a read only where every wording is.
-            kind = "read" if had and all(row.kind == "read" for row in had) else "change"
-            off = any(row.name == name and row.level == "none" for row in rows)
-            level: Level | None = "none" if off else None
-            if had:
-                level = review.strictest(row.level for row in had if row.level)
-            tool = Offered(name, "", {}, kind, level)
+        row = next((row for row in rows if row.name == name), None)
+        tool = None if row is None else Offered(name, "", {}, row.kind, level_of(row))
         decision = decide_call(reach, tool, "run", app=False)
         if decision.verdict == "refuse":
             return decision.text

@@ -111,15 +111,26 @@ async def retire_orphan_marker(
     row: ThreadSessionRow,
     *,
     platform: str,
+    interrupt: bool = True,
 ) -> bool:
-    """`recover_orphan_marker` with the stores' compare-and-clear and the MA interrupt."""
+    """`recover_orphan_marker` with the stores' compare-and-clear and the MA interrupt.
+
+    A turn whose card already holds its answer, or that was just given the
+    finished answer, is idle at the provider: pass `interrupt=False` for it.
+    """
+
+    async def finished(*, session_id: str) -> bool:
+        return True
+
     return await recover_orphan_marker(
         sessionmaker,
         row,
         clear=clear_active_turn_if_message_id,
         interrupt=partial(
             interrupt_orphaned_session, anthropic, scope=orphan_scope(row, platform=platform)
-        ),
+        )
+        if interrupt
+        else finished,
     )
 
 

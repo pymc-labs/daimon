@@ -213,6 +213,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/discord_rest.py": frozenset({"discord"}),
     "packages/core/daimon/core/microsoft_identity.py": frozenset({"teams"}),
     "packages/core/daimon/core/native_admins.py": frozenset({"discord"}),
+    # The operator command that makes the bot leave a Discord server; its messages go to the operator.
+    "packages/core/daimon/core/workspace_leave.py": frozenset({"discord"}),
     "packages/core/daimon/core/routine_delivery.py": frozenset(_APPS),
     # Only a private Discord chat shows the file permission card.
     "packages/core/daimon/core/turn/file_edits.py": frozenset({"discord"}),

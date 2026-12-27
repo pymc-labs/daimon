@@ -37,6 +37,7 @@ from daimon.core.config import (
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
+from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
@@ -247,6 +248,9 @@ async def test_discord_read_of_a_sealed_channel_from_outside_is_refused(
         payload = await _call(app, token, "read_channel", arguments)
         assert payload.get("isError") and "limited to conversations inside it" in _text(payload), (
             f"a sealed channel read from outside must be refused; got {payload!r}"
+        )
+        assert inside_meaning("discord") in _text(payload), (
+            "the refusal says where it can be read, also when the call names no origin"
         )
     assert history_hits == [], "a refused read must never fetch the sealed channel's history"
 

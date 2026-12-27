@@ -28,6 +28,7 @@ from daimon.core.mux_backend import (
     owner_turn_scope,
 )
 from daimon.core.pricing import ProviderPrice
+from daimon.core.repo_instructions import repo_instructions
 from daimon.core.session_compat import (
     ChangeReason,
     ReplaceSession,
@@ -152,6 +153,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     workers: Workers | None = None
     #: The agent's working repo for this reply, with a token minted for it (`_with_checkout`).
     repositories: tuple[RepositoryCheckout, ...] = ()
+    #: That repo's own instructions (`repo_instructions`), sent after the agent's.
+    extra_instructions: str = ""
     #: The connectors this reply mounts through Daimon's relay (`TurnTools.relayed`).
     relayed: frozenset[str] = frozenset()
 
@@ -278,6 +281,7 @@ def driver(
             keys_file=runtime.keys_file,
             workers=runtime.workers,
             repositories=runtime.repositories,
+            extra_instructions=runtime.extra_instructions,
         ),
         abilities=runtime.abilities,
     )
@@ -429,6 +433,12 @@ async def _with_checkout(
                 config=config,
                 fernet=fernet,
             )
+            try:
+                # Under the agent's home there, not at `/`.
+                instructions = await repo_instructions(client, checkouts, system=None, home="~")
+            except BaseException:
+                await close_turn_router(sessionmaker, client, turn_jti=turn_id, fernet=fernet)
+                raise
     except (GitHubTokenMintUnavailable, ValueError, httpx.HTTPError) as error:
         log.warning("selfhosted.checkout_unavailable", error_type=type(error).__name__)
         return runtime
@@ -451,6 +461,7 @@ async def _with_checkout(
     return replace(
         runtime,
         finalize=finalize,
+        extra_instructions=instructions,
         repositories=tuple(
             # The harness takes a path under the agent's home: `workspace/<owner>/<repo>`.
             RepositoryCheckout(url=item.url, path=normpath(item.path).lstrip("/"), token=item.token)

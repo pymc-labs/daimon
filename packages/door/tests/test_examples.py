@@ -30,6 +30,7 @@ from daimon_door import (
     MemorySpentIds,
     ObserverCaller,
     Off,
+    OwnerRead,
     PersonalCaller,
     Placed,
     Read,
@@ -38,6 +39,7 @@ from daimon_door import (
     UnattendedCaller,
     Unplaced,
     Unreadable,
+    document_text,
 )
 
 from . import write_examples
@@ -110,6 +112,7 @@ TAGS: dict[type, tuple[str, str]] = {
     ObserverCaller: ("kind", "observer"),
     AgentCaller: ("kind", "agent"),
     Read: ("kind", "read"),
+    OwnerRead: ("kind", "owner_read"),
     CardWrite: ("kind", "card_write"),
     GateOff: ("kind", "gate_off"),
     FileGrantWrite: ("kind", "file_grant"),
@@ -197,6 +200,7 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
     assert call.signed_arguments == expected["signed_arguments"], "a write's signed string"
     assert reading(call.document) == expected["reading"], "the whole document, as the example"
     assert _same(reading(call.document), expected["reading"]), "and as JSON"
+    assert document_text(call.document) == example["document"], "the operation round-trips"
 
 
 @pytest.mark.parametrize(

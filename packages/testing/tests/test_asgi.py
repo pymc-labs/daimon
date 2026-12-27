@@ -98,8 +98,21 @@ def test_parse_jsonrpc_response_handles_json_and_sse() -> None:
     )
     assert parse_jsonrpc_response(sse) == envelope, "the first SSE data line must be parsed"
 
+    notice = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+    after_notice = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=(
+            f"event: message\ndata: {json.dumps(notice)}\n\n"
+            f"event: message\ndata: {json.dumps(envelope)}\n\n"
+        ).encode(),
+    )
+    assert parse_jsonrpc_response(after_notice) == envelope, (
+        "a notification ahead of the answer is skipped, the answer is returned"
+    )
+
     empty = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"")
-    with pytest.raises(AssertionError, match="No data line"):
+    with pytest.raises(AssertionError, match="No response message"):
         parse_jsonrpc_response(empty)
 
 

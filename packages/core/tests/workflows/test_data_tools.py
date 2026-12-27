@@ -120,8 +120,8 @@ async def _connect(env: Env, **levels: Any) -> ConnectionRow | None:
         ]
         await review.note_listing(db, found[0], listed)
         for name, kind in _TOOLS:
-            await connections.set_tool(
-                db, tenant_id=tenant_id, connection_id=found[0].id, name=name, by=None, now=NOW,
+            await connections.set_level(
+                db, tenant_id=tenant_id, connection_id=found[0].id, name=name,
                 level=levels.get(name, "full" if kind == "read" else "ask"),
             )  # fmt: skip
         await db.execute(text("UPDATE connections SET added_by = :me"), {"me": env.who.account_id})

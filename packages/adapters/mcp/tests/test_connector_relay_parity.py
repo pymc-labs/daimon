@@ -1555,7 +1555,7 @@ async def test_a_running_turn_keeps_a_server_that_became_a_connection(rig: Rig) 
             sign_in="person",
             signed_server=None,
             added_by=None,
-            approve_until=now,
+            preapproved=True,
         )
         row = moved_row(
             tenant_id=rig.tenant_id,

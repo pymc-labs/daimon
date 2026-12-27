@@ -72,7 +72,6 @@ def _conn(signed_server: str | None = "records", **fields: Any) -> ConnectionRow
         sign_in="signed",
         signed_server=signed_server,
         key_ciphertext=None,
-        skills="review",
         paused=False,
         added_by=None,
         created_at=NOW,
@@ -170,7 +169,7 @@ def _turn(place: CallPlace, **fields: Any) -> AgentTurn:
 async def test_an_agents_call_names_the_agent_and_its_turn() -> None:
     """The person's own app is no agent; an agent's call never passes for one."""
     operator = Operator()
-    turn = _turn(CHAT, conversation="t", own=True, asked=True)
+    turn = _turn(CHAT, asks=True, own=True, asked=True)
     async with AsyncExitStack() as stack:
         session = await open_upstream(
             _deps(operator, _server()), PERSON, _conn(), stack=stack, turn=turn

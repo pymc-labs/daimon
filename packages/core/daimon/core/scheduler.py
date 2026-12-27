@@ -8,6 +8,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Final
 
 import structlog
@@ -30,6 +31,7 @@ from daimon.core.routine_owner_notice import problem_of, problem_reason
 from daimon.core.routine_sandbox import RoutineSandbox, routine_sandbox
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import (
+    RevisionReader,
     bind_routine_execution,
     configured_routines,
     retire_routine_execution,
@@ -73,9 +75,6 @@ _NOTICES: set[asyncio.Task[None]] = set()
 #: (`_record_cut_unless_given_back`). Past both, two log lines are what is left.
 SLOT_RELEASE_TIMEOUT_S: Final = 1.0
 CUT_RECORD_TIMEOUT_S: Final = 1.0
-#: How long a fire waits to read its routine's revision before it fires with none
-#: (`RoutineFireStore._claimed_revision`): one lookup by key, outside the turn's own bound.
-REVISION_READ_S: Final = 1.0
 
 
 def starts_streak(row: RoutineRow, reason: str) -> bool:
@@ -318,30 +317,15 @@ class RoutineFireStore:
             self._row.tenant_id,
             self._row.id,
             lifetime_s=lifetime_s,
-            revision=await self._claimed_revision(),
+            revision=self._revision(),
         ):
             yield
 
-    async def _claimed_revision(self) -> str | None:
-        """The claimed row's revision, read within `REVISION_READ_S`. It only adds what a
-        fire's tool calls may do, so a read that fails or is slow fires as before with none:
-        that fire is then placed nowhere and uses no approval."""
+    def _revision(self) -> RevisionReader:
+        """Reads the revision of the row as claimed, in the grant's own transaction."""
         from daimon.core.routine_approval import revision_now
 
-        async def read() -> str:
-            async with self._sm() as session:
-                return await revision_now(session, self._row)
-
-        try:
-            return await asyncio.wait_for(read(), timeout=REVISION_READ_S)
-        except Exception:
-            log.warning(
-                "routine.revision_unread",
-                tenant_id=str(self._row.tenant_id),
-                routine_id=str(self._row.id),
-                exc_info=True,
-            )
-            return None
+        return partial(revision_now, row=self._row)
 
     def execution_id(self) -> uuid.UUID | None:
         """The turn store is constructed inside the dispatcher's execution binding."""
@@ -527,7 +511,6 @@ class _ClaimedFire(RoutineFireStore):
 
     @asynccontextmanager
     async def _execution(self, lifetime_s: float) -> AsyncIterator[None]:
-        revision = await self._claimed_revision()
         self._identity = uuid.uuid4()
         async with bind_routine_execution(
             self._sm,
@@ -535,7 +518,7 @@ class _ClaimedFire(RoutineFireStore):
             self._row.id,
             self._identity,
             lifetime_s=lifetime_s,
-            revision=revision,
+            revision=self._revision(),
         ):
             yield
 

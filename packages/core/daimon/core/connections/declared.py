@@ -22,7 +22,7 @@ import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.moved import taken_keys
-from daimon.core.connections.review import strictest
+from daimon.core.connections.review import level_of, strictest
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.door_selection import (
     CallWhere,
@@ -128,14 +128,13 @@ def limits(identity: McpIdentitySettings, conn: ConnectionRow) -> dict[str, Limi
 def within(
     identity: McpIdentitySettings, conn: ConnectionRow, tools: Sequence[ConnectionToolRow]
 ) -> list[ConnectionToolRow]:
-    """The connection's tools, each at most at the highest level its declaration allows."""
+    """The connection's tools, each with its level: what an admin set for its name, else the
+    default for what it does, and at most the highest its declaration allows."""
     found = limits(identity, conn)
 
-    def level(tool: ConnectionToolRow) -> Level | None:
+    def level(tool: ConnectionToolRow) -> Level:
         limit = found.get(tool.name)
-        if tool.level is None or limit is None:
-            return tool.level
-        return strictest([tool.level, limit.highest])
+        return strictest([level_of(tool), *([] if limit is None else [limit.highest])])
 
     return [tool.model_copy(update={"level": level(tool)}) for tool in tools]
 

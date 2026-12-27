@@ -1,7 +1,7 @@
 """An agent shared with a member shows up in their hub and answers there, only while shared.
 
 An agent kept to some channels is not the member's responder, so the hub lists it only
-through an approved share. The share never opens a channel's own agent or a role-limited one,
+through a share. The share never opens a channel's own agent or a role-limited one,
 and a workspace without connections shows nothing.
 """
 
@@ -73,10 +73,7 @@ class _Member:
             agent_id=uuid.UUID(self.daimon_id),
             audience="person",
             person_id=self.account_id,
-            state="approved",
             requested_by=self.account_id,
-            decided_by=self.account_id,
-            now=datetime.now(UTC),
         )
         await self.db.commit()
         return row.id

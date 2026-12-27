@@ -9,8 +9,10 @@ from typing import cast
 
 import anthropic
 from daimon.core.anthropic_spend import spend_limit_error
+from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import TurnError
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
+from daimon.core.model_presets import OPUS
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import (
@@ -44,6 +46,7 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "MODEL_BLOCKED_ERROR",
     "ai_failure_copy",
     "ai_service_copy",
     "RefusalNouns",
@@ -51,6 +54,7 @@ __all__ = [
     "admission_refusal_text",
     "fit_notice",
     "is_stuck_session",
+    "model_blocked_copy",
     "selfhosted_copy",
     "render_termination_notice",
     "short_ref",
@@ -99,6 +103,15 @@ _NO_CREDIT = (
 _CANT_START_ALONE = (
     "This agent's model can't start a reply by itself.",
     "Ask for it here, or ask an admin to switch the agent to another provider's model.",
+)
+# Anthropic's 400 (or `session.error`) for a model it keeps from an account without 30-day
+# data retention, Opus 5.6 and Fable among them; the text is from its documentation.
+_RETENTION_REFUSAL = "must have data retention enabled"
+#: What a private routine records for it: its raw errors are never stored.
+MODEL_BLOCKED_ERROR = "model_blocked"
+_MODEL_BLOCKED = (
+    "Daimon's Anthropic account can't use this model.",
+    f"Pick another model, like {MODEL_DISPLAY_NAMES[OPUS]}.",
 )
 _USAGE_LIMIT = (
     "Daimon has reached its usage limit.",
@@ -771,9 +784,19 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
 }
 
 
+def model_blocked_copy(error: BaseException | str | None) -> tuple[str, str] | None:
+    """Plain words for a model Daimon's Anthropic account may not use, else None. Takes a
+    recorded error's text too, for a run that failed earlier."""
+    texts = [error] if isinstance(error, str) else map(str, _error_chain(error))
+    blocked = any(_RETENTION_REFUSAL in text or text == MODEL_BLOCKED_ERROR for text in texts)
+    return _MODEL_BLOCKED if blocked else None
+
+
 def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
     """Plain words and the next step for a reply the host stopped at its spend limit, or one
     whose provider or harness named a reason the person can act on, else None."""
+    if (blocked := model_blocked_copy(error)) is not None:
+        return blocked
     for cause in _error_chain(error):
         if isinstance(cause, SpendLimitPassed):
             return (

@@ -1,5 +1,5 @@
-"""Where a person is asked about a connection, in their words: who can read the answers, the
-Space of the room, and the conversation their press is a yes for."""
+"""Where a person is asked about a connection, in their words: who can read the answers, and
+the Space of the room."""
 
 from __future__ import annotations
 
@@ -24,14 +24,10 @@ _NAME_WIDTH: Final = 80
 @dataclass(frozen=True, slots=True)
 class Here:
     """`readers` is the line that says who can read the answers, None in a private chat.
-    `space` is the room's one Space, where its people can be shared with. `conversation` is
-    what a press is also a yes for: empty where the person's own message did not begin the turn.
-    `stands`: it is one for all their private chats with the agent, until they stop it."""
+    `space` is the room's one Space, where its people can be shared with."""
 
-    conversation: str | None = None
     readers: str | None = None
     space: tuple[uuid.UUID, str] | None = None
-    stands: bool = False
 
 
 async def here(sessions: Sessions, turn: AgentTurn, *, now: datetime) -> Here | Refused:
@@ -47,12 +43,7 @@ async def here(sessions: Sessions, turn: AgentTurn, *, now: datetime) -> Here | 
         async with sessions() as session:
             named = (await space_ids(session, tenant_id=turn.place.tenant_id)).named
         space = next(((id_, name) for name, id_ in named.items() if id_ == room.space_id), None)
-    return Here(
-        turn.conversation if turn.own else None,
-        await readers(sessions, turn.place, room),
-        space,
-        stands=turn.own and room.kind == "private",
-    )
+    return Here(await readers(sessions, turn.place, room), space)
 
 
 async def readers(sessions: Sessions, place: CallPlace, room: Room) -> str | None:

@@ -58,7 +58,7 @@ def sample_controls() -> list[str]:
             "web_awareness": ResolvedFeature("web_awareness", awareness, "default"),
             "self_knowledge": ResolvedFeature("self_knowledge", "on", "default"),
             "connections": ResolvedFeature("connections", "on", "workspace"),
-            "agent_connections": ResolvedFeature("agent_connections", "ask", "default"),
+            "agent_connections": ResolvedFeature("agent_connections", "on", "default"),
         }
         rendered.append(
             render_turn_origin(

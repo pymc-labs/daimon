@@ -1,9 +1,9 @@
 """The one gate: whether a call to a connection runs.
 
 Every path (a tool call, a skill or knowledge read, by a person or an agent) decides here
-before anything leaves Daimon, so a guessed name, a paused connection or a tool nobody
-approved is refused the same way on each. `decide_level` alone says what a tool's level lets
-it do; `decide_call` puts the connection before it. Pure.
+before anything leaves Daimon, so a guessed name, a paused connection, one they never said yes
+to or a tool an admin turned off is refused the same way on each. `decide_level` alone says what
+a tool's level lets it do; `decide_call` puts the connection before it. Pure.
 """
 
 from __future__ import annotations
@@ -17,10 +17,9 @@ Code = Literal[
     "not_shared",
     "not_here",
     "paused",
-    "tool_waiting",
+    "needs_yes",
     "tool_off",
     "no_such_tool",
-    "skill_waiting",
     "not_set_up",
     "needs_make_change",
     "needs_own_name",
@@ -76,11 +75,18 @@ def _reach_refusal(reach: Reach | None) -> Decision | None:
             f"{reach.connection.name} is paused, so nobody can use it for now. "
             "Ask an admin or the person who added it.",
         )
+    if reach.needs_yes:
+        return _refuse(
+            "needs_yes",
+            f"{reach.shared_by or 'Somebody else'} shared {reach.connection.name}. Ask the person "
+            "first whether to use it, then call use_my_connections with "
+            f"'{reach.connection.key}'.",
+        )
     return None
 
 
 def decide_level(
-    level: Level | None,
+    level: Level,
     rule: Rule,
     *,
     read: bool,
@@ -88,7 +94,7 @@ def decide_level(
     app: bool,
     attended: bool = True,
 ) -> Decision:
-    """Whether a tool with this `level` (None: no admin has said yet) may run `via` the way it
+    """Whether a tool with this `level` may run `via` the way it
     was called, by a coding tool (`app`) or by an agent or Daimon. `read` says it changes
     nothing. `rule` is tool safety with the agent's and the channel's rules: it only tightens the
     level, but for `alone` where nobody is there. `attended` is False where nobody is there to
@@ -97,10 +103,6 @@ def decide_level(
     A coding tool runs changes only by their own name or with `make_change`, as its `use_tool`
     is marked as a read. An agent runs with `use_tool` whatever has full access, and with
     `make_change`, which shows the person a card, what asks first."""
-    if level is None:
-        return _refuse(
-            "tool_waiting", f"This tool is waiting for an admin to say what it may do. {_HELP}"
-        )
     if level == "none":
         return _refuse(
             "tool_off", "An admin gave this tool no access. Ask an admin if you need it."
@@ -175,19 +177,9 @@ def decide_call(
     return decided
 
 
-def decide_read(reach: Reach | None, *, skill_approved: bool = True) -> Decision:
-    """The same gate for a skill or knowledge read: `skill_approved` is False for a skill
-    `review.skills_visible` held back."""
-    refused = _reach_refusal(reach)
-    if refused is not None:
-        return refused
-    assert reach is not None, "a missing reach was refused above"
-    if not skill_approved:
-        return _refuse(
-            "skill_waiting",
-            f"This skill on {reach.connection.name} is waiting for an admin to check it. {_HELP}",
-        )
-    return RUN
+def decide_read(reach: Reach | None) -> Decision:
+    """The same gate for a skill, the instructions or a knowledge read."""
+    return _reach_refusal(reach) or RUN
 
 
 __all__ = [

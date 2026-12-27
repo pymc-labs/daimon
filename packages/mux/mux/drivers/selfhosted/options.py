@@ -40,6 +40,8 @@ class TurnOptions:
     builtins: Callable[[], bool] | None = None
     keys_file: str | None = field(default=None, repr=False)
     repositories: tuple[RepositoryCheckout, ...] = ()
+    #: Sent after the agent's own instructions, for this turn only.
+    extra_instructions: str = ""
     workers: wire.Workers | None = None
     max_cost_usd: Decimal | None = None
     command_s: float | None = None

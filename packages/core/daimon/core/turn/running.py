@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 
 class RunningTurns:
@@ -57,6 +57,27 @@ class RunningTurns:
     def begin_shutdown(self) -> None:
         """Mark the cancellations that follow as a shutdown's. Irreversible."""
         self._shutting_down = True
+
+    async def cancel_for_shutdown(
+        self, extra: Iterable[asyncio.Task[object]] = (), *, timeout: float
+    ) -> tuple[int, int]:
+        """Mark a shutdown, cancel every turn and wait for them to unwind.
+
+        Call it while the provider client is still open: a cancelled direct
+        message interrupts its session from its cleanup. `extra` adds tasks the
+        adapter tracks itself. The caller's own task is never cancelled.
+        Returns how many tasks were cancelled and how many were still
+        unwinding when `timeout` ran out.
+        """
+        self.begin_shutdown()
+        current = asyncio.current_task()
+        tasks = {t for t in (*self.tasks(), *extra) if t is not current and not t.done()}
+        for task in tasks:
+            task.cancel()
+        pending: set[asyncio.Task[object]] = set()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+        return len(tasks), len(pending)
 
     @property
     def shutting_down(self) -> bool:

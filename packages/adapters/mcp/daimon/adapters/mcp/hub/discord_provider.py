@@ -8,7 +8,7 @@ intersected with installed tenants, and turned into the tenant map every hub
 tool reads. Fetching here rather than per request means one Discord call per
 login instead of one per tool call.
 
-The consent cookie name carries a platform suffix because the Slack proxy
+The consent cookie names carry a platform prefix because the Slack proxy
 shares this origin and both would otherwise write the same ``__Host-`` cookie
 at ``path=/``, invalidating each other's in-flight authorizations.
 """
@@ -30,6 +30,8 @@ from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.providers.discord import DiscordProvider
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from mcp.server.auth.provider import TokenError
 
 _SCOPES = ["identify", "guilds"]
 
@@ -56,16 +58,23 @@ class DaimonDiscordProvider(DiscordProvider):
             jwt_signing_key=jwt_signing_key,
             allowed_client_redirect_uris=allowed_client_redirect_uris,
             fallback_refresh_token_expiry_seconds=REFRESH_EXPIRY_S,
-            http_client=http_client,
         )
         self._session_factory = session_factory
         self._claims_store = client_storage
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
 
     async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
-        user_id, guilds = await fetch_discord_workspaces(
-            self._http, access_token=str(idp_tokens["access_token"])
-        )
+        try:
+            user_id, guilds = await fetch_discord_workspaces(
+                self._http, access_token=str(idp_tokens["access_token"])
+            )
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 401:
+                raise
+            # The person took the access back, for one: only a new sign-in helps.
+            raise TokenError(
+                "invalid_grant", "This sign-in no longer works. Sign in again."
+            ) from None
         tenants = await resolve_hub_tenants(
             self._session_factory, platform="discord", platform_user_id=user_id, workspaces=guilds
         )
@@ -80,4 +89,4 @@ class DaimonDiscordProvider(DiscordProvider):
         return None if claims is None else access.model_copy(update={"claims": claims})
 
     def _cookie_name(self, base_name: str) -> str:
-        return super()._cookie_name(f"{base_name}_DISCORD")
+        return super()._cookie_name(f"DISCORD_{base_name}")

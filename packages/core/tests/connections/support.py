@@ -28,7 +28,6 @@ def connection(**fields: object) -> ConnectionRow:
             "sign_in": "none",
             "signed_server": None,
             "key_ciphertext": None,
-            "skills": "review",
             "paused": False,
             "added_by": None,
             "created_at": NOW,
@@ -37,16 +36,14 @@ def connection(**fields: object) -> ConnectionRow:
     )
 
 
-def reach(*, tester: bool = False, **fields: object) -> Reach:
-    return Reach(connection(**fields), tester=tester)  # type: ignore[arg-type]
+def reach(*, needs_yes: bool = False, **fields: object) -> Reach:
+    return Reach(connection(**fields), needs_yes=needs_yes)
 
 
 def share(audience: Audience, space: uuid.UUID | None = None) -> ShareRow:
-    """An approved share."""
     return ShareRow(
         id=uuid.uuid4(), tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), agent_id=None,
-        audience=audience, person_id=None, space_id=space, state="approved", requested_by=None,
-        decided_by=None, decided_at=None, created_at=NOW,
+        audience=audience, person_id=None, space_id=space, requested_by=None, created_at=NOW,
     )  # fmt: skip
 
 

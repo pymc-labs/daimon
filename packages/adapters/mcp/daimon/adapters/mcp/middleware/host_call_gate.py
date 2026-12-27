@@ -187,7 +187,12 @@ class HostCallGate:
         from daimon.adapters.mcp.tools._call_place import web_origin
         from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
-        from daimon.core.confirmation import ConnectionCard, reach_title
+        from daimon.core.confirmation import (
+            SKILL_PLAN_TOOLS,
+            ConnectionCard,
+            reach_title,
+            skill_plan_card,
+        )
         from daimon.core.connections.agent_safety import connection_card
         from daimon.core.connections.agent_use import own_turn
         from daimon.core.connections.model import Refused
@@ -350,6 +355,9 @@ class HostCallGate:
                 raise _refuse("no_connection_card", text)
             title, note = card.title, card.note
             values = card.values
+        if name in SKILL_PLAN_TOOLS:
+            plan_card = skill_plan_card(name, args)
+            title, note, values = plan_card.title, plan_card.note, False
         async with self._runtime.session_factory() as session:
             own = await own_turn(session, origin, now=now)
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))

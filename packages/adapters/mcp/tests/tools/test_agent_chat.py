@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import FileMetadata
+from anthropic.types.beta import BetaManagedAgentsModelConfig, FileMetadata
 from anthropic.types.beta.sessions import (
     BetaManagedAgentsSpanModelRequestEndEvent,
     BetaManagedAgentsSpanModelUsage,
@@ -87,6 +87,7 @@ from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import prepare_app_access as mint_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
@@ -297,6 +298,7 @@ def _session_json(
     agent_id: str = _MA_AGENT_ID,
     status: SessionStatus = "idle",
     account_id: uuid.UUID | None = _ACCOUNT_ID,
+    model: BetaManagedAgentsModelConfig | None = None,
 ) -> dict[str, Any]:
     """A session payload under this module's fixed ids, as MA would serve it.
 
@@ -308,6 +310,7 @@ def _session_json(
         agent_id=agent_id,
         environment_id=_ENV_ID,
         status=status,
+        model=model,
         metadata=None
         if account_id is None
         else {"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: str(account_id)},
@@ -892,7 +895,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
         ],
         next_page=None,
     )
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     turn_started_at = dt.datetime(2026, 8, 25, 12, 0, tzinfo=dt.UTC)
 
     with (
@@ -1120,7 +1123,7 @@ async def test_ask_ends_a_refused_turn_without_waiting(
 
 
 async def test_ask_tool_result_preserves_images_and_structured_urls() -> None:
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     chart = ChartUrl(
         filename="chart.png",
         url="https://bucket.example.test/chart.png?signed=yes",
@@ -1332,7 +1335,7 @@ async def test_deliver_turn_charts_uses_newest_completed_turn_window() -> None:
             next_page=None,
         ),
     ]
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
 
     with (
         patch(
@@ -1494,7 +1497,7 @@ async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
     tool = await mcp.get_tool("deliver_turn_charts")
 
     assert tool is not None
-    assert tool.annotations is None or tool.annotations.readOnlyHint is not True
+    assert tool.annotations is None or tool.annotations.read_only_hint is not True
 
 
 # ---------------------------------------------------------------------------
@@ -3420,6 +3423,31 @@ async def test_get_turn_cost_folds_events_to_the_same_figure_as_debit_amount_at_
     assert result["event_count"] == 2
 
 
+async def test_get_turn_cost_when_the_session_runs_fast_uses_the_fast_price() -> None:
+    usage = ma_model_usage(input_tokens=1000, output_tokens=500)
+    fast = BetaManagedAgentsModelConfig(id=OPUS, speed="fast")
+    event = _cost_event(
+        event_id="sevt_cost_a",
+        usage=usage,
+        processed_at=dt.datetime(2026, 9, 1, 10, 0, 1, tzinfo=dt.UTC),
+    )
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/sessions/([^/]+)",
+        lambda _r, _m: httpx.Response(200, json=_session_json(status="idle", model=fast)),
+    )
+    router.add("GET", r"/v1/sessions/([^/]+)/events", lambda _r, _m: list_response([event]))
+    runtime = _runtime(build_fake_anthropic(router.dispatch))
+
+    result = await _get_turn_cost_impl(
+        runtime, _auth(), "ses_test001", "2026-09-01T10:00:00Z", "sevt_boundary"
+    )
+
+    expected = debit_amount(cost_of(usage, MODEL_PRICING[OPUS_FAST]), markup=Decimal(1))
+    assert result["cost_usd"] == str(expected), "a fast session costs its own tariff"
+
+
 async def test_get_turn_cost_excludes_the_boundary_event_itself() -> None:
     """Events at or before ``turn_event_id`` are excluded: of three seeded
     events, one IS the boundary, so ``event_count`` is 2, not 3."""
@@ -4778,7 +4806,7 @@ async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
     news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
     delivered = await _deliver_turn_charts_impl(runtime, auth, handle)
     for name, result in (("await_turn", news), ("deliver_turn_charts", delivered)):
-        assert [block.mimeType for block in result.image_blocks] == ["image/png"], (
+        assert [block.mime_type for block in result.image_blocks] == ["image/png"], (
             f"{name} carries the reply's chart as an image"
         )
     assert news.messages == ("here",), "the reply's text is unchanged without a chart store"

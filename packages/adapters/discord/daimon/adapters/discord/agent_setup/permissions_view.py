@@ -42,6 +42,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.outsiders import INTERNAL_ROLES_HINT, OutsiderVisibility
 from daimon.core.panel_audit import record_panel_write
 from daimon.core.permissions import is_team_room
+from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -66,8 +67,8 @@ TEAM_CHANNEL_NOTE: Final = (
     "this channel: not in their DMs, in other channels or in a private thread."
 )
 EXPLAINER: Final = (
-    "-# **Who can read it**: anyone; only this channel, so only conversations here "
-    "can read it; or only its own agents, so also only agents kept here "
+    f"-# **Who can read it**: anyone; only this channel ({inside_meaning('discord')}); "
+    "or only its own agents, so also only agents kept here "
     "run and show here, and nowhere else. Its default agent becomes one; "
     f"**{COPY_LABEL}** makes one from the agent answering now.\n"
     "-# **Who can post**: anyone; only its own agents; or nobody, daimon included."

@@ -5,11 +5,10 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from daimon.core._models import AgentMcpCredential, ConnectionConsent, McpOAuthFlow, WatchCredential
+from daimon.core._models import AgentMcpCredential, McpOAuthFlow, WatchCredential
 from daimon.core.mcp_server_url import ascii_mcp_url
-from daimon.core.stores.connection_consents import PlaceKind
 from daimon.core.stores.domain import AgentMcpCredentialRow
-from sqlalchemy import select, update
+from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -78,11 +77,3 @@ async def save_watch_credential(
             set_={"token_encrypted": token_encrypted, "rotated_at": now},
         )
     )
-
-
-async def list_for_place(
-    session: AsyncSession, *, kind: PlaceKind, place_id: str
-) -> list[ConnectionConsent]:
-    """Who said yes, to which connection, in the routine, watch or workflow."""
-    rows = await session.scalars(select(ConnectionConsent).filter_by(kind=kind, place_id=place_id))
-    return list(rows)

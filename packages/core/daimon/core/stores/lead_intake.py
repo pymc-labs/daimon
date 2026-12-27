@@ -1121,6 +1121,10 @@ def _effect_state(row: LeadIntakeEffect) -> LeadEffectState:
     )
 
 
+type RevisionReader = Callable[[AsyncSession], Awaitable[str]]
+"""Reads a routine's revision in a transaction the caller gives."""
+
+
 @asynccontextmanager
 async def bind_routine_execution(
     sessions: async_sessionmaker[AsyncSession],
@@ -1129,17 +1133,20 @@ async def bind_routine_execution(
     execution_id: UUID,
     *,
     lifetime_s: float,
-    revision: str | None = None,
+    revision: RevisionReader | None = None,
 ) -> AsyncIterator[None]:
-    """Issue a known grant and bind it to the turn. Its caller owns retirement."""
+    """Issue a known grant and bind it to the turn. Its caller owns retirement. `revision`
+    reads the routine's revision in the transaction that writes the grant: one connection, and
+    a read that fails fails the grant."""
     async with sessions() as session, session.begin():
+        held = None if revision is None else await revision(session)
         session.add(
             LeadIntakeExecution(
                 tenant_id=tenant_id,
                 id=execution_id,
                 routine_id=routine_id,
                 expires_at=datetime.now(UTC) + timedelta(seconds=lifetime_s),
-                routine_revision=revision,
+                routine_revision=held,
             )
         )
     token = current_intake_execution.set((routine_id, execution_id))
@@ -1169,7 +1176,7 @@ async def routine_execution(
     routine_id: UUID,
     *,
     lifetime_s: float,
-    revision: str | None = None,
+    revision: RevisionReader | None = None,
 ) -> AsyncIterator[None]:
     """A standalone routine grant. Dispatched fires retire it with their outcome."""
     identity = uuid4()

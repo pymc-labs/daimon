@@ -31,7 +31,6 @@ from daimon.core.caller_proof import (
     CallerRefused,
 )
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings
-from daimon.core.connections import standing
 from daimon.core.connections.agent_use import NOBODY, PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.direct_messages import (
@@ -92,6 +91,7 @@ from daimon.core.turn_origin import turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -317,7 +317,7 @@ async def _card_turn(
     world.own_connector_call = True
     world.next_stream = _asks(world, tool, arguments, times=times)
     message = http.says("Save this change", 730000000000000090 + suffix)
-    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+    async with hang_limit("the private write approval"), asyncio.TaskGroup() as tasks:
         turn = tasks.create_task(cog.on_message(message))
         ready = tasks.create_task((shown or http.enabled).wait())
         await asyncio.wait({turn, ready}, return_when=asyncio.FIRST_COMPLETED)
@@ -930,10 +930,6 @@ async def _run_private_routine(world: World, during_the_fire, stream):
             source_channel_id=None,
             source_provenance_known=True,
         )
-        await standing.allow(
-            db, tenant_id=tenant_id, account_id=world.admission.account_id, agent_id=AGENT,
-            kind="routine", place_id=str(routine.id), connection_ids=[world.connected.id],
-        )  # fmt: skip
     await run_now(
         RoutineEnv(world.sessions, world.deps.anthropic),
         RoutineCaller(tenant_id, Subject(platform_user_id=ASKER), "discord", is_admin=True),

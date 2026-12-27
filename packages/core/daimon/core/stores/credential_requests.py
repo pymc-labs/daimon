@@ -14,14 +14,14 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from daimon.core._models import CredentialRequest, Tenant
+from daimon.core._models import CredentialRequest, McpOAuthFlow, Tenant
 from daimon.core.credential_requests import (
     DEFAULT_TTL,
     CredentialRequestKind,
     CredentialRequestOutcome,
 )
 from daimon.core.stores.domain import CredentialRequestRow
-from sqlalchemy import CursorResult, DateTime, delete, func, select, update
+from sqlalchemy import CursorResult, DateTime, delete, exists, func, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -262,6 +262,57 @@ async def expire_unclicked_credential_requests(
         update(CredentialRequest)
         .where(CredentialRequest.token.in_(due.scalar_subquery()))
         .values(used_at=now, outcome="expired")
+        .returning(CredentialRequest)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [CredentialRequestRow.model_validate(orm) for orm in rows]
+
+
+def _link_ran_out(now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """Pressed, never finished, and every sign-in link given for it past its time."""
+    flows = McpOAuthFlow.request_token == CredentialRequest.token
+    return (
+        CredentialRequest.used_at.is_not(None),
+        CredentialRequest.outcome.is_(None),
+        exists().where(flows, McpOAuthFlow.completed_at.is_(None)),
+        ~exists().where(flows, McpOAuthFlow.expires_at > now),
+    )
+
+
+async def sign_in_link_ran_out(session: AsyncSession, *, token: str, now: datetime) -> bool:
+    """Whether the person was given a sign-in link for this request that ran out unused."""
+    found = select(CredentialRequest.token).where(
+        CredentialRequest.token == token, *_link_ran_out(now)
+    )
+    return await session.scalar(found) is not None
+
+
+async def expire_lapsed_sign_in_cards(
+    session: AsyncSession,
+    *,
+    platform: str,
+    kinds: tuple[str, ...],
+    now: datetime,
+    limit: int = 20,
+) -> list[CredentialRequestRow]:
+    """End the posted cards of `kinds` on `platform` whose person was given a sign-in link that
+    ran out unused. Each is returned once, as expired, for its card to be drawn so."""
+    due = (
+        select(CredentialRequest.token)
+        .where(
+            CredentialRequest.platform == platform,
+            CredentialRequest.kind.in_(kinds),
+            CredentialRequest.posted_message_id.is_not(None),
+            *_link_ran_out(now),
+        )
+        .order_by(CredentialRequest.expires_at.desc())
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    stmt = (
+        update(CredentialRequest)
+        .where(CredentialRequest.token.in_(due.scalar_subquery()))
+        .values(outcome="expired")
         .returning(CredentialRequest)
     )
     rows = (await session.execute(stmt)).scalars().all()

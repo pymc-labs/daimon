@@ -5,9 +5,8 @@ from __future__ import annotations
 
 from typing import Final
 
-from daimon.core.connections.inbox import LEVEL
-from daimon.core.connections.requests import ConnectionStatus
-from daimon.core.stores.connections import SignIn, SkillsMode, ToolKind
+from daimon.core.connections.manage import ConnectionStatus
+from daimon.core.stores.connections import Level, SignIn, ToolKind
 
 SIGN_IN: Final[dict[SignIn, str]] = {
     "none": "None",
@@ -24,15 +23,11 @@ USES: Final[dict[SignIn, str]] = {
 }
 #: What a tool does, by the hints of its server or by its name.
 KIND: Final[dict[ToolKind, str]] = {"read": "Reads", "change": "Changes things"}
-#: Instead of a level, while no admin has said what a tool may do.
-WAITING: Final = "Waiting for an admin"
-SKILLS: Final[dict[SkillsMode, str]] = {"review": "Wait for review", "free": "Flow freely"}
+LEVEL: Final[dict[Level, str]] = {"none": "No access", "ask": "Ask first", "full": "Full access"}
 STATUS: Final[dict[ConnectionStatus, str]] = {
     "ready": "Ready",
     "needs_key": "Needs a key",
-    "waiting": "Waiting",
-    "review": "Needs review",
     "paused": "Paused",
     "withdrawn": "Not set up any more",
 }
-__all__ = ["KIND", "LEVEL", "SIGN_IN", "SKILLS", "STATUS", "USES", "WAITING"]
+__all__ = ["KIND", "LEVEL", "SIGN_IN", "STATUS", "USES"]

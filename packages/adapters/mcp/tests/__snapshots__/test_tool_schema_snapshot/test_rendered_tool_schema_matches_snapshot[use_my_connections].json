@@ -1,15 +1,14 @@
 {
   "description": [
-    "Ask the person to let you use one of their connections, then show what you can use.",
-    "`connection` is its name or its server's address. They answer on a card. Their yes is for",
-    "that connection: in a private chat, for all their private chats with you until they stop",
-    "it; elsewhere, for this conversation until tomorrow. Call it when a tool says to ask",
-    "first and the request needs it. Where others read the conversation, call it only for a",
-    "connection the person named. A tool that asks first still asks each time.",
+    "Ask the person once whether to use a connection somebody else shared with them, then",
+    "show what you can use. `connection` is its name or its server's address. They answer on",
+    "a card. Their yes counts for every agent, chat, task and coding tool of theirs until",
+    "they stop it. Call it when a tool says a connection waits for their yes and the request",
+    "needs it. Where others read the conversation, call it only for a connection the person",
+    "named. A tool that asks first still asks each time.",
     "",
-    "With `routine`, the name of one of their routines, their yes is for that routine instead",
-    "and stands until they stop it. A routine runs with nobody there to ask, so call this",
-    "right after you made one that needs a connection of theirs."
+    "With `stop`, end their yes when they ask for that: no card, and the next use asks them",
+    "again."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -20,9 +19,9 @@
       "origin_context_id": {
         "type": "string"
       },
-      "routine": {
-        "default": "",
-        "type": "string"
+      "stop": {
+        "default": false,
+        "type": "boolean"
       }
     },
     "required": [

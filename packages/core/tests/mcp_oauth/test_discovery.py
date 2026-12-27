@@ -144,17 +144,36 @@ async def test_discover_raises_naming_the_urls_tried_when_nothing_answers() -> N
 
 
 async def test_discover_reports_a_malformed_metadata_document_as_discovery_failure() -> None:
-    """A SPA catch-all answering 200 text/html is not a crash."""
+    """A SPA catch-all answering 200 text/html on every address is not a crash, and is named."""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/.well-known/oauth-protected-resource":
+        if request.url.path.startswith("/.well-known/"):
             return httpx.Response(200, text="<!doctype html><title>app</title>")
         return httpx.Response(404)
 
-    with pytest.raises(McpOAuthDiscoveryError, match="not a valid ProtectedResourceMetadata"):
+    with pytest.raises(McpOAuthDiscoveryError, match="not a metadata document"):
         await discover_authorization_server(
             _client(httpx.MockTransport(handler)), mcp_server_url=_MCP_URL
         )
+
+
+async def test_discover_goes_on_past_a_page_that_is_not_a_metadata_document() -> None:
+    """The path-aware address answers with the web app's catch-all page; the root one is real."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/oauth-protected-resource/mcp":
+            return httpx.Response(200, text="<!doctype html><title>app</title>")
+        if request.url.path == "/.well-known/oauth-protected-resource":
+            return httpx.Response(200, json=_PRM)
+        if request.url.path == "/.well-known/oauth-authorization-server":
+            return httpx.Response(200, json=_AS)
+        return httpx.Response(404)
+
+    found = await discover_authorization_server(
+        _client(httpx.MockTransport(handler)), mcp_server_url=_MCP_URL
+    )
+    assert found.resource is not None
+    assert found.authorization_server.token_endpoint == "https://mcp.notion.com/token"
 
 
 async def test_discover_skips_an_issuer_that_is_not_a_public_https_host() -> None:

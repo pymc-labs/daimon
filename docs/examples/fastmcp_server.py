@@ -229,11 +229,11 @@ def behind_the_door(
         if not isinstance(tool, Tool):
             raise ValueError("each tool must be a FastMCP tool")
         hints = tool.annotations or ToolAnnotations()
-        if not isinstance(hints.readOnlyHint, bool):
+        if not isinstance(hints.read_only_hint, bool):
             raise ValueError(f"{tool.name} must say whether it only reads (readOnlyHint)")
-        if hints.readOnlyHint and hints.destructiveHint:
+        if hints.read_only_hint and hints.destructive_hint:
             raise ValueError(f"{tool.name} says it only reads and that it is destructive")
-        if hints.readOnlyHint != (kind == "read"):
+        if hints.read_only_hint != (kind == "read"):
             raise ValueError(f"{tool.name} has a readOnlyHint that disagrees with its kind")
         framework_tools.append(tool)
         declarations.append((tool.name, kind))
@@ -293,9 +293,9 @@ def publish_note(space: str, text: str) -> Receipt:
     return receipt(f"Published note {len(PUBLISHED)}.")
 
 
-WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False)
 TOOLS = (
-    (Tool.from_function(search_notes, annotations=ToolAnnotations(readOnlyHint=True)), "read"),
+    (Tool.from_function(search_notes, annotations=ToolAnnotations(read_only_hint=True)), "read"),
     (Tool.from_function(add_note, annotations=WRITE), "write"),
     (Tool.from_function(publish_note, annotations=WRITE), "needs_a_person"),
 )

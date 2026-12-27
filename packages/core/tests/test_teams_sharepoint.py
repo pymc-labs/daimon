@@ -13,6 +13,7 @@ from daimon.core.teams_sharepoint import (
     DriveItem,
     SharePoint,
     download_url_of,
+    file_link,
     version_of,
 )
 
@@ -276,3 +277,11 @@ async def test_shared_item_keeps_the_office_viewers_query_and_encodes_a_names_qu
     assert shared == [viewer, f"{_LIBRARY}/general/why%3F.xlsx"], (
         "the viewer's query is kept whole; a path's `?` is part of the file's name"
     )
+
+
+def test_a_listed_file_keeps_the_markdown_characters_of_its_name() -> None:
+    """Teams would show `a_-_b_.pdf` as `a_-b.pdf` with the b in italics."""
+    assert file_link("a_-_b_.pdf", f"{_LIBRARY}/a(1).pdf") == (
+        f"- [a\\_-\\_b\\_.pdf]({_LIBRARY}/a%281%29.pdf)"
+    )
+    assert file_link("*a* `b` [c] \\.txt", None) == ("- \\*a\\* \\`b\\` \\[c\\] \\\\.txt")

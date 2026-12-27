@@ -164,3 +164,20 @@ async def test_a_message_in_a_channel_no_round_listed_says_what_kind_it_is(
     assert row is not None and (row.name, row.kind) == ("Plans", kind), "its kind is known"
     listed = [r for r in teams_api_fake.requests if re.search(r"/v3/teams/.+/conversations", r.url)]
     assert len(listed) == 1, "the second message asks nothing"
+
+
+async def test_an_archived_workspace_is_not_listed(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    from daimon.core.stores.tenants import set_provision_status
+
+    tenant = await _tenant_with_teams(db_session, {"t1": "Research"})
+    await set_provision_status(db_session_factory, tenant_id=tenant.id, archive=True)
+    asked: list[str] = []
+
+    async def team_listing(team_id: str) -> dict[str, ChannelSighting]:
+        asked.append(team_id)
+        return {team_id: ChannelSighting("General", kind="standard")}
+
+    assert await list_all_once(db_session_factory, team_listing, team_gap_s=0) == 0
+    assert asked == []

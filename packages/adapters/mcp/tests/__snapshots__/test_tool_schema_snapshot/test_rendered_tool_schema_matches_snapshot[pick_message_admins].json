@@ -8,10 +8,8 @@
     "additionalProperties": false,
     "properties": {
       "kind": {
-        "description": "share (requests to share), review (new and changed tools and skills), ownerless (tasks with no owner), publish (requests to publish a workflow).",
+        "description": "ownerless (tasks with no owner) or publish (requests to publish a workflow).",
         "enum": [
-          "share",
-          "review",
           "ownerless",
           "publish"
         ],

@@ -180,16 +180,13 @@ async def count_user_config_for_account(session: AsyncSession, *, account_id: uu
 
 async def delete_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
     """Delete the account row by id. Returns rowcount; never raises on 0."""
-    from daimon.core._models import RepoMemory
     from daimon.core.stores.neutral_catalog import delete_account_rows
+    from daimon.core.stores.repo_memory import delete_personal_for_account
 
     # The neutral catalogue keeps no account key (shared owners have no row).
     await delete_account_rows(session, account_id=account_id)
-    await session.execute(
-        delete(RepoMemory).where(
-            RepoMemory.created_by_account_id == account_id, RepoMemory.scope == "user"
-        )
-    )
+    # Its owner is SET NULL, which would leave a personal memory to no one.
+    await delete_personal_for_account(session, account_id=account_id)
     result = await session.execute(delete(Account).where(Account.id == account_id))
     rowcount = cast(CursorResult[Any], result).rowcount
     await session.flush()

@@ -756,6 +756,7 @@ async def test_selfhosted_factory_injects_persisted_session_cursor(monkeypatch, 
             keys_file=None,
             workers=None,
             repositories=(),
+            extra_instructions="",
             abilities=None,
         )
         backend = driver(runtime, REVISION, SCOPE, binding, store=store.restart())

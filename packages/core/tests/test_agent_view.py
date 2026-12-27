@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import uuid
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ from decimal import Decimal
 import httpx
 import jwt as pyjwt
 import pytest
-from anthropic.types.beta import BetaManagedAgentsAgent
+from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core import agent_view
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_view import AgentFacts, AgentViewDeps, AgentViewer, OwnMcpServer, PlaceDoc
@@ -70,6 +71,19 @@ def test_member_gets_no_prompt_places_or_server_urls() -> None:
     assert view.mcp_servers == [], "a member sees no server names, as `get_agent` shows"
     assert view.can_edit is False and view.can_view_details is False, "a member only views"
     assert view.purpose == "Answers questions", "the purpose is public"
+
+
+@pytest.mark.parametrize("effort", ["medium", {"type": "medium"}])
+def test_the_effort_shown_is_the_one_managed_agents_answers_with(effort: object) -> None:
+    facts = _facts()
+    model = BetaManagedAgentsModelConfig.model_validate(
+        {"id": "claude-sonnet-5-6", "speed": "standard", "effort": effort}
+    )
+    facts = dataclasses.replace(facts, agent=facts.agent.model_copy(update={"model": model}))
+    view = agent_view.build_agent_view(
+        facts, AgentViewer(account_id=_OWNER, is_admin=False, may_edit=True)
+    )
+    assert view.model.effort == "medium", "not the form's High"
 
 
 def test_the_creator_shows_as_owner_but_is_not_the_recorded_owner() -> None:

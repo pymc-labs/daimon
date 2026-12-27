@@ -6,15 +6,17 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.config import Settings
+from daimon.core.artifact_pages.access import PageChange
+from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.host_calls import ASKED_AT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import artifact_pages, web_chat
 from daimon.core.stores.domain import (
     AccountRow,
     FeatureTarget,
@@ -26,7 +28,12 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.host_call_cards import claim, create_card
 from daimon.core.stores.turn_origins import create_origin
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -133,6 +140,21 @@ class Turns:
             assert approved is not None, "the card was just made"
         host_confirmed_call.set(made.row.id)
         return replace(auth, confirmed_call_id=made.row.id, no_confirmation_surface=True)
+
+    async def page_chat(self, access: Literal["workspace", "public"]) -> str:
+        """The thread of Ana's chat about a page of Ben's."""
+        ids: dict[str, Any] = {"tenant_id": self.tenant.id, "agent_id": AGENT}
+        async with self.runtime.session_factory.begin() as session:
+            page = await artifact_pages.publish(
+                session, account_id=self.ben.id, is_admin=False, slug="report", title="Report",
+                html="<p>r</p>", change=PageChange(access=access), origin=None, new_link=False,
+                now=datetime.now(UTC), limits=ArtifactPagesSettings(), **ids,
+            )  # fmt: skip
+            thread = await web_chat.create_thread(
+                session, person_id=(await make_web_person(session, account=self.ana)).id,
+                agent_name="Analyst", title="Ask", artifact_id=page.id, **ids,
+            )  # fmt: skip
+        return f"web:{thread.id}"
 
     async def feature(self, key: str, value: str) -> None:
         agent = key == "agent_connections"

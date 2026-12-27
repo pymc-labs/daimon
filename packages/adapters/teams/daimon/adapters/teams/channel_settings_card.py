@@ -20,7 +20,7 @@ from daimon.core.channel_environments import (
 )
 from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRuleStatus
 from daimon.core.channel_skills import remove_label
-from daimon.core.platform_words import words_for
+from daimon.core.platform_words import inside_meaning, words_for
 from daimon.core.stores.domain import ChannelSkillRow
 from microsoft_teams.cards import (
     Action,
@@ -46,8 +46,8 @@ RULE_EXTRAS: Final[Mapping[RuleExtra, str]] = {
     "release": "Release its agents",
 }
 PERMISSIONS_NOTE: Final = (
-    "Who can read it: anyone; only this channel, so only conversations here can read "
-    "it; or only its own agents, so also only agents kept here run and show here, "
+    f"Who can read it: anyone; only this channel ({inside_meaning('teams')}); "
+    "or only its own agents, so also only agents kept here run and show here, "
     "and nowhere else. Its default agent becomes one, or a copy of the agent answering now. "
     "Who can post: anyone; only its own agents; or nobody, daimon included. Releasing its "
     "agents lets them run elsewhere, bringing what they remembered here."

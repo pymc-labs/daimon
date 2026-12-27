@@ -501,7 +501,6 @@ class TaskContinuationRow(BaseModel):
     id: uuid.UUID
     tenant_id: uuid.UUID
     attended: bool = False
-    own_turn: bool = False
     platform: str
     thread_id: str
     parent_channel_id: str
@@ -2184,6 +2183,8 @@ class WebApprovalCard(BaseModel):
     fold_details: bool = False
     footer: str | None = None
     always_allowed: bool = False
+    # What the two buttons say, yes first, where not the usual words.
+    buttons: tuple[str, str] | None = None
 
 
 class WebRefusalCard(BaseModel):

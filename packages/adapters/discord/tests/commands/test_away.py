@@ -15,6 +15,7 @@ from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import away as away_store
 from daimon.testing.factories import make_tenant
+from daimon.testing.settings_mock import bare_settings
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,7 +26,9 @@ def _interaction(factory: async_sessionmaker[AsyncSession]) -> Any:
     return SimpleNamespace(
         guild_id=GUILD,
         user=SimpleNamespace(id=USER),
-        client=SimpleNamespace(runtime=SimpleNamespace(sessionmaker=factory)),
+        client=SimpleNamespace(
+            runtime=SimpleNamespace(sessionmaker=factory, settings=bare_settings())
+        ),
         response=SimpleNamespace(send_message=AsyncMock()),
     )
 

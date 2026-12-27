@@ -33,6 +33,7 @@ from aioresponses import CallbackResult, aioresponses
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
 from cryptography.fernet import Fernet
+from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
@@ -87,7 +88,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
 from .conftest import shown_text
-from .harness import make_orchestrate_app
+from .harness import make_orchestrate_app, streaming_that_never_ends
 
 _tool_use_block = partial(ToolUseBlock, kind="tool_use", type="agent.tool_use", name="bash")
 
@@ -7620,3 +7621,91 @@ async def test_a_model_search_from_an_unverified_asker_or_another_select_lists_n
     assert answer == {"options": []}
     thread.assert_not_awaited()
     panel.assert_not_awaited()
+
+
+async def test_a_turn_still_running_after_the_drain_grace_keeps_its_marker(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """`drain_and_close` cancels it before the clients close; the next process finds it by its marker."""
+    from daimon.core.stores.identity import get_or_create_platform_principal
+    from daimon.testing.ma import resolved_agent_env_router
+    from daimon.testing.ma_models import ma_environment
+    from mux.testing.drivers.anthropic.ma import (
+        json_body,
+        list_response,
+        make_fake_memory_store_handler,
+        send_events_response,
+    )
+
+    team_id = "T_DRAIN_CANCEL"
+    thread_ts = "9000000046.000001"
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    await provision_workspace(
+        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
+    )
+    async with db_session_factory() as s:
+        await get_or_create_platform_principal(
+            s, tenant_id=tenant_id, platform="slack", external_id="U_DRAIN"
+        )
+        await s.commit()
+
+    router = resolved_agent_env_router(
+        ma_agent(id="agent_test_id", name="daimon", tenant_id=tenant_id),
+        ma_environment(id="env_test_id", name="default", tenant_id=tenant_id),
+    )
+    router.add("POST", r"/v1/memory_stores", lambda r, _m: make_fake_memory_store_handler()(r))
+
+    def session_row(request: httpx.Request, _m: object) -> httpx.Response:
+        body = json_body(request)
+        row = ma_session(
+            id="sess-drain-001",
+            agent=ma_session_agent(id=body["agent"], name="daimon"),
+            environment_id=body["environment_id"],
+            resources=body.get("resources", ()),
+        )
+        return httpx.Response(200, json=row.model_dump(mode="json"))
+
+    streaming = asyncio.Event()
+
+    router.add("POST", r"/v1/sessions", session_row)
+    router.add("GET", r"/v1/sessions/sess-drain-001", session_row)
+    router.add("POST", r"/v1/sessions/sess-drain-001/events", lambda _r, _m: send_events_response())
+    router.add(
+        "GET",
+        r"/v1/sessions/sess-drain-001/events/stream",
+        lambda _r, _m: streaming_that_never_ends(streaming),
+    )
+    router.add("GET", r"/v1/sessions/sess-drain-001/events", lambda _r, _m: list_response([]))
+    app, _ = make_orchestrate_app(db_session_factory, provider=router.dispatch)
+    monkeypatch.setattr(app_module, "_DRAIN_GRACE_S", 0.05)
+
+    event: dict[str, Any] = {
+        "type": "app_mention",
+        "ts": thread_ts,
+        "event_ts": thread_ts,
+        "channel": "C_TEST",
+        "user": "U_DRAIN",
+        "text": "<@U_BOT> hello",
+    }
+    turn = asyncio.create_task(
+        app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+            event,
+            team_id=team_id,
+            channel="C_TEST",
+            event_ts=thread_ts,
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant_id,
+        )
+    )
+    await asyncio.wait_for(streaming.wait(), timeout=10)
+    socket = MagicMock()
+    socket.close = AsyncMock()
+    await app.drain_and_close(socket)
+    assert turn.cancelled()
+    socket.close.assert_awaited_once()
+
+    orphans = await list_orphaned_turns(db_session, platform="slack")
+    assert [o.thread_id for o in orphans] == [thread_ts]

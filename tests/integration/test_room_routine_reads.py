@@ -26,7 +26,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
 from daimon.core.config import DirectMessagePolicy
-from daimon.core.connections import declared, standing
+from daimon.core.connections import declared
 from daimon.core.connections.agent_use import OUTSIDERS, TRY_AGAIN
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.discord_card import component_text
@@ -165,11 +165,6 @@ async def _routine(
             source_provenance_known=True,
             next_fire_at=None if run_by_admin else datetime.now(UTC),
         )
-        if world.connected is not None:
-            await standing.allow(
-                db, tenant_id=tenant_id, account_id=world.admission.account_id, agent_id=AGENT,
-                kind="routine", place_id=str(routine.id), connection_ids=[world.connected.id],
-            )  # fmt: skip
     if run_by_admin:
         await run_now(
             RoutineEnv(world.sessions, world.deps.anthropic),

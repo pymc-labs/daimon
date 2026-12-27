@@ -887,6 +887,8 @@ def _draft_schema() -> dict[str, object]:
     schema = LeadDraft.model_json_schema()
     inlined = _inline_refs(schema, dict(schema.get("$defs", {})))
     assert isinstance(inlined, dict)
+    # FastMCP 4 keeps this title where FastMCP 3 dropped it; the model never saw it.
+    inlined.pop("title", None)  # pyright: ignore[reportUnknownMemberType]
     return inlined  # pyright: ignore[reportUnknownVariableType]
 
 

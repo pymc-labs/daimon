@@ -18,6 +18,7 @@ from daimon.core.turn.notices import (
     render_termination_notice,
 )
 from daimon.core.turn.termination import termination_reason
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.events import Event
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
@@ -233,7 +234,7 @@ async def test_a_decision_the_harness_never_got_is_sent_again(e2e: E2E) -> None:
         asks.append(proposed)
         return "approved"
 
-    async with asyncio.timeout(60):
+    async with hang_limit("the harness decision to finish"):
         reply = await e2e.reply("Write a file", confirm=approve)
     assert "Done" in reply.text and len(asks) == 1
 

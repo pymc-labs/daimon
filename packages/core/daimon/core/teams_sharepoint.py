@@ -25,6 +25,7 @@ caller fetches without a token. Any failure raises `GraphUnavailable`.
 from __future__ import annotations
 
 import base64
+import re
 
 import httpx
 from daimon.core.teams_graph import (
@@ -231,9 +232,12 @@ def download_url_of(item: DriveItem) -> str:
     return download
 
 
+_MARKDOWN = re.compile(r"([\\*_`~\[\]])")
+
+
 def file_link(name: str, web_url: str | None) -> str:
     """A markdown list line for a saved file, linked only when its URL is on SharePoint."""
-    label = name.replace("[", "\\[").replace("]", "\\]")
+    label = _MARKDOWN.sub(r"\\\1", name)
     if web_url is None or not is_sharepoint_host(httpx.URL(web_url)):
         return f"- {label}"
     return f"- [{label}]({web_url.replace('(', '%28').replace(')', '%29')})"

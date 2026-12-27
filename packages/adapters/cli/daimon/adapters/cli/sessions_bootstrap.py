@@ -16,6 +16,7 @@ from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.adapters.cli.mux_compat import retrieve_environment
 from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.config import Settings
+from daimon.core.db import MIGRATE_HINT
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import (
@@ -67,11 +68,7 @@ async def check_preconditions(
         async with sessionmaker() as s:
             raw = await get_scope(s, scope=TenantScopeRef(tenant_id=tenant_id))
     except (ProgrammingError, asyncpg.exceptions.UndefinedTableError) as err:
-        raise SessionBootstrapError(
-            "db_not_migrated",
-            "database not migrated.\n  run: uv run alembic upgrade head\n"
-            "  (with DAIMON_DATABASE_URL set to your target DB)",
-        ) from err
+        raise SessionBootstrapError("db_not_migrated", MIGRATE_HINT) from err
     cfg = raw if isinstance(raw, TenantConfigRow) else None
     tenant_agent_name = cfg.agent_name if cfg is not None else None
     # A tenant is ready when an agent name resolves from EITHER an explicit
