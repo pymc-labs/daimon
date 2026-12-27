@@ -46,6 +46,7 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "MODEL_BLOCKED_ERROR",
     "ai_failure_copy",
     "ai_service_copy",
     "RefusalNouns",
@@ -106,6 +107,8 @@ _CANT_START_ALONE = (
 # Anthropic's 400 (or `session.error`) for a model it keeps from an account without 30-day
 # data retention, Opus 5.6 and Fable among them; the text is from its documentation.
 _RETENTION_REFUSAL = "must have data retention enabled"
+#: What a private routine records for it: its raw errors are never stored.
+MODEL_BLOCKED_ERROR = "model_unavailable"
 _MODEL_BLOCKED = (
     "Daimon's Anthropic account can't use this model.",
     f"Pick another model, like {MODEL_DISPLAY_NAMES[OPUS]}.",
@@ -785,7 +788,8 @@ def model_blocked_copy(error: BaseException | str | None) -> tuple[str, str] | N
     """Plain words for a model Daimon's Anthropic account may not use, else None. Takes a
     recorded error's text too, for a run that failed earlier."""
     texts = [error] if isinstance(error, str) else map(str, _error_chain(error))
-    return _MODEL_BLOCKED if any(_RETENTION_REFUSAL in text for text in texts) else None
+    blocked = any(_RETENTION_REFUSAL in text or text == MODEL_BLOCKED_ERROR for text in texts)
+    return _MODEL_BLOCKED if blocked else None
 
 
 def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:

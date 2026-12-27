@@ -17,7 +17,12 @@ from daimon.core.continuity.wakes import is_transient_denial
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.provider_routine import refusal_text
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, model_blocked_copy
+from daimon.core.turn.notices import (
+    MODEL_BLOCKED_ERROR,
+    RefusalNouns,
+    admission_refusal_text,
+    model_blocked_copy,
+)
 from daimon.core.workflows import engine
 
 log = structlog.get_logger(__name__)
@@ -84,7 +89,7 @@ def _classify(err: BaseException) -> engine.Failed:
     if isinstance(err, Restart):
         return engine.Failed("retryable", str(err), "restarted")
     if (blocked := model_blocked_copy(err)) is not None:
-        return engine.Failed("gate", " ".join(blocked), "model_unavailable")
+        return engine.Failed("gate", " ".join(blocked), MODEL_BLOCKED_ERROR)
     if transient_failure(err):
         return engine.Failed("retryable", _BUSY, "transient")
     return engine.Failed("fatal", _BROKEN, "step_error")
