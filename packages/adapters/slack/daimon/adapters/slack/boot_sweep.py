@@ -742,6 +742,7 @@ class _Sweep:
         self._sleep = sleep
         self.done: set[uuid.UUID] = set()
         self.turns: dict[uuid.UUID, OrphanTurn] = {}
+        self.withheld: set[uuid.UUID] = set()
 
     def has_time(self) -> bool:
         """Whether new card work may start: the last seconds are left for writes under way."""
@@ -847,9 +848,13 @@ async def _retire_orphan_row(
                     ),
                 )
             log.info(
-                "slack.turn.orphan_resumed"
-                if decision.action == "deliver"
-                else "slack.turn.orphan_retired",
+                (
+                    "slack.turn.orphan_answer_withheld"
+                    if row.id in sweep.withheld
+                    else "slack.turn.orphan_resumed"
+                    if decision.action == "deliver"
+                    else "slack.turn.orphan_retired"
+                ),
                 thread_id=row.thread_id,
                 channel_id=channel_id,
                 status_ts=message_id,
@@ -904,6 +909,7 @@ async def _put_answer_on_card(
                 ),
             ),
         )
+        sweep.withheld.add(row.id)
         return True
     first, block = deliveries[0]
     await _retrying(
@@ -933,6 +939,7 @@ async def _put_answer_on_card(
                             ),
                         ),
                     )
+                sweep.withheld.add(row.id)
                 break
             await _retrying(
                 sweep,

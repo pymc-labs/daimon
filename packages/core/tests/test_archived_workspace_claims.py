@@ -466,6 +466,17 @@ def test_orphan_recovery_exemption_guards_slack_overflow_posts() -> None:
     }
     delivery = functions["_put_answer_on_card"]
     assert source.count("chat_postMessage") == delivery.count("chat_postMessage") == 1
+    client_attributes = {
+        node.attr
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "client"
+    }
+    assert client_attributes - {"retry_handlers", "session"} <= {
+        "chat_update",
+        "chat_postMessage",
+    }
     assert "if not await _may_post_recovered_overflow(runtime, row):" in delivery
     assert delivery.index(
         "if not await _may_post_recovered_overflow(runtime, row):"

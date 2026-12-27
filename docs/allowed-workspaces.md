@@ -26,8 +26,9 @@ checks once, where events come in, so a feature added later is covered.
 
 Posts that no event starts, such as wakes, request expiry notices, connect notices,
 budget alerts, workflow runs and reminders, and channel listing, skip any archived
-workspace, with or without a list. A post that was waiting stays waiting; it goes out
-if the workspace is restored (a connect notice is dropped after 24 hours).
+workspace, with or without a list. A waiting post goes out if the workspace is
+restored (a connect notice is dropped after 24 hours). The rest of an answer
+recovered after a restart is dropped.
 
 - **Discord.** The bot stays silent, with one exception: a command, button or form
   from that server gets the notice an unregistered server gets, because Discord shows

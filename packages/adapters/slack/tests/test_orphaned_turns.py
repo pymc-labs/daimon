@@ -19,6 +19,7 @@ import contextlib
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -45,6 +46,7 @@ from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from slack_sdk.errors import SlackRequestError
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.core.tests.test_session_compat import receiver_snapshot as receiver_snapshot
@@ -692,7 +694,8 @@ async def test_recovered_overflow_follows_workspace_liveness(
     if state == "live_unlisted":
         runtime.settings.allowed_workspaces = AllowedWorkspacesSettings(slack=("T0XYZ",))
 
-    await retire_orphaned_turns(runtime, now=_NOW)
+    with structlog.testing.capture_logs() as logs:
+        await retire_orphaned_turns(runtime, now=_NOW)
 
     posts = fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
     assert bool(posts) is new_post
@@ -701,13 +704,62 @@ async def test_recovered_overflow_follows_workspace_liveness(
     body = updates[0].kwargs["json"]
     if new_post:
         assert not body.get("attachments")
+        assert "slack.turn.orphan_resumed" in [entry["event"] for entry in logs]
     else:
         assert body["attachments"][0]["color"] == ERROR_COLOR
         assert (
             "could not be fully delivered.\nAsk an admin or an owner."
             in body["attachments"][0]["fallback"]
         )
+        events = [entry["event"] for entry in logs]
+        assert "slack.turn.orphan_answer_withheld" in events
+        assert "slack.turn.orphan_resumed" not in events
     assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_an_unreadable_workspace_liveness_withholds_recovered_overflow(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.adapters.slack.boot_sweep import (
+        _put_answer_on_card,  # pyright: ignore[reportPrivateUsage]
+        _Sweep,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    class UnreadableFactory:
+        def __call__(self) -> None:
+            raise SQLAlchemyError("workspace read failed")
+
+    fernet_key = Fernet.generate_key().decode()
+    await _seed_orphan(db_session_factory, fernet_key, team_id="T0UNREAD", message_id="2222.6")
+    (row,) = await list_orphaned_turns(db_session, platform="slack")
+    _with_card(fake_slack_web_client.mock, "2222.6", working=True)
+    runtime = replace(
+        build_slack_runtime(fernet_key, db_session_factory),
+        sessionmaker=UnreadableFactory(),  # pyright: ignore[reportArgumentType]
+    )
+    sweep = _Sweep(asyncio.get_running_loop().time() + 20, asyncio.sleep)
+
+    with structlog.testing.capture_logs() as logs:
+        shown = await _put_answer_on_card(
+            runtime,
+            row,
+            fake_slack_web_client.client,
+            "C_TEST",
+            row.thread_id,
+            "2222.6",
+            "Recovered answer " * 2000,
+            sweep,
+        )
+
+    assert shown is True
+    assert not fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
+    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert len(updates) == 1
+    assert updates[0].kwargs["json"]["attachments"][0]["color"] == ERROR_COLOR
+    assert row.id in sweep.withheld
+    assert "slack.turn.orphan_tenant_unreadable" in [entry["event"] for entry in logs]
 
 
 async def test_archiving_during_recovered_overflow_keeps_the_first_answer_chunk(
