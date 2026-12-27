@@ -328,7 +328,9 @@ class ApprovalExecutor:
             )
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
         # Data reads as a JSON code block in chat.
-        shown_chat = shown_text if shown_text == show else _json_block(show)
+        shown_chat = (
+            shown_text if shown_text == show else _code_block(json.dumps(show, indent=2), "json")
+        )
         title = step_title(node, work.step.node_id)
         if work.step.item_index is not None and _one_line(shown_text):
             # Each item's ask reads apart from its siblings' by its own one-line text.
@@ -429,13 +431,9 @@ def _rendered(
         return None
 
 
-def _json_block(value: JsonValue) -> str:
-    return f"```json\n{json.dumps(value, indent=2)}\n```"
-
-
-def _code_block(text: str) -> str:
+def _code_block(text: str, language: str = "") -> str:
     """`text` as a code block that nothing in it can close early."""
-    return f"```\n{text.replace('``', '`\u200b`\u200b')}\n```"
+    return f"```{language}\n{text.replace('``', '`\u200b`\u200b')}\n```"
 
 
 def _shown_args(args: JsonValue) -> str:
@@ -447,7 +445,8 @@ def _shown_args(args: JsonValue) -> str:
     if len(text) <= 2 * _ARGS_LIMIT:
         return f"{_code_block(text)}\nLong values are cut here. The web inbox shows the full call."
     names = json.dumps(cut_values(", ".join(args) if isinstance(args, dict) else "", _ARGS_LIMIT))
-    return f"Too long to show here. The web inbox shows the full call. Its arguments: {names}"
+    shown = _code_block(names)
+    return f"Too long to show here. The web inbox shows the full call. Its arguments:\n{shown}"
 
 
 def bound_text(preview: Sequence[dict[str, JsonValue]]) -> str:
