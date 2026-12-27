@@ -1063,6 +1063,26 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
     assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
     assert not admitted(claims, surface="")
 
+    def signed(changed: dict[str, Any]) -> dict[str, Any]:
+        token = pyjwt.encode(changed, secret, algorithm="HS256")
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    start_kind = "routine_started_private"
+    assert admitted(signed(claims)), "the existing routine credential still parses"
+    assert admitted(signed({**claims, start_kind: True}))
+    assert admitted(signed({**claims, start_kind: False}))
+    assert not admitted(signed({**claims, start_kind: "true"}))
+    assert not admitted(signed({**claims, start_kind: 1}))
+    assert not admitted(signed({**claims, start_kind: False, "other_claim": True}))
+    assert not admitted(signed({k: v for k, v in claims.items() if k != "execution_id"}))
+
+    other = await mint(surface="provider_turn")
+    other_row = await get_mcp_token(db_session, jti=uuid.UUID(other["jti"]))
+    assert other_row is not None
+    assert not registered_agent_claims_match(
+        other_row, signed({**other, start_kind: False}), now=now, chat_execution=True
+    )
+
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:
     """Unattended host web_fetch and memory need this signed leave (A-M2)."""
