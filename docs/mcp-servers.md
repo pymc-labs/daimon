@@ -52,7 +52,7 @@ DAIMON_MCP_OAUTH__CLIENTS='[{"authorization_server_host": "login.microsoftonline
 ```
 
 If the MCP server publishes no scopes, set `scope` to the scopes to request, for
-Entra usually `<application id URI>/.default`. A configured client also asks for
+Entra usually `<application id URI>/.default`. Every sign-in asks for
 `offline_access` when offered, so connections refresh on their own. The client
 secret is copied into each stored connection, so after rotating it people
 connect again.

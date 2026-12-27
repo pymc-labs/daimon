@@ -523,16 +523,11 @@ async def test_callback_with_an_unusable_token_body_answers_instead_of_crashing(
     assert not await _grants(db_session_factory, flow), "nothing is stored without an access token"
 
 
-@pytest.mark.parametrize(
-    ("clients", "kept"),
-    [(None, "read"), ([_CONFIGURED_CLIENT], "read offline_access")],
-    ids=["registered", "configured"],
-)
-async def test_only_a_configured_client_keeps_offline_access_in_the_refresh_scope(
+@pytest.mark.parametrize("clients", [None, [_CONFIGURED_CLIENT]], ids=["registered", "configured"])
+async def test_a_client_keeps_the_offline_access_its_sign_in_asked_for_in_the_refresh_scope(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     clients: list[McpOAuthClientSettings] | None,
-    kept: str,
 ) -> None:
     flow, _ = await _seed_connection_flow(db_session)
     await db_session.commit()
@@ -555,9 +550,8 @@ async def test_only_a_configured_client_keeps_offline_access_in_the_refresh_scop
 
     assert done.status_code == 200, done.text
     (grant,) = await _grants(db_session_factory, flow)
-    assert grant.scope == kept, (
-        "a registered client stores the scope the server granted, byte for byte; only a "
-        "configured client keeps the offline_access its sign-in asked for"
+    assert grant.scope == "read offline_access", (
+        "the server's answer leaves offline_access out; the grant keeps what the sign-in asked for"
     )
 
 

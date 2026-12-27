@@ -618,7 +618,6 @@ async def signed_in(
     flow: McpOAuthFlowRow,
     row: CredentialRequestRow,
     code: str,
-    configured_client: bool,
 ) -> Step:
     """The person came back from the server's own sign-in: their grant is stored and the press
     is finished, in one transaction. The press checked who they are minutes ago. Refused where
@@ -651,7 +650,6 @@ async def signed_in(
         fernet=deps.upstream.fernet,
         now=deps.upstream.clock(),
         session_factory=deps.upstream.sessions,
-        configured_client=configured_client,
         prepare=prepare,
     )
     return Step("done", row=settled[0])

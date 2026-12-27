@@ -294,7 +294,6 @@ def build_oauth_mcp_routes(
                         flow=flow,
                         row=card,
                         code=code,
-                        configured_client=configured,
                     )
                     if step.row is not None:
                         await _draw(step.row, state=step.state)
@@ -308,7 +307,6 @@ def build_oauth_mcp_routes(
                     fernet=fernet,
                     now=moment,
                     session_factory=runtime.session_factory,
-                    configured_client=configured,
                 )
                 return _signed_in_page(name=connection.name, back="use it again")
         except connection_sign_in.ConnectionSignInRefusedError:

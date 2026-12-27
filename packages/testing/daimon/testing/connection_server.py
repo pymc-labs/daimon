@@ -161,9 +161,7 @@ async def finish_sign_in(deps: CallDeps, link: str) -> Step:
     assert row is not None
     wire = httpx.MockTransport(lambda _r: httpx.Response(200, json={"access_token": "at"}))
     async with httpx.AsyncClient(transport=wire) as http:
-        return await connect.signed_in(
-            deps, http, flow=flow, row=row, code="c", configured_client=False
-        )
+        return await connect.signed_in(deps, http, flow=flow, row=row, code="c")
 
 
 async def request_cards(session: AsyncSession) -> list[CredentialRequestRow]:
