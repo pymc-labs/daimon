@@ -162,8 +162,7 @@
               "processed_at": "<time:epoch-24278400s>",
               "type": "agent.message"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

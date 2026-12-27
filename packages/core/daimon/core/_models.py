@@ -9125,9 +9125,9 @@ class ConnectionConsent(Base):
     allowed_at: Mapped[TsNow]
 
 
-#: The private messages a person may choose to get. Admins pick who gets the first three; the last
+#: The private messages a person may choose to get. Admins pick who gets the first four; the last
 #: two reach the person they are about unless that person turned them off.
-MESSAGE_KINDS: Final = ("share", "review", "ownerless", "answers", "routines")
+MESSAGE_KINDS: Final = ("share", "review", "ownerless", "publish", "answers", "routines")
 
 
 class MessageChoice(Base):

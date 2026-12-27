@@ -210,8 +210,7 @@
               "updated_at": "<time:epoch-24278400s>",
               "version": 1
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }
@@ -633,8 +632,7 @@
               "processed_at": "<time:epoch+0s>",
               "type": "span.model_request_end"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

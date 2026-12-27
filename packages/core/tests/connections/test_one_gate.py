@@ -20,10 +20,22 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
+from daimon.core.confirmation import ConnectionCard
 from daimon.core.connections import calls, model
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
-from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, agent_use
+from daimon.core.connections.agent_use import (
+    IN_A_RUN,
+    NOT_IN_A_RUN,
+    UNKNOWN,
+    YOUR_OWN,
+    AgentTurn,
+    AgentUse,
+    Room,
+    agent_use,
+    for_yes,
+    named_for_yes,
+)
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
@@ -525,6 +537,103 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
                 assert (read, change) == ("ran", "not_here" if runs == "reads" else "ran")
 
 
+@pytest.mark.parametrize("yes", ["none", "one"])
+async def test_a_web_chat_says_where_company_data_works_and_never_asks_for_it(
+    committing_sessionmaker: Sessions, yes: Yes
+) -> None:
+    """None of its tools works in the web app's chat, so a card there would lead nowhere; a yes
+    for a routine still can be given there."""
+    world = await _world(committing_sessionmaker, "private")
+    async with world.sessions.begin() as s:
+        await store.upsert_signed(
+            s, server="ledger", url="https://ledger.example.com/mcp", answers_per_person=True,
+            kept_to_spaces=True, tenant_id=world.tenant.id,
+        )  # fmt: skip
+        found = await store.list_connections(s, tenant_id=world.tenant.id)
+    world.ids["ledger"] = next(c.id for c in found if c.key == "ledger")
+    await world.set("private", yes, False, "admins")
+    chat = world.turn("private")
+    web = replace(chat, place=replace(chat.place, kind="web", platform="web"))
+    settings, sessions, now = make_settings(), world.sessions, datetime.now(UTC)
+    use = await agent_use(sessions, settings, web, now=now)
+    assert isinstance(use, AgentUse) and use.room.kind == "private", use
+
+    says = (
+        "Does not work here: ledger. They can ask you for it in Discord: in a private chat, or "
+        "in a room of its Space."
+    )
+    assert {r.connection.key for r in (*use.usable, *use.lacking)} == HAS.keys()
+    assert use.closing is not None and use.closing.endswith(says)
+    assert says in await connections_line(sessions, settings, web)
+    refused = use.find("ledger")
+    assert isinstance(refused, model.Refused) and refused.text.endswith(says)
+    asked = ToolCall(
+        tool_use_id="toolu_1", server_name="daimon", tool_name="use_my_connections",
+        input={"connection": "ledger"},
+    )  # fmt: skip
+
+    async def card(turn: AgentTurn) -> object:
+        return await connection_card(
+            sessions, settings, turn, "helper", asked, client=None, admin=False
+        )
+
+    assert await card(web) == model.Refused(says)
+    assert isinstance(named_for_yes(use, "ledger"), model.Reach), "for a routine"
+
+    handed_over = await agent_use(sessions, settings, replace(web, own=False), now=now)
+    assert isinstance(handed_over, AgentUse) and handed_over.missing == YOUR_OWN, "not named"
+    paused = use.elsewhere[0].connection.model_copy(update={"paused": True})
+    shut = replace(use, elsewhere=(replace(use.elsewhere[0], connection=paused),))
+    assert shut.away is None, "it works nowhere for now"
+    assert await for_yes(sessions, web, shut, "ledger") == model.Refused(UNKNOWN)
+
+    timer = replace(chat, place=replace(chat.place, attended=False), own=False, asked=False)
+    later = await agent_use(sessions, settings, timer, now=now)
+    assert isinstance(later, AgentUse) and later.find("ledger") == model.Refused(YOUR_OWN)
+    assert "ledger" not in await connections_line(sessions, settings, timer), "nor in a timer"
+
+    watch = replace(timer, conversation="", task=("watch", "w1"))
+    cannot = f"{IN_A_RUN} {NOT_IN_A_RUN.format(names='ledger')}"
+    watching = await agent_use(sessions, settings, watch, now=now)
+    assert isinstance(watching, AgentUse) and watching.find("ledger") == model.Refused(cannot)
+
+    in_discord = await agent_use(sessions, settings, chat, now=now)
+    assert isinstance(in_discord, AgentUse) and not in_discord.elsewhere
+    assert says not in await connections_line(sessions, settings, chat)
+    if yes == "none":
+        assert isinstance(await card(chat), ConnectionCard)
+
+
+async def test_a_run_in_a_room_names_only_the_company_data_its_owner_allowed_for_it(
+    committing_sessionmaker: Sessions,
+) -> None:
+    """Others read the room, and a yes for this data opens nothing in a watch."""
+    world = await _world(committing_sessionmaker, "space")
+    async with world.sessions.begin() as s:
+        await store.upsert_signed(
+            s, server="ledger", url="https://ledger.example.com/mcp", answers_per_person=True,
+            kept_to_spaces=True, tenant_id=world.tenant.id,
+        )  # fmt: skip
+        found = await store.list_connections(s, tenant_id=world.tenant.id)
+    chat, now = world.turn("space"), datetime.now(UTC)
+    place = replace(chat.place, attended=False)
+    watch = replace(
+        chat, place=place, own=False, asked=False, conversation="", task=("watch", "w1")
+    )
+
+    async def answer() -> object:
+        use = await agent_use(world.sessions, make_settings(), watch, now=now)
+        assert isinstance(use, AgentUse) and use.room.kind == "space", use
+        return use.find("ledger")
+
+    assert await answer() == model.Refused(IN_A_RUN)
+    key, _ = watch.standing
+    assert key is not None
+    async with world.sessions.begin() as s:
+        await connection_consents.allow(s, key, next(c.id for c in found if c.key == "ledger"))
+    assert await answer() == model.Refused(f"{IN_A_RUN} {NOT_IN_A_RUN.format(names='ledger')}")
+
+
 @pytest.mark.parametrize("where", ["private", "space", "open", "outsiders", "unreadable"])
 @pytest.mark.parametrize("yes", ["none", "one"])
 async def test_every_caller_in_core_goes_by_the_tables(
@@ -537,7 +646,10 @@ async def test_every_caller_in_core_goes_by_the_tables(
     runs = {key for key in HAS if _expected(key, where, yes, True, "a member who does not")}
 
     line = await connections_line(sessions, settings, turn)
-    assert {key for key in HAS if re.search(rf"\b{key}\b", line)} == runs
+    said, _, waiting = line.partition("These wait for their yes:")
+    assert {key for key in HAS if re.search(rf"\b{key}\b", said)} == runs
+    named = {key for key in HAS if re.search(rf"\b{key}\b", waiting)}
+    assert named == (HAS.keys() - runs if where == "private" else set()), "named to nobody else"
 
     async def allow(*_: object) -> str:
         return "allow"
