@@ -1904,6 +1904,7 @@ class TeamsApp:
                 ),
                 ask_human=self._ask_human and admission.feature_on("support_escalation"),
                 vote_buttons=admission.shown("message_feedback", "teams"),
+                card_timer=admission.shown("card_timer", "teams"),
                 direct_chat=inbound.kind == "dm",
                 foreign=inbound.is_foreign,
                 agent_name=admission.display_name(admission.agent.name),

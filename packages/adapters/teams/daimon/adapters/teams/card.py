@@ -1,10 +1,10 @@
 """Pure status-card state and Teams message builders. No I/O.
 
 The status card says what Discord's and Slack's say, in the words of
-`daimon.core.turn.status_lines`: a Thinking or Working headline with the
-elapsed time, then in `CARD_SECTIONS` order the last few draft lines, the
-agent's plan when progress plans are on and the turn's tool lines, and a Stop
-button.
+`daimon.core.turn.status_lines`: a Thinking or Working headline, then in
+`CARD_SECTIONS` order the last few draft lines, the agent's plan when progress
+plans are on and the turn's tool lines, and last the time and the model with a
+Stop button beside them.
 The answer replaces the card as Extended Markdown messages: a card TextBlock
 renders no code blocks or math, a message does. A card follows it with the
 summary line, 👍/👎 buttons (`vote_actions`, answered by `feedback`) and
@@ -34,9 +34,9 @@ from daimon.core.turn.status_lines import (
     LabelledSection,
     draft_log,
     format_draft,
-    format_duration,
     format_headline,
     format_plan_lines,
+    format_status,
     format_tool_lines,
     has_running_tool,
     in_card_order,
@@ -49,6 +49,8 @@ from microsoft_teams.cards import (
     ActionSet,
     AdaptiveCard,
     CardElement,
+    Column,
+    ColumnSet,
     Container,
     ExecuteAction,
     OpenDialogData,
@@ -99,6 +101,10 @@ class CardState:
     """The draft lines before ``draft`` that the card still shows, oldest first."""
     # Stop was clicked: the turn is winding down, so the card offers no Stop.
     stopping: bool = False
+    timed: bool = False
+    """`card_timer` is on: the headline says Thinking or Working, not Working on it."""
+    model_label: str = ""
+    """The model the turn runs on, shown beside Stop."""
 
 
 def on_stop(state: CardState) -> CardState:
@@ -158,16 +164,15 @@ def live_card(state: CardState, *, now: float, cancel_key: str) -> AdaptiveCard:
     A TextBlock renders no code fence and drops single line breaks, so the
     plan and the tool lines are monospace blocks with one paragraph each.
     """
-    elapsed = now - state.started_at
     if state.stopping:
         headline = f"**{STOPPING_HEADLINE}**"
         fallback = STOPPING_HEADLINE
     else:
         headline = format_headline(
-            is_working=state.is_working, elapsed_seconds=elapsed, bold=lambda word: f"**{word}**"
+            is_working=state.is_working, bold=lambda word: f"**{word}**", timed=state.timed
         )
         fallback = format_headline(
-            is_working=state.is_working, elapsed_seconds=elapsed, bold=lambda word: word
+            is_working=state.is_working, bold=lambda word: word, timed=state.timed
         )
     body: list[CardElement] = [TextBlock(text=headline, wrap=True)]
     # A TextBlock drops single line breaks: one paragraph per line in each section.
@@ -191,20 +196,28 @@ def live_card(state: CardState, *, now: float, cancel_key: str) -> AdaptiveCard:
                 ),
             ]
     body.extend(element for section in in_card_order(sections) for element in section)
-    body.append(TextBlock(text=format_duration(elapsed), is_subtle=True, size="Small", wrap=True))
-    if not state.stopping:
-        body.append(
-            ActionSet(
-                actions=[
-                    ExecuteAction(
-                        title="Stop",
-                        verb=CANCEL_VERB,
-                        data={"action": CANCEL_VERB, "turn": cancel_key},
-                        style="destructive",
-                    )
-                ]
-            )
+    status = format_status(
+        elapsed_seconds=now - state.started_at, model=literal_text(state.model_label)
+    )
+    # Stopping has no Stop: just the status.
+    columns = [
+        Column(
+            width="stretch",
+            items=[
+                TextBlock(text=line.translate(_ANGLES), is_subtle=True, size="Small", wrap=True)
+                for line in status
+            ],
         )
+    ]
+    if not state.stopping:
+        stop = ExecuteAction(
+            title="Stop",
+            verb=CANCEL_VERB,
+            data={"action": CANCEL_VERB, "turn": cancel_key},
+            style="destructive",
+        )
+        columns.append(Column(width="auto", items=[ActionSet(actions=[stop])]))
+    body.append(ColumnSet(columns=columns))
     return AdaptiveCard(body=body, fallback_text=fallback)
 
 

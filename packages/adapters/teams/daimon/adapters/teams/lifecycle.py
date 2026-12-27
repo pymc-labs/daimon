@@ -52,6 +52,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
     ToolUseBlock,
     TurnState,
@@ -192,6 +193,7 @@ class TeamsTurnLifecycle(OutputGate):
         foreign: bool = False,
         agent_name: str | None = None,
         model_id: str | None = None,
+        card_timer: bool = False,
         markup: Decimal = Decimal(1),
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
         budget_channel_id: str | None = None,
@@ -252,7 +254,11 @@ class TeamsTurnLifecycle(OutputGate):
         self._service_url = service_url
         self._cancel_key = cancel_key
         self._clock = clock
-        self._state = card.CardState(started_at=clock())
+        self._state = card.CardState(
+            started_at=clock(),
+            timed=card_timer,
+            model_label=card_label(model_id) if model_id else "",
+        )
         # Seeded by dead-session recovery so the retry edits the card the
         # person is already watching instead of posting a second one.
         self._message_id = adopt_message_id
