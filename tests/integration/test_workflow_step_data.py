@@ -28,8 +28,8 @@ from daimon.core.caller_proof import (
     REFUSE_STEP_WRITE,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
-from daimon.core.connections import agent_safety, moved, standing
-from daimon.core.connections.decide import NOT_IN_WRITES_TO
+from daimon.core.connections import agent_safety, moved
+from daimon.core.connections.decide import NOT_APPROVED
 from daimon.core.connections.declared import declared_policy
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -207,6 +207,7 @@ async def _flow(
     provider: ProviderLaneTurn | None = None,
     agent: str = AGENT,
     older_name: str | None = None,
+    home: str | None = None,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -258,7 +259,7 @@ async def _flow(
             owner_account_id=by,
             name="Weekly",
             spec=spec,
-            home_channel_id=None,
+            home_channel_id=home,
         )
         await workflows.publish_version(
             db,
@@ -269,15 +270,6 @@ async def _flow(
             source="web",
             published_by=by,
             agent_tools=tools,
-        )
-        await standing.allow(  # as publishing does for the connections the steps name
-            db,
-            tenant_id=tenant_id,
-            account_id=owner,
-            agent_id=agent,
-            kind="workflow",
-            place_id=str(flow.id),
-            connection_ids=[world.connected.id],
         )
         parsed = parse_spec(spec)
         policy = await declared_policy(db, settings, tenant_id)
@@ -379,7 +371,7 @@ async def test_live_step_reads_and_makes_only_its_scoped_write(world: World, at:
 
     assert got["read"] == got["scoped"] == _OK, f"a read and the scoped write answer: {got}"
     assert got["value"] == got["extra"] == _NO_WRITE, f"arguments outside the scope: {got}"
-    assert got["unscoped tool"] == (False, NOT_IN_WRITES_TO), f"a tool with no scope: {got}"
+    assert got["unscoped tool"] == (False, NOT_APPROVED), f"a tool with no scope: {got}"
     assert not got["person"][0], f"a change that needs a person: {got}"
     assert flow.sent == [("read", _RUN), ("move_item", _RUN)], "both are signed as the run"
     assert not world.wire.failures, "the data server accepts both signatures"
@@ -433,26 +425,80 @@ async def test_a_scoped_change_runs_at_ask_first_and_a_chat_still_shows_its_card
     assert len(flow.sent) == 1, "and is not sent without the press"
 
 
-@pytest.mark.parametrize("case", ["no scope", "allow", "allow this tool", "test run"])
-async def test_step_without_a_live_scope_only_reads(world: World, case: str) -> None:
+@pytest.mark.parametrize("at", [GENERAL, None], ids=["channel", "no place"])
+@pytest.mark.parametrize("writes", ["allow", {_WRITE: "allow"}], ids=["every tool", "this tool"])
+async def test_publishing_a_step_with_a_change_allowed_is_its_approval(
+    world: World, writes: Any, at: str | None
+) -> None:
+    """No scope, no card, and no place needed: without one it runs in the publisher's own."""
+    flow = await _flow(world, writes=writes, at=at, untrusted_waiver="It reads our own data.")
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
+        got.append(await flow.call("other_item", _ARGS))
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got[:2] == [_OK, _OK], f"it reads and changes: {got}"
+    assert got[2] == (_OK if writes == "allow" else (False, NOT_APPROVED)), f"by tool: {got}"
+    (_, reader), *changes = flow.sent
+    assert (reader.person is None) == (at is not None), "a private read is signed for its person"
+    assert {who for _, who in changes} == {_RUN}, "a change is signed as the run and names nobody"
+    assert not world.wire.failures, "the data server accepts every signature"
+
+
+@pytest.mark.parametrize(("level", "runs"), [("ask", True), ("none", False)])
+async def test_an_approved_tool_runs_at_ask_first_and_never_at_no_access(
+    world: World, level: Any, runs: bool
+) -> None:
+    flow = await _flow(world, writes="allow", untrusted_waiver="It reads our own data.")
+    async with world.sessions.begin() as db:
+        for tool in ("read", "move_item"):
+            await connections.set_level(
+                db,
+                tenant_id=world.room.tenant_id,
+                connection_id=world.connected.id,
+                name=tool,
+                level=level,
+            )
+    got: list[bool] = []
+
+    async def calls() -> None:
+        for tool, arguments in (("read", {}), ("move_item", _ARGS)):
+            got.append((await flow.call(tool, arguments))[0])
+
+    _script(world, calls, tool="other_item")
+    await flow.start()
+
+    assert got == [runs, runs], "a read and a change alike"
+
+
+@pytest.mark.parametrize("at", [GENERAL, None], ids=["channel", "no place"])
+@pytest.mark.parametrize("case", ["no scope", "scoped test run", "allowed test run"])
+async def test_a_step_with_no_live_approval_only_reads(
+    world: World, case: str, at: str | None
+) -> None:
     step = {
         "no scope": {},
-        "allow": {"writes": "allow"},
-        "allow this tool": {"writes": {_WRITE: "allow"}},
-        "test run": {"writes_to": [_SCOPE]},
+        "scoped test run": {"writes_to": [_SCOPE]},
+        "allowed test run": {"writes": "allow", "untrusted_waiver": "It reads our own data."},
     }[case]
-    flow = await _flow(world, **step)
+    flow = await _flow(world, at=at, **step)
     got: list[tuple[bool, str]] = []
 
     async def calls() -> None:
         got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
 
     _script(world, calls)
-    await flow.start(mode="test" if case == "test run" else "live")
+    await flow.start(mode="test" if "test run" in case else "live")
 
-    who = ObserverCaller("run", None) if case == "test run" else _RUN
+    signed = ObserverCaller if "test run" in case else UnattendedCaller
     assert [went for went, _ in got] == [True, False], f"it reads and never writes: {got}"
-    assert flow.sent == [("read", who)], "the read is signed as this kind of run"
+    ((tool, who),) = flow.sent
+    assert (tool, type(who), who.entry) == ("read", signed, "run"), "signed as this kind of run"
+    assert (who.person is None) == (at is not None), "a private read is signed for its person"
 
 
 async def test_a_step_uses_an_older_name_of_the_server(world: World) -> None:
@@ -658,6 +704,41 @@ async def test_running_step_loses_the_data_server_at_once(
     assert not got[1][0] and not got[2][0], f"neither a read nor a write goes out after: {got}"
 
 
+@pytest.mark.parametrize("change", [_step_ends, _left_space, _operator_denies])
+async def test_a_step_that_works_nowhere_loses_the_data_server_at_once(
+    world: World, change: Callable[[Flow], Awaitable[None]]
+) -> None:
+    flow = await _flow(world, at=None, writes_to=[_SCOPE])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.append(await flow.call("move_item", _ARGS))
+        await change(flow)
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS | {"title": "Next"})])
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got[0] == _OK, f"it wrote before the change: {got}"
+    assert not got[1][0] and not got[2][0], f"neither a read nor a write goes out after: {got}"
+
+
+async def test_a_step_that_works_nowhere_never_reads_for_someone_elses_workflow(
+    world: World,
+) -> None:
+    """It would read one person's private place under instructions another wrote."""
+    flow = await _flow(world, at=None, author=NONVIEWER)
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.append(await flow.call())
+
+    _script(world, calls)
+    await flow.start()
+
+    assert got == [(False, REFUSE_STEP_AUTHOR)] and flow.sent == [], "nothing was read"
+
+
 async def _a_space_guest_reads_room(flow: Flow) -> None:
     raw = flow.world.room.raw
     space = {"member": _SPACE["member"] | {"guest_roles": ["91"]}}
@@ -681,7 +762,7 @@ async def _grant_removed(flow: Flow) -> None:
     ("change", "says"),
     [
         (_a_space_guest_reads_room, REFUSE_STEP_GUESTS),
-        (_scoped_writes_off, NOT_IN_WRITES_TO),
+        (_scoped_writes_off, NOT_APPROVED),
         (_grant_removed, REFUSE_STEP_WRITE),
     ],
 )

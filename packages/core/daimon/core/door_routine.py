@@ -57,6 +57,7 @@ from daimon.core.door_execution import (
     read_private_stamp,
 )
 from daimon.core.door_private import (
+    PrivateReadScope,
     confirm_private_scope,
     has_verified_company_email,
     live_private_conversation,
@@ -64,6 +65,7 @@ from daimon.core.door_private import (
     private_document_person,
     private_read_document,
     private_read_scope,
+    private_scope_in,
     require_live_private_reader,
     require_private_reader,
 )
@@ -748,8 +750,9 @@ async def _decide_unattended_room(
     ready_by: float,
     saved: BetaManagedAgentsAgent | None,
 ) -> PrivateReadDecision:
-    """A routine's read in the room it reports to, or a workflow step's read or granted write
-    in the room it works in: one set of checks for both, and only a step may write. A step's call
+    """A routine's read in the room it reports to, or a workflow step's read or approved write
+    in the room it works in, or in the private place of the person it runs as if it works
+    nowhere: one set of checks for all, and only a step may write. A step's call
     comes only through the server's connection, as does a routine's off Claude, where the relay
     read their agent's record, `saved`."""
     claim = credential.routine_execution
@@ -834,11 +837,18 @@ async def _decide_unattended_room(
     server = registration.name
     if step is not None:
         named = await data_server_name(sessions, step.work.run, agent_id, server)
-        if named is None or not step.lists(named, tool_name):
+        if named is None or not step.lists(named, tool_name, arguments):
             raise ReadRefused("access", REFUSE_STEP_TOOL)
         server = named
 
-    async def observe(facts: RoutineFacts) -> tuple[LiveGuild, str, str | None]:
+    private = step is not None and step.subject.destination_id is None
+
+    async def observe(facts: RoutineFacts) -> tuple[LiveGuild, str | None, str | None]:
+        if private:
+            found = await discord.read(tenant_id=tenant_id, guild_id=guild_id, ready_by=ready_by)
+            if isinstance(found, str):
+                raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+            return found, None, None
         room_id = routine_destination_channel(facts)
         thread_id = facts.destination_id if facts.destination_kind == "thread" else None
         if room_id is None:
@@ -879,7 +889,8 @@ async def _decide_unattended_room(
             owner=owner,
             agent=build_agent_ref(agent.name, agent.metadata, current.agent_name or agent.name),
             routine=current,
-            channel_id=thread_id or room_id,
+            # A step with no place runs at its workflow's home, as its fire was admitted.
+            channel_id=thread_id or room_id or (step and step.subject.home_channel_id),
         ):
             raise ReadRefused("access")
 
@@ -936,16 +947,23 @@ async def _decide_unattended_room(
             raise ReadRefused("access", proof.message)
         return proof, expires_at, facts
 
-    async def scope_for(db: AsyncSession, proof: CallerProof, observed: LiveGuild) -> RoomReadScope:
-        scope = await room_read_scope(
-            db,
-            proof=proof,
-            room_id=room_id,
-            thread_id=thread_id,
-            operation=operation,
-            live=observed,
-            test_run=step is not None and step.test,
-        )
+    test_run = step is not None and step.test
+
+    async def scope_for(
+        db: AsyncSession, proof: CallerProof, observed: LiveGuild
+    ) -> RoomReadScope | PrivateReadScope:
+        if room_id is None:
+            scope = await private_scope_in(db, live=observed, proof=proof, server=registration.name)
+        else:
+            scope = await room_read_scope(
+                db,
+                proof=proof,
+                room_id=room_id,
+                thread_id=thread_id,
+                operation=operation,
+                live=observed,
+                test_run=test_run,
+            )
         if isinstance(scope, CallerRefused):
             lost = scope.message == REFUSE_DISCORD_ACCESS_UNAVAILABLE
             raise ReadRefused("unavailable" if lost else "access", scope.message)
@@ -953,10 +971,12 @@ async def _decide_unattended_room(
 
     async def proved_scope(
         db: AsyncSession, now: datetime, observed: LiveGuild
-    ) -> tuple[CallerProof, RoomReadScope]:
+    ) -> tuple[CallerProof, RoomReadScope | PrivateReadScope]:
         proof, _, _ = await room_proof(db, now, observed)
         scope = await scope_for(db, proof, observed)
         if step is not None and step.author != credential.account_id:
+            if isinstance(scope, PrivateReadScope):
+                raise ReadRefused("access", REFUSE_STEP_AUTHOR)
             # A step's author reads its output, so they must be allowed what it reads.
             place = replace(proof.call_place, asker_user_id=step.author_id)
             try:
@@ -965,7 +985,7 @@ async def _decide_unattended_room(
                 if refusal.reason == "unavailable":
                     raise
                 raise ReadRefused("access", REFUSE_STEP_AUTHOR) from None
-            if theirs.space != scope.space:
+            if isinstance(theirs, PrivateReadScope) or theirs.space != scope.space:
                 raise ReadRefused("access", REFUSE_STEP_AUTHOR)
         return proof, scope
 
@@ -974,7 +994,7 @@ async def _decide_unattended_room(
         proof, scope = await proved_scope(db, now, live)
     if exact is not None:
         assert step is not None
-        if not scope.all_readers_internal:
+        if isinstance(scope, RoomReadScope) and not scope.all_readers_internal:
             raise ReadRefused("access", REFUSE_STEP_GUESTS)
         if not await step_may_write(
             sessions,
@@ -987,7 +1007,17 @@ async def _decide_unattended_room(
         ):
             raise ReadRefused("access", REFUSE_STEP_WRITE)
 
-    deadline = min(ready_by, scope.deadline, live.ready_by)
+    def scope_deadline(found: RoomReadScope | PrivateReadScope) -> float:
+        return found.deadline if isinstance(found, RoomReadScope) else found.live.ready_by
+
+    gate = GateOff("routine", exact.op) if exact is not None else Read()
+
+    def described(found: RoomReadScope | PrivateReadScope) -> Document:
+        if isinstance(found, RoomReadScope):
+            return room_read_document(found, gate)
+        return private_read_document(found, gate, test_run=test_run)
+
+    deadline = min(ready_by, scope_deadline(scope), live.ready_by)
     loop = asyncio.get_running_loop()
     async with sessions.begin() as db:
         token = await read_locked_door_token(db, jti=credential.jti)
@@ -1020,17 +1050,20 @@ async def _decide_unattended_room(
         )
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
-        gate = GateOff("routine", exact.op) if exact is not None else Read()
-        document = room_read_document(scope, gate)
+        document = described(scope)
 
         async def confirm_release(by: float) -> float:
             release_by = by
-            fresh_live = await discord.read_for_room(
-                tenant_id=tenant_id,
-                guild_id=guild_id,
-                parent_id=room_id,
-                thread_id=thread_id,
-                ready_by=release_by,
+            fresh_live = (
+                await discord.read(tenant_id=tenant_id, guild_id=guild_id, ready_by=release_by)
+                if room_id is None
+                else await discord.read_for_room(
+                    tenant_id=tenant_id,
+                    guild_id=guild_id,
+                    parent_id=room_id,
+                    thread_id=thread_id,
+                    ready_by=release_by,
+                )
             )
             if isinstance(fresh_live, str):
                 raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
@@ -1042,7 +1075,7 @@ async def _decide_unattended_room(
                 )
             if proof != scoped_proof:
                 raise ReadRefused("changed", unverified)
-            if room_read_document(current_scope, gate) != document:
+            if described(current_scope) != document:
                 raise ReadRefused("changed", unverified)
             async with sessions.begin() as release_db:
                 token = await read_locked_door_token(release_db, jti=credential.jti)
@@ -1070,7 +1103,7 @@ async def _decide_unattended_room(
                     sampled_at=sampled_at,
                     checked_at=now,
                     expires_at=min(expires_at, credential.expires_at),
-                    by=min(release_by, current_scope.deadline),
+                    by=min(release_by, scope_deadline(current_scope)),
                     current=loop.time(),
                     refusal=unverified,
                 )

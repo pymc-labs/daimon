@@ -211,12 +211,15 @@ class AgentTurn:
     def where(self) -> CallWhere:
         """Where its tools are used, for the tools that do not work everywhere."""
         place, hosted = self.place, self.agent_id.startswith(DAIMON_ID_PREFIXES)
-        # A run in a Discord room reaches it on every provider but a self-hosted one.
-        in_room = place.platform == "discord" and place.kind in ("channel", "thread")
-        in_room = in_room and not self.agent_id.startswith(SELF_HOSTED_ID_PREFIXES)
+        # A run in a Discord room reaches it on every provider but a self-hosted one, and so
+        # does a workflow's step that works nowhere, for the person it runs as.
+        here = place.platform == "discord" and not self.agent_id.startswith(SELF_HOSTED_ID_PREFIXES)
+        in_room = here and place.kind in ("channel", "thread")
         match place.entry, place.kind:
-            case "routine", _ if self.step is not None:
-                return "nowhere" if not in_room else "step" if self.step == "live" else "run"
+            case "routine", kind if self.step is not None:
+                if not in_room and not (here and kind == "dm"):
+                    return "nowhere"
+                return "step" if self.step == "live" else "run"
             case "routine", _ if place.routine_id is not None and (in_room or not hosted):
                 return "run"
             case _, "personal" if not hosted:

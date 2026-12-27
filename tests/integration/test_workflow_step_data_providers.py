@@ -209,6 +209,26 @@ async def test_a_step_reads_and_makes_only_its_scoped_write(
     assert await flow.step_status() == "succeeded"
 
 
+@each_provider
+async def test_a_step_that_works_nowhere_reads_and_changes_in_its_persons_private_place(
+    world: World, on: str
+) -> None:
+    got: list[tuple[bool, str]] = []
+
+    async def calls(flow: Flow) -> None:
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
+
+    allowed = {"writes": "allow", "untrusted_waiver": "It reads our own data."}
+    flow = await _hosted_flow(world, on, calls, at=None, home=GENERAL, **allowed)
+    await flow.start()
+
+    assert got == [_OK, _OK], f"it reads and changes: {got}"
+    (_, reader), change = flow.sent
+    assert reader.person is not None, "the read is signed for its person"
+    assert change == ("move_item", _RUN), "the change names nobody"
+    assert not world.wire.failures, "the data server accepts both signatures"
+
+
 async def _moved(flow: Flow) -> None:
     await set_backend(flow.world, "openai")
 

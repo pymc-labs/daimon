@@ -241,13 +241,16 @@ def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
     [
         ("agent_01Helper", "channel", "live", "step", {"look", "move"}),
         ("agent_01Helper", "thread", "test", "run", {"look"}),
-        ("agent_01Helper", "dm", "live", "nowhere", set[str]()),
+        ("agent_01Helper", "dm", "live", "step", {"look", "move"}),
+        ("agent_01Helper", "dm", "test", "run", {"look"}),
         ("agent_01Helper", "dm", None, "run", {"look"}),
         ("dm_agent_helper", "channel", "live", "step", {"look", "move"}),
         ("dm_agent_helper", "channel", "test", "run", {"look"}),
         ("dm_agent_helper", "channel", None, "run", {"look"}),
+        ("dm_agent_helper", "dm", "live", "step", {"look", "move"}),
         ("dm_agent_helper", "dm", None, "nowhere", set[str]()),
         ("sh_agent_helper", "channel", "live", "nowhere", set[str]()),
+        ("sh_agent_helper", "dm", "live", "nowhere", set[str]()),
         ("sh_agent_helper", "channel", "test", "nowhere", set[str]()),
         ("sh_agent_helper", "channel", None, "nowhere", set[str]()),
     ],
@@ -255,7 +258,8 @@ def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
 def test_what_a_run_nobody_attends_may_use_of_a_data_server(
     agent: str, kind: Any, step: Any, where: str, runs: set[str]
 ) -> None:
-    """Only a live workflow step in a Discord room may be let to change anything."""
+    """Only a live workflow step, in a Discord room or nowhere, may be let to change
+    anything. `dm` is where a step that works nowhere is."""
     kinds = {"look": "read", "move": "write", "pay": "needs_a_person"}
     door = DoorSettings.model_validate({"tools": list(kinds.items())})
     routine = None if step else uuid.uuid4()

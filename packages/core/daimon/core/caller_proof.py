@@ -108,7 +108,6 @@ class CallerProof:
         if self.place == "private":
             if (
                 self.person is None
-                or self.caller_kind == "run"
                 or self.room_id is not None
                 or self.thread_id is not None
                 or not self.own
@@ -266,9 +265,12 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         routine.destination_id,
         routine.channel_id,
     )
-    if not (destination and destination.strip()):
+    nowhere = step and kind is None and destination is None and channel is None
+    if nowhere:
+        kind = "dm"  # its answer is for the person it runs as
+    elif not (destination and destination.strip()):
         return refused
-    if kind == "dm":
+    elif kind == "dm":
         if (
             step
             or origin is None
@@ -300,6 +302,8 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         held=evidence.held,
         step=step,
     )
+    if nowhere:
+        place = replace(place, kind="dm")
     if kind == "thread":
         place = replace(place, public_thread=True)
     return CallerProof(

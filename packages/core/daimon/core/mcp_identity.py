@@ -795,7 +795,7 @@ class SignedEdit:
 
 @dataclass(frozen=True, slots=True)
 class SignedRunWrite:
-    """One write a workflow step's published `writes_to` lets out with nobody asked."""
+    """One write a workflow step's publishing approved, which goes out with nobody asked."""
 
     tool: str
     arguments: str
@@ -865,14 +865,15 @@ class IdentitySigner:
         def writes_for_run(
             server: DoorServer, document: Document | None, write: SignedRunWrite
         ) -> bool:
-            """A live workflow run writes to one Space's room, for nobody in particular."""
+            """A live workflow run writes in one Space's room or in its person's private place,
+            naming nobody."""
             from daimon.core.door_selection import tool_fit
 
             return (
                 document is not None
                 and document.caller == UnattendedCaller("run", None)
                 and isinstance(document.place, Placed)
-                and document.place.kind == "space"
+                and document.place.kind in ("space", "private")
                 and dict(server.door.tools).get(write.tool) != "read"
                 and tool_fit(server.door, write.tool, "step") == "runs"
                 and document.operation
