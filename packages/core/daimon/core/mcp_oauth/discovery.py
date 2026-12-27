@@ -36,6 +36,10 @@ class McpOAuthDiscoveryError(DaimonError):
     """No authorization server could be found for the MCP URL."""
 
 
+class _NotMetadata(Exception):
+    """A 200 answer that is not a metadata document. Never leaves discovery."""
+
+
 @dataclass(frozen=True, slots=True)
 class McpProbe:
     """One unauthenticated (or bearer) `initialize` against the server."""
@@ -127,16 +131,16 @@ def authorization_server_urls(issuer: str) -> list[str]:
 async def _fetch_metadata[ModelT: BaseModel](
     http: httpx.AsyncClient, url: str, model: type[ModelT]
 ) -> ModelT | None:
-    """GET one metadata document; None when it is not there, an error when it is garbage."""
+    """GET one metadata document; None when it is not there, `_NotMetadata` when a 200 is not one."""
     response = await http.get(url, headers={"Accept": "application/json"})
     if response.status_code != 200:
         return None
     try:
         return model.model_validate(response.json())
     except ValueError as err:
-        # A SPA catch-all answering 200 text/html, or metadata that breaks the
-        # schema, is a server that cannot be discovered, not a crash.
-        raise McpOAuthDiscoveryError(f"{url} is not a valid {model.__name__} document") from err
+        # A web app's catch-all page answers 200 text/html: that address has no document, and
+        # the next one may. The caller names it if none has.
+        raise _NotMetadata(url) from err
 
 
 def _endpoints_are_public(metadata: AuthorizationServerMetadata) -> AuthorizationServerMetadata:
@@ -154,8 +158,13 @@ async def discover_authorization_server(
     """Resolve the MCP URL to its authorization server's endpoints."""
     assert_public_https_url(mcp_server_url, what="connection URL")
     resource: ProtectedResourceMetadata | None = None
+    not_documents: list[str] = []
     for url in protected_resource_urls(mcp_server_url, resource_metadata_url):
-        resource = await _fetch_metadata(http, url, ProtectedResourceMetadata)
+        try:
+            resource = await _fetch_metadata(http, url, ProtectedResourceMetadata)
+        except _NotMetadata:
+            not_documents.append(url)
+            continue
         if resource is not None:
             break
     # Without a resource document the 2025-03-26 spec's fallback applies: the
@@ -173,7 +182,11 @@ async def discover_authorization_server(
             continue
         for url in authorization_server_urls(issuer):
             tried.append(url)
-            metadata = await _fetch_metadata(http, url, AuthorizationServerMetadata)
+            try:
+                metadata = await _fetch_metadata(http, url, AuthorizationServerMetadata)
+            except _NotMetadata:
+                tried[-1] = f"{url} (not a metadata document)"
+                continue
             if metadata is not None and metadata.issuer.rstrip("/") != issuer.rstrip("/"):
                 # RFC 8414 section 3.3: a document that names another issuer than the one
                 # whose address it was read from MUST NOT be used. A slash at the end is no
@@ -186,6 +199,7 @@ async def discover_authorization_server(
                     authorization_server=_endpoints_are_public(metadata),
                     authorization_server_url=issuer,
                 )
+    tried += [f"{url} (not a metadata document)" for url in not_documents]
     raise McpOAuthDiscoveryError(
         f"no OAuth authorization server metadata for {mcp_server_url} (tried {', '.join(tried)})"
     )
