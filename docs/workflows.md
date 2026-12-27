@@ -164,7 +164,7 @@ A live run acts as whoever published the workflow's steps, whoever starts it. It
 connections, memory and allowance. A test run acts as the person testing.
 
 Anyone who can edit a workflow can publish it, and publishing approves what it needs.
-See [Publishing](workflows-advanced.md#publishing).
+See [Publishing](workflow-access.md#publishing).
 
 ## Grants and the Rule of Two
 
@@ -172,11 +172,11 @@ Outside input can steer the step that sees it. It is a webhook
 body, a manual run's inputs, an answer from someone who cannot edit the workflow, or a
 fetched web page.
 Validation warns when such a step also writes, and publishing approves it. An Approval that
-binds the write, a [scope](workflows-advanced.md#writes-inside-a-scope) or a
-[waiver](workflows-advanced.md#trust-outside-input) clears the warning.
+binds the write, a [scope](workflow-access.md#writes-inside-a-scope) or a
+[waiver](workflow-access.md#trust-outside-input) clears the warning.
 
 A bound write sends exactly what was approved. An Agent step sets each write
-tool to allow, ask or refuse, and [`other_tools`](workflows-advanced.md#tools-a-step-may-use)
+tool to allow, ask or refuse, and [`other_tools`](workflow-access.md#tools-a-step-may-use)
 covers the rest. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
 the agent then hears what was sent. A step set to propose

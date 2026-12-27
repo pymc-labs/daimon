@@ -95,7 +95,7 @@ Claude, OpenAI or Gemini can read on behalf of its owner, who must also be a sta
 that Space and able to view the room. A workflow's Agent step in a room reads under the same
 rules, for whoever published the workflow. In a room only the team
 can read, it can also
-[change data](workflows-advanced.md#company-data-in-a-step) with the tools its publisher allowed.
+[change data](workflow-access.md#company-data-in-a-step) with the tools its publisher allowed.
 
 If a Space lists rooms, it fits only those rooms and every viewer must hold a member
 or guest role of the Space. If it lists no rooms, it fits rooms pinned to no named Space

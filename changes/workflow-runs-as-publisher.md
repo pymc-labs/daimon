@@ -6,5 +6,7 @@
   their approvals; any other change makes the workflow run as the editor. Outside input that
   reaches a write is a warning that publishing approves, and such a write then goes out
   instead of waiting for a person. A run finishes on the version it started with.
-  Existing workflows run as whoever published their live version, and `daimon workflows
-  publish --request` is gone: publish `--as` the person whose access the runs should use.
+  Upgrading: existing workflows run as whoever published their live version, so anyone who
+  can run one uses that person's access. Check who may run each workflow; publishing now
+  warns when others can. `daimon workflows publish --request` is gone: publish `--as` the
+  person whose access the runs should use.

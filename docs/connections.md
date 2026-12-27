@@ -51,7 +51,7 @@ Only admins and the person who added a connection see its full address. Others s
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until an admin shares it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Nobody is asked before their first use of it. Without its entry nobody reaches it, and its shares and levels stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where its guests read, and in a routine or [workflow step](workflows-advanced.md#company-data-in-a-step) there. A workflow step with no place reads it as its publisher's private chat would. No card opens it elsewhere.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where its guests read, and in a routine or [workflow step](workflow-access.md#company-data-in-a-step) there. A workflow step with no place reads it as its publisher's private chat would. No card opens it elsewhere.
 
 <!-- knowledge: web -->
 The web app's chat has no company data.
@@ -76,7 +76,7 @@ Each tool of a connection has one level, for agents and coding tools alike:
 | Level | What happens |
 | --- | --- |
 | No access | Nobody can use the tool. |
-| Ask first | An agent asks the person on a card before each use. A workflow step runs it if [publishing approved it](workflows-advanced.md#tools-a-step-may-use). A coding tool is told to ask the person. |
+| Ask first | An agent asks the person on a card before each use. A workflow step runs it if [publishing approved it](workflow-access.md#tools-a-step-may-use). A coding tool is told to ask the person. |
 | Full access | The tool runs without a question. |
 
 Only an admin sets a level. Without one, a tool that reads has Full access and one that changes things has Ask first, by what its server says, else its name. A level belongs to the tool's name, so it stays when the server changes the tool. A new or changed tool asks nobody: an admin who trusts a server less gives its tools No access or Ask first.

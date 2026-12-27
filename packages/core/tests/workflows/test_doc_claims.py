@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 PAGES = (
     ROOT / "docs/workflows.md",
+    ROOT / "docs/workflow-access.md",
     ROOT / "docs/workflows-advanced.md",
     ROOT / "defaults/skills/workflow-authoring/SKILL.md",
 )
@@ -456,6 +457,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "It uses their connections, memory and allowance": _AS_PUBLISHER,
     "Publish as the person the runs should act as": _AS_PUBLISHER,
     "A test run acts as the person testing": _AS_PUBLISHER,
+    "Anyone who can run a workflow uses its publisher's access.": _AS_PUBLISHER,
+    "publish warns when the owner or people it is shared with can too": _DATA_SEEN,
     "Anyone who can edit a workflow can publish it": _PC + _OWN_STEP,
     "Publishing a changed step makes the workflow run as you": _PC + _OWN_STEP,
     "So does a trigger added, removed": (_PC + _OWN_STEP, _PC + _ONLY_DATA),
@@ -827,7 +830,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "says what a call to any other tool does": (_OTHER_STOP, _OTHER_ONCE),
     "Allow once lets that call through one time.": _OTHER_ONCE,
     "Always allow also adds the tool": _OTHER_ALWAYS,
-    "If the step has changed since": _OTHER_ALWAYS,
+    "If the step has changed or somebody else has published since": _OTHER_ALWAYS,
     "With no answer in a day the call is refused": _OTHER_NO,
     "Waiting does not use up the step's `timeout`.": _OTHER_ONCE,
     "A test run refuses the call instead of asking.": _OTHER_TEST,
@@ -878,7 +881,9 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
 
 #: Sentences that direct the reader or point elsewhere; they claim no behaviour.
 GUIDANCE = (
-    "See [Publishing](workflows-advanced.md#publishing).",
+    "See [Publishing](workflow-access.md#publishing).",
+    "What publishing a workflow approves, whose access its runs use",
+    "[Workflows](workflows.md) covers the rest.",
     "Post to chat, start runs from mentions",
     "Each is a field of the workflow spec",
     "covers mentions, polls and schedules",

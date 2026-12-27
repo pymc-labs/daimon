@@ -233,6 +233,9 @@ async def test_publishing_warns_once_who_sees_company_data_and_who_uses_your_acc
         editor = await make_account(db_session, tenant=tenant)
         await db_session.commit()
         await service.patch(env, world.workflow_id, service.Patch(editors=[str(editor.id)]))
+        by_editor = replace(env, who=Who(world.tenant_id, editor.id))
+        said = {p.code for p in (await _validated(by_editor, world)).warnings}
+        assert said & {"data_shown", "runs_as_you"}, f"its owner can run what they publish: {said}"
     found = (await _validated(env, world)).warnings
     shown = [p.message for p in found if p.code in ("data_shown", "runs_as_you")]
     assert len(shown) == warned, f"{seen_by}: {found}"
