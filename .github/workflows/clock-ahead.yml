@@ -19,27 +19,87 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  compare:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.legs.outputs.matrix }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - id: legs
+        run: python3 scripts/ci/clock_ahead.py matrix >> "$GITHUB_OUTPUT"
+
+  compare:
+    needs: plan
+    name: ${{ matrix.suite }} (${{ matrix.shard }}/${{ matrix.shards }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://x:x@127.0.0.1:1/x
+      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://x:x@127.0.0.1:1/x
+      DAIMON_NOTEBOOK_VALIDATION_IT: ${{ matrix.suite == 'notebook-host' && '1' || '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-daimon
-      - name: Run tests on the real date
+      - name: Install pinned Codex controller (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: |
+          codex_dir=$(mktemp -d)
+          curl --fail --location --retry 3 \
+            https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-x86_64-unknown-linux-musl.tar.gz \
+            --output "$codex_dir/codex.tar.gz"
+          echo "86f268d81b898f3e144c5ecff2ad2fda2c5802e042d6195b72538fe0fa125057  $codex_dir/codex.tar.gz" | sha256sum --check
+          tar -xzf "$codex_dir/codex.tar.gz" -C "$codex_dir"
+          chmod 755 "$codex_dir/codex-x86_64-unknown-linux-musl"
+          echo "HARNESS_CODEX_BINARY=$codex_dir/codex-x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
+          "$codex_dir/codex-x86_64-unknown-linux-musl" --version | grep -Fx 'codex-cli 0.162.1'
+      - name: Install ripgrep (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: sudo apt-get install -y --no-install-recommends ripgrep
+      - name: Install pinned pi (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: |
+          pi_dir=$(mktemp -d)
+          curl --fail --location --retry 3 \
+            https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz \
+            --output "$pi_dir/pi.tar.gz"
+          echo "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82  $pi_dir/pi.tar.gz" | sha256sum --check
+          tar -xzf "$pi_dir/pi.tar.gz" -C "$pi_dir"
+          echo "HARNESS_PI_BINARY=$pi_dir/pi/pi" >> "$GITHUB_ENV"
+          "$pi_dir/pi/pi" --version | grep -Fx '1.10.0'
+      - name: Run ${{ matrix.suite }} on the real date
         run: |
           set +e
-          uv run --with time-machine pytest -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/real.xml"
+          uv run --with time-machine pytest ${{ matrix.paths }} -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/real.xml"
           status=$?
           if [ "$status" -gt 1 ]; then exit "$status"; fi
           test -f "$RUNNER_TEMP/real.xml"
-      - name: Run tests with the clock ahead
+      - name: Run ${{ matrix.suite }} with the clock ahead
         env:
-          CLOCK_AHEAD_DAYS: ${{ inputs.days || 30 }}
+          CLOCK_AHEAD_DAYS: ${{ inputs.days }}
         run: |
           set +e
-          uv run --with time-machine pytest -p scripts.ci.clock_ahead -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/ahead.xml"
+          uv run --with time-machine pytest ${{ matrix.paths }} -p scripts.ci.clock_ahead -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/ahead.xml"
           status=$?
           if [ "$status" -gt 1 ]; then exit "$status"; fi
           test -f "$RUNNER_TEMP/ahead.xml"
       - name: Report newly failing tests
-        run: python3 scripts/ci/clock_ahead.py compare "$RUNNER_TEMP/real.xml" "$RUNNER_TEMP/ahead.xml"
+        run: python3 scripts/ci/clock_ahead.py compare "$RUNNER_TEMP/real.xml" "$RUNNER_TEMP/ahead.xml" "${{ matrix.suite }} (${{ matrix.shard }}/${{ matrix.shards }})"
+
+  result:
+    if: always()
+    needs: [plan, compare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check every leg
+        run: |
+          test '${{ needs.plan.result }}' = success
+          test '${{ needs.compare.result }}' = success
