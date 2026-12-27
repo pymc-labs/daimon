@@ -14,7 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.web import connections as connections_module
 from daimon.core.config import Settings
-from daimon.core.connections import calls, skills_knowledge
+from daimon.core.connections import calls, connect, skills_knowledge
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import Shown
@@ -26,7 +26,10 @@ from daimon.core.stores import connection_consents as consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.credential_requests import (
+    create_credential_request,
+    update_credential_request_message,
+)
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import CredentialRequestRow, WebPersonRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
@@ -498,6 +501,7 @@ class _Chat:
     platform = "web"
     thread: str = field(default_factory=lambda: f"web:{uuid.uuid4()}")
     answers: list[str] = field(default_factory=list[str])
+    pressed: set[str] = field(default_factory=set[str])
 
     def sent(self) -> str:
         return "".join(self.answers)
@@ -513,6 +517,15 @@ class _Chat:
         page = await self.clients[asker].get(f"{BASE}/asked/{row.idempotency_key}")
         assert page.status_code == 200, page.text
         return page.json()
+
+    async def lapse(self) -> None:
+        """A chat that posted these cards is the one that ends them: mark them posted, then sweep."""
+        async with self.deps.upstream.sessions.begin() as session:
+            for token in self.pressed:
+                await update_credential_request_message(
+                    session, token=token, posted_message_id="web"
+                )
+        await connect.lapsed(self.deps, self.platform)
 
     async def card(self, row: CredentialRequestRow) -> Card:
         page = await self._page(row)
@@ -532,6 +545,7 @@ class _Chat:
         address = f"{BASE}/asked/{row.idempotency_key}"
         pressed = (await self.clients[who].post(address, json=body, headers=OWN)).json()
         self.answers.append(repr(pressed))
+        self.pressed.add(row.token)
         return Told(pressed.get("detail", ""), pressed.get("link"))
 
 
@@ -572,9 +586,9 @@ async def _ledger(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUI
         await store.note_tools(
             session, tenant_id=tenant_id, connection_id=conn.id,
             listed=[
-                store.ToolNote("summary", "d1", "read", {}),
-                store.ToolNote("book", "d2", "change", {}),
-                store.ToolNote("post", "d3", "change", {}),
+                store.ToolNote("summary", "read", {}),
+                store.ToolNote("book", "change", {}),
+                store.ToolNote("post", "change", {}),
             ],
         )  # fmt: skip
     return conn.id
@@ -728,7 +742,7 @@ async def _waiting(
     async with factory.begin() as session:
         await store.note_tools(
             session, tenant_id=tenant_id, connection_id=conn_id,
-            listed=[store.ToolNote("look", "d1", "read", {}), store.ToolNote("edit", "d2", "change", {})],
+            listed=[store.ToolNote("look", "read", {}), store.ToolNote("edit", "change", {})],
         )  # fmt: skip
     return conn_id
 
@@ -739,7 +753,7 @@ async def _reworded(
     async with factory.begin() as session:
         await store.note_tools(
             session, tenant_id=tenant_id, connection_id=conn_id,
-            listed=[store.ToolNote("edit", "d3", "change", {})],
+            listed=[store.ToolNote("edit", "change", {})],
         )  # fmt: skip
 
 
