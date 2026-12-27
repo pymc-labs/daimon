@@ -52,7 +52,7 @@ def untrusted(trigger_kind: str) -> bool:
 
 
 def waiver_of(node: AnyNode) -> str | None:
-    """The admin's reason for letting untrusted data reach the agent step, which a For each
+    """The reason for letting untrusted data reach the agent step, which a For each
     carries on the step it runs for each item."""
     inner = node.do if isinstance(node, ForEachNode) else node
     return inner.untrusted_waiver if isinstance(inner, AgentNode) else None

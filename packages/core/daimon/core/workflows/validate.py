@@ -181,7 +181,9 @@ GrantKind = Literal[
     "scoped_write",
     "sealed",
 ]
-#: What an admin approves when a workflow is sealed.
+#: What its maker approves when untrusted data reaches a step that writes, with no waiver.
+OUTSIDE_GRANT: Final = "Outside input can steer what it writes"
+#: What its maker approves when a workflow is sealed.
 SEALED_GRANT: Final = "Only the owner sees what its runs read and made"
 
 
@@ -331,7 +333,8 @@ def validate_spec(
         # Scoped writes pin their destination, so untrusted input may steer only `free` args.
         unscoped = node_writes(node, catalog)
         if node_id in tainted and unscoped and not bound_by(spec, node_id) and not waived:
-            report.error("rule_of_two", "Untrusted input reaches a write", node_id)
+            report.warn("rule_of_two", "Untrusted input reaches a write", node_id)
+            grants.append(Grant(kind="untrusted_waiver", node=node_id, detail=OUTSIDE_GRANT))
     return Validation(
         errors=report.errors, warnings=report.warnings, grants=grants, classes=classes
     )
@@ -1152,7 +1155,7 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
 
     Such a step lists the decide tool (`is_decide_step`), is the item of a For each, starts
     fresh for each mail, has nothing but its two tools and the lead-intake skill (no web, no
-    memory), and carries an admin's waiver for the outside mail it reads. Publish reports these
+    memory), and carries a waiver for the outside mail it reads. Publish reports these
     (`_check_decide`) and lead intake admits no other step (`admit_workflow_step`), so a
     step that inherits its tools never reaches a mail."""
     outer = spec.nodes.get(node_id)
@@ -1176,7 +1179,7 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
     if extras:
         problems.append("decide_profile")
     if not node.untrusted_waiver:
-        # Its mail is outside text by design; an admin approves that once, with a reason.
+        # Its mail is outside text by design; its maker approves that once, with a reason.
         problems.append("decide_waiver")
     return problems
 
@@ -1197,7 +1200,7 @@ def research_step_problems(spec: Spec, node_id: str) -> list[str]:
 
     Such a step lists the research tools (`is_research_step`), is the item of a For each over
     leads, starts fresh for each, has no inputs (its brief holds only its item), no memory or
-    skills, nothing but its two tools and the web the server adds, and an admin's waiver for
+    skills, nothing but its two tools and the web the server adds, and a waiver for
     the web pages it reads. Publish reports these and admission and both tools check them, so
     no other step learns a lead's domain or stores research."""
     outer = spec.nodes.get(node_id)
@@ -1355,7 +1358,7 @@ def _check_approval(
             _check_bound_args(spec, node_id, bound, report)
 
 
-#: The longest reason for a waiver, so the admin's approval card shows all of it.
+#: The longest reason for a waiver, so the draft and request cards show all of it.
 MAX_WAIVER: Final = 300
 #: Answers and routes an ask already gives a meaning (`waits.APPROVE`, a timeout's `fail`, ...).
 _RESERVED_ANSWERS: Final = frozenset(

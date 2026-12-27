@@ -60,7 +60,7 @@ from daimon.core.workflows.spec import (
     node_hash,
     slug,
 )
-from daimon.core.workflows.taint import catalog_of, named_tools
+from daimon.core.workflows.taint import catalog_of, named_tools, waiver_of
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
@@ -620,10 +620,13 @@ def builtins_grant(
 async def _grandfathered(
     session: AsyncSession, workflow: WorkflowRow, version: int, spec: Spec, grant: Grant
 ) -> bool:
-    """A For each's waiver needs a grant only since versions record one: a version that
-    never held it was published before, when none was asked, and keeps running."""
+    """Untrusted data reaching a step's writes, or a For each's waiver, needs a grant only since
+    versions record one: a version that never held it keeps running, and proposes what
+    untrusted data steers."""
     node = spec.nodes.get(grant.node) if grant.node is not None else None
-    if grant.kind != "untrusted_waiver" or grant.node is None or not isinstance(node, ForEachNode):
+    if grant.kind != "untrusted_waiver" or grant.node is None or node is None:
+        return False
+    if waiver_of(node) and not isinstance(node, ForEachNode):
         return False
     if await workflow_runs.ever_granted(
         session, workflow_id=workflow.id, version=version, kind=grant.kind, node_id=grant.node
@@ -635,7 +638,7 @@ async def _grandfathered(
         version=version,
         node=grant.node,
         reason="grant_needs_review",
-        rule="for_each_waiver_before_grants",
+        rule="waiver_before_grants",
     )
     return True
 

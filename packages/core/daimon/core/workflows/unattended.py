@@ -58,11 +58,10 @@ class Call:
     `writes` is what the step may do with writes (an Action under its grant is `allow`);
     `exposed` says untrusted data can steer it in this run (the Rule of Two at run time);
     `approved` says a person approved exactly this call (a bound approval whose hash still
-    matches, or a reviewed proposal). `waived` says untrusted data can steer it but an
-    admin's waiver lets it go unreviewed (`waiver_at_run`); `exposed` is then False. `scopes`
-    are the step's granted `writes_to` (empty
-    while `workflow_scoped_writes` is off) and `created` the ids this run's earlier allowed
-    calls returned, by `server/tool`.
+    matches, or a reviewed proposal). `waived` says untrusted data can steer it but
+    its maker let it go unreviewed; `exposed` is then False. `scopes` are the step's granted
+    `writes_to` (empty while `workflow_scoped_writes` is off) and `created` the ids this
+    run's earlier allowed calls returned, by `server/tool`.
     """
 
     server: str
@@ -242,9 +241,8 @@ def created_ids(paths: Collection[str], result: JsonValue) -> list[str]:
 def exposed_at_run(
     spec: Spec, node_id: str, *, untrusted_inputs: bool, catalog: Catalog | None = None
 ) -> bool:
-    """Untrusted data reaches this step in this run, and no admin waived it (the step's own
-    waiver or the workflow's). A manual run by anyone but the publisher counts its inputs as
-    untrusted."""
+    """Untrusted data reaches this step in this run, and no waiver covers it (the step's own
+    or the workflow's)."""
     if spec.untrusted_waiver or waiver_of(spec.nodes[node_id]):
         return False
     return node_id in tainted_steps(spec, catalog, untrusted_inputs=untrusted_inputs)

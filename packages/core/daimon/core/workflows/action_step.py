@@ -32,6 +32,7 @@ from daimon.core.workflows.unattended import (
     may_run_again,
     waiver_at_run,
 )
+from daimon.core.workflows.validate import OUTSIDE_GRANT
 from daimon.core.workflows.waits import (
     PROPOSALS,
     REVIEW_EXPIRES,
@@ -107,6 +108,11 @@ class ToolClient(Protocol):
 
 
 def exposed(work: StepWork) -> bool:
+    """Untrusted data reaches this step in this run and nobody approved it."""
+    return not work.outside_approved and _reached(work)
+
+
+def _reached(work: StepWork) -> bool:
     return exposed_at_run(
         work.spec,
         work.step.node_id,
@@ -116,7 +122,10 @@ def exposed(work: StepWork) -> bool:
 
 
 def waived(work: StepWork) -> str | None:
-    """The reason of the waiver that lets this step write unreviewed in this run, if any."""
+    """Why this step may write unreviewed on untrusted data in this run: a waiver's reason, or
+    its maker's approval."""
+    if work.outside_approved and _reached(work):
+        return OUTSIDE_GRANT
     return waiver_at_run(
         work.spec,
         work.step.node_id,
