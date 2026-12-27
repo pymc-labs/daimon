@@ -79,7 +79,7 @@ jobs:
       - name: Run ${{ matrix.suite }} on the real date
         run: |
           set +e
-          uv run --with time-machine pytest ${{ matrix.paths }} -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/real.xml"
+          uv run --with time-machine==3.6.0 pytest ${{ matrix.paths }} -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/real.xml"
           status=$?
           if [ "$status" -gt 1 ]; then exit "$status"; fi
           test -f "$RUNNER_TEMP/real.xml"
@@ -88,11 +88,13 @@ jobs:
           CLOCK_AHEAD_DAYS: ${{ inputs.days }}
         run: |
           set +e
-          uv run --with time-machine pytest ${{ matrix.paths }} -p scripts.ci.clock_ahead -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/ahead.xml"
+          uv run --with time-machine==3.6.0 pytest ${{ matrix.paths }} -p scripts.ci.clock_ahead -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} -n 2 --timeout=300 --durations=50 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/ahead.xml"
           status=$?
           if [ "$status" -gt 1 ]; then exit "$status"; fi
           test -f "$RUNNER_TEMP/ahead.xml"
       - name: Report newly failing tests
+        env:
+          CLOCK_AHEAD_DAYS: ${{ inputs.days }}
         run: python3 scripts/ci/clock_ahead.py compare "$RUNNER_TEMP/real.xml" "$RUNNER_TEMP/ahead.xml" "${{ matrix.suite }} (${{ matrix.shard }}/${{ matrix.shards }})"
 
   result:

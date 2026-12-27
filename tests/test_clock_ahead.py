@@ -9,6 +9,7 @@ import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from xml.etree import ElementTree
 
 import pytest
@@ -109,6 +110,19 @@ def test_clock_workflow_is_read_only_and_checks_out_full_history() -> None:
     plan_step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "legs")
     assert plan_step["run"] == "python3 scripts/ci/clock_ahead.py matrix"
     assert plan_step["env"]["CLOCK_AHEAD_DAYS"] == "${{ inputs.days }}"
+    report_step = next(
+        step
+        for step in workflow["jobs"]["compare"]["steps"]
+        if step.get("name") == "Report newly failing tests"
+    )
+    assert report_step["env"]["CLOCK_AHEAD_DAYS"] == "${{ inputs.days }}"
+    pytest_steps = [
+        step
+        for step in workflow["jobs"]["compare"]["steps"]
+        if str(step.get("name", "")).startswith("Run ${{ matrix.suite }}")
+    ]
+    assert len(pytest_steps) == 2
+    assert all("uv run --with time-machine==3.6.0 pytest" in step["run"] for step in pytest_steps)
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
@@ -158,6 +172,25 @@ def test_clock_workflow_pins_every_third_party_action() -> None:
             assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", action), action
 
 
+def test_harness_installs_match_ci() -> None:
+    ci = yaml.safe_load((_ROOT / ".github/workflows/ci.yml").read_text())
+    ahead = yaml.safe_load((_ROOT / ".github/workflows/clock-ahead.yml").read_text())
+
+    def install_steps(workflow: dict[str, Any], job: str, next_step: str) -> list[dict[str, Any]]:
+        steps = workflow["jobs"][job]["steps"]
+        start = next(
+            i + 1
+            for i, step in enumerate(steps)
+            if step.get("uses") == "./.github/actions/setup-daimon"
+        )
+        end = next(i for i, step in enumerate(steps) if step.get("name") == next_step)
+        return steps[start:end]
+
+    expected = install_steps(ci, "pytest-light", "pytest (${{ matrix.suite }})")
+    assert len(expected) == 3
+    assert install_steps(ahead, "compare", "Run ${{ matrix.suite }} on the real date") == expected
+
+
 def test_comparison_uses_real_pytest_junit_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -197,9 +230,27 @@ def test_comparison_uses_real_pytest_junit_reports(
         reports.append(report)
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("CLOCK_AHEAD_DAYS", "30")
+    assert compare(reports[0], reports[0], "sample") == 1
+    assert "Clock shift outside 12-hour tolerance" in summary.read_text()
+    _shift_junit_timestamp(reports[1], 30)
     assert compare(reports[0], reports[1], "sample") == 1
     assert "test_cases::test_future" in summary.read_text()
-    assert compare(reports[1], reports[1], "sample") == 0
+    shifted_real = tmp_path / "shifted-real.xml"
+    shifted_real.write_bytes(reports[0].read_bytes())
+    _shift_junit_timestamp(shifted_real, 30)
+    assert compare(reports[0], shifted_real, "sample") == 0
+    monkeypatch.setenv("CLOCK_AHEAD_DAYS", "7")
+    assert compare(reports[0], shifted_real, "sample") == 1
+
+
+def _shift_junit_timestamp(report: Path, days: int) -> None:
+    tree = ElementTree.parse(report)
+    suite = next(tree.getroot().iter("testsuite"))
+    timestamp = suite.get("timestamp")
+    assert timestamp is not None
+    suite.set("timestamp", (datetime.fromisoformat(timestamp) + timedelta(days=days)).isoformat())
+    tree.write(report)
 
 
 # Captured failure text: harness and core (1/6) logs from run 52156241954.
@@ -346,6 +397,7 @@ def test_mixed_clock_table_matches_real_junit_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert NOT_JUDGED_MIXED_CLOCK
+    monkeypatch.setenv("CLOCK_AHEAD_DAYS", "30")
     # Collect each real test and let pytest write its JUnit id without starting its external
     # Git or storage service. The comparison below changes only the reported outcome.
     (tmp_path / "clock_id_probe.py").write_text(
@@ -398,7 +450,13 @@ def test_mixed_clock_table_matches_real_junit_ids(
         case.remove(skipped)
         failure = ElementTree.SubElement(case, "failure")
         failure.text = observed_failures[expected_id]
+        baseline = tmp_path / f"baseline-{index}.xml"
+        tree.write(baseline)
         ahead = tmp_path / f"ahead-{index}.xml"
+        suite = next(tree.getroot().iter("testsuite"))
+        timestamp = suite.get("timestamp")
+        assert timestamp is not None
+        suite.set("timestamp", (datetime.fromisoformat(timestamp) + timedelta(days=30)).isoformat())
         tree.write(ahead)
         assert failing_ids(ahead) == {expected_id}
         summary = tmp_path / f"summary-{index}.md"
@@ -407,7 +465,7 @@ def test_mixed_clock_table_matches_real_junit_ids(
         assert "Not judged: mixed clock" in summary.read_text()
         assert expected_id in summary.read_text()
 
-        assert compare(ahead, ahead, "harness") == 0
+        assert compare(baseline, ahead, "harness") == 0
         assert summary.read_text().count("Not judged: mixed clock") == 1
 
         if "test_repository_git" in expected_id:

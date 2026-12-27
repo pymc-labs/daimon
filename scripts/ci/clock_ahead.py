@@ -132,7 +132,19 @@ def failing_ids(report: Path) -> set[str]:
     return set(failed_cases(report))
 
 
+def report_timestamp(report: Path) -> datetime:
+    """Read the pytest suite's start time, treating a zone-free CI timestamp as UTC."""
+    suites = list(ElementTree.parse(report).getroot().iter("testsuite"))
+    if len(suites) != 1 or not (value := suites[0].get("timestamp")):
+        raise ValueError(f"{report} must contain one timestamped test suite")
+    timestamp = datetime.fromisoformat(value)
+    return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp.astimezone(UTC)
+
+
 def compare(real: Path, ahead: Path, suite: str) -> int:
+    days = days_ahead()
+    observed_shift = report_timestamp(ahead) - report_timestamp(real)
+    clock_ok = abs(observed_shift - timedelta(days=days)) <= timedelta(hours=12)
     today = failed_cases(real)
     future = failed_cases(ahead)
     shifted_only = future.keys() - today.keys()
@@ -152,13 +164,18 @@ def compare(real: Path, ahead: Path, suite: str) -> int:
         f"Real date: {len(today)} failing or erroring tests.",
         f"Shifted date: {len(future)} failing or erroring tests.",
         f"New on shifted date: {len(new)}.",
+        f"Clock shift: {observed_shift.total_seconds() / 86400:.2f} days; asked for {days} days.",
         "",
     ]
+    if not clock_ok:
+        lines += ["Clock shift outside 12-hour tolerance.", ""]
     if new:
         lines += ["Tests that pass today and fail with the clock ahead:", ""]
         lines += [f"- `{test_id}`" for test_id in new]
-    else:
+    elif clock_ok:
         lines += ["No new failures or errors with the clock ahead."]
+    else:
+        lines += ["No new failure or error IDs in these reports."]
     if not_judged:
         lines += ["", "### Not judged: mixed clock", ""]
         lines += [
@@ -169,7 +186,7 @@ def compare(real: Path, ahead: Path, suite: str) -> int:
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(path).open("a") as output:
             output.write(summary)
-    return int(bool(new))
+    return int(bool(new) or not clock_ok)
 
 
 if __name__ == "__main__":
