@@ -244,6 +244,18 @@ async def test_outsider_text_uses_plain_model_with_no_agent_or_sandbox(
     assert answer.cost.cost_usd > 0 and answer.cost.cost_usd < given.max_usd
 
 
+async def test_each_plain_call_has_its_own_cost_identity(committing_sessionmaker: Sessions) -> None:
+    given = await order(committing_sessionmaker, files=None)
+    plain = FakeCompletions(
+        [CompletionResult(text="ok", usage=CompletionUsage(input_tokens=10, output_tokens=2))]
+        * 2
+    )
+    worker = NeonWorker(FakeTransport(), plain)
+    first = await worker.run(given)
+    second = await worker.run(given)
+    assert first.cost.native_id != second.cost.native_id
+
+
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
 async def test_plain_model_call_stops_with_its_reserve_and_no_sandbox(
     committing_sessionmaker: Sessions, reason: str

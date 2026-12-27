@@ -679,6 +679,36 @@ async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World
     assert "failed" in world.github.comments[100]
 
 
+async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db, ask_id, owner=owner, now=world.now,
+                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.mark_create_sent(db, ask_id, owner=owner, needs_environment=False)
+        cost = RunCost(
+            step="review", provider="gemini", model="gemini-4-neon",
+            native_id="plain:one", outcome="done", cost_usd=Decimal("0.005"),
+        )
+        assert await store.record_run(
+            db, ask_id, tenant_id=world.tenant_id, owner=owner, run=cost,
+        )
+        assert await store.record_run(
+            db, ask_id, tenant_id=world.tenant_id, owner=owner, run=cost,
+        )
+    assert (await world.row(ask_id)).run_context == {}
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    row = await world.row(ask_id)
+    assert row.cost_usd == Decimal("0.005") and not row.cost_estimated
+    assert row.state == "failed"
+
+
 @pytest.mark.parametrize(
     "saved_context", [None, {"sha": SHA, "private": "private question sentinel"}]
 )

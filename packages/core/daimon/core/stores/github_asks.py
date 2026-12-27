@@ -527,6 +527,10 @@ async def record_run(
     )
     if ask is None:
         return False
+    if ask.run_context and "create_sent" in ask.run_context:
+        ask.run_context = {
+            key: value for key, value in ask.run_context.items() if key != "create_sent"
+        }
     added = await session.execute(
         pg_insert(GithubAskRun)
         .values(ask_id=ask_id, tenant_id=tenant_id, **run.model_dump())

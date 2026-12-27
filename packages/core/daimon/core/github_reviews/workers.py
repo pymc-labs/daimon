@@ -230,6 +230,7 @@ class NeonWorker:
             authorization_id=str(order.ask_id),
             platform_reason="github pull request review",
         )
+        call_id = f"plain:{uuid.uuid4()}"
         await order.creating()
         assert order.prompt is not None
         call = asyncio.create_task(
@@ -292,8 +293,7 @@ class NeonWorker:
                 step=order.step,
                 provider="gemini",
                 model=MODEL,
-                native_id=(usage.request_id if usage is not None else None)
-                or f"plain:{order.ask_id}",
+                native_id=call_id,
                 outcome=outcome,
                 input_tokens=usage.input_tokens if usage is not None else 0,
                 cached_tokens=usage.cache_read_input_tokens if usage is not None else 0,
