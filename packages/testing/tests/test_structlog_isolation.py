@@ -13,11 +13,14 @@ from daimon.testing.pytest_plugin import restoring_structlog_config
 _ROOT = Path(__file__).resolve().parents[3]
 _LOG_NAMES = {"log", "_log", "logger", "_logger"}
 _LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "warn", "fatal"}
+_METHODS = "|".join(sorted(_LOG_METHODS))
+# A cheap first pass: a logger name directly followed by a quoted method, or a dotted string
+# ending in one. The syntax tree decides; this only keeps most files from being parsed.
 _PATCHED_LOGGER_PATTERN = re.compile(
-    r"(?:setattr|patch(?:\.object)?)\s*\(.{0,160}?"
-    r"(?:\.(?:_?log|_?logger)\b|\b(?:_?log|_?logger)\s*,)",
-    re.S,
+    rf"\b_?log(?:ger)?\s*,\s*(?:\w+\s*=\s*)?[\"'](?:{_METHODS})[\"']"
+    rf"|[\"'][\w.]*\b_?log(?:ger)?\.(?:{_METHODS})[\"']"
 )
+_TEST_ROOTS = ("packages", "apps", "tests", "qa")
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -82,15 +85,22 @@ def _patched_logger_method(call: ast.Call) -> str | None:
 def test_tests_do_not_patch_lazy_logger_methods() -> None:
     """Restoring a method on a lazy logger leaves an old bound method on that proxy."""
     sites: list[str] = []
-    for path in sorted((_ROOT / "packages").rglob("test_*.py")):
+    paths = (
+        path
+        for root in _TEST_ROOTS
+        for path in (_ROOT / root).rglob("*.py")
+        if not {".venv", "node_modules"} & set(path.parts)
+    )
+    for path in sorted(paths):
         source = path.read_text()
         if not _PATCHED_LOGGER_PATTERN.search(source):
             continue
         for node in ast.walk(ast.parse(source, filename=str(path))):
             if isinstance(node, ast.Call) and (target := _patched_logger_method(node)):
                 sites.append(f"{path.relative_to(_ROOT)}:{node.lineno} ({target})")
-    assert not sites, "Patch the module logger or capture logs, not its methods:\n" + "\n".join(
-        sorted(sites)
+    assert not sites, (
+        "Capture logs with structlog.testing.capture_logs; do not patch logger methods:\n"
+        + "\n".join(sorted(sites))
     )
 
 

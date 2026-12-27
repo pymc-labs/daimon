@@ -435,7 +435,7 @@ async def test_delivery_posts_abort_notice_once_per_thread_and_logs_once_per_wor
     assert [
         event["event"]
         for event in logs
-        if event["event"] == "slack.output_delivery.unavailable" and event["log_level"] == "warning"
+        if event["event"].startswith("slack.output_delivery.") and event["log_level"] == "warning"
     ] == ["slack.output_delivery.unavailable"]
 
 
