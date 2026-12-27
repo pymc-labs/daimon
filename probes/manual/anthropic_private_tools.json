@@ -1,15 +1,43 @@
 {
+  "a custom tool is reported with": [
+    [
+      "description",
+      "input_schema",
+      "name",
+      "permission_policy",
+      "type"
+    ]
+  ],
   "the agent keeps its own servers": [
     "attached",
     "daimon-mcp"
   ],
+  "with a custom tool: narrowed when new": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
   "with read-only built-ins: before": {
     "servers": [
       "attached",
       "daimon-mcp"
     ],
     "tools": {
-      "a_custom_tool": "custom",
       "attached": {
         "asks": true,
         "on by name": [],
@@ -86,7 +114,6 @@
       "daimon-mcp"
     ],
     "tools": {
-      "a_custom_tool": "custom",
       "attached": {
         "asks": true,
         "on by name": [],
