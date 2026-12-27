@@ -9,16 +9,19 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
+import structlog
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime, persisted_cursor
+from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from mux.drivers.selfhosted import HarnessConfig
 
 PROFILE = SELFHOSTED.profile
+log = structlog.get_logger(__name__)
 #: All the time an old session's files get to be read (`reading_runtime`).
 READING_S = 30
 
@@ -241,6 +245,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     transport_high_water: dict[str, int] = {}
     history_floors: dict[tuple[str, str | None], int] = {}
     ended_turns: set[str] = set()
+    started, stage_ms = perf_counter(), dict[str, float]()
+    mark = stage_timer(stage_ms)
     agent_policy: dict[str, JsonValue] = {}
     host_policy: dict[str, Literal["auto", "ask", "deny"]] = {}
 
@@ -622,6 +628,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 )
                 if not finalized:
                     client, transport_impl, own = own, transport, None
+            sends = method == "POST" and route == "/v0/turns"
+            if sends:
+                mark("prepare")
             try:
                 result = await transport.request(
                     method,
@@ -637,6 +646,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             finally:
                 if own is not None:
                     await own.aclose()
+            if sends:
+                mark("send")
             if method == "GET" and "/events?" in path:
                 await reconcile_receipts(session_id, result)
             return result
@@ -726,9 +737,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             record=lambda value: record(value, binding_id),
             turn_id=None if active_turn is None else active_turn[1],
         )
-        ended_turns.update(
-            event.turn_id for event in events if event.seq > after and event.type == "turn_ended"
-        )
+        fresh = [event for event in events if event.seq > after]
+        ended_turns.update(event.turn_id for event in fresh if event.type == "turn_ended")
+        types = {event.type for event in fresh}
+        if "model_request_started" in types and "model_start" not in stage_ms:
+            mark("model_start")
+        if types & {"agent_message_delta", "agent_message"} and "first_text" not in stage_ms:
+            mark("first_text")
+        if "turn_ended" in types:
+            mark("end")
 
     def transport(configured: ConfigRevision, authorized: Scope) -> ConfiguredTransport:
         check(configured, authorized)
@@ -834,6 +851,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 minted = None
         except Exception:
             logging.getLogger(__name__).warning("self-hosted MCP token revocation failed")
+        if active_turn is not None and not finalized:
+            mark("close")
+            log.info(
+                "turn.selfhosted_timing",
+                session_id=active_turn[0],
+                turn_id=active_turn[1],
+                total_ms=elapsed_ms(started),
+                stage_ms=stage_ms,
+            )
         finalized = True
         if client is not None:
             try:
