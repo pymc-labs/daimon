@@ -389,9 +389,13 @@ class ReviewRunner:
                     await self._quietly(saved, client.delete_comment(saved.status_comment_id))
                 return url
             if saved.status_comment_id is not None:
-                return await client.edit_comment(
-                    saved.status_comment_id, body, retry=False, before_send=ensure_owned
-                )
+                try:
+                    return await client.edit_comment(
+                        saved.status_comment_id, body, retry=False, before_send=ensure_owned
+                    )
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 404:
+                        raise
             return await client.answer(saved.pr_number, body, mark=mark, before_send=ensure_owned)
         if saved.delivery_kind == "notice":
             body = payload["body"]
@@ -408,9 +412,20 @@ class ReviewRunner:
             )
             post_step(_safety_step(counts))
             if saved.status_comment_id is not None:
-                return await client.edit_comment(
-                    saved.status_comment_id, text, retry=False, before_send=ensure_owned
-                )
+                try:
+                    return await client.edit_comment(
+                        saved.status_comment_id, text, retry=False, before_send=ensure_owned
+                    )
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code != 404:
+                        raise
+                    counts.clear()
+                    text = checked_body(
+                        publish.finish_text(body, "\n\n" + mark, counts=counts),
+                        raw=1,
+                        hidden=True,
+                    )
+                    post_step(_safety_step(counts))
             return await client.answer(saved.pr_number, text, mark=mark, before_send=ensure_owned)
         raise ValueError("bad saved delivery kind")
 

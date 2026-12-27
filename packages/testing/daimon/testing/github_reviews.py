@@ -192,6 +192,9 @@ class GitHub:
             if method == "DELETE":
                 del self.comments[int(found[1])]
                 return httpx.Response(204)
+            if int(found[1]) not in self.comments:
+                # GitHub's documented 404 for editing a deleted issue comment.
+                return httpx.Response(404, json={"message": "Not Found"})
             self.comments[int(found[1])] = body["body"]
             return httpx.Response(200, json={"html_url": "https://r/c"})
         raise AssertionError(f"unexpected call {method} {path}")

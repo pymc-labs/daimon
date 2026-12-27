@@ -1584,6 +1584,27 @@ async def test_an_answer_arrives_without_its_status_comment(world: World) -> Non
     assert world.github.comments[100].startswith("Because."), "the answer is a new comment"
 
 
+@pytest.mark.parametrize(("outcome", "posted"), [("done", "Because."), ("failed", "No answer")])
+async def test_deleted_status_comment_does_not_hide_saved_answer_or_notice(
+    world: World, outcome: Outcome, posted: str
+) -> None:
+    ask_id = await world.ask("question")
+
+    class DeletedStatus(Model):
+        async def run(self, order: Order) -> Answer:
+            answer = await super().run(order)
+            del world.github.comments[100]
+            return answer
+
+    runner = world.runner(DeletedStatus(["Because."], outcome=outcome))
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    row = await world.row(ask_id)
+    assert row.state == outcome
+    assert posted in world.github.comments[100]
+    assert f"<!-- daimon-ask:{ask_id} -->" in world.github.comments[100]
+
+
 async def test_github_failing_before_the_model_starts_costs_nothing(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([review_text()]))
