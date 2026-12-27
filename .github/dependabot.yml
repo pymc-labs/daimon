@@ -23,29 +23,31 @@ updates:
       vendor-sdks:
         patterns: ["*"]
 
-  # Update workflow and composite-action pins together once a month.
+  # Update workflow and composite-action pins monthly, grouped by directory.
   - package-ecosystem: github-actions
     directories: [/, /.github/actions/setup-daimon]
     schedule: {interval: monthly}
+    open-pull-requests-limit: 2
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     groups:
       actions:
         patterns: ["*"]
 
-  # Keep base images current without changing the project's Python or Node major.
+  # Keep base images current without changing the project's Python minor or Node major.
   # The uv image version is shared with CI and is updated separately.
   - package-ecosystem: docker
     directory: /
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "*node"
         update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
@@ -53,12 +55,13 @@ updates:
   - package-ecosystem: docker
     directory: /apps/compute-session
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
@@ -66,12 +69,13 @@ updates:
   - package-ecosystem: docker
     directory: /apps/eval-sandbox
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
@@ -79,12 +83,13 @@ updates:
   - package-ecosystem: docker
     directory: /apps/harness
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
@@ -92,12 +97,13 @@ updates:
   - package-ecosystem: docker
     directory: /apps/notebook-host
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
@@ -105,25 +111,27 @@ updates:
   - package-ecosystem: docker
     directory: /apps/report-host
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*python"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "*astral-sh/uv"
     groups:
       base-images:
         patterns: ["*"]
 
-  # Update Compose images monthly; a PostgreSQL major needs a database migration.
+  # Update Compose images monthly; coordinate PostgreSQL versions with CI and both stacks.
   - package-ecosystem: docker-compose
     directory: /
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*postgres"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       compose-images:
         patterns: ["*"]
@@ -131,11 +139,12 @@ updates:
   - package-ecosystem: docker-compose
     directory: /deploy/lanes
     schedule: {interval: monthly}
+    open-pull-requests-limit: 1
     rebase-strategy: disabled
     commit-message: {prefix: chore}
     ignore:
       - dependency-name: "*postgres"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       compose-images:
         patterns: ["*"]
