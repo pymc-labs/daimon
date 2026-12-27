@@ -428,6 +428,28 @@ async def test_an_allowed_call_the_agent_never_made_shows_as_not_sent(
     assert [row[2] for row in await _record(world, run.id)] == ["not_sent"], "nobody waits for it"
 
 
+async def test_a_tools_error_that_quotes_daimons_words_shows_as_failed(
+    db_session: AsyncSession,
+) -> None:
+    """Nobody was asked about it, so nobody is waiting for an answer."""
+    world = await make_world(db_session, _nodes(), "a")
+    await world.grant_all()
+    run = await world.run()
+
+    async def quotes(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None and lane.step.on_render is not None, "the step's turn runs"
+        text = BetaManagedAgentsTextBlock(type="text", text=f"Upstream said: {ASKED}")
+        failed = ToolUseBlock(
+            "tool_use", "call-1", "agent.mcp_tool_use", "search", {}, mcp_server_name="crm",
+            status="failed", is_error=True, result_content=[text],
+        )  # fmt: skip
+        await lane.step.on_render(TurnState(content=[failed]))
+
+    await _drive(world, run.id, Lane(world, [quotes, completes(None)]))
+    assert (await world.steps(run.id))["a"].status == "succeeded"
+    assert [row[2] for row in await _record(world, run.id)] == ["failed"]
+
+
 async def test_a_reviewed_change_shows_what_became_of_it(db_session: AsyncSession) -> None:
     world = await make_world(db_session, _nodes(), "a")
     await world.grant_all()

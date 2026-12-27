@@ -1259,12 +1259,15 @@ async def _answered(
         (p.tool, call_text(p.arguments)): p
         for p in await workflow_proposals.proposals_of(session, step.id)
     }
+    ended = step.status in ENDED_STEP
     out: list[ActivityRow] = []
     for n, row in enumerate(rows):
         call = row.tool or "", row.arguments or ""
         proposal = asked.get(call) if row.outcome == "waiting" else None
         if proposal is None:
-            out.append(row)
+            # A tool's error can hold the words Daimon asks with; nobody was asked about it.
+            lost = ended and row.outcome == "waiting"
+            out.append(row.model_copy(update={"outcome": "failed"}) if lost else row)
         elif proposal.status in _SENT:
             by = None if proposal.status == "rejected" else proposal.decided_by_account_id
             how = None if by is None else "once"
@@ -1275,7 +1278,7 @@ async def _answered(
         elif not any(
             (r.tool, r.arguments) == call and r.outcome != "waiting" for r in rows[n + 1 :]
         ):
-            ended = step.status in ENDED_STEP  # allowed or not, the agent never made it
+            # Allowed or not, the agent never made it.
             out.append(row.model_copy(update={"outcome": "not_sent"}) if ended else row)
     return out
 
