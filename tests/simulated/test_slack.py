@@ -74,7 +74,7 @@ async def _say(app: SlackApp, slack: SlackAPI, text: str, *, thread: str | None 
         await app.on_request(socket, _mention(text, slack.next_ts(), thread))  # pyright: ignore[reportArgumentType]
     assert socket.acks, "the event is acked first"
     shown = slack.texts(start)
-    assert shown[0].startswith("Working on it"), f"the turn shows progress first: {shown}"
+    assert shown[0].startswith("Thinking…"), f"the turn shows progress first: {shown}"
     card, (method, _) = slack.posts[start][1], slack.posts[-1]
     closed = [args for kind, args in slack.posts[start:] if kind == "chat.update"]
     assert closed and closed[-1]["ts"] == card["ts"] and closed[-1]["text"] == "Done.", (

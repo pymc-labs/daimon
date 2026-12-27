@@ -19,8 +19,8 @@ from daimon.core.features.registry import FEATURES
 _ADAPTERS = Path(__file__).resolve().parents[2] / "packages/adapters"
 
 
-def test_answering_bots_and_the_timed_card_are_discord_settings() -> None:
-    for key in ("answer_bots", "card_timer", "model_reactions"):
+def test_answering_bots_and_the_model_reactions_are_discord_settings() -> None:
+    for key in ("answer_bots", "model_reactions"):
         assert FEATURES[key].platforms == frozenset({"discord"}), key
 
 

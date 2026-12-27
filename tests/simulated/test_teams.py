@@ -164,7 +164,7 @@ async def test_a_fresh_install_answers_on_gemini(
         await install.ask("launch notes?")
         shown, ids = bot.texts(), [i for i, _ in bot.activities]
         card = [t for i, t in zip(ids, shown, strict=True) if i == ids[0]]
-        assert card[0].startswith("**Working on it"), f"the turn shows progress first: {shown}"
+        assert card[0].startswith("**Thinking…**"), f"the turn shows progress first: {shown}"
         assert card[-1] == "Done.", f"the card closes: {shown}"
         assert "<at>you</at>\n\nFound the launch notes." in shown, (
             f"the answer is a new message that mentions the asker: {shown}"
