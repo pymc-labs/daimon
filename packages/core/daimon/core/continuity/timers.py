@@ -201,10 +201,8 @@ async def schedule_timer(
     target_name: str,
     note: str,
     fire_at: datetime,
-    own_turn: bool = False,
 ) -> uuid.UUID:
-    """Queue a timer; its id (the wake's idempotency key) is what cancels it. `own_turn`: the
-    turn that sets it may use its person's own sign-in, so the timer's may too."""
+    """Queue a timer; its id (the wake's idempotency key) is what cancels it."""
     note = note.strip()
     if not note:
         raise TimerError("note is empty; say what to do when the timer fires.")
@@ -246,7 +244,6 @@ async def schedule_timer(
             idempotency_key=timer_id,
             requested_work=note,
             available_at=fire_at,
-            own_turn=own_turn,
         )
     return timer_id
 

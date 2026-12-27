@@ -23,7 +23,8 @@ from zoneinfo import ZoneInfoNotFoundError
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.config import Settings
-from daimon.core.connections import messages, run_cards
+from daimon.core.connections import messages
+from daimon.core.connections.chat_cards import stop_button
 from daimon.core.cron_words import once_words, schedule_words
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.posted_controls.cards import BOX_LIMIT
@@ -1077,7 +1078,7 @@ async def _send_request(
         request,
         requester,
         await links(request.tenant_id, None, None),
-        stop=run_cards.stop_button(request.tenant_id, "publish"),
+        stop=stop_button(request.tenant_id, "publish"),
     )
     places: list[dict[str, str]] = []
     for admin in admins:
@@ -1114,11 +1115,11 @@ async def _tell_outcome(
                 request.tenant_id,
                 request.requested_by_account_id,
             )
-            if not await messages.wants(session, request.requested_by_account_id, "answers"):
+            if not await messages.wants(session, request.requested_by_account_id, "routines"):
                 user = None
         try:
             if user is not None:
-                stop = run_cards.stop_button(request.tenant_id, "answers")
+                stop = stop_button(request.tenant_id, "routines")
                 private = await _outcome(sm, request, links, requester=True, stop=stop)
                 if await send(request.tenant_id, user, private) is not None:
                     told += 1

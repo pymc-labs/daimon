@@ -2333,7 +2333,7 @@ async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness
     reply = await harness.routine()
     held = json.dumps(_session_arrays(harness, reply.session_id), sort_keys=True)
     assert hashlib.sha256(held.encode()).hexdigest() == (
-        "798383767d17677a869bd3212b1acb686f635b336a3974c611f2d4f8c83e52ab"
+        "099c681ba1fd7e07c13740841350d23b507b83b54fbeab143618968ca36ce9a7"
     )
 
 
@@ -2460,7 +2460,7 @@ async def test_a_private_job_is_told_only_of_the_attached_server(harness: Harnes
     await harness.fire(row)
     [sid] = harness.upstream.state.sessions
     sent = json.dumps(harness.upstream.events(sid, "user.message"))
-    told = "library" if private else "docs, library and slack"
+    told = "library" if private else "docs, library, private_a, private_b and slack"
     assert f"You have {told}: use_tool" in sent, sent.partition("<connections>")[2][:200] or sent
 
 

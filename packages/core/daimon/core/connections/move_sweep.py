@@ -8,14 +8,14 @@ import uuid
 from collections.abc import Collection, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
 import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
-from daimon.core.connections import declared, definitions, move_runs, moved, review
+from daimon.core.connections import declared, definitions, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
 from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
@@ -44,11 +44,23 @@ from daimon.core.mcp_oauth.urls import McpUrlError
 from daimon.core.mcp_tool_call import McpCallError, pinned_http_client
 from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connections as store
-from daimon.core.stores import connector_tokens, identity
+from daimon.core.stores import connector_tokens, identity, routines, watches, workflows
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.tenants import background_tenant_ids
-from pydantic import JsonValue
+from daimon.core.workflows.catalog import agent_key
+from daimon.core.workflows.lanes import agent_of
+from daimon.core.workflows.preflight import default_agent_name
+from daimon.core.workflows.spec import (
+    ActionNode,
+    AgentNode,
+    ForEachNode,
+    PollTrigger,
+    WaitNode,
+    parse_spec,
+    slug,
+)
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import text
 
 log = structlog.get_logger(__name__)
@@ -150,7 +162,7 @@ async def _people_sign_in(deps: CallDeps, url: str) -> bool:
 
 async def list_moved(deps: CallDeps) -> bool:
     """Ask each moved server that gave no listing yet for its tools; `review.note_listing`
-    approves them as found. Answers whether every server did."""
+    keeps what each could do. Answers whether every server did."""
     now, sessions = deps.upstream.clock(), deps.upstream.sessions
     async with sessions() as session:
         left = await moves.unlisted(session, now=now)
@@ -209,8 +221,8 @@ async def list_moved(deps: CallDeps) -> bool:
 
 async def open_data_servers(deps: CallDeps) -> None:
     """`keep_data_servers` where nothing did it yet, before the MCP service takes its first call: a
-    release replaces that service minutes before the scheduler, and a tool nobody let in is
-    refused. Trouble leaves a workspace to the scheduler and never stops the start."""
+    release replaces that service minutes before the scheduler, and a tool would ask first that
+    did not. Trouble leaves a workspace to the scheduler and never stops the start."""
     sessions = deps.upstream.sessions
     try:
         async with asyncio.timeout(_OPEN_FOR_S):
@@ -237,11 +249,11 @@ async def open_data_servers(deps: CallDeps) -> None:
 async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> bool | None:
     """Move the servers of every agent of the workspaces that were started, then list them, and
     answer whether something of them is left. One process at a time does it: None where another
-    one is at it. In a workspace that is held only the data servers are let in, which this version
+    one is at it. In a workspace that is held only the data servers go on, which this version
     reaches as connections alone.
 
     A workspace is closed once no agent of it is left, or its days are over: from then on nobody
-    waits, and what is found in a definition is reviewed by an admin."""
+    waits, and the tools of what is found in a definition take the defaults."""
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     if deps.settings.mcp.public_url is None:
         log.warning("connection.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
@@ -331,7 +343,7 @@ class Planned:
     """Each tool, read or change, and what it may do; None with no answer."""
     people: frozenset[str] | None
     """Who may use it, by platform user id: those who could ask the agent. None is everyone
-    here; nobody where it cannot be told, so an admin picks."""
+    here; nobody where it cannot be told, so an admin shares it."""
     waits: bool
     """The agent keeps it for now: who could ask the agent cannot be said yet."""
     sign_in_again: tuple[str, ...]
@@ -383,13 +395,11 @@ async def _stops(
     place: Place, agent: BetaManagedAgentsAgent, asked: CouldAsk, saved: Saved
 ) -> tuple[str, ...]:
     """What runs for someone who may not use the server once it moved, or never signed in to one
-    where each person does (`Place._allow`). An agent whose people cannot be told loses nothing
+    where each person does (`connector_tokens`). An agent whose people cannot be told loses nothing
     yet."""
     if asked.people is not None and not asked.people:
         return ()
-    tasks = await move_runs.tasks_of(
-        place.session, place.settings, place.tenant, agent, now=place.now
-    )
+    tasks = await _tasks(place, agent)
     may = {
         row.account_id
         for row in await identity.list_principals_by_external_ids(
@@ -399,12 +409,56 @@ async def _stops(
     }
     signed_in = {*saved.lost, *(row.account_id for row in saved.holders)}
     return tuple(
-        task.name
-        for task in tasks
-        if task.owner is None
-        or (asked.people is not None and task.owner not in may)
-        or (saved.sign_in == "person" and task.owner not in signed_in)
+        name
+        for name, owner in tasks
+        if owner is None
+        or (asked.people is not None and owner not in may)
+        or (saved.sign_in == "person" and owner not in signed_in)
     )
+
+
+async def _tasks(place: Place, agent: BetaManagedAgentsAgent) -> list[tuple[str, uuid.UUID | None]]:
+    """The routines, watches and workflows that run on the agent, each with whom it runs for."""
+    session, tenant_id, agent_id = place.session, place.tenant_id, str(agent.id)
+    found = await routines.list_routines_for_tenant(session, tenant_id=tenant_id)
+    mine = [routine for routine in found if routine.agent_id == agent_id]
+    owners = {
+        each.external_id: each.account_id
+        for each in await identity.list_principals_by_external_ids(
+            session,
+            tenant_id=tenant_id,
+            external_ids={r.created_by_user_id for r in mine if r.created_by_user_id},
+        )
+        if each.platform == place.tenant.platform
+    }
+    tasks = [(r.name or r.agent_name, owners.get(r.created_by_user_id or "")) for r in mine]
+    for each in await watches.list_tenant_watches(session, tenant_id=tenant_id, now=place.now):
+        if each.watch.agent_id == agent_id:
+            tasks.append(("A watch", each.watch.owner_account_id))
+    default = slug(default_agent_name(place.settings))
+    for flow in await workflows.list_workflows(session, tenant_id=tenant_id):
+        live = flow.live_version and await workflows.get_version(
+            session, tenant_id=tenant_id, workflow_id=flow.id, number=flow.live_version
+        )
+        if live and _runs_on(live.spec, agent_key(agent), default):
+            tasks.append((flow.name, live.published_by_account_id))
+    return tasks
+
+
+def _runs_on(stored: dict[str, Any], key: str, default: str) -> bool:
+    """Whether a step, a wait or a poll trigger of the workflow runs on the agent `key`."""
+    try:
+        spec = parse_spec(stored)
+    except ValidationError:
+        return False
+    names: list[str | None] = [t.agent for t in spec.triggers or [] if isinstance(t, PollTrigger)]
+    for node in spec.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(step, AgentNode | ActionNode):
+            names.append(agent_of(spec, step))
+        elif isinstance(step, WaitNode) and step.poll is not None:
+            names.append(step.poll.agent)
+    return key in {slug(name) if name else default for name in names}
 
 
 async def _planned(
@@ -439,7 +493,6 @@ async def _planned(
             sign_in=saved.sign_in,
             signed_server=None,
             key_ciphertext=None if saved.key is None else saved.key.encrypted_token,
-            skills="review",
             paused=False,
             added_by=None,
             created_at=deps.upstream.clock(),

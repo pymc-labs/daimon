@@ -31,6 +31,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
+from daimon.testing.turn_fakes import data_retention_refusal
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -208,6 +209,18 @@ async def test_a_fire_that_raises_is_classified_where_it_is_caught(
         outcomes = (await s.execute(select(TurnOutcome.reason))).scalars().all()
     reason = termination_reason(error)
     assert outcomes == [reason.value], "the outcome and the notice share one reason"
+
+
+async def test_a_model_the_account_may_not_use_is_named_as_the_reason(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    row = await _routine(db_session)
+    failed = await _fail(db_session_factory, row, str(data_retention_refusal()))
+    assert failed.delivery_payload == (
+        "Daimon's Anthropic account can't use this model.\n\nPick another model, like Opus 5.5."
+        "\n\nIt will try again at its next scheduled time."
+    )
 
 
 async def test_failure_notice_reads_as_a_failure_not_a_result(db_session: AsyncSession) -> None:

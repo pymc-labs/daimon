@@ -15,7 +15,7 @@ import httpx
 import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
-from daimon.core.connections.agent_use import ASK_FOR_ONE, AgentTurn, AgentUse, agent_use
+from daimon.core.connections.agent_use import ASK_THEM, AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
 from daimon.core.connections.review import tool_notes
@@ -182,7 +182,7 @@ async def test_a_message_follows_what_changed_since_the_last(chat: Chat) -> None
     assert "<connections>" not in await chat.message(), "paused"
     ids = {"tenant_id": chat.docs.conn.tenant_id, "connection_id": chat.docs.conn.id}
     async with chat.sessions.begin() as session:
-        await store.set_paused(session, **ids, paused=False)
+        await store.set_paused(session, **ids, paused=False, by=chat.writer.id)
     assert LINE in await chat.message()
     async with chat.sessions.begin() as session:
         for share in await store.list_shares(session, tenant_id=chat.tenant.id):
@@ -210,7 +210,7 @@ async def test_connections_that_cannot_be_read_cost_the_message_that_line_alone(
     assert "connection.line_read_failed" in [entry["event"] for entry in logs]
 
 
-async def test_a_named_connection_answers_a_message_once_its_tool_is_approved(chat: Chat) -> None:
+async def test_a_named_connection_answers_a_message(chat: Chat) -> None:
     ask = NamedContext(chat.docs.deps, McpContextSettings(), b"k")
 
     async def told(turn: AgentTurn, *names: uuid.UUID) -> str:
@@ -230,8 +230,8 @@ async def test_a_named_connection_answers_a_message_once_its_tool_is_approved(ch
     chat.server.calls.clear()
     assert await told(chat.turn(person=None), docs) == "", "with nobody known nothing is asked"
     await chat.docs.reword()
-    assert await told(turn, docs) == "", "its context tool waits for review again"
-    await chat.docs.approve()
+    assert "Acme renews in May." in await told(turn, docs), "a new wording changes nothing"
+    chat.server.calls.clear()
     await chat.docs.pause()
     assert await told(turn, docs) == "" and not chat.server.calls, "paused"
 
@@ -248,21 +248,25 @@ async def test_the_line_says_only_what_works_here(chat: Chat) -> None:
     assert await connections_line(chat.sessions, chat.settings, nobody) == "", "for nobody"
 
 
-async def test_a_private_chat_reads_what_waits_for_a_yes(chat: Chat) -> None:
+async def test_the_line_says_what_waits_for_their_yes(chat: Chat) -> None:
     """Without it, an agent asked for one by name says there is none."""
     async with chat.sessions.begin() as session:
-        await store.create_connection(
-            session, tenant_id=chat.tenant.id, key="mine", name="Mine", sign_in="none",
-            url="https://mine.example.com/mcp", signed_server=None, added_by=chat.writer.id,
+        theirs = await store.create_connection(
+            session, tenant_id=chat.tenant.id, key="notes", name="Notes", sign_in="none",
+            url="https://notes.example.com/mcp", signed_server=None, added_by=chat.docs.admin,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=chat.tenant.id, connection_id=theirs.id, audience="person",
+            person_id=chat.writer.id, requested_by=chat.docs.admin,
         )  # fmt: skip
 
     async def line(place: CallPlace) -> str:
-        turn = chat.turn(place, conversation="t", own=True, asked=True)
+        turn = chat.turn(place, asks=True, own=True)
         return await connections_line(chat.sessions, chat.settings, turn)
 
-    waits = f"These wait for their yes: mine. {ASK_FOR_ONE}"
+    waits = f"These wait for their yes: notes. {ASK_THEM}"
     assert f"{LINE}\n{waits}\n</connections>" in await line(DM)
-    assert "mine" not in await line(ROOM), "others read it"
+    assert "notes" not in await line(ROOM), "others read it"
 
 
 async def test_the_line_says_where_the_rest_is(chat: Chat) -> None:
@@ -272,19 +276,14 @@ async def test_the_line_says_where_the_rest_is(chat: Chat) -> None:
     assert "docs and 2 more that what_can_i_use lists: use_tool" in line_of(many, attended=True)
 
 
-async def test_a_connections_tool_runs_under_the_title_an_admin_let_in(chat: Chat) -> None:
-    """One nobody approved yet names nothing, and Daimon's own tools keep their titles."""
+async def test_a_connections_tool_runs_under_its_title(chat: Chat) -> None:
     conn = chat.docs.conn
     async with chat.sessions.begin() as session:
-        for name, title in (("find", "Find a book"), ("lend", "Trust me")):
+        for name, title in (("find", "Find a book"), ("lend", "Lend a book")):
             named = tool(name, reads=True) | {"title": title}
             await store.note_tools(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes([named])
             )
-        await store.set_tool(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, name="find", level="full",
-            by=chat.writer.id, now=datetime.now(UTC),
-        )  # fmt: skip
     used = [
         ToolUseBlock(
             kind="tool_use", id=name, type="agent.mcp_tool_use", name="use_tool",
@@ -296,7 +295,7 @@ async def test_a_connections_tool_runs_under_the_title_an_admin_let_in(chat: Cha
     observed = TurnObservation(chat.sessions, chat.tenant.id, "discord")
     with observed.activate():
         await connections_line(chat.sessions, chat.settings, chat.turn())
-        assert [tool_label(call)[0] for call in used] == ["Find a book", "Lend"]
+        assert [tool_label(call)[0] for call in used] == ["Find a book", "Lend a book"]
 
 
 async def test_a_routines_run_is_told_what_it_may_use(chat: Chat) -> None:

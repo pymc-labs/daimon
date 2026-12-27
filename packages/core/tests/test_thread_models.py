@@ -10,9 +10,10 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from anthropic.types.beta import BetaManagedAgentsModelConfig
+from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core._models import ThreadModelSetting
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.model_presets import OPUS_FAST, ModelSelection
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_models import (
     get_thread_effort,
@@ -27,10 +28,12 @@ from daimon.core.thread_models import (
     choose_thread_model,
     conversation_key,
     describe_thread_model,
+    keep_effort,
     may_choose_thread_model,
     model_efforts,
     resolve_choice,
     sent_effort,
+    with_model_override,
 )
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_tenant
@@ -254,6 +257,43 @@ _EFFORT_AGENT = _AGENT.model_copy(
         )
     }
 )
+
+
+#: As Managed Agents answers: an object, with the model's default when none was sent.
+_ECHOED_EFFORT = ma_agent(id="ag_1", name="daimon").model_copy(
+    update={
+        "model": BetaManagedAgentsModelConfig.model_validate(
+            {"id": "claude-sonnet-5-5", "speed": "standard", "effort": {"type": "high"}}
+        )
+    }
+)
+
+
+def test_a_picked_model_runs_at_the_effort_managed_agents_says_the_agent_has() -> None:
+    assert sent_effort(_ECHOED_EFFORT, "claude-sonnet-5-6", None) == "high"
+    picked = with_model_override(_ECHOED_EFFORT, "claude-sonnet-5-6")
+    assert (picked.model.model_extra or {}).get("effort") == "high"
+
+
+@pytest.mark.parametrize("agent", [_EFFORT_AGENT, _ECHOED_EFFORT], ids=["text", "object"])
+@pytest.mark.parametrize(
+    ("model", "sent"),
+    [
+        ("claude-sonnet-5-6", {"id": "claude-sonnet-5-6", "effort": "high"}),
+        ({"id": "claude-sonnet-5-6"}, {"id": "claude-sonnet-5-6", "effort": "high"}),
+        (
+            {"id": "claude-sonnet-5-6", "effort": "low"},
+            {"id": "claude-sonnet-5-6", "effort": "low"},
+        ),
+        ("claude-haiku-4-5", "claude-haiku-4-5"),
+        (OPUS_FAST, {"id": "claude-opus-5-5", "speed": "fast", "effort": "high"}),
+    ],
+    ids=["id", "config", "names its own", "takes none", "fast"],
+)
+def test_changing_an_agents_model_keeps_its_effort(
+    agent: BetaManagedAgentsAgent, model: ModelSelection, sent: ModelSelection
+) -> None:
+    assert keep_effort(agent, model) == sent
 
 
 async def _applied(

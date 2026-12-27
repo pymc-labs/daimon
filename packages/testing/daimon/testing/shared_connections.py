@@ -19,7 +19,7 @@ from daimon.core.connections.deps import build
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import connection_consents, connection_moves
+from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
@@ -28,7 +28,7 @@ from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -46,8 +46,6 @@ WAYS = (
 )  # fmt: skip
 _ASKS, _NOBODY, _BY_NAME = "needs_make_change", "nobody_here", "needs_own_name"
 _CODES: dict[tuple[store.Level | None, store.ToolKind], list[str]] = {
-    (None, "read"): ["tool_waiting"] * 10,
-    (None, "change"): ["tool_waiting"] * 10,
     ("none", "read"): ["tool_off"] * 10,
     ("none", "change"): ["tool_off"] * 10,
     ("ask", "read"): [
@@ -61,6 +59,8 @@ _CODES: dict[tuple[store.Level | None, store.ToolKind], list[str]] = {
         "ran", _BY_NAME, "ran", "ran", "ran", "ran", "ran", "ran", "ran", _NOBODY,
     ],
 }  # fmt: skip
+# With no level of an admin's, a read has full access and a change asks first.
+_CODES[None, "read"], _CODES[None, "change"] = _CODES["full", "read"], _CODES["ask", "change"]
 LEVEL_TABLE = {tool: dict(zip(WAYS, codes, strict=True)) for tool, codes in _CODES.items()}
 
 
@@ -86,7 +86,7 @@ async def share_with_an_unread_space(sessions: Sessions, conn: store.ConnectionR
         )  # fmt: skip
         await store.add_share(
             session, tenant_id=tenant_id, connection_id=conn.id, audience="space",
-            space_id=named_space_id(tenant_id, "north"), state="approved", requested_by=None,
+            space_id=named_space_id(tenant_id, "north"), requested_by=None,
         )  # fmt: skip
 
 
@@ -105,47 +105,6 @@ def moved_row(**given: Any) -> connection_moves.MoveRow:  # noqa: ANN401 - MoveR
         "moved_at": datetime(2030, 1, 1, tzinfo=UTC),
     }
     return connection_moves.MoveRow.model_validate(fields | given)
-
-
-@dataclass(frozen=True)
-class PrivateYeses:
-    """A workspace where two people, neither an admin, said yes to a connection for their private
-    chats with one agent: for the tests of whose yes a change of the agent ends."""
-
-    sessions: Sessions
-    tenant_id: uuid.UUID
-    sender: uuid.UUID
-    other: uuid.UUID
-
-    async def standing(self) -> set[uuid.UUID]:
-        async with self.sessions() as session:
-            return await connection_consents.list_people(session, tenant_id=self.tenant_id)
-
-
-async def seed_private_yeses(sessions: Sessions, agent_id: str) -> PrivateYeses:
-    async with sessions.begin() as session:
-        tenant = await make_tenant(session)
-        sender, other = (
-            (await make_account(session, tenant=tenant)).id,
-            (await make_account(session, tenant=tenant)).id,
-        )
-        conn = await store.create_connection(
-            session,
-            tenant_id=tenant.id,
-            key="docs",
-            name="Docs",
-            url="https://docs.example.com/mcp",
-            sign_in="none",
-            signed_server=None,
-            added_by=None,
-            approve_until=datetime.now(UTC),
-        )
-        for person in (sender, other):
-            key = connection_consents.private_key(
-                tenant_id=tenant.id, account_id=person, agent_id=agent_id
-            )
-            await connection_consents.allow(session, key, conn.id)
-    return PrivateYeses(sessions, tenant.id, sender, other)
 
 
 @dataclass
@@ -183,14 +142,13 @@ async def _public(_host: str, _port: int) -> str:
 
 @dataclass
 class SharedConnection:
-    """A connection everyone has, whose tools an admin approved as listed."""
+    """A connection everyone has, which an admin lets in without a question."""
 
     sessions: Sessions
     deps: CallDeps
     conn: store.ConnectionRow
     server: FakeServer
     admin: uuid.UUID
-    changes: store.Level
 
     @property
     def _ids(self) -> dict[str, uuid.UUID]:
@@ -198,47 +156,23 @@ class SharedConnection:
 
     async def pause(self) -> None:
         async with self.sessions.begin() as session:
-            await store.set_paused(session, **self._ids, paused=True)
+            await store.set_paused(session, **self._ids, paused=True, by=self.admin)
 
     async def reword(self) -> None:
-        """The server words its tools anew, so each waits for an admin again."""
+        """The server words its tools anew."""
         self.server.tools = [t | {"description": "Now different"} for t in self.server.tools]
         async with self.sessions.begin() as session:
             await review.note_listing(session, self.conn, self.server.tools)
 
-    async def approve(self) -> None:
-        """An admin approves the tools as the server lists them now, each at its usual level."""
-        async with self.sessions.begin() as session:
-            await _approve(session, self.conn, self.server, self.admin, self.changes)
-
     async def set_level(self, name: str, level: store.Level) -> None:
         async with self.sessions.begin() as session:
-            await store.set_tool(
-                session, tenant_id=self.conn.tenant_id, connection_id=self.conn.id, name=name,
-                level=level, by=self.admin, now=datetime.now(UTC),
-            )  # fmt: skip
+            await store.set_level(session, **self._ids, name=name, level=level)
 
     async def records(self) -> list[tuple[str, str]]:
         """Each recorded use: `connection/tool` and how it ended."""
         async with self.sessions() as session:
             events = await list_events(session, tenant_id=self.conn.tenant_id)
         return [(e.tool_name, e.reason) for e in events if e.operation == "connection_call"]
-
-
-async def _approve(
-    session: AsyncSession,
-    conn: store.ConnectionRow,
-    server: FakeServer,
-    admin: uuid.UUID,
-    changes: store.Level,
-) -> None:
-    await review.note_listing(session, conn, server.tools)
-    for listed in server.tools:
-        reads = listed.get("annotations", {}).get("readOnlyHint")
-        await store.set_tool(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, name=str(listed["name"]),
-            level="full" if reads else changes, by=admin, now=datetime.now(UTC),
-        )  # fmt: skip
 
 
 async def share_connection(
@@ -251,9 +185,11 @@ async def share_connection(
     url: str = "https://docs.example.com/mcp",
     changes: store.Level = "ask",
     key: str | None = "shared-key",
+    preapproved: bool = True,
 ) -> SharedConnection:
     """A connection on `server`, with connections on, that everyone in the workspace has:
-    its reads with full access, its changes at the level `changes`."""
+    its reads with full access, its changes at the level `changes`. Without `preapproved` each
+    person but its admin is asked first."""
     fernet = make_fernet()
     client = build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
@@ -270,15 +206,19 @@ async def share_connection(
         conn = await store.create_connection(
             session, tenant_id=tenant_id, key=name, name=name.title(), url=url,
             sign_in="none" if key is None else "key", signed_server=None, added_by=admin,
+            preapproved=preapproved,
         )  # fmt: skip
         ids: dict[str, uuid.UUID] = {"tenant_id": tenant_id, "connection_id": conn.id}
         if key is not None:
             await store.set_key(session, **ids, ciphertext=encrypt_token(fernet, key))
         await store.add_share(
             session, tenant_id=tenant_id, connection_id=conn.id, audience="everyone",
-            state="approved", requested_by=admin,
+            requested_by=admin,
         )  # fmt: skip
-        await _approve(session, conn, server, admin, changes)
+        await review.note_listing(session, conn, server.tools)
+        for listed in server.tools:
+            if not listed.get("annotations", {}).get("readOnlyHint"):
+                await store.set_level(session, **ids, name=str(listed["name"]), level=changes)
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
-    return SharedConnection(sessions, deps, found, server, admin, changes)
+    return SharedConnection(sessions, deps, found, server, admin)

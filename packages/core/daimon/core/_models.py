@@ -3609,8 +3609,6 @@ class TaskContinuation(Base):
     id: Mapped[UuidPk]
     tenant_id: Mapped[TenantFK]
     attended: Mapped[FalseFlag]
-    # A timer its person's own turn set: only then may it use their own sign-in.
-    own_turn: Mapped[FalseFlag]
     platform: Mapped[str]
     parent_channel_id: Mapped[str]
     thread_id: Mapped[str]
@@ -8883,11 +8881,11 @@ class Connection(Base):
     `signed` connection uses, and `daimon.core.connections.declared` copies what that entry
     says: `answers_per_person` (its answers depend on who asks), `kept_to_spaces` (its shares
     are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
-    more, so nobody reaches it). `reviewed` is set once an admin decided a tool of
-    it or it was first shared: a later share approves no tool. `outside` lets it be used where
-    people from outside read. `approve_until` is set on one made from a server agents already had,
-    until its first good listing: its tools are approved as they are up to that time and wait for
-    an admin after it. Erasure only clears who added it."""
+    more, so nobody reaches it). `preapproved` leaves out the question at a person's first use.
+    `paused_by` is whoever paused it, who may resume it. `outside` lets it be used where people
+    from outside read. `approve_until` is set on one made from a server agents already had,
+    until its first good listing: its tools keep what they could do up to that time. Erasure only
+    clears who added and who paused it."""
 
     __tablename__ = "connections"
     __table_args__ = (
@@ -8895,7 +8893,6 @@ class Connection(Base):
         UniqueConstraint("tenant_id", "signed_server", name="uq_connections_signed_server"),
         CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("sign_in", ("none", "key", "person", "signed"), "connections"),
-        _one_of("skills", ("review", "free"), "connections"),
         CheckConstraint(
             "sign_in != 'signed' OR signed_server IS NOT NULL",
             name="ck_connections_signed_server",
@@ -8910,9 +8907,9 @@ class Connection(Base):
     sign_in: Mapped[str]
     signed_server: Mapped[str | None]
     key_ciphertext: Mapped[bytes | None]
-    skills: Mapped[str] = mapped_column(server_default="review")
     paused: Mapped[FalseFlag]
-    reviewed: Mapped[FalseFlag]
+    paused_by: Mapped[AccountSetNull]
+    preapproved: Mapped[FalseFlag]
     outside: Mapped[FalseFlag]
     answers_per_person: Mapped[FalseFlag]
     kept_to_spaces: Mapped[FalseFlag]
@@ -8923,11 +8920,10 @@ class Connection(Base):
 
 
 class ConnectionShare(Base):
-    """Who may reach a connection, or an agent: everyone, one person or a Space. A share
-    waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
-    agent, not a column of any table. A share to a Space that no longer exists grants
-    nothing, until a Space of that name returns. `told_at` and `retry_at` are unused. Erasure,
-    and leaving the workspace, delete the shares made to a person."""
+    """Who may reach a connection, or an agent: everyone, one person or a Space.
+    `agent_id` is the hub's derived id for an agent, not a column of any table. A share to a
+    Space that no longer exists grants nothing, until a Space of that name returns. Erasure, and
+    leaving the workspace, delete the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
@@ -8940,12 +8936,11 @@ class ConnectionShare(Base):
             name="uq_connection_shares_target",
             postgresql_nulls_not_distinct=True,
         ),
-        Index("ix_connection_shares_state", "tenant_id", "state"),
+        Index("ix_connection_shares_tenant", "tenant_id"),
         CheckConstraint(
             "num_nonnulls(connection_id, agent_id) = 1", name="ck_connection_shares_subject"
         ),
         _one_of("audience", ("person", "everyone", "space"), "connection_shares"),
-        _one_of("state", ("pending", "approved"), "connection_shares"),
         CheckConstraint(
             "(audience = 'person') = (person_id IS NOT NULL)"
             " AND (audience = 'space') = (audience_space_id IS NOT NULL)",
@@ -8965,24 +8960,18 @@ class ConnectionShare(Base):
     )
     # Named apart from `space_id` so the Spaces migration's agent-and-Space keying skips it.
     space_id: Mapped[uuid.UUID | None] = mapped_column("audience_space_id")
-    state: Mapped[str] = mapped_column(server_default="pending")
     requested_by: Mapped[AccountSetNull]
-    decided_by: Mapped[AccountSetNull]
-    decided_at: Mapped[datetime | None]
-    told_at: Mapped[datetime | None]
-    retry_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
 
 
 class ConnectionTool(Base):
-    """One wording of a tool a connection lists, as an admin reviews it. `digest` hashes its
-    name, description and input schema: each wording is reviewed once, and a new one waits.
-    `kind` is what the server's own mark says, else its name. `level` is what the admin decided:
-    no access, ask first or full access; empty while it waits for one."""
+    """A tool a connection lists, as its server words it now. `kind` is what the server's own mark
+    says, else its name. `level` is what an admin set for the name: no access, ask first or full
+    access; empty for the default, which a new wording never changes."""
 
     __tablename__ = "connection_tools"
     __table_args__ = (
-        PrimaryKeyConstraint("connection_id", "name", "digest", name="pk_connection_tools"),
+        PrimaryKeyConstraint("connection_id", "name", name="pk_connection_tools"),
         _one_of("kind", ("read", "change"), "connection_tools"),
         _one_of("level", ("none", "ask", "full"), "connection_tools", nullable=True),
     )
@@ -8992,101 +8981,33 @@ class ConnectionTool(Base):
         ForeignKey("connections.id", ondelete="CASCADE")
     )
     name: Mapped[str]
-    digest: Mapped[str]
     kind: Mapped[str]
     level: Mapped[str | None]
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
-    reviewed_by: Mapped[AccountSetNull]
-    reviewed_at: Mapped[datetime | None]
     noted_at: Mapped[TsNow]
 
 
-class ConnectionSkill(Base):
-    """A skill a connection lists, with its manifest digest; a new digest sends it back to
-    `waiting` until an admin approves it, and moves `noted_at`."""
+class ConnectionApproval(Base):
+    """A person's yes to using a connection somebody else added, given at their first use of it.
+    It counts in every place until they stop it. The person's erasure deletes theirs."""
 
-    __tablename__ = "connection_skills"
+    __tablename__ = "connection_approvals"
     __table_args__ = (
-        PrimaryKeyConstraint("connection_id", "uri", name="pk_connection_skills"),
-        _one_of("state", ("waiting", "approved"), "connection_skills"),
+        PrimaryKeyConstraint("connection_id", "account_id", name="pk_connection_approvals"),
     )
 
-    tenant_id: Mapped[TenantFK]
     connection_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connections.id", ondelete="CASCADE")
     )
-    uri: Mapped[str]
-    name: Mapped[str]
-    digest: Mapped[str]
-    state: Mapped[str] = mapped_column(server_default="waiting")
-    noted_at: Mapped[TsNow]
-
-
-class ConnectionRequest(Base):
-    """A decision an admin is asked to make about a connection: a share, new tools or
-    new skills. `requested_by` is NULL when Daimon raised it (tools,
-    skills). At most one is open per connection, kind and share. A declined share request keeps
-    its row with `share_id` cleared, so the requester is still told. `retry_at` holds back a card
-    or an answer that could not go out yet; `no_admin_at` is unused. Erasure deletes the
-    account's open requests and clears the chat user id from the rest."""
-
-    __tablename__ = "connection_requests"
-    __table_args__ = (
-        Index(
-            "uq_connection_requests_open",
-            "connection_id",
-            "kind",
-            "share_id",
-            unique=True,
-            postgresql_where=text("state = 'open'"),
-            postgresql_nulls_not_distinct=True,
-        ),
-        Index("ix_connection_requests_state", "tenant_id", "state"),
-        _one_of("kind", ("share", "tools", "skills"), "connection_requests"),
-        _one_of("state", ("open", "approved", "declined"), "connection_requests"),
-        CheckConstraint(
-            "(kind = 'share' OR share_id IS NULL)"
-            " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
-            " AND (kind = 'share' OR connection_id IS NOT NULL)",
-            name="ck_connection_requests_subject",
-        ),
-    )
-
-    id: Mapped[UuidPk]
+    account_id: Mapped[AccountFK]
     tenant_id: Mapped[TenantFK]
-    kind: Mapped[str]
-    connection_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("connections.id", ondelete="CASCADE")
-    )
-    share_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("connection_shares.id", ondelete="CASCADE")
-    )
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
-    requested_by: Mapped[AccountSetNull]
-    requester_platform: Mapped[str | None]
-    requester_platform_user_id: Mapped[str | None]
-    state: Mapped[str] = mapped_column(server_default="open")
-    decided_by: Mapped[AccountSetNull]
-    decided_at: Mapped[datetime | None]
-    carded_at: Mapped[datetime | None]
-    told_at: Mapped[datetime | None]
-    retry_at: Mapped[datetime | None]
-    no_admin_at: Mapped[datetime | None]
-    created_at: Mapped[TsNow]
-
-
-#: Where a yes holds: one conversation, a task or channel it stands for, or every private chat.
-CONSENT_PLACES: Final = ("conversation", "routine", "watch", "workflow", "channel", "private")
+    approved_at: Mapped[TsNow]
 
 
 class ConnectionConsent(Base):
-    """A person's yes to an agent using their connections in one place, at `allowed_at`.
-    `agent_id` is the Managed Agents id; `connection_id` is the one connection it covers. `kind`
-    and `place_id` name the place: a conversation (`platform` and the turn's session thread), a
-    routine, a watch, a workflow (their ids), a channel (`platform` and its id), or `private`,
-    all of the person's private chats with the agent (no platform and no id). A conversation's
-    yes lasts a day, the others stand. Only a channel's may have no person: it covers people
-    from outside. The person's erasure deletes theirs."""
+    """A channel people from outside read where the move let an agent go on using a connection.
+    `agent_id` is the Managed Agents id, `place_id` the channel's id on `platform`. With no person
+    it covers people from outside. The person's erasure deletes theirs."""
 
     __tablename__ = "connection_consents"
     __table_args__ = (
@@ -9095,22 +9016,10 @@ class ConnectionConsent(Base):
             "account_id",
             "agent_id",
             "connection_id",
-            "kind",
             "platform",
             "place_id",
             name="uq_connection_consents_place",
             postgresql_nulls_not_distinct=True,
-        ),
-        _one_of("kind", CONSENT_PLACES, "connection_consents"),
-        CheckConstraint(
-            "account_id IS NOT NULL OR kind = 'channel'", name="ck_connection_consents_person"
-        ),
-        CheckConstraint(
-            "(kind IN ('conversation', 'channel')) = (platform <> '')",
-            name="ck_connection_consents_platform",
-        ),
-        CheckConstraint(
-            "(kind = 'private') = (place_id = '')", name="ck_connection_consents_place"
         ),
     )
 
@@ -9123,15 +9032,14 @@ class ConnectionConsent(Base):
     connection_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connections.id", ondelete="CASCADE")
     )
-    kind: Mapped[str]
-    platform: Mapped[str] = mapped_column(server_default="")
+    platform: Mapped[str]
     place_id: Mapped[str]
     allowed_at: Mapped[TsNow]
 
 
-#: The private messages a person may choose to get. Admins pick who gets the first four; the last
-#: two reach the person they are about unless that person turned them off.
-MESSAGE_KINDS: Final = ("share", "review", "ownerless", "publish", "answers", "routines")
+#: The private messages a person may choose to get. Admins pick who gets the first two; the last
+#: reaches the person it is about unless that person turned it off.
+MESSAGE_KINDS: Final = ("ownerless", "publish", "routines")
 
 
 class MessageChoice(Base):
@@ -9197,8 +9105,8 @@ RUN_ASK_STATES: Final = ("pending", "allowed", "declined", "failed")
 class ConnectionRunAsk(Base):
     """A routine, watch or workflow that was refused a connection for want of its owner's yes
     (`pending`: the owner is asked once), that its owner allowed (`allowed`), whose owner said
-    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner is
-    told once). `carded_at` is when that message was claimed; the row outlives its owner's
+    not now (`declined`), or that has nobody to say it (`failed`: the picked admins are told
+    once). `carded_at` is when that message was claimed; the row outlives its owner's
     account, which leaves `account_id` empty. It ends with the task or the connection."""
 
     __tablename__ = "connection_run_asks"

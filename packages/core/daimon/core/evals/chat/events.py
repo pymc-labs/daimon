@@ -54,9 +54,12 @@ class ChatLog:
 def confirmation_card(card_id: str, prompt: ConfirmationPrompt) -> NeutralCard:
     """A confirmation card as the platforms render it while it waits for a press."""
     card = build_confirmation_card(prompt, state="pending", token=card_id)
+    yes, no = prompt.answers
     buttons = [
-        CardButton(id="approve", label="Approve", style="primary", action="approve"),
-        CardButton(id="deny", label="Deny", style="danger", action="deny"),
+        CardButton(id="approve", label=yes, style="primary", action="approve"),
+        CardButton(
+            id="deny", label=no, style="secondary" if prompt.buttons else "danger", action="deny"
+        ),
     ]
     if prompt.tool_rules_enabled:
         buttons.append(CardButton(id="always", label="Always allow", action="always"))

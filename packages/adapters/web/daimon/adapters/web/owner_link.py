@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from daimon.adapters.web.audit import audit
 from daimon.adapters.web.invites import issue_link, link_url
 from daimon.core.config import Settings
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_invites
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -101,6 +101,7 @@ async def owner_link(settings: Settings, argv: list[str]) -> str:
             crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
             allow_plaintext=settings.crypto.allow_plaintext,
         )
+        await ensure_database_migrated(factory)
         now = datetime.now(UTC)
         if args.revoke:
             revoked = await revoke_owner_links(factory, tenant_id=tenant_id, now=now)

@@ -48,7 +48,6 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools.agent_chat import session_setup
 from daimon.adapters.mcp.tools.connection_use import look
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note
-from daimon.core.connections.agent_use import NOT_YOURS_ALONE
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.door_selection import door_declaration
@@ -165,13 +164,11 @@ def register_agent_company_data_tools(
         stamp = (session.metadata or {}).get(MA_METADATA_KEY_PRIVATE_DM)
         if stamp != private_person_stamp(auth.account_id):
             # A new conversation helps only where the connections would answer in it.
-            found_now = await _looked(auth)
-            mine, targets = _targets(auth, found_now, None)
-            if targets:
+            if _targets(auth, await _looked(auth), None)[1]:
                 note("refused", "new_conversation")
                 raise ToolError(NEW_CONVERSATION)
             note("refused", "connection")
-            raise ToolError(_no_connection(found_now if mine else None))
+            raise ToolError(refusal_answer("connection")[1])
         driver = AgentChatDriver(
             auth.tenant_id,
             auth.account_id,
@@ -203,12 +200,6 @@ def register_agent_company_data_tools(
         ]
         return mine, [target for target in mine if target.registration.name in names]
 
-    def _no_connection(found: Found | None) -> str:
-        """Why no company data is reachable, in the connections' own words where they say."""
-        if found is not None and found.missing == NOT_YOURS_ALONE:
-            return NOT_YOURS_ALONE
-        return refusal_answer("connection")[1]
-
     async def _setup(
         ctx: Context, driver: AgentChatDriver, target: PersonalRegistration, agent_id: str
     ) -> str:
@@ -234,8 +225,7 @@ def register_agent_company_data_tools(
         auth: AuthIdentity, driver: AgentChatDriver, server: str | None
     ) -> PersonalRegistration:
         """The server the agent may use for this person now, through its connection."""
-        found = await _looked(auth)
-        mine, targets = _targets(auth, found, server)
+        mine, targets = _targets(auth, await _looked(auth), server)
         if len(targets) > 1:
             note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))
@@ -248,7 +238,7 @@ def register_agent_company_data_tools(
                 # Giving the agent the server back must not bring a permission back.
                 await files.agent_gone(driver, target)
             note("refused", "connection")
-            raise ToolError(_no_connection(found if mine else None))
+            raise ToolError(refusal_answer("connection")[1])
         return targets[0]
 
     async def _requester(

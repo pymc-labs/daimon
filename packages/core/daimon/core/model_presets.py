@@ -3,9 +3,11 @@
 from collections.abc import Mapping
 from typing import Literal, Required, cast
 
+from pydantic import ConfigDict, with_config
 from typing_extensions import TypedDict
 
 
+@with_config(ConfigDict(extra="forbid"))
 class ModelConfig(TypedDict, total=False):
     id: Required[str]
     speed: Literal["standard", "fast"] | None

@@ -32,7 +32,8 @@ class AgentServer:
     """One server, under the agent's name for it. `connection` is the connection of the person
     it works for, None for a server in the agent's definition. `tools` says for each
     tool known by name whether it is on, `others` whether the rest are. `listed` is each tool of
-    a connection that is on, as its server last listed it."""
+    a connection that is on, as its server last listed it. Of one that `needs_yes` nothing is on
+    until the person allows it."""
 
     name: str
     address: str
@@ -42,6 +43,7 @@ class AgentServer:
     listed: tuple[review.Listed, ...] = ()
     called: Mapping[str, str] = field(default_factory=dict[str, str])
     """The name some agents (by Managed Agents id) have for a connection instead."""
+    needs_yes: bool = False
 
     def allows(self, tool: str) -> bool:
         return self.tools.get(tool, self.others)
@@ -107,6 +109,7 @@ async def reached_by(
                 False,
                 tuple(row.snapshot for row in on),
                 called[conn.id],
+                reach.needs_yes,
             )
         )
     return found

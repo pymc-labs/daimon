@@ -174,6 +174,13 @@ class ConfirmationPrompt(BaseModel):
     # upload, a file in a notebook) or opens a page beyond the team: never
     # answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
+    # What the two buttons say, yes first, where not the usual words.
+    buttons: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @property
+    def answers(self) -> tuple[str, str]:
+        """What the two buttons say on every platform, yes first."""
+        return self.buttons or ("Confirm" if self.admin else "Approve", "Deny")
 
     @model_validator(mode="after")
     def _aware_expiry(self) -> ConfirmationPrompt:
@@ -259,12 +266,13 @@ class ConnectionCard:
     """What a card about connections says of Daimon's own facts, read from the database and
     never from the call: `title` asks, `note` says all that the press sets off or whose access
     is used, `denied` is the answered card's line. `values` is for a call whose own values
-    matter too: they are added when the card is made."""
+    matter too: they are added when the card is made. `buttons` are its own words for yes and no."""
 
     title: str
     note: str
     denied: str
     values: bool = False
+    buttons: tuple[str, str] | None = None
 
 
 #: The most a change's values may take on its card, as `exact_json` writes them. They fit both
@@ -1059,6 +1067,7 @@ def prompt_for_tool_call(
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,
+        buttons=None if connection_card is None else connection_card.buttons,
     )
 
 

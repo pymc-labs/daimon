@@ -94,7 +94,7 @@ QA_LANE_ENVIRONMENT = "lane-preview"
 METADATA_PROJECT_URL = "http://metadata.google.internal/computeMetadata/v1/project/project-id"
 #: Labels of the Confirm card's answer buttons. "Always allow" is left out: it
 #: saves a lasting rule, which a test must never install.
-BUTTONS = frozenset({"Confirm", "Approve", "Deny"})
+BUTTONS = frozenset({"Confirm", "Approve", "Deny", "Use it", "Not now"})
 #: Longest a click's handler may run before the operator gets a reply.
 HANDLER_TIMEOUT_S = 30.0
 REQUEST_LIMIT = 16 * 1024

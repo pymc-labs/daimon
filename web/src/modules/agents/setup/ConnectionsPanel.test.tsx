@@ -17,14 +17,14 @@ vi.mock("@/lib/hooks", async (importOriginal) => ({ ...(await importOriginal<typ
 const agent = { id: "ag_w", nodes: [] } as unknown as Agent
 const schema = {
   key: "agent_connections", name: "Connections for this agent", category: "capabilities", categoryName: "Capabilities",
-  values: [{ value: "on", label: "On" }, { value: "ask", label: "Ask first" }, { value: "off", label: "Blocked" }],
-  default: "ask", tiers: ["agent"], lockable: [], platforms: [], threadAnyone: false, native: false, doc: "",
+  values: [{ value: "on", label: "On" }, { value: "off", label: "Off" }],
+  default: "on", tiers: ["agent"], lockable: [], platforms: [], threadAnyone: false, native: false, doc: "",
 }
 const view = (value: string, extra: object = {}) => ({
   key: "agent_connections", tiers: [{ tier: "agent", value: "default", locked: false, text: "default" }], value, source: "default", locked: false, unavailable: null, summary: value, ...extra,
 })
-const serve = (value: string, serverAdmin: boolean, extra: object = {}) =>
-  vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [schema] : { platform: "discord", features: [view(value, extra)], server_admin: serverAdmin }) as never)
+const serve = (value: string, extra: object = {}) =>
+  vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [schema] : { platform: "discord", features: [view(value, extra)] }) as never)
 const show = (ro = false) => {
   const select = vi.fn()
   render(
@@ -41,55 +41,41 @@ beforeEach(() => {
 })
 
 describe("ConnectionsPanel", () => {
-  it("offers all three to a server admin and saves the pick at the agent", async () => {
-    serve("ask", true)
-    vi.mocked(api.put).mockResolvedValue(view("on"))
+  it("has one switch, with one line, and saves it at the agent", async () => {
+    serve("on")
+    vi.mocked(api.put).mockResolvedValue(view("off"))
     show()
-    expect(await screen.findByRole("radio", { name: "Ask first" })).toBeChecked()
-    await userEvent.click(screen.getByRole("radio", { name: "On" }))
-    expect(api.put).toHaveBeenCalledWith("/api/features?agent=ag_w", { key: "agent_connections", tier: "agent", value: "on", locked: false, expected: "default" })
-    expect(await screen.findByText("Saved as On")).toBeInTheDocument()
+    const on = await screen.findByRole("switch", { name: "Connections" })
+    expect(on).toBeChecked()
+    expect(screen.getByText("The agent can use what the person asking can use.")).toBeInTheDocument()
+    await userEvent.click(on)
+    expect(api.put).toHaveBeenCalledWith("/api/features?agent=ag_w", { key: "agent_connections", tier: "agent", value: "off", locked: false, expected: "default" })
   })
 
-  it("does not offer On to someone who may not pick it", async () => {
-    serve("ask", false)
+  it("shows the refusal beside the switch", async () => {
+    serve("on")
+    vi.mocked(api.put).mockRejectedValue(new ApiError(403, "You cannot change this. Ask a server admin."))
     show()
-    expect(await screen.findByRole("radio", { name: "Ask first" })).toBeInTheDocument()
-    expect(screen.getByRole("radio", { name: "Blocked" })).toBeInTheDocument()
-    expect(screen.queryByRole("radio", { name: "On" })).toBeNull()
-  })
-
-  it("shows an On that was set, without letting a non-admin pick it again", async () => {
-    serve("on", false)
-    show()
-    expect(await screen.findByRole("radio", { name: "On" })).toBeDisabled()
-  })
-
-  it("names who can help when the save is refused", async () => {
-    serve("ask", true)
-    vi.mocked(api.put).mockRejectedValue(new ApiError(403, "Only a server admin can set Connections for this agent to On. Ask a server admin."))
-    show()
-    await userEvent.click(await screen.findByRole("radio", { name: "On" }))
+    await userEvent.click(await screen.findByRole("switch", { name: "Connections" }))
     expect(await screen.findByRole("alert")).toHaveTextContent("Ask a server admin.")
-    expect(screen.getByRole("radio", { name: "Ask first" })).toBeChecked()
   })
 
-  it("shows the value only to a viewer, and the reason when the feature is off", async () => {
-    serve("off", true)
+  it("shows the value only to a viewer", async () => {
+    serve("off")
     show(true)
-    expect(await screen.findByText("Blocked")).toBeInTheDocument()
-    expect(screen.queryByRole("radio")).toBeNull()
+    expect(await screen.findByText("Off")).toBeInTheDocument()
+    expect(screen.queryByRole("switch")).toBeNull()
   })
 
   it("says when connections are not available", async () => {
-    serve("ask", true, { unavailable: "Connections are off. Ask a server admin." })
+    serve("on", { unavailable: "Connections are off. Ask a server admin." })
     show()
     expect(await screen.findByText("Connections are off. Ask a server admin.")).toBeInTheDocument()
-    expect(screen.queryByRole("radio")).toBeNull()
+    expect(screen.queryByRole("switch")).toBeNull()
   })
 
   it("links to the Connections page and the tool rules", async () => {
-    serve("ask", true)
+    serve("on")
     const select = show()
     expect(await screen.findByRole("link", { name: "Connections page" })).toHaveAttribute("href", "/integrations/connections")
     await userEvent.click(screen.getByRole("button", { name: "Tool rules" }))

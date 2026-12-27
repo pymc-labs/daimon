@@ -20,7 +20,7 @@ from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.dm_debounce import DmBursts
 from daimon.core.github_credentials import build_multifernet
@@ -205,6 +205,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
         allow_plaintext=settings.crypto.allow_plaintext,
     )
+    await ensure_database_migrated(sm)
     deployment_default = parse_deployment_default(settings.defaults_root)
     # Reuse one resolver cache across turns for the adapter process.
     # ID mappings and full-resource entries retain the shared resolver owner's

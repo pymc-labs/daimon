@@ -167,7 +167,12 @@ from daimon.core.connections import declared
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.connections.move_sweep import open_data_servers
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory, build_writer_engine
+from daimon.core.db import (
+    build_engine,
+    build_session_factory,
+    build_writer_engine,
+    ensure_database_migrated,
+)
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.door_registration import door_declaration_digests
 from daimon.core.errors import BootstrapError
@@ -521,6 +526,8 @@ def create_mcp_app(
 
     @asynccontextmanager
     async def audit_lifespan(_server: FastMCP) -> AsyncIterator[None]:
+        if engine is not None:
+            await ensure_database_migrated(effective_sessionmaker)
         try:
             async with (
                 runtime_health(

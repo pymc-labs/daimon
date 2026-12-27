@@ -1452,8 +1452,6 @@ _OPEN_GAPS = {
 _TAKES_SKILLS = {
     "update_agent": "attaches skills already in the library by name; no new text",
     "change_connection": "names library skills a connection may use; no new text",
-    "review_connection": "names library skills a connection may use; no new text",
-    "decide_connection_request": "names library skills a connection may use; no new text",
 }
 
 #: Register functions that need more than a runtime to run here, so their tools are not read.

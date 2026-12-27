@@ -93,7 +93,7 @@ async def _shared_with(
             )
             await connection_store.add_share(
                 session, tenant_id=tenant_id, connection_id=conn.id, audience="person",
-                person_id=principal.account_id, state="approved", requested_by=None,
+                person_id=principal.account_id, requested_by=None,
             )  # fmt: skip
 
 

@@ -1,6 +1,6 @@
 """Who reaches a connection, and which agents are shared with whom. The only rule for both.
 
-A person reaches a connection they added, and one an approved share names them for: everyone
+A person reaches a connection they added, and one a share names them for: everyone
 here, that person, or a Space they belong to. "Everyone here" is the team (`on_the_team`), so
 a guest reaches what is shared with them by name and nothing more. A paused connection stays
 in reach, so the person is told it is paused: the gate (`decide`) refuses its every use.
@@ -9,14 +9,15 @@ Where Spaces cannot say who belongs (off, or a read failed) a Space share reache
 
 Who has a connection kept to its Spaces is written in the access policy, not in a share: the
 Spaces whose entry lists its server (`list_shares`, `set_space_entry`).
-One the operator's settings name no more reaches nobody.
+One the operator's settings name no more reaches nobody. Reaching one that somebody else added
+opens it only once the person said yes (`model.needs_yes`), which every reach carries.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Final
 
@@ -25,12 +26,12 @@ from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.call_place import of_personal
 from daimon.core.channel_audience import person_standing
-from daimon.core.connections.model import Person, Reach
+from daimon.core.connections.model import Person, Reach, needs_yes
 from daimon.core.permissions import agent_permissions
 from daimon.core.place_decision import Operation, Placed, Unreadable, decide_operation
 from daimon.core.spaces import STALE, WORKSPACE, SpaceSpec
 from daimon.core.spaces import spaces_of as policy_spaces
-from daimon.core.stores import agent_owners, web_people, workspace_members
+from daimon.core.stores import agent_owners, connection_approvals, web_people, workspace_members
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -42,6 +43,7 @@ from daimon.core.stores.access_policy import (
 )
 from daimon.core.stores.connections import ConnectionRow, ShareRow
 from daimon.core.stores.identity import platform_external_ids
+from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -83,7 +85,7 @@ async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozen
     return await _spaces_now(sessions, person, now) or frozenset()
 
 
-async def on_the_team(sessions: Sessions, person: Person) -> bool:
+async def on_the_team_in(session: AsyncSession, person: Person) -> bool:
     """Whether "everyone here" includes the person: they are on the team, not a guest.
 
     Not an account from another organisation (`foreign_home_id`, recorded once Slack or Teams
@@ -92,62 +94,67 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
     one now (`person_standing`); a standing nobody can read counts as no. On Slack and Teams
     the member list must say the person is not a guest (Slack's single-channel guests
     included): not listed, or not recorded, counts as no."""
-    async with sessions() as session:
-        tenant_id, account_id = person.tenant_id, person.account_id
-        if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
-            return False
-        visitor = await web_people.get_person_for_account(
-            session, tenant_id=tenant_id, account_id=account_id
-        )
-        if visitor is not None and visitor.kind == "visitor":
-            return False
-        tenant = await get_tenant(session, tenant_id)
-        if tenant is None:
-            return False
-        if tenant.platform in ("slack", "teams"):
-            users = await platform_external_ids(
-                session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[account_id]
-            )
-            user_id = users.get(account_id)
-            guest = (
-                None
-                if user_id is None
-                else await workspace_members.member_is_guest(
-                    session, tenant_id=tenant_id, user_id=user_id
-                )
-            )
-            return guest is False
-        if tenant.platform != "discord":
-            return True
-        policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
-        if not policy.internal_role_ids:
-            return True
+    tenant_id, account_id = person.tenant_id, person.account_id
+    if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
+        return False
+    visitor = await web_people.get_person_for_account(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    if visitor is not None and visitor.kind == "visitor":
+        return False
+    tenant = await get_tenant(session, tenant_id)
+    if tenant is None:
+        return False
+    if tenant.platform in ("slack", "teams"):
         users = await platform_external_ids(
-            session, tenant_id=tenant_id, platform="discord", account_ids=[account_id]
+            session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[account_id]
         )
         user_id = users.get(account_id)
-        return (
-            user_id is not None
-            and await person_standing(session, tenant_id=tenant_id, user_id=user_id) == "internal"
+        guest = (
+            None
+            if user_id is None
+            else await workspace_members.member_is_guest(
+                session, tenant_id=tenant_id, user_id=user_id
+            )
         )
+        return guest is False
+    if tenant.platform != "discord":
+        return True
+    policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
+    if not policy.internal_role_ids:
+        return True
+    users = await platform_external_ids(
+        session, tenant_id=tenant_id, platform="discord", account_ids=[account_id]
+    )
+    user_id = users.get(account_id)
+    return (
+        user_id is not None
+        and await person_standing(session, tenant_id=tenant_id, user_id=user_id) == "internal"
+    )
+
+
+async def on_the_team(sessions: Sessions, person: Person) -> bool:
+    """`on_the_team_in` in a session of its own."""
+    async with sessions() as session:
+        return await on_the_team_in(session, person)
 
 
 async def _reaching(
-    sessions: Sessions, person: Person, approved: Sequence[ShareRow], now: datetime
+    sessions: Sessions, person: Person, shares: Sequence[ShareRow], now: datetime
 ) -> tuple[list[ShareRow], bool]:
-    """Which of the approved shares name the person, and whether their Spaces could not be read.
+    """Which of the shares name the person, and whether their Spaces could not be read.
     Spaces and the team are asked only when a share needs them."""
     spaces = (
         await _spaces_now(sessions, person, now)
-        if any(share.audience == "space" for share in approved)
+        if any(share.audience == "space" for share in shares)
         else frozenset[uuid.UUID]()
     )
-    team = any(share.audience == "everyone" for share in approved) and await on_the_team(
+    team = any(share.audience == "everyone" for share in shares) and await on_the_team(
         sessions, person
     )
     named = [
         share
-        for share in approved
+        for share in shares
         if (share.audience == "everyone" and team)
         or (share.audience == "person" and share.person_id == person.account_id)
         or (share.audience == "space" and share.space_id in (spaces or ()))
@@ -170,10 +177,7 @@ def _entry_share(conn: ConnectionRow, space_id: uuid.UUID) -> ShareRow:
         audience="space",
         person_id=None,
         space_id=space_id,
-        state="approved",
         requested_by=None,
-        decided_by=None,
-        decided_at=None,
         created_at=conn.created_at,
     )
 
@@ -206,14 +210,10 @@ async def list_shares(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[Sh
     return [*others, *_entry_shares(list(kept.values()), policy, named)]
 
 
-def approved_of(shares: Iterable[ShareRow], connection_id: uuid.UUID) -> list[ShareRow]:
-    """The approved shares of one connection: who has it, and whether it is shared yet."""
-    return [s for s in shares if s.connection_id == connection_id and s.state == "approved"]
-
-
 async def shares_of(session: AsyncSession, conn: ConnectionRow) -> list[ShareRow]:
-    """The approved shares of one connection, read once from `list_shares`."""
-    return approved_of(await list_shares(session, tenant_id=conn.tenant_id), conn.id)
+    """The shares of one connection, read once from `list_shares`."""
+    shares = await list_shares(session, tenant_id=conn.tenant_id)
+    return [share for share in shares if share.connection_id == conn.id]
 
 
 async def set_space_entry(
@@ -273,10 +273,8 @@ class Reached:
 
 
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
-    """Every connection of the person's workspace they reach, by key. The adder reaches
-    theirs as the tester while nothing is shared, and until an admin has reviewed its tools. A
-    paused one is among them: `decide` refuses it, and `review` offers none of its tools or
-    skills."""
+    """Every connection of the person's workspace they reach, by key. One that is paused or that
+    they never said yes to is among them: `decide` refuses its every use."""
     return (await reached(sessions, person, now=now)).reaches
 
 
@@ -285,21 +283,31 @@ async def reached(sessions: Sessions, person: Person, *, now: datetime) -> Reach
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
         shares = await list_shares(session, tenant_id=person.tenant_id)
-    approved = [s for s in shares if s.state == "approved" and s.connection_id is not None]
-    reaching, unread = await _reaching(sessions, person, approved, now)
-    shared = {s.connection_id for s in approved}
-    found = (
+        approved = await connection_approvals.of_person(
+            session, tenant_id=person.tenant_id, account_id=person.account_id
+        )
+    of_connections = [share for share in shares if share.connection_id is not None]
+    reaching, unread = await _reaching(sessions, person, of_connections, now)
+    found = [
         Reach(
             conn,
-            tester=conn.added_by == person.account_id
-            and (conn.id not in shared or not conn.reviewed),
-            shares=tuple(s for s in reaching if s.connection_id == conn.id),
+            shares=tuple(share for share in reaching if share.connection_id == conn.id),
+            needs_yes=needs_yes(conn, person.account_id, approved),
         )
         for conn in connections
         if not conn.withdrawn
-    )
-    mine = tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
-    return Reached(mine, unread)
+    ]
+    mine = [r for r in found if r.shares or r.connection.added_by == person.account_id]
+    if adders := {r.connection.added_by for r in mine if r.needs_yes and r.connection.added_by}:
+        async with sessions() as session:
+            names = await account_names(session, tenant_id=person.tenant_id, account_ids=adders)
+        mine = [
+            replace(r, shared_by=names.get(r.connection.added_by, ""))
+            if r.needs_yes and r.connection.added_by
+            else r
+            for r in mine
+        ]
+    return Reached(tuple(mine), unread)
 
 
 async def agents_shared(
@@ -308,8 +316,8 @@ async def agents_shared(
     """The agents shared with the person, by the hub's derived agent id."""
     async with sessions() as session:
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
-    approved = [s for s in shares if s.state == "approved" and s.agent_id is not None]
-    reaching, _ = await _reaching(sessions, person, approved, now)
+    of_agents = [share for share in shares if share.agent_id is not None]
+    reaching, _ = await _reaching(sessions, person, of_agents, now)
     return frozenset(s.agent_id for s in reaching if s.agent_id)
 
 
@@ -346,9 +354,9 @@ __all__ = [
     "Reached",
     "agent_share_refusal",
     "agents_shared",
-    "approved_of",
     "list_shares",
     "on_the_team",
+    "on_the_team_in",
     "reachable",
     "reached",
     "set_space_entry",

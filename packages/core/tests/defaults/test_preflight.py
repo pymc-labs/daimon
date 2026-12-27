@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from daimon.core.defaults.preflight import check_model_accepted, check_models_accepted
+from daimon.core.model_presets import ModelSelection
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
 
@@ -133,3 +136,27 @@ async def test_check_models_accepted_aggregates_mixed_results() -> None:
     assert results["claude-sonnet-4-6"] is None
     assert results["claude-rejected-x"] is not None
     assert "claude-rejected-x" in results["claude-rejected-x"]
+
+
+async def test_check_models_accepted_when_options_differ_then_probes_each_as_authored() -> None:
+    """Speed, effort and geography are sent, so a refusal of one shows before any write."""
+    router = MARouter()
+    probed: list[object] = []
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        probed.append(json.loads(req.content)["model"])
+        return httpx.Response(200, json=_AGENT_RESPONSE)
+
+    router.add("POST", r"/v1/agents$", on_create)
+    router.add(
+        "POST",
+        r"/v1/agents/agent_probe/archive",
+        lambda _r, _m: httpx.Response(200, json=_AGENT_RESPONSE),
+    )
+    high: ModelSelection = {"id": "claude-opus-5-5", "effort": "high", "inference_geo": "us"}
+    models: list[ModelSelection] = ["claude-opus-5-5", high, high]
+
+    results = await check_models_accepted(build_fake_anthropic(router.dispatch), models)
+
+    assert probed == ["claude-opus-5-5", high], "each distinct authored model is probed once"
+    assert len(results) == 2, "each has its own verdict"

@@ -192,7 +192,7 @@ async def test_a_checkout_with_nothing_to_clone_revokes_what_it_minted(
         return ([working],)
 
     async def prepare(*_a: Any, **_k: Any) -> Any:
-        return SimpleNamespace(resources=[], tokens=["minted"])
+        return SimpleNamespace(checkouts=(), tokens=["minted"])
 
     async def finish(*_a: Any, **_k: Any) -> None:
         return None

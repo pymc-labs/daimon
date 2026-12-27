@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from daimon.adapters.discord.bot import turn_model
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.core.turn.shown_model import shown_model
@@ -45,7 +46,9 @@ def test_a_gemini_copy_turn_is_labelled_with_the_gemini_model() -> None:
     assert _card_label(admission) == "Gemini 4 Neon", "not the Claude model it was copied from"
 
 
-def test_a_default_backend_turn_keeps_the_agents_model() -> None:
+@pytest.mark.parametrize("effort", ["high", {"type": "high"}])
+def test_a_default_backend_turn_keeps_the_agents_model(effort: object) -> None:
     admission = _admission(None)
+    admission.agent.model.model_extra = {"effort": effort}
     assert turn_model(admission) == ("claude-opus-5-5", "high")
     assert _card_label(admission) == "Opus 5.5"

@@ -23,6 +23,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     account_id_from_metadata,
 )
+from daimon.core.model_presets import model_choice_id
 from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ConfigTier, DeploymentDefault, ScopeContext
 from daimon.core.stores import scoped_config_read
@@ -166,7 +167,7 @@ async def load_roster(
         RosterAgent(
             name=agent.name,
             ma_agent_id=agent.id,
-            model_id=agent.model.id,
+            model_id=model_choice_id(agent.model),
             is_built_in=agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true",
             created_by_account_id=account_id_from_metadata(
                 agent.metadata.get(MA_METADATA_KEY_ACCOUNT)

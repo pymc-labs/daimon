@@ -11,18 +11,15 @@ import { QueryState, Rows } from "@/components/QueryState"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, proposedLevels, seenPanel, seenTools, useRequests, useWrite, type Picked } from "./connection-words"
-import { Block, ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
-import { ConnectionAgents } from "./ConnectionAgents"
+import { BASE, KEY, SIGN_IN, linkTab, useWrite } from "./connection-words"
+import { Block, ShareEditor, StatusPill } from "./connection-bits"
 import { ConnectionTools } from "./ConnectionTools"
-import { RequestActions } from "./Requests"
-import type { Connection, ConnectionCall, ConnectionRequest, ConnectionSkill, Level, Share, ShareBody, SkillsMode } from "./types"
+import type { Connection, ConnectionCall, Share, ShareBody } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
 
@@ -62,26 +59,37 @@ function Body({ c }: { c: Connection }) {
       {gone ? (
         <div role="status" className="flex items-center gap-2 border-t px-5 py-2.5 text-sm text-muted-foreground">{c.name} is not set up any more. Ask whoever runs Daimon.</div>
       ) : <Open c={c} />}
+      {!gone && <Yes c={c} />}
     </div>
   )
 }
 
-/** Everything a connection that still exists offers. */
+/** The reader's own yes, bottom right: "Use it" before it, "You allowed it" with Stop after. A sign-in is its own yes. */
+function Yes({ c }: { c: Connection }) {
+  const use = useWrite(() => api.post(path(c, "/approval")), () => toast("You can use it now"))
+  const stop = useWrite(() => api.del(path(c, "/approval")), () => toast("Stopped"))
+  const ask = c.needs_yes && c.sign_in !== "person"
+  if (!ask && !c.can.stop) return null
+  return (
+    <div className="sticky bottom-0 mt-auto flex items-center justify-end gap-3 border-t bg-popover px-5 py-3 max-sm:[&>button]:flex-1">
+      <span className="mr-auto min-w-0 truncate text-sm text-muted-foreground">{ask ? (c.shared_by ? `Shared by ${c.shared_by}` : "Shared with you") : "You allowed it"}</span>
+      {ask ? <Button disabled={use.isPending} onClick={() => use.mutate()}>Use it</Button> : <Button variant="outline" disabled={stop.isPending} onClick={() => stop.mutate()}>Stop</Button>}
+    </div>
+  )
+}
+
+/** Everything a connection that still exists offers; a reader who has not said yes sees none of its tools or skills. */
 function Open({ c }: { c: Connection }) {
-  const reviewing = c.tools.some((t) => t.level === null) || c.skill_list.some((s) => s.state === "waiting")
-  // The levels picked for waiting tools go with whichever Approve is shown: the share's while a first share waits, else the tools'.
-  const [picked, setPicked] = useState<Picked>({})
-  const shares = (useRequests(c.can.review).data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
+  const before = c.needs_yes && !c.can.edit
   return (
     <>
-      {shares.length > 0 && <PanelRequests shares={shares} levels={proposedLevels(c, picked)} seen={seenPanel(c)} />}
       <PanelSection><Details c={c} /></PanelSection>
-      {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
+      {c.can.edit && <Block title="Who can use it"><Shares c={c} /></Block>}
+      {c.can.admin && <Preapproved c={c} />}
       {c.can.outside && c.everyone && <Outside c={c} />}
-      <ConnectionAgents id={c.id} />
-      <ConnectionTools c={c} picked={picked} onPick={(name: string, k: Level) => setPicked({ ...picked, [name]: k })} sharing={shares.some((r) => r.first_share)} />
-      {(c.skill_list.length > 0 || reviewing) && (
-        <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>
+      {!before && <ConnectionTools c={c} />}
+      {c.skill_list.length > 0 && (
+        <Block title="Skills"><ul className="space-y-1.5 text-sm">{c.skill_list.map((s) => <li key={s.uri} className="truncate">{s.name}</li>)}</ul></Block>
       )}
       {c.knowledge.length > 0 && (
         <Block title="Knowledge">
@@ -90,13 +98,12 @@ function Open({ c }: { c: Connection }) {
           </ul>
         </Block>
       )}
-      {c.can.review && <Calls c={c} />}
+      {c.can.admin && <Calls c={c} />}
     </>
   )
 }
 
 function Details({ c }: { c: Connection }) {
-  const change = useWrite((skills: SkillsMode) => api.patch(path(c), { skills }), () => toast("Saved"))
   return (
     <div className="space-y-1 max-sm:space-y-3">
       {c.url && (
@@ -106,16 +113,8 @@ function Details({ c }: { c: Connection }) {
       )}
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
       {c.sign_in === "person" && <Row label="Your sign-in"><SignInRow c={c} /></Row>}
-      {c.can.review && (
-        <Row label="Skills">
-          <Select value={c.skills} onValueChange={(v) => change.mutate(v as SkillsMode)} disabled={change.isPending}>
-            <SelectTrigger size="sm" aria-label="Skills" className="w-44"><SelectValue /></SelectTrigger>
-            <SelectContent>{(Object.keys(SKILLS) as SkillsMode[]).map((k) => <SelectItem key={k} value={k}>{SKILLS[k]}</SelectItem>)}</SelectContent>
-          </Select>
-        </Row>
-      )}
       {c.sign_in === "key" && c.can.edit && <Row label="Key"><KeyRow c={c} /></Row>}
-      {c.added_by && <Row label="Added by">{c.mine ? "You" : c.added_by.name}</Row>}
+      {c.added_by && !c.needs_yes && <Row label="Added by">{c.mine ? "You" : c.added_by.name}</Row>}
     </div>
   )
 }
@@ -165,21 +164,24 @@ function Outside({ c }: { c: Connection }) {
   )
 }
 
-function Shares({ c }: { c: Connection }) {
-  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), { ...b, seen: seenTools(c) }), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
-  const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+/** One switch for an admin: everyone who has it uses it without being asked first. */
+function Preapproved({ c }: { c: Connection }) {
+  const set = useWrite((preapproved: boolean) => api.put<Connection>(path(c, "/preapproved"), { preapproved }), (d) => toast(d.preapproved ? "Nobody is asked first" : "Each person is asked first"))
+  const on = set.isPending ? (set.variables ?? c.preapproved) : c.preapproved
+  return (
+    <Block title="First use">
+      <label className="flex min-h-8 items-center justify-between gap-3 text-sm">
+        <span className="min-w-0">Everyone can use it without being asked</span>
+        <Switch checked={on} disabled={set.isPending} onCheckedChange={(v) => set.mutate(v)} aria-label="Use without asking" />
+      </label>
+    </Block>
+  )
 }
 
-function Skill({ c, s }: { c: Connection; s: ConnectionSkill }) {
-  const approve = useWrite(() => api.put(path(c, `/skills/${encodeURIComponent(s.uri)}`), { state: "approved", digest: s.digest }))
-  return (
-    <div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-1 text-sm">
-      <span className="min-w-0 flex-1 basis-40 truncate">{s.name}</span>
-      {s.state === "waiting" && <WaitingPill />}
-      {s.state === "waiting" && c.can.review && <Button size="sm" variant="outline" disabled={approve.isPending} onClick={() => approve.mutate()}>Approve</Button>}
-    </div>
-  )
+function Shares({ c }: { c: Connection }) {
+  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), () => toast("Shared"))
+  const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
 function SignInRow({ c }: { c: Connection }) {
@@ -193,28 +195,6 @@ function SignInRow({ c }: { c: Connection }) {
     <span className="flex items-center gap-2">Signed in<Button variant="ghost" size="xs" disabled={out.isPending} onClick={() => out.mutate()}>Sign out</Button></span>
   ) : (
     <span className="flex items-center gap-2"><span className="text-muted-foreground">Not signed in</span><Button size="sm" disabled={start.isPending} onClick={signIn}>Sign in</Button></span>
-  )
-}
-
-/** Requests to share this connection, decided without leaving the drawer. New tools and skills are approved where they are listed. */
-function PanelRequests({ shares: mine, levels, seen }: { shares: ConnectionRequest[]; levels: Picked; seen: string[] }) {
-  return (
-    <Block title="Requests">
-      <div className="-mx-2 divide-y">
-        {mine.map((r) => {
-          const [first, ...more] = r.detail.split("\n")
-          return (
-            <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-2 py-2">
-              <div className="min-w-0 flex-1 basis-40 space-y-1">
-                <div className="flex items-center gap-2 text-sm"><Pill>{REQUEST_KIND[r.kind]}</Pill><span className="min-w-0 break-words">{first}</span></div>
-                {more.map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
-              </div>
-              <div className="ml-auto max-sm:w-full"><RequestActions r={r} levels={levels} seen={seen} /></div>
-            </div>
-          )
-        })}
-      </div>
-    </Block>
   )
 }
 

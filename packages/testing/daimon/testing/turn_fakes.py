@@ -454,6 +454,24 @@ def _make_rate_limit_error(retry_after_seconds: float) -> anthropic.RateLimitErr
     return anthropic.RateLimitError("rate limited", response=response, body=None)
 
 
+#: Documented, not observed: Anthropic's words for a model it keeps from an account without
+#: data retention (Opus 5.6, Fable), from its "API and data retention" page.
+DATA_RETENTION_REFUSAL = (
+    "In order to access this model, your organization or workspace must have "
+    "data retention enabled."
+)
+
+
+def data_retention_refusal() -> anthropic.BadRequestError:
+    """The 400 a request on such a model gets."""
+    body = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": DATA_RETENTION_REFUSAL},
+    }
+    response = httpx.Response(400, json=body, request=_make_request())
+    return anthropic.BadRequestError(f"Error code: 400 - {body}", response=response, body=body)
+
+
 # --- Recording lifecycle --------------------------------------------------
 
 

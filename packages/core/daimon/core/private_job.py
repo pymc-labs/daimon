@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.connections.agent_use import AgentUse
+    from daimon.core.connections.model import Reach
 
 #: Daimon's own tools it keeps. None sends, writes, or runs another tool by name, and
 #: `use_tool` reaches only `attached_reads`.
@@ -81,11 +82,17 @@ def attached_reads(settings: Settings | None) -> Mapping[str, frozenset[str]]:
 def private_use(use: AgentUse, attached: Mapping[str, frozenset[str]]) -> AgentUse:
     """What a private job is told of and may reach of `use`: the `attached_reads` servers with a
     read, by registered name. A handle can be an older name, or a person's own."""
-    usable, lacking = (
-        tuple(r for r in reaches if attached.get(r.connection.signed_server or ""))
-        for reaches in (use.usable, use.lacking)
+
+    def allowed(reach: Reach) -> bool:
+        return bool(attached.get(reach.connection.signed_server or "")) and not reach.needs_yes
+
+    return replace(
+        use,
+        usable=tuple(r for r in use.usable if allowed(r)),
+        waiting=(),  # nobody is present to answer a first-use question
+        by_name=tuple(r for r in use.by_name if allowed(r)),
+        elsewhere=(),
     )
-    return replace(use, usable=usable, lacking=lacking)
 
 
 def tools_digest(settings: Settings | None) -> str:

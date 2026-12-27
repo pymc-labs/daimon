@@ -31,7 +31,6 @@ from daimon.core.caller_proof import (
     CallerRefused,
 )
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings
-from daimon.core.connections import standing
 from daimon.core.connections.agent_use import NOBODY, PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.direct_messages import (
@@ -930,10 +929,6 @@ async def _run_private_routine(world: World, during_the_fire, stream):
             source_channel_id=None,
             source_provenance_known=True,
         )
-        await standing.allow(
-            db, tenant_id=tenant_id, account_id=world.admission.account_id, agent_id=AGENT,
-            kind="routine", place_id=str(routine.id), connection_ids=[world.connected.id],
-        )  # fmt: skip
     await run_now(
         RoutineEnv(world.sessions, world.deps.anthropic),
         RoutineCaller(tenant_id, Subject(platform_user_id=ASKER), "discord", is_admin=True),

@@ -139,8 +139,6 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "remove_connection",
             "share_connection",
             "unshare_connection",
-            "review_connection",
-            "decide_connection_request",
             "share_agent",
             "unshare_agent",
             "connection_messages",

@@ -94,6 +94,7 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.turn.admission import Admission, DmSource
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.notices import MODEL_BLOCKED_ERROR, model_blocked_copy
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason, termination_reason
@@ -197,10 +198,14 @@ async def fire(
                 reason = termination_reason(err)
                 observation.finish(error=err, reason=reason)
                 dispatch.capture(err)
+                if subject.destination_kind != "dm":
+                    recorded_error = f"{type(err).__name__}: {err}"[:500]
+                elif model_blocked_copy(err) is not None:
+                    recorded_error = MODEL_BLOCKED_ERROR
+                else:
+                    recorded_error = "execution_failed"
                 unconfirmed = await record(
-                    "execution_failed"
-                    if subject.destination_kind == "dm"
-                    else f"{type(err).__name__}: {err}"[:500],
+                    recorded_error,
                     reason,
                     error_class=type(err).__name__,
                 )

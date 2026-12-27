@@ -1,8 +1,9 @@
 {
   "description": [
-    "List the connections you can use, each with its handle, status and how people sign",
-    "in. An admin also gets the requests waiting for a decision. A connection is an outside",
-    "server people reach through Daimon; it carries tools, skills and knowledge."
+    "List the connections you can use, each with its handle, status, how people sign in",
+    "and who shared it. One that waits for the person's yes asks them once, when you first use",
+    "it. A connection is an outside server people reach through Daimon; it carries tools,",
+    "skills and knowledge."
   ],
   "parameters": {
     "additionalProperties": false,

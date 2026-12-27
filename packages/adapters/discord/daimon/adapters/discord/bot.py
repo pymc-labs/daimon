@@ -263,6 +263,7 @@ from daimon.core.stores.turn_card_intents import (
 )
 from daimon.core.stores.turn_origins import get_active_origin, thread_archive_requested
 from daimon.core.stores.watches import NoticeAttempt, Refused, SentNotice, Unclear
+from daimon.core.thread_models import agent_effort
 from daimon.core.thread_naming import (
     TITLE_MAX_CHARS,
     TitleStyle,
@@ -472,7 +473,7 @@ def _capture_turn_error(
         sentry_sdk.capture_exception(exc)
 
 
-def turn_model(admission: Admission) -> tuple[str | None, object]:
+def turn_model(admission: Admission) -> tuple[str | None, str | None]:
     """The model and effort a turn runs on: a non-default backend's own, else the agent's.
 
     An agent copied onto another backend keeps its original agent's model id, so labelling
@@ -481,7 +482,7 @@ def turn_model(admission: Admission) -> tuple[str | None, object]:
     backend = admission.backend_revision
     if backend is not None and backend.backend not in (None, DEFAULT_BACKEND):
         return backend.model, backend.effort
-    return admission.agent.model.id, (admission.agent.model.model_extra or {}).get("effort")
+    return admission.agent.model.id, agent_effort(admission.agent)
 
 
 class _ThreadOpenFailed(Exception):
@@ -1518,6 +1519,9 @@ class DaimonBot(commands.Bot):
                     post=self._post_github_request_expiry,
                     should_stop=lambda: self.draining or self.is_closed(),
                     retire_form=lambda row: edit_posted_card(self, row=row, state="expired"),
+                    retire_sign_ins=lambda: connection_cards.retire_lapsed_sign_ins(
+                        self, self.runtime
+                    ),
                 )
             )
             self._spawn(
@@ -4758,7 +4762,7 @@ class DaimonBot(commands.Bot):
         if not admission.shown("model_reactions", "discord"):
             return ()
         model_id, effort = turn_model(admission)
-        marks = model_marks(model_id, effort if isinstance(effort, str) else None)
+        marks = model_marks(model_id, effort)
         if not marks:
             return ()
         async with self.runtime.sessionmaker() as session:
@@ -4904,7 +4908,6 @@ class DaimonBot(commands.Bot):
             self.runtime.settings,
             platform="discord",
             send=send,
-            links=links,
             workflow_round=workflows,
         )
 

@@ -1,18 +1,16 @@
 """Connections for an agent in its running turn: what it may use for the person it works for.
 
 The tools are the hub's own (`connection_tools`). This side says who is asking, from
-`live_asker`, and adds the two things only a person can do here: say yes to one of their
-connections being used in this conversation, and approve each call that asks first. Both are a
-press on a card, and both are proven again here before anything runs, whatever the agent says.
-Everything else is read afresh for each call, so nothing outlives a share, a setting or a yes
-that ended.
+`live_asker`, and adds the two things only a person can do here: say yes, once, to a connection
+somebody else added, and approve each call that asks first. Both are a press on a card, and
+both are proven again here before anything runs, whatever the agent says. Everything else is
+read afresh for each call, so nothing outlives a share, a setting or a yes that ended.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from functools import partial
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
@@ -26,22 +24,21 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
-from daimon.core.connections import calls, standing
+from daimon.core.connections import approval, calls
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
     SPACES_UNREAD,
     AgentUse,
     agent_use,
     for_yes,
-    pick,
+    named_for_yes,
 )
 from daimon.core.connections.calls import ByAgent, CallDeps, Result
 from daimon.core.connections.decide import Via
-from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, is_private, private_use
-from daimon.core.stores import connection_consents
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -116,26 +113,34 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
-    sources: list[_Approved] = []
-    for reach in use.usable:
+
+    def using(reach: Reach) -> _Approved | None:
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
         elif private:
-            only = attached[reach.connection.signed_server or ""]
-        if only is None or only:
-            using = _Approved(
-                deps, caller, reach, reach.handle,
-                only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
-                **({"refusal": ONLY_TO_OWNER} if private else {}),
-            )  # fmt: skip
-            sources.append(using)
+            only = attached.get(reach.connection.signed_server or "", frozenset())
+        if only is not None and not only:
+            return None
+        return _Approved(
+            deps, caller, reach, reach.handle,
+            only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
+            **({"refusal": ONLY_TO_OWNER} if private else {}),
+        )  # fmt: skip
+
+    async def by_name(wanted: str) -> Connection | Refused:
+        found = await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
+        if isinstance(found, Refused):
+            return Refused(missing) if private else found
+        return using(found) or Refused(missing)
+
+    missing = ONLY_TO_OWNER if private else use.missing
     return Found(
-        sources,
-        missing=ONLY_TO_OWNER if private and not use.lacking else use.missing,
+        [source for reach in use.usable if (source := using(reach))],
+        missing=missing,
         empty="",  # the closing line says it
         notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
-        unmet=partial(calls.note_run, deps.upstream.sessions, asking.turn, use.lacking),
+        by_name=by_name,
     )
 
 
@@ -143,11 +148,10 @@ async def kept_to_spaces(runtime: McpRuntime, auth: AuthIdentity, wanted: str) -
     """Whether the connection `wanted` names for the calling agent keeps what it says to its
     Spaces; False for a name it cannot use here."""
     try:
-        found = await look(runtime, auth)
+        found = await (await look(runtime, auth)).find(wanted)
     except ToolError:
         return False
-    picked = pick(found.sources, wanted, missing=found.missing)
-    return not isinstance(picked, Refused) and picked.reach.connection.kept_to_spaces
+    return found.reach.connection.kept_to_spaces
 
 
 async def copy_connection_skill(
@@ -171,62 +175,46 @@ async def copy_connection_skill(
     return copied
 
 
-async def allow_routine(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    deps: CallDeps,
-    asking: Asking,
-    *,
-    connection: str,
-    routine: str,
-) -> str:
-    """Keep the person's yes for one routine to use one connection, once their press on the
-    card that named both is proven. The routine and the connection are read again here, from
-    this turn, whatever the agent says."""
-    found = await standing.routine_yes(
-        deps.upstream.sessions, deps.settings, asking.turn,
-        connection=connection, routine=routine, now=deps.upstream.clock(),
-    )  # fmt: skip
+async def _stop(deps: CallDeps, asking: Asking, connection: str) -> str:
+    """End the person's own yes: no card, as nothing opens."""
+    use, person = await _use(deps, asking), asking.turn.person
+    if person is None or not asking.turn.own:
+        raise ToolError(use.closed or use.how)
+    found = named_for_yes(use, connection)
     if isinstance(found, Refused):
         raise ToolError(found.text)
-    card = (runtime, auth, asking.origin)
-    await require_card_in(*card, tool_name="use_my_connections")
-    made = max(found.reach.connection.created_at, found.routine.created_at)
-    await require_older_than_card(*card, tool_name="use_my_connections", made=made)
-    person = asking.turn.person
-    assert person is not None, "a turn nobody asks in is refused above"
-    async with runtime.session_factory.begin() as session:
-        await standing.allow(
-            session, tenant_id=person.tenant_id, account_id=person.account_id,
-            agent_id=asking.turn.agent_id, kind="routine", place_id=str(found.routine.id),
-            connection_ids=[found.reach.connection.id],
-        )  # fmt: skip
-    return f"{found.name} can use your {found.reach.connection.name} now."
+    return await _decided(deps, person, found, approval.stop)
+
+
+async def _decided(
+    deps: CallDeps, person: Person, reach: Reach, decide: Callable[..., Awaitable[Outcome]]
+) -> str:
+    now = deps.upstream.clock()
+    done = await decide(deps.upstream.sessions, person, reach.connection.id, now=now)
+    if isinstance(done, Refused):
+        raise ToolError(done.text)
+    return done.text
 
 
 async def use_my_connections_impl(
-    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, routine: str = ""
+    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, stop: bool = False
 ) -> str:
-    """Keep the person's yes for one connection, for where they gave it (`AgentTurn.consent`) or
-    for one routine, once their press on the card is proven."""
+    """Keep the person's one yes to a connection, once their press on its card is proven, or
+    end it."""
     deps, asking = await _asks(runtime, auth)
-    if routine:
-        return await allow_routine(
-            runtime, auth, deps, asking, connection=connection, routine=routine
-        )
+    if stop:
+        return await _stop(deps, asking, connection)
     use = await _use(deps, asking)
     reach = await for_yes(deps.upstream.sessions, asking.turn, use, connection)
     if isinstance(reach, Refused):
         raise ToolError(reach.text)
-    if reach not in use.usable:
+    if reach.needs_yes:
         card = (runtime, auth, asking.origin)
         await require_card_in(*card, tool_name="use_my_connections")
         made = reach.connection.created_at
         await require_older_than_card(*card, tool_name="use_my_connections", made=made)
-        consent = asking.turn.consent(use.room)
-        assert consent is not None, "refused above in a turn that is not theirs"
-        async with runtime.session_factory.begin() as session:
-            await connection_consents.allow(session, consent, reach.connection.id)
+        assert asking.turn.person is not None, "refused above in a turn that is not theirs"
+        await _decided(deps, asking.turn.person, reach, approval.approve)
     return await overview(await look(runtime, auth), app=False)
 
 
@@ -238,22 +226,21 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(annotations=CHANGES)
     async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, origin_context_id: str, connection: str, routine: str = ""
+        ctx: Context, origin_context_id: str, connection: str, stop: bool = False
     ) -> str:
-        """Ask the person to let you use one of their connections, then show what you can use.
-        `connection` is its name or its server's address. They answer on a card. Their yes is for
-        that connection: in a private chat, for all their private chats with you until they stop
-        it; elsewhere, for this conversation until tomorrow. Call it when a tool says to ask
-        first and the request needs it. Where others read the conversation, call it only for a
-        connection the person named. A tool that asks first still asks each time.
+        """Ask the person once whether to use a connection somebody else shared with them, then
+        show what you can use. `connection` is its name or its server's address. They answer on
+        a card. Their yes counts for every agent, chat, task and coding tool of theirs until
+        they stop it. Call it when a tool says a connection waits for their yes and the request
+        needs it. Where others read the conversation, call it only for a connection the person
+        named. A tool that asks first still asks each time.
 
-        With `routine`, the name of one of their routines, their yes is for that routine instead
-        and stands until they stop it. A routine runs with nobody there to ask, so call this
-        right after you made one that needs a connection of theirs."""
+        With `stop`, end their yes when they ask for that: no card, and the next use asks them
+        again."""
         # Who asks is read from the running turn, never from the id the agent sends.
         del origin_context_id
         return await use_my_connections_impl(
-            runtime, await _auth(ctx), connection=connection, routine=routine
+            runtime, await _auth(ctx), connection=connection, stop=stop
         )
 
 

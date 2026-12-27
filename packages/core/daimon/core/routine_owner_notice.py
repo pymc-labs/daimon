@@ -22,6 +22,7 @@ from daimon.core.cron_words import routine_phrase
 from daimon.core.ops_catalog import reason_label
 from daimon.core.platform_words import words_for
 from daimon.core.stores.domain import ChatPlatform, RoutineRow
+from daimon.core.turn.notices import model_blocked_copy
 from daimon.core.turn.termination import TerminationReason
 
 #: What a run may say kept it from its task (`report_routine_problem`'s `category`).
@@ -107,7 +108,9 @@ def owner_notice_facts(
     channel_told: bool,
     now: datetime,
     link: str | None,
+    error: str | None = None,
 ) -> OwnerNoticeFacts:
+    """`error` is the failed run's recorded error; it only picks words, and is never shown."""
     try:
         next_run: str | None = _when(
             validated_next_slot(row.cron_expr, row.timezone, now), platform
@@ -119,8 +122,10 @@ def owner_notice_facts(
     # what"). Without a link, the card says when it runs next.
     to_do = "To run it now, open it in the web app." if cut_short and link is not None else None
     what_failed = reason_label(reason) or "Unknown"
-    if (problem := problem_of(reason)) is not None:
-        what_failed, to_do = _PROBLEMS[problem]
+    problem = problem_of(reason)
+    known = _PROBLEMS[problem] if problem is not None else model_blocked_copy(error)
+    if known is not None:
+        what_failed, to_do = known
     return OwnerNoticeFacts(
         routine=row.name or routine_phrase(row.cron_expr, row.timezone),
         agent=agent_name,
@@ -131,7 +136,7 @@ def owner_notice_facts(
         pause=_pause(platform),
         link=link,
         to_do=to_do,
-        ending="unfinished" if problem else "cut_short" if cut_short else "failed",
+        ending="unfinished" if known else "cut_short" if cut_short else "failed",
     )
 
 
