@@ -1,6 +1,7 @@
 // Workflows: live specs, one draft each, versions and runs. Validation runs the same spec logic as the canvas.
 import { http, HttpResponse, type HttpHandler } from "msw"
 
+import type { Use } from "@/components/Uses"
 import { allEdges, clone, diff, finishDeliver, insertNode, safety, titleOf, toolWrites, validate } from "@/modules/workflows/spec"
 import { ACTIVE_RUN, project } from "@/modules/workflows/runs"
 import type {
@@ -389,7 +390,30 @@ export function launch(w: Stored, inputs: Record<string, unknown>, test: RunTest
   return run
 }
 
+/** What each workflow uses with the viewer's yes: one allowed, one waiting for an answer, one lost. */
+const USES: Record<string, Use[]> = {
+  wf_lead: [
+    { id: "c_linear", name: "Linear", state: "allowed" },
+    { id: "c_notion", name: "Notion", state: "waiting" },
+    { id: "c_wiki", name: "Wiki", state: "lost" },
+  ],
+}
+
 export const workflowsHandlers: HttpHandler[] = [
+  http.get("/api/workflows/:id/uses", async ({ params }) => {
+    await wait(60)
+    if (!me()) return unauthorized()
+    return find(params.id) ? HttpResponse.json(USES[String(params.id)] ?? []) : notFound()
+  }),
+  http.post("/api/workflows/:id/uses/:use/stop", async ({ params }) => {
+    await wait(120)
+    if (!me()) return unauthorized()
+    const list = USES[String(params.id)]
+    const use = list?.find((u) => u.id === params.use && u.state === "allowed")
+    if (!list || !use) return notFound()
+    use.state = "declined"
+    return HttpResponse.json(list)
+  }),
   http.get("/api/workflows", async () => {
     await wait()
     return me() ? HttpResponse.json(visible().map(summary)) : unauthorized()

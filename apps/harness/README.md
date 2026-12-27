@@ -4,7 +4,8 @@ A standalone `daimon-harness/0` service. It runs each turn on pi, the OpenAI
 Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
 app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
 imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
-model request has one usage observation.
+model request has one usage observation. The pi loop's relay sends a request refused with
+429, 502, 503 or 529 again, twice at most and before the loop sees anything, each a request of its own.
 
 ## Run locally
 
@@ -51,7 +52,7 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup. Daimon's host sends only a bearer token |
 | `HARNESS_TOKEN` | Local/direct HTTP bearer secret; no default |
 | `HARNESS_MCP_CRED_BINDINGS` | Required for operator MCP credentials: JSON list of `{name, origin, tenants}` objects |
-| `HARNESS_DAIMON_MCP_URL` | Approved URL (normalized before comparison) for the reserved `daimon-mcp` server |
+| `HARNESS_DAIMON_MCP_URL` | Optional: the only URL (normalized before comparison) accepted for the reserved `daimon-mcp` server; unset, the one the turn names |
 | `HARNESS_ALLOWED_CALLERS` | Required in Entra mode: permitted object IDs or Entra app IDs |
 | `HARNESS_ENTRA_TENANT_ID`, `HARNESS_ENTRA_AUDIENCE` | Tenant-bound validation in `HARNESS_AUTH_MODE=entra` |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource URL |
@@ -92,11 +93,17 @@ may carry a result field.
 The reserved `daimon-mcp` server references `DAIMON_MCP_AUTHORIZATION` as a
 virtual environment name. A fresh turn supplies its full bearer in
 `X-Daimon-MCP-Authorization`; the service resolves it in per-turn memory, never
-in `os.environ`. Other servers cannot use that reference. The credential is
+in `os.environ`. A connector Daimon relays, at that server's address plus
+`/connectors/` and its own name, shares the reference; no other server can. The credential is
 excluded from request bodies, replay claims, logs and history, and known token
 values are redacted if an upstream tool echoes them. A replay needs no header.
 The Foundry gateway's allowlist does not include this header, so MCP turns
 need direct ACA ingress.
+
+Each server has 30 seconds to connect and list its tools, all at once; a tool call has only the
+turn's deadline. A server that fails to, or is lost later, takes only its own tools away: the
+model is told, and a call to a lost one is an error result. `daimon-mcp` failing at the start
+ends the turn with kind `daimon_unreachable`.
 
 Startup credentials are captured in memory, removed from `os.environ`, and
 Linux `prctl(PR_SET_DUMPABLE, 0)` blocks same-UID reads of harness environment
@@ -160,7 +167,9 @@ Daimon runs an approval-gated tool only for the exact call a person approved.
 
 Since 0.2.0, `GET /v0/sessions/{id}/outputs` lists the regular files under the
 session's `work/outputs` (500 files), `GET .../outputs/{output_id}` returns one
-as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` removes it. They
+as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` marks it sent: it stays
+in the workspace and is listed again only once its time or size changes. The record is
+`work/.daimon/sent-outputs.json`, so it follows checkpoints and workspace moves. They
 run as the tool user, never follow symlinks or hard links, and an id whose file
 changed since listing returns 409.
 
@@ -186,16 +195,17 @@ Its generated request ID is reused by exactly one measured usage or
 `usage_unavailable` error record, including cancellation and restart recovery,
 which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
-Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A request the provider
+One usage event is recorded immediately per response. On the pi loop, a whole answer whose
+usage is missing or adds up wrong is recorded with its estimate; on the other loops missing
+usage fails the turn with `usage_missing`. A request the provider
 refused (an error status) or never received is a zero usage, on every loop. A
 timed-out, cut or cancelled request with no measurement emits `usage_unavailable` with its request identifier, its generation
 and an estimate from the bytes sent and received. When its provider has a usage
 lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
 records the measured usage under the same request ID, after `turn_ended` if the
 turn is over; else it records the estimate, marked `estimated`. A lookup a stop
-cut short is taken up again at the next start, and holds the worker busy until
-then. A request a restart found open closes with the estimate its start recorded.
+cut short is taken up again at the next start, so it never holds the worker busy.
+A request a restart found open closes with the estimate its start recorded.
 An own-key request's cost adds the provider's charge to the gateway's fee.
 `/v0/complete` streams its call and records the same way: a call cut or failed
 after it was sent answers `completed` with no text and its usage, also after a
@@ -209,7 +219,10 @@ side-effect summaries are checkpointed during the turn, so interrupted turns
 remain in future context. A context-window rejection retries once after removing
 older history and compacting large tool outputs, with a `context_truncated`
 notice; reasoning items and their paired calls/results from the current turn
-are retained together.
+are retained together. pi summarizes older history once it fills half the model's
+window. If that fails, a turn that has done nothing yet runs once more without the older
+history, with the same notice. A message too long by itself ends the turn with
+`thread_too_long` and is left out of the history.
 
 ## Foundry hosted agents
 
@@ -276,6 +289,7 @@ when the provider reported none, its estimate.
 | `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
 | `HARNESS_POOL_EGRESS_ALLOW` | Comma-separated `host:port` pairs the egress proxy allows beyond public addresses on ports 80 and 443 |
 | `HARNESS_DISK_MB` | The most one conversation's files take on disk (10240), passed to every container |
+| `HARNESS_DAIMON_MCP_URL` | Optional pin of Daimon's own MCP address, passed to every container |
 | `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
 | `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
 
@@ -322,8 +336,9 @@ it. After tool workers stop, every terminal turn (including cancellation) checkp
 and `work/` to `sessions/<sandbox_id>/<seq>.tar.zst`. SQLite's backup API includes
 committed WAL data. Upload failures are logged by stage and exception class and
 mark the session not durable until a later successful snapshot. They never seal
-polls, cancellation or later turns. A `checkpoint_warning` notice is emitted once
-per session as a non-terminal native notice on the next new turn. A durable
+polls, cancellation or later turns. A `checkpoint_warning` notice is emitted as a
+non-terminal native notice on the next new turn: once per session for failed or
+partial snapshots, and once for each damaged one. A durable
 pending marker retains late upload failures after the completed turn's reader
 closes, including across a local process restart. SQLite snapshot capture runs on the
 journal worker; workspace export, upload and retention run separately with one
@@ -386,7 +401,15 @@ cleanup, checkpoint publication and restore.
 
 An authenticated first turn, poll, action or cancel restores the latest snapshot
 when local state is empty. An interrupted restore retries before serving.
-Corrupt snapshots and conflicting local workspace state fail closed. Journal
+A snapshot that reads in full but is damaged is kept as `<name>.unreadable` (the
+newest one of a session) and logged (`checkpoint_unreadable`); restore goes on from
+the one before it, or from none, and the next turn carries a `checkpoint_warning`,
+also when that start failed or its sandbox was lost. Write-ahead records still
+name every turn and cost, so no turn runs or bills again. A snapshot or record that
+a newer harness wrote (an unknown `layout` in the manifest, an unknown file or
+request field) is never set aside: requests answer a retryable 503 with kind
+`checkpoint_newer` until that version, or a later one, runs again. A failing store, a
+damaged write-ahead record and conflicting local workspace state fail closed. Journal
 sequence numbers, history and replay keys continue without re-executing a turn.
 Every request includes `after_seq`, seeded from the host's persisted session
 projection, including after a host process restart.
@@ -462,10 +485,11 @@ for SKU, region and billing configuration.
 
 MCP environment references must start with `HARNESS_MCP_CRED_`; the sole
 exception is the in-memory `DAIMON_MCP_AUTHORIZATION` reference reserved for
-`daimon-mcp`. Unscoped process variables are rejected before resolution.
+`daimon-mcp` and the connectors it relays. Unscoped process variables are rejected before resolution.
 Credential-bearing servers require HTTPS, except literal loopback addresses or
-`localhost`. Daimon MCP URLs are compared after normalizing host/default port
-and trailing slashes; a different server name cannot alias the reserved URL.
+`localhost`. With `HARNESS_DAIMON_MCP_URL` set, Daimon MCP URLs are compared
+after normalizing host/default port and trailing slashes, and a different server
+name cannot alias the reserved URL.
 
 Inline skills support UTF-8 text and base64 binary files with a verified SHA-256
 digest (canonical encoding documented in the mux README). The harness rechecks
@@ -496,6 +520,8 @@ session UID kills all that UID's processes, including detached descendants,
 without relying on procfs visibility. It retries until `ESRCH` or a bounded
 retry deadline (Linux may return success when only inaccessible UIDs remain). Pipe draining and process waits are bounded.
 The container runs tini as PID 1 to reap orphaned descendants.
+
+A refused turn is logged as `harness.turn_refused` with its reason, never its text.
 
 Log redaction runs at handlers after SDK logger filters, preserving their header
 masking and interpolation arguments. It covers startup secrets (including Azure

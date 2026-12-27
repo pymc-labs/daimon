@@ -263,7 +263,6 @@ class PlatformDriver(Protocol):
         kind: CardKind,
         target: str,
         agent_name: str,
-        mcp_server_url: str | None = None,
         branch: str | None = None,
         pending_task: str | None = None,
     ) -> str:

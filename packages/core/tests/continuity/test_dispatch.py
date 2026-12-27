@@ -30,6 +30,7 @@ from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPr
 from daimon.core.turn_origin import build_handoff_notice
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -214,6 +215,7 @@ async def test_skips_settle_without_running(
             "blocked_preparation_failed",
         ),
         (RuntimeError("card post failed"), "dispatch_failed"),
+        (ProviderError("overloaded", retryable=True), "dispatch_failed"),
         (AdmissionDenied(reason="balance_depleted"), "admission_denied:balance_depleted"),
     ],
 )

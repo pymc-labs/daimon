@@ -15,6 +15,10 @@ selects as if released and, once admitted, applies it:
 - and it fresh-starts the caller's live Managed Agents session there, so no
   earlier native session is reused by the next provider.
 
+A conversation that goes from one self-hosted model to another under the same agent
+is not released: its session and workspace go on under the new model, and the turn's
+preparation consumes the request (`settle_release`).
+
 The turn that confirms the switch keeps its own binding to its end: the
 release waits for the next turn. Shared slots are never released here.
 """
@@ -122,6 +126,20 @@ async def apply_thread_release(
     if not finishing and current is not None:
         await _drop_keys(tenant_id, current, openai_project)
     return True
+
+
+async def settle_release(
+    sessionmaker: async_sessionmaker[AsyncSession], slot: Slot, *, generation: int
+) -> None:
+    """Consume `slot`'s request of `generation` without releasing it: its self-hosted
+    conversation went on in place under the new model (`Admission.settles_release`)."""
+    from daimon.core.stores import mux_erasure
+
+    if slot.account_id is None:
+        return
+    async with sessionmaker.begin() as session:
+        await mux_erasure.fence_writers(session, slot.account_id)
+        await thread_provider_releases.take_request(session, slot, seen=generation)
 
 
 async def release_now(

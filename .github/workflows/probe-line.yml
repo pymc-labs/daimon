@@ -1,0 +1,27 @@
+name: Probe line
+
+# A description edit reruns this advice without restarting CI.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-line-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  probe-line:
+    name: Probe line
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        id: checkout
+        continue-on-error: true
+      - name: probe line
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        run: python3 scripts/check_probe_line.py

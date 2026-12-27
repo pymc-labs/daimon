@@ -1,0 +1,1 @@
+- **Approval refusals use plain tool names.** When a tool has a reviewed name, Daimon uses it to explain that the tool did not run.

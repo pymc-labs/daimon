@@ -1,4 +1,4 @@
-"""uvicorn entrypoint: `uv run python -m notebook_host`."""
+"""Uvicorn entrypoint for the notebook host."""
 
 from __future__ import annotations
 

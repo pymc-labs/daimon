@@ -60,16 +60,19 @@ Model:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from types import CoroutineType
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -84,6 +87,7 @@ from sqlalchemy.exc import ArgumentError, DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
+    AsyncResult,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -102,6 +106,7 @@ _WIPE_ATTEMPTS = 3
 _CREATE_CHUNK_SIZE = 8
 _DROP_CHUNK_SIZE = 4
 _LOCK_TIMEOUT = "60s"
+_SQLALCHEMY_EXIT_TIMEOUT_S = 2.0
 
 
 @contextmanager
@@ -681,7 +686,10 @@ async def db_nullpool_engine(
         require_owned_sessionmaker(engine)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -718,7 +726,10 @@ async def db_committing_pool(
         await _record_session_baseline(engine, db_schema)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -922,6 +933,38 @@ def _forget_touched_connections(pool: Pool) -> None:
         touched.clear()
 
 
+# What a connection says when a cancelled query broke it, as opposed to a test's own mistake.
+_BROKEN_CONNECTION = (
+    asyncpg.InternalClientError,
+    asyncpg.InterfaceError,
+    asyncpg.PostgresConnectionError,
+)
+
+
+async def _session_state_leaks(raw: Any, pool: Pool) -> list[str]:  # noqa: ANN401
+    """What ``raw`` keeps from a test, one phrase each."""
+    row = await raw.fetchrow(_SESSION_STATE_SQL)
+    found: list[str] = []
+    baseline = _POOL_BASELINES.get(pool, {})
+    for name in _WATCHED_GUCS:
+        if name in baseline and row[name] != baseline[name]:
+            found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
+    if row["temp_objects"]:
+        found.append(f"{row['temp_objects']} temp object(s)")
+    if row["channels"]:
+        found.append("LISTEN channel(s)")
+    if row["advisory_locks"]:
+        found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
+    return found
+
+
+async def _reset_session_state(raw: Any) -> None:  # noqa: ANN401
+    await raw.execute("RESET ALL")
+    await raw.execute("DISCARD TEMP")
+    await raw.execute("UNLISTEN *")
+    await raw.execute("SELECT pg_advisory_unlock_all()")
+
+
 async def _repair_touched_connections(pool: Pool) -> list[str]:
     """Check every connection the test touched against a fresh session; reset the ones that differ.
 
@@ -938,24 +981,18 @@ async def _repair_touched_connections(pool: Pool) -> list[str]:
         raw = record.driver_connection  # pyright: ignore[reportUnknownMemberType]
         if record.in_use or raw is None or raw.is_closed():  # pyright: ignore[reportUnknownMemberType]
             continue
-        row = await raw.fetchrow(_SESSION_STATE_SQL)  # pyright: ignore[reportUnknownMemberType]
-        found: list[str] = []
-        baseline = _POOL_BASELINES.get(pool, {})
-        for name in _WATCHED_GUCS:
-            if name in baseline and row[name] != baseline[name]:
-                found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
-        if row["temp_objects"]:
-            found.append(f"{row['temp_objects']} temp object(s)")
-        if row["channels"]:
-            found.append("LISTEN channel(s)")
-        if row["advisory_locks"]:
-            found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
-        if found:
-            leaks.append(", ".join(found))
-            await raw.execute("RESET ALL")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("DISCARD TEMP")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("UNLISTEN *")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("SELECT pg_advisory_unlock_all()")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            found = await _session_state_leaks(raw, pool)
+            if found:
+                leaks.append(", ".join(found))
+                await _reset_session_state(raw)
+        except _BROKEN_CONNECTION as error:
+            if isinstance(error, asyncpg.InterfaceError) and not raw.is_closed():
+                raise  # Another query still runs on it: the test left a task behind.
+            # A query the test cancelled can leave the driver mid-protocol, or the server
+            # closing the session. That connection is no evidence of a leak, but it must
+            # not serve the next test: drop it from the pool.
+            record.invalidate()
     return leaks
 
 
@@ -1045,6 +1082,21 @@ def add_background_drain(drain: Callable[[], Awaitable[object]]) -> None:
         _PACKAGE_DRAINS.append(drain)
 
 
+async def _end_card_polls() -> None:
+    """End the reads of shown approval cards: every two seconds, for up to 90 s, each opens a
+    session of the test's own. One already cancelled is only awaited, because a second cancel
+    would interrupt the rollback on its pooled connection."""
+    polls = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name() == "door.approval_notice" and not task.done()
+    ]
+    for task in polls:
+        if not task.cancelling():
+            task.cancel()
+    await asyncio.gather(*polls, return_exceptions=True)
+
+
 async def _drain_background_tasks() -> None:
     """Finish a test's background database work before closing or wiping it.
 
@@ -1055,6 +1107,7 @@ async def _drain_background_tasks() -> None:
     """
     for drain in _PACKAGE_DRAINS:
         await drain()
+    await _end_card_polls()
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
@@ -1069,6 +1122,50 @@ async def _drain_background_tasks() -> None:
     await drain_budget_notices()
     await platform_names.settle()
     platform_names.forget_all()
+    await _wait_for_sqlalchemy_exits()
+
+
+_SQLALCHEMY_EXIT_COROUTINES = {
+    AsyncSession.close.__code__,
+    AsyncConnection.close.__code__,
+    AsyncResult.close.__code__,  # pyright: ignore[reportUnknownMemberType]
+}
+_SQLALCHEMY_SESSION_FILE = AsyncSession.__aexit__.__code__.co_filename
+# A stuck exit fails the test that left it, once. Later tests share the event loop.
+_reported_exits: WeakSet[asyncio.Task[Any]] = WeakSet()
+
+
+def is_sqlalchemy_exit_task(task: asyncio.Task[Any]) -> bool:
+    """Whether `task` is a SQLAlchemy exit that runs on after its cancelled caller.
+
+    `sessionmaker.begin()` shields `go()`, which ends the transaction and then awaits its own
+    session close; `async with session` and a connection shield their `close()`; a streaming
+    connection shields `result.close()`."""
+    coroutine = task.get_coro()
+    if not isinstance(coroutine, CoroutineType):
+        return False
+    code = coroutine.cr_code
+    return code in _SQLALCHEMY_EXIT_COROUTINES or (
+        code.co_filename == _SQLALCHEMY_SESSION_FILE
+        and code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go"
+    )
+
+
+async def _wait_for_sqlalchemy_exits() -> None:
+    """Wait for shielded SQLAlchemy exits that can outlive their cancelled callers."""
+    closing: dict[asyncio.Task[Any], str] = {}
+    for task in asyncio.all_tasks():
+        if task in _reported_exits or not is_sqlalchemy_exit_task(task):
+            continue
+        coroutine = cast("CoroutineType[Any, Any, Any]", task.get_coro())
+        closing[task] = f"{task.get_name()} ({coroutine.cr_code.co_qualname})"
+    if not closing:
+        return
+    _, pending = await asyncio.wait(closing, timeout=_SQLALCHEMY_EXIT_TIMEOUT_S)
+    if pending:
+        _reported_exits.update(pending)
+        names = ", ".join(sorted(closing[task] for task in pending))
+        raise AssertionError(f"SQLAlchemy context exit did not finish: {names}")
 
 
 # What the fingerprint covers in one schema: columns (type, nullability, default,

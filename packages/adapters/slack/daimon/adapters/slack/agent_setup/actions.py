@@ -139,7 +139,6 @@ from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.errors import DaimonError
 from daimon.core.github_panel import (
     connect_link,
-    pending_connect_link,
     safe_github_error,
     sync_connect_admin,
 )
@@ -163,7 +162,6 @@ from daimon.core.roster import Roster, paginate
 from daimon.core.setup_conversations import setup_thread_name
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.accounts import get_account
 from daimon.core.stores.channel_skills import list_channel_skills
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_connected_repos import agent_repo_summary
@@ -195,24 +193,6 @@ async def github_can_choose_agent(
 def _new_request_id() -> str:
     """Generate a short opaque request ID for error cross-referencing."""
     return str(uuid.uuid4())[:8]
-
-
-async def github_pending_url(
-    runtime: SlackRuntime, *, tenant_id: uuid.UUID, user_id: str
-) -> str | None:
-    async with runtime.sessionmaker.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=tenant_id, platform="slack", external_id=user_id
-        )
-        account = await get_account(session, principal.account_id)
-        if account is None:
-            return None
-        return await pending_connect_link(
-            session,
-            settings=runtime.settings,
-            tenant_id=tenant_id,
-            requester_account_id=account.id,
-        )
 
 
 async def github_personal_login(

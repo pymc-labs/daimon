@@ -59,6 +59,7 @@ from daimon.core.channel_rules import (
     as_readers,
     as_writers,
     channel_rule_status,
+    rule_failure_message,
     set_channel_rule,
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel
@@ -389,7 +390,6 @@ class ChannelSettingsDialog:
             policy = await load_access_policy(session, tenant_id=actor.tenant_id)
         # A side left as it was follows the other to and from own (`resolve_rule`).
         current = channel_rule(policy, channel_id)
-        public_url = self._runtime.settings.mcp.public_url
         label = (await self._listed(actor.tenant_id)).get(channel_id) if copy else None
         try:
             change = await set_channel_rule(
@@ -411,15 +411,15 @@ class ChannelSettingsDialog:
                 actor_account_id=await get_or_create_account(self._runtime, actor),
                 copy=copy,
                 channel_label=label,
-                public_url=str(public_url) if public_url is not None else None,
+                settings=self._runtime.settings,
                 release_agents=extra == "release",
             )
         except ChannelRuleRefused as exc:
             await self._audit(actor, "channel_rule", outcome="denied", reason=f"rule:{exc.reason}")
-            return f"{exc} Nothing changed."
+            return rule_failure_message(exc, unchanged="Nothing changed.")
         except DaimonError as exc:  # a copy that can't be made
             await self._audit(actor, "channel_rule", outcome="error", reason="failed")
-            return f"{exc} Nothing changed."
+            return rule_failure_message(exc, unchanged="Nothing changed.")
         await self._audit(actor, "channel_rule", outcome="allowed", reason="completed")
         return "\n\n".join(change.notes)
 

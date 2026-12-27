@@ -68,6 +68,10 @@ def refusal_text(error: AdmissionDenied) -> str | None:
     """What a refused routine shows its owner: a person-facing detail, else None (its reason)."""
     if error.reason == "membership_unavailable":
         return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
+    if error.cause == "publishing_hold_unavailable":
+        from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
+
+        return "\n\n".join(PUBLISHING_HOLD_LINES)
     return error.detail if error.detail in _PERSON_FACING else None
 
 

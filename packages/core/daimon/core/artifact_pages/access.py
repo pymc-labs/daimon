@@ -44,6 +44,9 @@ DEFAULT_PUBLIC_DAYS: Final = 30
 MAX_EXPIRY_DAYS: Final = 3650
 ASK_OWNER: Final = "Ask the owner or an admin."
 LOCKED: Final = "This page is locked. Only removing people or an earlier expiry can change it."
+#: What a page tool says of a page its caller may not use, missing or not.
+NO_PAGE: Final = "No page named {slug!r} that you can use."
+MEMBERS_ONLY: Final = "Only members can use pages. Ask an admin."
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,24 @@ def resolve_expiry(
     return now + timedelta(days=days) if days else None
 
 
+def change_of(
+    current: ArtifactRow | None, fields: Mapping[str, object], *, days: int | None, now: datetime
+) -> PageChange:
+    """What a page tool's settings change on the page (None for a new one): the `fields` it
+    sets, and the expiry they leave."""
+    fields = {k: v for k, v in fields.items() if v is not None}
+    was = None if current is None else current.expires_at
+    change = PageChange.model_validate(fields)
+    expiry = resolve_expiry(
+        change.access or ("workspace" if current is None else current.access),
+        days,
+        previous=None if current is None else current.access,
+        current=was,
+        now=now,
+    )
+    return PageChange.model_validate(fields | ({} if expiry == was else {"expires_at": expiry}))
+
+
 def is_expired(artifact: ArtifactRow, now: datetime) -> bool:
     return artifact.expires_at is not None and artifact.expires_at <= now
 
@@ -241,6 +262,14 @@ def role_of(
     if account_id in artifact.editors:
         return "editor"
     return "viewer" if account_id in artifact.people else "none"
+
+
+def lock_role(artifact: ArtifactRow, lock: PageLock, account_id: uuid.UUID) -> Role:
+    """The role of a locked page's reader who manages it, else none; `daimon.adapters.mcp`
+    says where they may use it."""
+    role = role_of(artifact, account_id, is_admin=False, visitor=False)
+    reads = any(r.account_id == account_id for r in lock.readers)
+    return role if can_edit(role) and reads else "none"
 
 
 def role_for(artifact: ArtifactRow, viewer: Viewer) -> Role:

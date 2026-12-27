@@ -27,6 +27,8 @@ def test_member_capabilities_match_the_web_role_table(role: str) -> None:
     """The bot's idea of what a member may open is the web app's."""
     modules = ["chat", "agents", "channels", "routines", "workflows", "credits", "integrations"]
     caps = access.capabilities_for(role, [*modules, "admin"])  # type: ignore[arg-type]
+    # The caller adds this one to every signed-in person while Connections is on.
+    caps = caps | {"connections.use"}
     paged = {link.cap for link in DEEP_LINKS.values()}
     expected = {c for c in paged if c in caps}
     ours = {c for c in paged if role == "admin" or c in MEMBER_CAPS}

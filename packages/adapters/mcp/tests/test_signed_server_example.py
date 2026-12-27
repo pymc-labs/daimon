@@ -44,7 +44,11 @@ ROOT = Path(__file__).parents[4]
 EXAMPLES = ROOT / "docs" / "examples"
 FOLDER = ROOT / "packages" / "testing" / "daimon" / "testing" / "door_fixtures"
 REQUESTS = sorted(
-    path for path in FOLDER.glob("*.json") if json.loads(path.read_text())["path"] == "/mcp"
+    path
+    for path in FOLDER.glob("*.json")
+    if (request := json.loads(path.read_text()))["path"] == "/mcp"
+    # The two example servers declare no edits of a file and let a person's own client only read.
+    and not request.keys() & {"file_edits", "personal_writes"}
 )
 assert REQUESTS, "the examples are where this test looks"
 NOTES = [
@@ -159,15 +163,15 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
     kinds = _kinds(fixture)
     tools = (
         (
-            Tool.from_function(records_search, annotations=ToolAnnotations(readOnlyHint=True)),
+            Tool.from_function(records_search, annotations=ToolAnnotations(read_only_hint=True)),
             kinds["records_search"],
         ),
         (
-            Tool.from_function(records_add, annotations=ToolAnnotations(readOnlyHint=False)),
+            Tool.from_function(records_add, annotations=ToolAnnotations(read_only_hint=False)),
             kinds["records_add"],
         ),
         (
-            Tool.from_function(records_share, annotations=ToolAnnotations(readOnlyHint=False)),
+            Tool.from_function(records_share, annotations=ToolAnnotations(read_only_hint=False)),
             kinds["records_share"],
         ),
     )
@@ -585,11 +589,14 @@ def test_the_plain_example_refuses_duplicate_tool_declarations(
 
 UNCLASSIFIED: dict[str, tuple[ToolAnnotations | None, ToolKind]] = {
     "no-annotations": (None, "read"),
-    "no-read-only-hint": (ToolAnnotations(destructiveHint=False), "read"),
-    "only-a-destructive-hint": (ToolAnnotations(destructiveHint=True), "write"),
-    "read-only-and-destructive": (ToolAnnotations(readOnlyHint=True, destructiveHint=True), "read"),
-    "hint-kind-disagreement": (ToolAnnotations(readOnlyHint=True), "needs_a_person"),
-    "hint-kind-disagreement-write": (ToolAnnotations(readOnlyHint=False), "read"),
+    "no-read-only-hint": (ToolAnnotations(destructive_hint=False), "read"),
+    "only-a-destructive-hint": (ToolAnnotations(destructive_hint=True), "write"),
+    "read-only-and-destructive": (
+        ToolAnnotations(read_only_hint=True, destructive_hint=True),
+        "read",
+    ),
+    "hint-kind-disagreement": (ToolAnnotations(read_only_hint=True), "needs_a_person"),
+    "hint-kind-disagreement-write": (ToolAnnotations(read_only_hint=False), "read"),
 }
 
 
@@ -728,7 +735,8 @@ def test_fastmcp_bounds_the_body_before_authentication(size: int, status: int, p
     if status == 413:  # the client has more to send after the chunk that goes over
         events[-1]["more_body"] = True
         events.append({"type": "http.request", "body": b" ", "more_body": False})
-    for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"999999999")]):
+    # The large one stays under the 4 MiB from which the mcp library itself refuses a length.
+    for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"2000000")]):
         spent = Recorded()
         _, server = _fastmcp_own(spent)
         sent, asked = _drive(server, _http(_token(), *declared), events)
@@ -805,7 +813,7 @@ def test_fastmcp_clears_request_state_after_success_and_failure() -> None:
         """Fails."""
         raise RuntimeError("the tool failed")
 
-    tool = Tool.from_function(broken, annotations=ToolAnnotations(readOnlyHint=True))
+    tool = Tool.from_function(broken, annotations=ToolAnnotations(read_only_hint=True))
     module, server = _fastmcp_own(Recorded(), tool)
     watch = Watch(module)
     server.middleware.insert(0, watch)

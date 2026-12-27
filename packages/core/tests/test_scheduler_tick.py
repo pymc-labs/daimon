@@ -36,6 +36,7 @@ _run_one_tick = partial(
 def db_session_factory(
     db_engine: AsyncEngine,
     db_session: AsyncSession,
+    fire_error_write_budget: None,
 ) -> async_sessionmaker[AsyncSession]:
     """Concurrent fire finalizers need independent connections, as in production.
 

@@ -42,7 +42,6 @@ from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
-    McpCredentialModal,
 )
 from daimon.adapters.discord.embed import is_working_content, without_summary_line
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -54,7 +53,6 @@ from daimon.adapters.mcp.tools.agents import (
 )
 from daimon.adapters.mcp.tools.credential_requests import (
     _request_agent_key_impl,  # pyright: ignore[reportPrivateUsage]
-    _request_mcp_token_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.config import (
     AnthropicSettings,
@@ -612,8 +610,7 @@ class DiscordDriver:
         """The bot-process runtime the click and the submit run against.
 
         Deliberately not `_make_runtime`: a credential submission needs the
-        daimon-mcp settings and a real Fernet (the MCP form stores an
-        agent-scoped copy of the token), and a turn needs neither.
+        daimon-mcp settings and a real Fernet, and a turn needs neither.
         """
         settings = mock_settings()
         settings.agent_identity.enabled = True
@@ -700,7 +697,6 @@ class DiscordDriver:
         kind: CardKind,
         target: str,
         agent_name: str,
-        mcp_server_url: str | None = None,
         branch: str | None = None,
         pending_task: str | None = None,
     ) -> str:
@@ -774,20 +770,6 @@ class DiscordDriver:
                     agent_name=agent_name,
                     key=None,
                     purpose="a parity scenario",
-                    channel_id=channel_id,
-                    pending_task=pending_task,
-                    origin_context_id=str(origin.id),
-                    expected_ma_agent_id=agent_id,
-                )
-            elif kind == "mcp":
-                if mcp_server_url is None:
-                    raise ValueError("kind='mcp' needs its server url")
-                await _request_mcp_token_impl(
-                    runtime,
-                    auth,
-                    agent_name=agent_name,
-                    server_name=target,
-                    url=mcp_server_url,
                     channel_id=channel_id,
                     pending_task=pending_task,
                     origin_context_id=str(origin.id),
@@ -1164,10 +1146,6 @@ def _build_modal(
         env_modal = EnvCredentialModal(runtime=runtime, request_row=row)
         env_modal.value_input._value = value  # pyright: ignore[reportPrivateUsage]
         return env_modal
-    if row.kind == "mcp":
-        mcp_modal = McpCredentialModal(runtime=runtime, request_row=row)
-        mcp_modal.token_input._value = value  # pyright: ignore[reportPrivateUsage]
-        return mcp_modal
     if row.kind == "env_file":
         if file_bytes is None:
             raise ValueError("the .env form submits an upload, not a typed value")

@@ -864,10 +864,10 @@ change between CLI listing and SDK retrieval refuses the observation.
 
 For D5, call `attempt_member_edit(MemberAgentEdit(member_scope, fixture_name))`
 with a real owned local platform member account and matching principal. It runs
-the actual MCP description update and server attachment with the native identity
+the actual MCP description update with the native identity
 selected by independent readback. Receipts retain full before/after payloads,
 revisions and actual refusal errors. An error does not establish unchanged state.
-After main #505, the unbound-agent probe observes both edits refused with the
+After main #505, the unbound-agent probe observes the edit refused with the
 admin handoff. Independent SDK/CLI readback keeps revision 1 and the payload
 unchanged. This observation changes no product permissions and does not assert
 a completed model turn or a whole-cell pass.

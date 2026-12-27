@@ -34,6 +34,14 @@ WORKFLOW_STEP_TOOLS: Final = frozenset(
 )
 """What a running workflow step's agent finishes its step with."""
 
+CONNECTION_USE_TOOLS: Final = frozenset(
+    {"what_can_i_use", "find_tools", "use_tool", "make_change", "read_skill", "read_knowledge"}
+)
+"""What an agent, or a person's coding tool, uses connections with."""
+
+ISOLATED_AGENT_TOOLS: Final = CONNECTION_USE_TOOLS | {"use_my_connections"}
+"""All of Daimon's own tools an isolated agent gets: those, and the card that asks its person."""
+
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "watches": frozenset(
         {
@@ -46,7 +54,6 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "resume_watch",
             "rotate_watch_key",
             "delete_watch",
-            "request_watch_credential",
             "forget_watch_credential",
         }
     ),
@@ -119,6 +126,34 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "remove_repo",
             "request_github_access",
             "set_working_repo",
+        }
+    ),
+    "connections": frozenset(
+        {
+            "list_connections",
+            "show_connection",
+            "list_connection_calls",
+            "list_agent_shares",
+            "add_connection",
+            "change_connection",
+            "remove_connection",
+            "share_connection",
+            "unshare_connection",
+            "review_connection",
+            "decide_connection_request",
+            "share_agent",
+            "unshare_agent",
+            "connection_messages",
+            "pick_message_admins",
+            "set_connection_key",
+            "sign_in_to_connection",
+            "what_can_i_use",
+            "find_tools",
+            "use_tool",
+            "make_change",
+            "read_skill",
+            "read_knowledge",
+            "use_my_connections",
         }
     ),
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,

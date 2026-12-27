@@ -28,6 +28,7 @@ from mux.contracts.ids import PageRequest, ResourceRef, Revision, ThreadRef
 from mux.contracts.resources import ProviderBinding, SessionSpec
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import OpenAIDriver
+from mux.drivers.openai.artifacts import artifact_identity
 from mux.drivers.openai.session_controls import SessionControls
 from mux.drivers.openai.transport import SDKTransport
 from mux.errors import ContinuityLost, OperationConflict, ScopeViolation, UnsupportedCapability
@@ -121,6 +122,8 @@ class Wire:
         # Uploaded files (`/files`) by id, holding the size each upload reports.
         self.files: dict[str, int] = {}
         self.upload_size = 0
+        # What the agent saved in the session's workspace, by artifact id.
+        self.artifacts: dict[str, bytes] = {}
 
     def session(self):
         return {
@@ -154,6 +157,25 @@ class Wire:
                 return httpx.Response(200, json={"id": file_id, "deleted": True})
         raw = {"id": file_id, "filename": ".env", "bytes": self.files[file_id], "created_at": 0}
         return httpx.Response(200, json=raw)
+
+    def artifact(self, path: str) -> httpx.Response:
+        if path.endswith("/content"):
+            body = self.artifacts[path.removeprefix("/").removesuffix("/content")]
+            return httpx.Response(200, content=body)
+        rows = [
+            {
+                "id": id_,
+                "session_id": self.session_id,
+                "turn_id": "turn-1",
+                "path": f"/workspace/{id_}.png",
+                "size_bytes": len(body),
+                "created_at": 0,
+            }
+            for id_, body in self.artifacts.items()
+        ]
+        if path:
+            return httpx.Response(200, json=next(r for r in rows if "/" + r["id"] == path))
+        return httpx.Response(200, json={"data": rows, "has_more": False, "last_id": None})
 
     def handle(self, req: httpx.Request) -> httpx.Response:
         self.requests.append(req)
@@ -204,6 +226,8 @@ class Wire:
                 )
             return httpx.Response(200, json=self.session())
         assert path.startswith("/agents/sessions/" + self.session_id)
+        if "/artifacts" in path:
+            return self.artifact(path.partition("/artifacts")[2])
         if path.endswith("/events"):
             if req.method == "GET":
                 assert req.url.params["stream"] == "true"
@@ -361,6 +385,32 @@ async def composed(request, db_session_factory, db_clean, monkeypatch):
         yield request, wire, store, observations, runtime
 
 
+async def run_host_turn(request, prepared, message):
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn.run import run_prepared_turn
+
+    async def reseed():
+        return message
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message=message,
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="host-dm",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None
+
+
 def test_explicit_luna_registration_and_unchanged_default():
     assert channel_backend.check_backend(REVISION).profile_id == PROFILE
     from mux.contracts.config import BackendConfig, resolve_default
@@ -368,6 +418,101 @@ def test_explicit_luna_registration_and_unchanged_default():
     assert resolve_default(BackendConfig()).profile == "anthropic.managed_agents"
     with pytest.raises(channel_backend.BackendUnsupported):
         channel_backend.check_backend(REVISION.model_copy(update={"model": "gpt-6-uncatalogued"}))
+
+
+async def test_host_authorizes_only_the_bound_sessions_output_files() -> None:
+    content = b"report contents"
+    session_path = f"/v1/agents/sessions/{SESSION_ID}"
+    artifact_path = f"{session_path}/artifacts/report"
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        route = request.method, request.url.path
+        requests.append(route)
+        if route == ("GET", session_path):
+            return httpx.Response(
+                200, json={"id": SESSION_ID, "metadata": {"mux_tenant": str(TENANT)}}
+            )
+        if route == ("GET", artifact_path):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "report",
+                    "session_id": SESSION_ID,
+                    "turn_id": "turn",
+                    "path": "/mnt/data/report.txt",
+                    "size_bytes": len(content),
+                    "created_at": 0,
+                },
+            )
+        if route == ("GET", f"{artifact_path}/content"):
+            return httpx.Response(200, content=content)
+        if route == ("DELETE", artifact_path):
+            return httpx.Response(200, json={"id": "report", "deleted": True})
+        return httpx.Response(404)
+
+    async def unused_plan(_: ProviderPreparationRequest) -> SessionSpec:
+        pytest.fail("artifact access does not prepare a session")
+
+    binding = ProviderBinding(
+        id="binding",
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        provider="openai",
+        profile=PROFILE,
+        native_refs={"session": SESSION_ID},
+        generation=1,
+        config_revision=REVISION.local,
+        legacy_account_id=SCOPE.account_id,
+    )
+    own = ResourceRef(
+        provider="openai",
+        kind="artifact",
+        id=artifact_identity(SESSION_ID, "report"),
+        account_scope_id="project",
+        tenant_id=SCOPE.tenant_id,
+        account_id=SCOPE.account_id,
+    )
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    ) as sdk:
+        runtime = OpenAIHostRuntime(
+            lambda revision, scope: SDKTransport(sdk),
+            OpenAIRecoveryJournal(),
+            OpenAIUsageRevisions(),
+            account_scope_id="project",
+            session_plan=unused_plan,
+            authorization=lambda scope, kind, id_: scope == SCOPE and kind == "session",
+            controls=SessionControls(model="gpt-6-luna"),
+        )
+        bound = openai_host.driver(runtime, REVISION, SCOPE, binding).artifacts
+        unbound = openai_host.driver(runtime, REVISION, SCOPE).artifacts
+
+        assert (await bound.retrieve(SCOPE, own)).ref == own
+        assert b"".join([chunk async for chunk in bound.download(SCOPE, own)]) == content
+        assert (await bound.delete(SCOPE, own, key="delete-report")).deleted == (own,)
+        assert requests[-1] == ("DELETE", artifact_path)
+        requests.clear()
+
+        foreign = own.model_copy(update={"id": artifact_identity("other-session", "report")})
+        uploaded = own.model_copy(update={"id": "file:input-1"})
+        foreign_scope = SCOPE.model_copy(update={"principal_id": "other-principal"})
+        malformed = own.model_copy(update={"id": "session:malformed"})
+        for port, scope, ref in (
+            (bound, SCOPE, foreign),
+            (bound, SCOPE, uploaded),
+            (bound, foreign_scope, own),
+            (unbound, SCOPE, own),
+            (bound, SCOPE, malformed),
+        ):
+            with pytest.raises(ScopeViolation):
+                await port.retrieve(scope, ref)
+            with pytest.raises(ScopeViolation):
+                _ = [chunk async for chunk in port.download(scope, ref)]
+            with pytest.raises(ScopeViolation):
+                await port.delete(scope, ref, key="refused")
+            assert requests == []
 
 
 async def test_native_preparation_binding_and_reuse(composed):
@@ -386,6 +531,82 @@ async def test_native_preparation_binding_and_reuse(composed):
     assert binding.native_refs["agent"] == "native-agent"
     assert binding.native_refs["model"] == "gpt-6-luna"
     assert len([r for r in wire.requests if r.method == "POST"]) == 1
+
+
+@pytest.mark.parametrize("final_space", ["south", ""])
+@pytest.mark.parametrize("reuse_existing", [True, False])
+async def test_openai_adopts_room_space_without_losing_its_session(
+    composed, final_space, reuse_existing
+):
+    request, _, store, _, _ = composed
+    before = await prepare_openai(request)
+    after = await prepare_openai(replace(request, space_binding="north"))
+    assert after.reused and after.session_ref == before.session_ref
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    stale = await prepare_openai(request)
+    assert stale.session_ref == before.session_ref
+    stale_binding = await store.get_binding(slot)
+    assert stale_binding is not None and stale_binding.generation == binding.generation
+    moved = await prepare_openai(
+        replace(request, space_binding=final_space, reuse_existing=reuse_existing)
+    )
+    south = await store.get_binding(slot)
+    assert not moved.reused and south is not None
+    assert south.generation == binding.generation + 1
+    assert south.native_refs["space_binding"] == final_space
+    assert moved.continuity.user_prefix == ""
+    assert moved.continuity.transfer_kind is None
+    assert moved.continuity.crossed_space
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_changed(composed, moved):
+    """A Slack DM asks for a new session on every message."""
+    request, wire, _, _, _ = composed
+    dm = replace(request, reuse_existing=False, space_binding="north")
+    first = await prepare_openai(dm)
+    await run_host_turn(dm, first, "draw a chart")
+    wire.artifacts["chart"] = b"plot"
+    wire.upload_size = 4
+    second = await prepare_openai(replace(dm, space_binding="south") if moved else dm)
+    assert not second.reused and second.continuity.crossed_space is moved
+    creates = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
+    files = [f for f in json.loads(creates[-1].content)["environment"].get("files", ())]
+    if moved:
+        assert not wire.files and not files, "the file stays with the old Space"
+        assert second.continuity.user_prefix == ""
+    else:
+        assert len(wire.files) == len(files) == 1, f"the new session has the file: {files}"
+        assert "chart.png" in second.continuity.user_prefix
+        assert "draw a chart" in second.continuity.user_prefix
+
+
+async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):
+    from datetime import UTC, datetime
+
+    from mux.state.store import released_successor
+
+    request, _, store, _, _ = composed
+    await prepare_openai(replace(request, space_binding="north"))
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    old = await store.get_binding(slot)
+    assert old is not None
+    await store.put_binding(
+        released_successor(old, released_at=datetime.now(UTC)),
+        expected_generation=old.generation,
+    )
+    successor = await prepare_openai(request)
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert successor.space_binding == "north"
 
 
 async def test_creation_unknown_is_never_resent(composed):

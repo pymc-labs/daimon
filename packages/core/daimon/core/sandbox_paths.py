@@ -13,7 +13,15 @@ from typing import NamedTuple
 class SandboxPaths(NamedTuple):
     keys: str
     outputs: str
+    work: str
 
 
-CLAUDE = SandboxPaths(keys="/mnt/session/uploads/.env", outputs="/mnt/session/outputs")
-WORKSPACE = SandboxPaths(keys="/workspace/.daimon/.env", outputs="/workspace/outputs")
+CLAUDE_UPLOADS = "/mnt/session/uploads"
+CLAUDE_SCRATCH = "/tmp/work"
+
+CLAUDE = SandboxPaths(
+    keys=f"{CLAUDE_UPLOADS}/.env", outputs="/mnt/session/outputs", work="/root/work"
+)
+WORKSPACE = SandboxPaths(
+    keys="/workspace/.daimon/.env", outputs="/workspace/outputs", work="/workspace"
+)

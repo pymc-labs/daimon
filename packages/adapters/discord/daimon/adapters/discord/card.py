@@ -21,6 +21,7 @@ import discord
 __all__ = [
     "CardView",
     "LiveCardView",
+    "TURN_RESTARTED_TITLE",
     "card_container",
     "card_edit",
     "card_rows",
@@ -31,6 +32,8 @@ __all__ = [
 
 Container = discord.ui.Container[discord.ui.LayoutView]
 Row = discord.ui.ActionRow[discord.ui.LayoutView]
+
+TURN_RESTARTED_TITLE = "Daimon restarted before this request finished."
 
 #: Discord fits five buttons, or one select, in an action row.
 _ROW_WIDTH = 5

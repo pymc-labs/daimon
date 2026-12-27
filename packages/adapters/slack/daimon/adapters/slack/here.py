@@ -19,6 +19,7 @@ from daimon.core.here_card import HereCard, load_here_card, render_here_card, re
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.outsiders import OutsiderVisibility
 from daimon.core.permissions import channel_permissions
+from daimon.core.slack_guest import user_is_guest
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.web_links import panel_links
@@ -53,7 +54,7 @@ async def _visible_channel_ids(client: AsyncWebClient, user_id: str) -> set[str]
     bot_channels = await _channels(client, user_id=None, types="public_channel,private_channel")
     info = await client.users_info(user=user_id)  # pyright: ignore[reportUnknownMemberType]
     user = cast(dict[str, Any], info.get("user") or {})
-    guest = bool(user.get("is_restricted") or user.get("is_ultra_restricted"))
+    guest = user_is_guest(user)
     member_types = "public_channel,private_channel" if guest else "private_channel"
     member_ids = await _channels(client, user_id=user_id, types=member_types)
     return {

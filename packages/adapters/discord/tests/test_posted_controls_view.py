@@ -103,7 +103,7 @@ def test_title_body_buttons_and_footer_each_get_their_own_gap() -> None:
         "Separator",
         "TextDisplay",
     ], "an invisible separator sits between the title, the body, the buttons and the footer"
-    multi = _requested_card(state="refused", refusal="token_rejected")
+    multi = _applied_card().model_copy(update={"facts": ("One fact.", "Another.")})
     (body,) = _text(build_card_view(multi))[1:]
     assert "\n\n" in body and "-# " in body.split("\n\n")[1], "facts sit a blank line apart"
 

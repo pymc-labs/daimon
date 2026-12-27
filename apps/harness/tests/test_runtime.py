@@ -94,6 +94,16 @@ async def test_async_file_helpers_execute_and_refuse_unsafe_paths(tmp_path):
     assert not runtime.process_groups
 
 
+async def test_file_tools_read_a_path_as_the_shell_does(tmp_path):
+    """A message's files are named `~/uploads/...`, which a model passes on as it is."""
+    runtime = context(tmp_path)
+    run = runtime.async_file_operation
+    await run("write", "~/uploads/a b.txt", content="one two")
+    assert (runtime.work / "uploads/a b.txt").exists() and not (runtime.work / "~").exists()
+    await run("edit", "~/uploads/a b.txt", old="two", new="three")
+    assert await run("read", f"{runtime.work}/uploads/a b.txt") == "one three"
+
+
 @pytest.mark.parametrize(
     ("operation", "path", "fields", "reason"),
     [
@@ -102,6 +112,7 @@ async def test_async_file_helpers_execute_and_refuse_unsafe_paths(tmp_path):
         ("read", "missing", {}, "no such file or directory"),
         ("read", "binary", {}, "the file is not UTF-8 text"),
         ("write", "../escape", {"content": "x"}, "path is outside workspace and skills"),
+        ("read", "~/../../secret", {}, "path is outside workspace and skills"),
     ],
 )
 async def test_a_refused_file_operation_tells_the_model_why(
@@ -551,3 +562,5 @@ async def test_host_tool_when_called_then_it_waits_for_the_host_result_and_never
                      ("tool_result", None)], kinds  # fmt: skip
     assert events[-1][1]["is_error"] is True, "the host's failure reaches the model"
     assert await answer(ActionRequest(action_id="a", decision="allow")) == "Tool execution denied"
+    why = "Nobody approved this in time, so it did not run. Do not retry it."
+    assert await answer(ActionRequest(action_id="a", decision="deny", message=why)) == why

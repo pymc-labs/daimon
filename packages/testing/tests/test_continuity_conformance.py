@@ -153,8 +153,6 @@ async def history_case(provider: str, mutant: str | None) -> None:
 
 @pytest.mark.parametrize("corrupt", [False, True])
 async def test_gemini_snapshot_bytes_across_two_real_port_turns(corrupt: bool) -> None:
-    import io
-    import tarfile
 
     from daimon.testing.continuity_conformance import collect_snapshot_bytes
     from mux.contracts.actions import UserMessage
@@ -175,13 +173,8 @@ async def test_gemini_snapshot_bytes_across_two_real_port_turns(corrupt: bool) -
         (UserMessage(content=(TextPart(text="bootstrap"),)),),
         key="bootstrap",
     )
-    body = io.BytesIO()
     data = bytes(range(255 if corrupt else 256))
-    with tarfile.open(fileobj=body, mode="w:gz") as archive:
-        member = tarfile.TarInfo("seed.bin")
-        member.size = len(data)
-        archive.addfile(member, io.BytesIO(data))
-    script.snapshots["workspace"] = body.getvalue()
+    script.leave("workspace", {"seed.bin": data})
     artifacts = await script.ma.artifacts.list(
         scenario.scope, scenario.session.ref, page=PageRequest()
     )
@@ -204,7 +197,7 @@ async def test_gemini_snapshot_bytes_across_two_real_port_turns(corrupt: bool) -
         )
         assert samples == (data,) * 3
         assert script.mutation_count == 3  # native workspace bootstrap, then the two probe inputs
-        assert len(script.snapshot_reads) == 4  # list plus three downloads
+        assert (len(script.listed), len(script.opened)) == (1, 3)
 
 
 @pytest.mark.parametrize("kind", ["expiry", "unexpected_loss"])

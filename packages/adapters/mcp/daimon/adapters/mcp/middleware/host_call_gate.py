@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, host_confirmed_call
 from daimon.core import host_calls
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
@@ -23,16 +23,21 @@ from daimon.core.security_audit import record_denial
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.stores.web_people import get_person_for_account
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
     OPERATOR_DENIAL_REASON,
     ToolCall,
+    ToolVerdict,
     confirmation_gated_tools,
     operator_denied_key,
     operator_refusal,
 )
+from daimon.core.turn.invocation import person_refusal
+from daimon.core.web_identity import linked_identity
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
@@ -42,11 +47,13 @@ from mcp.types import TextContent
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
     from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger()
 
 MISMATCH_TEXT = "This call isn't the one that was approved. Nothing ran."
 REACH_PLAN_TEXT = "Nothing was asked: threads, places and people must be whole numbers."
+APPROVALS_OFF_TEXT = "An admin must turn on approvals for this agent."
 _OUTCOME_MAX = 2000
 
 
@@ -155,9 +162,20 @@ class HostCallGate:
         async with self._runtime.session_factory.begin() as session:
             await cards.finish(session, card_id=card_id, status=status, outcome=outcome)
 
-    def off_for(self, identity: AuthIdentity) -> bool:
-        """Whether the host call gate is off on this credential's platform."""
-        return not deployment_on(self._runtime.settings, "host_call_gate", identity.platform or "")
+    async def _presser(self, identity: AuthIdentity, origin: TurnOriginRow) -> str | None:
+        """Whose press a page's card takes. A member with no chat account presses in the web
+        app, as the id their own sign-in has there."""
+        if identity.platform_user_id is not None or origin.platform != "web":
+            return identity.platform_user_id
+        async with self._runtime.session_factory() as session:
+            person = await get_person_for_account(
+                session, tenant_id=identity.tenant_id, account_id=origin.account_id
+            )
+            return None if person is None else (await linked_identity(session, person))[1]
+
+    def _off(self, name: str) -> ToolError:
+        connections = name in CONNECTION_CARD_TOOLS
+        return _refuse("off", APPROVALS_OFF_TEXT if connections else host_calls.REFUSED_TEXT)
 
     async def ask(
         self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
@@ -165,8 +183,19 @@ class HostCallGate:
         """Record the gated call and post its card; fail closed on anything missing.
         A call Claude's session runs without a card runs through `run` here too, and so
         does a call that only an agent tool rule sent here, where the rule allows it."""
+        from daimon.adapters.mcp.tools._admin import current_admin
+        from daimon.adapters.mcp.tools._call_place import web_origin
+        from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
-        from daimon.core.confirmation import reach_title
+        from daimon.core.confirmation import (
+            SKILL_PLAN_TOOLS,
+            ConnectionCard,
+            reach_title,
+            skill_plan_card,
+        )
+        from daimon.core.connections.agent_safety import connection_card
+        from daimon.core.connections.agent_use import own_turn
+        from daimon.core.connections.model import Refused
         from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
             origin_rule_lookup,
@@ -180,16 +209,12 @@ class HostCallGate:
         name, args = _call_of(context)
         settings = self._runtime.settings
         platform = identity.platform or ""
-        # With the gate off a gated tool is refused as before; a tool only a rule sent
-        # here still runs where its rule allows it.
-        off = self.off_for(identity)
-        if off and name in confirmation_gated_tools():
-            raise _refuse("off")
         # A held turn gets here only with a held-allowlisted tool, as Claude's card asks.
+        # Only a page needs no chat account: most need no card, so nobody to press one.
         if (
             identity.chat_agent_id is None
             or identity.chat_session_id is None
-            or identity.platform_user_id is None
+            or (identity.platform_user_id is None and name != "artifact_publish")
         ):
             raise _refuse("no_claim")
         now = datetime.now(UTC)
@@ -202,6 +227,7 @@ class HostCallGate:
                 chat_session_id=identity.chat_session_id,
                 now=now,
             )
+            origin = origin or await web_origin(self._runtime, identity, session=session)
         if (
             origin is None
             or derive_agent_uuid(
@@ -210,6 +236,12 @@ class HostCallGate:
             != identity.chat_agent_id
         ):
             raise _refuse("no_origin")
+        # The switch of the place the turn runs in, where the card is pressed. With the gate
+        # off a gated tool is refused as before; a tool only a rule sent here still runs
+        # where its rule allows it.
+        off = not deployment_on(settings, "host_call_gate", origin.platform)
+        if off and name in confirmation_gated_tools():
+            raise self._off(name)
         fastmcp_ctx = context.fastmcp_context
         tool = None if fastmcp_ctx is None else await fastmcp_ctx.fastmcp.get_tool(name)
         if tool is None:
@@ -222,6 +254,7 @@ class HostCallGate:
                 title = reach_title(args)
             except ValueError:
                 raise ToolError(REACH_PLAN_TEXT) from None
+        note, values = None, True
         policy = settings.tool_safety
         call = ToolCall(
             tool_use_id=f"host-{uuid.uuid4()}",
@@ -264,13 +297,69 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        no_person = (
+            person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
+            if name in PERSON_CALL_TOOLS
+            else None
+        )
+        page_decision = None
+        if name == "artifact_publish":
+            # Before the page is read, so such a turn learns nothing of a closed one.
+            if no_person is not None:
+                raise _refuse("no_person", no_person)
+            from daimon.adapters.mcp.tools.artifacts import hosted_page_publish_requires_approval
+
+            page_decision = await hosted_page_publish_requires_approval(
+                self._runtime, identity, origin, args
+            )
+            if page_decision.refusal is not None:
+                raise _refuse("page_permission", page_decision.refusal)
+            if page_decision.needs_card and verdict.outcome == "allow":
+                verdict = ToolVerdict(
+                    outcome="ask" if origin.attended else "deny",
+                    effect="write",
+                    reason="publish_needs_confirmation"
+                    if origin.attended
+                    else "unattended_publish",
+                )
         if verdict.outcome == "allow":
             return await run(context)
         if verdict.outcome != "ask":
             # An unattended, operator or rule refusal, in Claude's words.
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
-            raise _refuse("off")
+            raise self._off(name)
+        if no_person is not None:
+            raise _refuse("no_person", no_person)
+        presser = await self._presser(identity, origin)
+        if presser is None:
+            raise _refuse("no_claim")
+        if name in CONNECTION_CARD_TOOLS:
+            asking = await live_asker(self._runtime, identity)
+            if asking is None:
+                raise _refuse("no_origin")
+            async with self._runtime.session_factory() as session:
+                admin = await current_admin(session, identity)
+            card = await connection_card(
+                self._runtime.session_factory,
+                settings,
+                asking.turn,
+                origin.responder_name,
+                call,
+                client=self._runtime.client,
+                admin=admin,
+            )
+            if not isinstance(card, ConnectionCard):
+                # A server's own card is shown by the turn of a Claude agent only.
+                text = card.text if isinstance(card, Refused) else host_calls.REFUSED_TEXT
+                raise _refuse("no_connection_card", text)
+            title, note = card.title, card.note
+            values = card.values
+        if name in SKILL_PLAN_TOOLS:
+            plan_card = skill_plan_card(name, args)
+            title, note, values = plan_card.title, plan_card.note, False
+        async with self._runtime.session_factory() as session:
+            own = await own_turn(session, origin, now=now)
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
         async with self._runtime.session_factory.begin() as session:
             created = await cards.create_card(
@@ -278,7 +367,7 @@ class HostCallGate:
                 tenant_id=identity.tenant_id,
                 origin_id=origin.id,
                 requester_account_id=origin.account_id,
-                requester_platform_user_id=identity.platform_user_id,
+                requester_platform_user_id=presser,
                 platform=origin.platform,
                 channel_id=origin.parent_channel_id,
                 thread_id=origin.thread_id,
@@ -292,8 +381,21 @@ class HostCallGate:
                     "server": self._server,
                     "args": args,
                     "title": title,
+                    "note": note,
+                    "values": values,
+                    **(
+                        {
+                            "page_name": page_decision.title,
+                            "page_audience": page_decision.audience,
+                            "page_readers": list(page_decision.readers),
+                        }
+                        if page_decision is not None
+                        else {}
+                    ),
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
+                    host_calls.OWN_TURN: own,
+                    host_calls.ASKED_AT: now.isoformat(),
                     # The confirmed call's credential answers for the same eval item.
                     "eval_item": str(identity.eval_item_id) if identity.eval_item_id else None,
                 },
@@ -311,4 +413,11 @@ class HostCallGate:
             if not posted:
                 raise _refuse("post_failed", host_calls.NOT_RUN_TEXT)
         log.info("host_call.recorded", card_id=str(created.row.id), tool=name)
-        return ToolResult(content=[TextContent(type="text", text=host_calls.waiting_text(person))])
+        waiting = host_calls.waiting_text(person)
+        # Listed tools are checked against their result's schema: this is what one that returns
+        # text gives, and `meta` keeps a waiting line out of the check for every other.
+        return ToolResult(
+            content=[TextContent(type="text", text=waiting)],
+            structured_content={"result": waiting},
+            meta={},
+        )

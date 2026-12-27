@@ -26,6 +26,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     tenant_scoped_display_title,
 )
+from daimon.core.errors import DaimonError
 from daimon.core.neutral_resources import NeutralResourceHost, skill_upload
 from daimon.core.permissions import channel_rule
 from daimon.core.scope import DeploymentDefault
@@ -443,7 +444,7 @@ async def test_failed_channel_write_cleanup_keeps_gemini_catalog_and_native_iden
             raise OSError("offline channel write failed")
 
         monkeypatch.setattr(channel_rules, "write_channel_default", fail_write)
-        with pytest.raises(OSError, match="offline channel write failed"):
+        with pytest.raises(DaimonError, match="Ask an admin to archive team-alpha") as failed:
             await set_channel_rule(
                 legacy,
                 case.sessions,
@@ -460,6 +461,7 @@ async def test_failed_channel_write_cleanup_keeps_gemini_catalog_and_native_iden
                 resource_host=case.host(driver),
                 actor_account_id=uuid.UUID(case.scope.account_id),
             )
+        assert isinstance(failed.value.__cause__, OSError)
         current = await case.host(driver).read("team-alpha")
         assert current.local_revision == 1 and current.agent.lifecycle == "active"
     assert not anthropic.requests and not case.trace.requests

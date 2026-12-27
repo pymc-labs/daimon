@@ -1,0 +1,1 @@
+- **Check before repeating a change.** If the same change is already being sent from another Discord card, the unused card asks you to check before trying again. It updates when Daimon learns whether the change was saved or refused.

@@ -29,6 +29,11 @@ from an environment variable, and Slack will not redirect to `localhost`.
 After install, invite Daimon to a channel with `/invite @daimon` and mention
 it. On a first install the installer also gets a short welcome DM.
 
+Two deployments must not share one Slack app when an allowed list is set
+([allowed workspaces](allowed-workspaces.md)). A refused install revokes the bot token
+that Slack just issued, and a token belongs to the app and the workspace, so the
+revoke would cut off the other deployment's install.
+
 ### Update an existing app
 
 New features need new scopes, events or commands. Apply the current manifest,
@@ -141,9 +146,9 @@ at your workspace".
 
 Every turn in a shared channel is held to that channel, including your own
 members' turns, and has no admin tools. Set agents up from an internal channel
-or a DM. Channel-bound chat tools do not limit an agent's sandbox or
-third-party connectors, so choose an agent whose connectors and repos suit the
-other workspace. If both organisations install Daimon, the installation that
+or a DM. Channel-bound chat tools do not limit an agent's sandbox, so choose an
+agent whose keys and repos suit the other workspace. A [connection](connections.md#use-connections-through-an-agent)
+works there only where an admin opened it. If both organisations install Daimon, the installation that
 receives the event answers.
 
 ### Use private conversations

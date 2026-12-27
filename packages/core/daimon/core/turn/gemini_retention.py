@@ -76,6 +76,7 @@ def stubbed(record: SessionRecord) -> SessionRecord:
         observation_history={},
         mount_echo_digests={},
         sends={},
+        files={},
         pruned=True,
     )
 

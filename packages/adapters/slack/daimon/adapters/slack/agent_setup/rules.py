@@ -15,7 +15,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import ChannelReaders, ChannelWriters
 from daimon.core.authz import build_subject, origin_ids
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
-from daimon.core.channel_rules import ChannelRuleRefused, set_channel_rule
+from daimon.core.channel_rules import ChannelRuleRefused, rule_failure_message, set_channel_rule
 from daimon.core.errors import DaimonError
 from daimon.core.panel_audit import record_panel_write
 from daimon.core.slack_mrkdwn import escape_mrkdwn
@@ -68,7 +68,6 @@ async def change_rule(
         actor = await get_or_create_platform_principal(
             session, platform="slack", external_id=user_id, tenant_id=tenant_id
         )
-    public_url = runtime.settings.mcp.public_url
     try:
         change = await set_channel_rule(
             runtime.anthropic,
@@ -89,14 +88,14 @@ async def change_rule(
             actor_account_id=actor.account_id,
             copy=copy,
             channel_label=await _channel_name(client, channel) if copy else None,
-            public_url=str(public_url) if public_url is not None else None,
+            settings=runtime.settings,
             release_agents=release,
         )
     except ChannelRuleRefused as exc:
         await audit(outcome="denied", reason=f"rule:{exc.reason}")
-        return f"{exc} Nothing changed.", True
+        return rule_failure_message(exc, unchanged="Nothing changed."), True
     except DaimonError as exc:  # a copy that can't be made
         await audit(outcome="error", reason="failed")
-        return f"{exc} Nothing changed.", True
+        return rule_failure_message(exc, unchanged="Nothing changed."), True
     await audit(outcome="allowed", reason="completed")
     return f"<#{channel}>: " + "\n\n".join(escape_mrkdwn(note) for note in change.notes), False

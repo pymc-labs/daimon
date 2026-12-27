@@ -1,8 +1,8 @@
 """Which of an agent's MCP servers a given caller can actually authenticate.
 
 An OAuth sign-in is personal: the grant lands in the connecting person's own
-(account, agent) vault, but `attach_mcp_server_to_agent` puts the server on
-the agent everyone shares. MA opens every attached server on every turn and
+(account, agent) vault, but the server is on the agent everyone shares until
+the move makes it a connection. MA opens every attached server on every turn and
 resolves its credential from the vault mounted on that session — the
 caller's — so one person signing in left every other person's turn opening a
 server they have no token for, failing it with

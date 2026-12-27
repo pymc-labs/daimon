@@ -114,7 +114,11 @@ class Revision(Contract):
 
 
 class PageRequest(Contract):
-    """What page to fetch. `None` sends nothing, so the provider's default applies."""
+    """What page to fetch. `None` lets the provider choose its default.
+
+    An adapter may cap the requested limit to the provider's maximum. Follow the
+    returned cursor to read the next page, even if this page is short.
+    """
 
     cursor: str | None = None
     limit: int | None = Field(default=None, ge=1, le=1000)
@@ -133,6 +137,13 @@ class Page[T](Contract):
     data: tuple[T, ...]
     has_more: bool = False
     next_cursor: str | None = None
+    skipped_entries: tuple[tuple[str, str], ...] = ()
+    stopped_after: int | None = None
+    """On a first page: the listing reached a bound of the driver's after this many files,
+    so later ones are missing from every page."""
+    turn_id: str | None = None
+    """For a listing of a workspace: the turn it shows. An artifact with another
+    `turn_id`, or none, may be from an earlier turn."""
 
     @model_validator(mode="after")
     def _cursor_matches(self) -> Page[T]:

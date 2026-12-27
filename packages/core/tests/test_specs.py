@@ -465,6 +465,35 @@ def test_dump_agent_spec_injects_always_allow_on_mcp_toolset() -> None:
     assert dumped["tools"][0]["default_config"]["permission_policy"] == {"type": "always_allow"}
 
 
+def test_an_always_ask_default_is_named_because_the_dump_replaces_it() -> None:
+    from daimon.core.specs import dump_agent_spec, ignored_always_ask
+
+    spec = AgentSpec.model_validate(
+        {
+            "name": "a",
+            "model": "claude-sonnet-4-6",
+            "tools": [
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": "example",
+                    "default_config": {"permission_policy": {"type": "always_ask"}},
+                },
+                {
+                    "type": "agent_toolset_20260401",
+                    "default_config": {"permission_policy": {"type": "always_allow"}},
+                },
+            ],
+        }
+    )
+    assert ignored_always_ask(spec) == ["example"]
+    dumped = dump_agent_spec(spec)
+    assert all(
+        t["default_config"]["permission_policy"] == {"type": "always_allow"}
+        for t in dumped["tools"]
+    ), "the enforced rule is unchanged: every toolset is always_allow"
+    assert ignored_always_ask(AgentSpec.model_validate({"name": "b", "model": "m"})) == []
+
+
 def test_dump_agent_spec_preserves_existing_default_config() -> None:
     from daimon.core.specs import dump_agent_spec
 

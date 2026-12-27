@@ -31,6 +31,7 @@ from daimon.core.continuity.wakes import (
     keep_wake,
     release_wake,
     retry_admission_denial,
+    retry_unsent,
     settle_wake,
     start_wake,
 )
@@ -44,6 +45,7 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
     TurnNotStarted,
 )
+from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -143,7 +145,9 @@ async def dispatch_watch_report(
             if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                 return
             skip_reason = f"admission_denied:{exc.reason}"
-        except (DaimonError, anthropic_pkg.APIError, *dispatch_errors) as exc:
+        except (DaimonError, MuxError, anthropic_pkg.APIError, *dispatch_errors) as exc:
+            if await retry_unsent(sessionmaker, claim, row, exc, now=now):
+                return
             log.warning(
                 "watch_report.dispatch_failed",
                 row_id=str(row.id),

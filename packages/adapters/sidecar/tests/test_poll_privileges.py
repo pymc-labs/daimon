@@ -13,6 +13,7 @@ from . import test_polling, test_watch_privilege_audit
 # Effective privilege audits deliberately inspect all accessible schemas.
 db_engine = test_watch_privilege_audit.db_engine
 db_session_factory = test_watch_privilege_audit.db_session_factory
+audit_schema_session = test_watch_privilege_audit.audit_schema_session
 poll_watch = test_polling.poll_watch
 pytestmark = [pytest.mark.fresh_schema, pytest.mark.usefixtures("watch_privilege_audit_lock")]
 

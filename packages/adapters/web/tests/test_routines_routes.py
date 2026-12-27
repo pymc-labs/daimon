@@ -15,10 +15,12 @@ from daimon.adapters.web import routines as routines_module
 from daimon.adapters.web.channel_visibility import forget_visibility
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DiscordSettings, Settings
+from daimon.core.connections import standing
 from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.routine_sandbox import change_sandbox
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores import platform_names
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
@@ -28,7 +30,8 @@ from daimon.core.stores.domain import AgentSandboxPin, WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.testing.builders import new_routine
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
+from daimon.testing.stored_rows import list_for_place
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import SecretStr
@@ -421,6 +424,101 @@ async def test_changing_a_routine_needs_a_linked_chat_account(rig: Rig) -> None:
         refused = await client.patch(f"/api/routines/{theirs}", json={"message": "mine now"})
     assert choices["can_dm"] is False
     assert refused.status_code == 409
+
+
+async def _connection(
+    factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, by: uuid.UUID
+) -> uuid.UUID:
+    async with factory.begin() as db:
+        conn = await connection_store.create_connection(
+            db, tenant_id=tenant_id, key="linear", name="Linear",
+            url="https://linear.example.com/mcp", sign_in="none", signed_server=None, added_by=by,
+        )  # fmt: skip
+    return conn.id
+
+
+async def _yes(
+    factory: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    place: str,
+    connection_id: uuid.UUID,
+) -> None:
+    async with factory.begin() as db:
+        await standing.allow(
+            db, tenant_id=tenant_id, account_id=account_id, agent_id=AGENT_ID, kind="routine",
+            place_id=place, connection_ids=[connection_id],
+        )  # fmt: skip
+
+
+async def _kept(factory: async_sessionmaker[AsyncSession], place: str) -> int:
+    async with factory() as db:
+        return len(await list_for_place(db, kind="routine", place_id=place))
+
+
+async def test_a_routine_page_shows_what_it_uses_and_its_owner_can_stop_it(rig: Rig) -> None:
+    async with rig.open() as (client, ws, member):
+        made = (await client.post("/api/routines", json=_NEW)).json()
+        place = made["id"]
+        assert made["uses"] == []
+        conn = await _connection(rig.factory, ws.tenant_id, member.account_id)
+        await _yes(rig.factory, ws.tenant_id, member.account_id, place, conn)
+
+        shown = (await client.get(f"/api/routines/{place}")).json()
+        assert shown["uses"] == [{"id": str(conn), "name": "Linear", "state": "allowed"}]
+        await client.patch(f"/api/routines/{place}", json={"cron": "0 10 * * *"})
+        edited = await client.patch(f"/api/routines/{place}", json={"message": "new words"})
+        assert edited.json()["uses"][0]["state"] == "allowed", "their own edit on the web goes on"
+        assert await _kept(rig.factory, place) == 1
+
+        stopped = await client.post(f"/api/routines/{place}/uses/{conn}/stop")
+        assert stopped.json()["uses"] == [{"id": str(conn), "name": "Linear", "state": "declined"}]
+        assert await _kept(rig.factory, place) == 0
+
+
+async def test_an_owner_moving_their_routine_on_the_web_keeps_its_yes(rig: Rig) -> None:
+    async with rig.open(discord_id="222222222222222222") as (client, ws, member):
+        place = (await client.post("/api/routines", json=_NEW)).json()["id"]
+        conn = await _connection(rig.factory, ws.tenant_id, member.account_id)
+        await _yes(rig.factory, ws.tenant_id, member.account_id, place, conn)
+
+        moved = await client.patch(f"/api/routines/{place}", json={"dm": True})
+
+    assert moved.json()["uses"][0]["state"] == "allowed"
+    assert await _kept(rig.factory, place) == 1
+
+
+async def test_an_admin_changing_someone_else_s_routine_ends_its_yes(rig: Rig) -> None:
+    async with rig.open(as_="owner") as (client, ws, _):
+        theirs = await _seed(rig.factory, ws.tenant_id, owner="someone-else", message="theirs")
+        async with rig.factory.begin() as db:
+            tenant = await tenants_store.get_tenant(db, ws.tenant_id)
+            admin = await accounts_store.get_account(db, ws.person.account_id)
+            await make_platform_principal(
+                db, platform="discord", external_id="333333333333333333", tenant=tenant,
+                account=admin,
+            )  # fmt: skip
+            owner = await make_account(db, tenant=tenant)
+        conn = await _connection(rig.factory, ws.tenant_id, owner.id)
+        await _yes(rig.factory, ws.tenant_id, owner.id, str(theirs), conn)
+
+        edited = await client.patch(f"/api/routines/{theirs}", json={"message": "mine now"})
+
+    assert edited.status_code == 200, edited.text
+    assert await _kept(rig.factory, str(theirs)) == 0, "the owner agreed to other words"
+
+
+async def test_only_a_routines_owner_sees_or_stops_what_it_uses(rig: Rig) -> None:
+    async with rig.open(as_="owner") as (client, ws, member):
+        theirs = await _seed(rig.factory, ws.tenant_id, owner="someone-else", message="theirs")
+        conn = await _connection(rig.factory, ws.tenant_id, member.account_id)
+        await _yes(rig.factory, ws.tenant_id, member.account_id, str(theirs), conn)
+
+        seen = (await client.get(f"/api/routines/{theirs}")).json()
+        stopped = await client.post(f"/api/routines/{theirs}/uses/{conn}/stop")
+    assert seen["uses"] == [], "an admin sees the routine, not what its owner lets it use"
+    assert stopped.status_code == 404
+    assert await _kept(rig.factory, str(theirs)) == 1
 
 
 _VIEW_CHANNEL = 1 << 10

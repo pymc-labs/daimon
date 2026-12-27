@@ -7,6 +7,7 @@ from typing import Literal, TypedDict
 
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import persons_own_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import load_channel_policy
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -58,7 +59,7 @@ async def resolve_repo(
     policy = await load_channel_policy(runtime, auth)
     is_dm = origin.thread_id.startswith("dm:")
     facts = MemoryOrigin(
-        interactive=origin.attended and origin.human_invocation is True,
+        interactive=origin.attended and persons_own_call(auth, origin),
         restricted=readers_limited_at(
             policy, channel_id=origin.parent_channel_id, thread_id=origin.thread_id
         ),

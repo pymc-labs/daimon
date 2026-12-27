@@ -38,6 +38,7 @@ from daimon.adapters.mcp.tools.slack._client import (
 )
 from daimon.adapters.mcp.tools.slack._visibility import check_channel_access
 from daimon.core.authz import Place
+from daimon.core.connections.connect_card import Shown
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import (
     CredentialRequestKind,
@@ -87,9 +88,9 @@ async def _post_slack_credential_button_impl(  # pyright: ignore[reportUnusedFun
     purpose: str,
     expires_at: datetime,
     responder_name: str,
-    mcp_server_url: str | None = None,
     branch: str | None = None,
     thread_ts: str | None = None,
+    shown: Shown | None = None,
     origin: Place | None = None,
 ) -> str:
     """Post the `requested` card for one credential request. Returns its ts.
@@ -111,9 +112,9 @@ async def _post_slack_credential_button_impl(  # pyright: ignore[reportUnusedFun
         requester_platform_user_id=requester_id,
         expires_at=expires_at,
         token=token,
-        mcp_server_url=mcp_server_url,
         repo=_repo_display(kind, target),
         branch=branch,
+        shown=None if shown is None else shown.model_dump(mode="json"),
     )
 
     try:
@@ -167,9 +168,9 @@ async def edit_card_state_for_tenant(
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
-        mcp_server_url=row.mcp_server_url,
         outcome=outcome,
         refusal=refusal,
+        shown=row.shown,
     )
     try:
         client = await slack_web_client(runtime, team_id=tenant.external_id)
@@ -206,6 +207,7 @@ async def edit_card_replaced(
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
+        shown=row.shown,
     )
     client = await slack_web_client(runtime, team_id=_require_team_id(auth))
     try:

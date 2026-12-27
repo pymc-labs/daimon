@@ -19,15 +19,15 @@ from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.context import Context
 from fastmcp.server.transforms import Visibility
-from mcp.shared.exceptions import McpError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
-from .harness import auth_identity, production_identity_middleware
+from .harness import McpError, auth_identity, production_identity_middleware
 
 
 async def _list_tools(app: ASGIApp, *, token: str) -> list[str]:
@@ -229,7 +229,14 @@ async def test_identity_middleware_platform_external_id_none_when_claims_absent(
     assert got.external_id is None, "external_id should be None when claim absent"
 
 
+#: The two protocol eras a client can speak: the handshake era refuses at the
+#: handshake, the stateless era refuses at the call. A refusal in both.
+PROTOCOL_ERAS = ["legacy", "2026-07-28"]
+
+
+@pytest.mark.parametrize("era", PROTOCOL_ERAS)
 async def test_identity_middleware_rejects_missing_tenant_id(
+    era: str,
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """If tenant_resolver returns None, middleware raises AuthorizationError."""
@@ -260,26 +267,24 @@ async def test_identity_middleware_rejects_missing_tenant_id(
         )
     )
 
+    ran: list[str] = []
+
     @mcp.tool
     async def whoami(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
+        ran.append("whoami")
         auth = await ctx.get_state("auth")
         return f"account={auth.account_id}" if auth else "none"
 
-    from mcp.shared.exceptions import McpError
-
-    # The middleware raises AuthorizationError on every request, including the
-    # MCP initialize handshake. The Client.__aenter__ propagates this as McpError.
-    try:
-        async with Client(mcp) as client:
-            result = await client.call_tool("whoami", {})
-            text = result.content[0].text  # type: ignore[union-attr]
-            assert "error" in text.lower() or "none" in text.lower(), (  # pyright: ignore[reportUnknownMemberType]
-                "missing tenant_id should prevent tool execution or surface error"
-            )
-    except McpError as exc:
-        assert "tenant_id" in str(exc).lower() or "invalid" in str(exc).lower(), (
-            "missing tenant_id should produce a recognisable error"
-        )
+    # The middleware raises on every request. A client in the handshake era
+    # meets it at the handshake (an MCP error); one in the stateless era meets
+    # it at the call (a tool error). Either way the tool never runs.
+    with pytest.raises((McpError, ToolError)) as refused:
+        async with Client(mcp, mode=era) as client:  # pyright: ignore[reportArgumentType]
+            await client.call_tool("whoami", {})
+    assert "tenant_id" in str(refused.value).lower(), (
+        "missing tenant_id should produce a recognisable error"
+    )
+    assert ran == [], "the tool never runs without a tenant"
 
 
 async def test_auth_identity_default_agent_id_is_none() -> None:
@@ -391,7 +396,9 @@ async def test_identity_middleware_agent_id_none_when_claim_absent(
     assert got.agent_id is None, "agent_id should be None when claim is absent"
 
 
+@pytest.mark.parametrize("era", PROTOCOL_ERAS)
 async def test_identity_middleware_malformed_binding_never_reaches_a_tool(
+    era: str,
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Malformed agent identity refuses initialization, without invoking a tool."""
@@ -430,9 +437,10 @@ async def test_identity_middleware_malformed_binding_never_reaches_a_tool(
         captured.append(auth)
         return "ok"
 
-    with pytest.raises(McpError, match="Invalid request parameters"):
-        async with Client(mcp) as client:
+    with pytest.raises((McpError, ToolError), match="malformed agent_id") as refused:
+        async with Client(mcp, mode=era) as client:  # pyright: ignore[reportArgumentType]
             await client.call_tool("whoami", {})
+    assert "not-a-uuid" not in str(refused.value), "the refusal does not echo the credential"
     assert captured == [], "malformed agent credentials never become a person"
 
 
@@ -1231,7 +1239,6 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     from daimon.core.anthropic_guard import require_anthropic_allowed
     from daimon.core.mux_backend import managed_agents
     from fastmcp.exceptions import ToolError
-    from mcp.shared.exceptions import McpError
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
     # A keyed install with no Claude agent: agent records stay reachable, any other

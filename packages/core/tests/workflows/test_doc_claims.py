@@ -376,14 +376,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a budget over the default]",
         f"{_V}[agents per item at high concurrency with built-ins]",
     ),
-    "from a DM or the inbox": _CHAT_ASK,
+    "The admin approves from the inbox": (
+        _CHAT_ASK,
+        _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
+        _W + "test_chat_cards.py::"
+        "test_nobody_is_messaged_until_an_admin_picks_and_the_member_is_told_where_it_waits",
+    ),
     "The member is told where the answer shows": (
         _CHAT_ASK,
         _W + "test_chat_cards.py::"
         "test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm",
         _MCP + "test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it",
     ),
-    "the grant carries over to later versions": (
+    "grant carries over to later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_actions.py::test_a_write_grant_is_requested_approved_and_carried_over",
     ),
@@ -672,9 +677,20 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/mcp/tests/test_capability_gate.py::"
         "test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool",
     ),
-    "It returns every message in up to 20 `channels`": (
+    "It returns permitted messages in up to 20 `channels`": (
         _WINDOW + "test_the_window_holds_since_and_leaves_out_until",
         _WINDOW + "test_every_archived_thread_page_is_read_back_to_since",
+        _WINDOW + "test_a_mixed_window_withholds_only_sealed_thread_notices",
+        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
+    ),
+    "Private threads, sealed thread notices and forwarded text are left out": (
+        _WINDOW + "test_a_private_thread_is_never_read",
+        _WINDOW + "test_a_mixed_window_withholds_only_sealed_thread_notices",
+        _WINDOW + "test_a_forwarded_message_has_no_snapshot_text",
+    ),
+    "An unreadable channel or public thread fails the window": (
+        _WINDOW + "test_an_empty_unreadable_room_fails_but_an_empty_readable_room_succeeds",
+        _WINDOW + "test_an_empty_unreadable_public_thread_fails_the_window",
     ),
     "Over 5,000 messages or 4 MiB": (
         _WINDOW + "test_a_window_over_the_cap_returns_nothing",
@@ -690,12 +706,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "A run's step results hold up to 64 MiB in all": _W
     + "test_runs.py::test_a_result_past_the_runs_output_cap_fails_its_step",
-    "No chat agent sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
-    "test_only_an_action_steps_credential_sees_or_calls_read_window",
-    "Private threads are never read": (
-        _WINDOW + "test_a_private_thread_is_never_read",
-        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
-    ),
+    "No chat sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
+    "test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_window",
     "`exclude` leaves out threads, or channels with their threads": (
         _WINDOW + "test_an_excluded_thread_is_left_out",
         _WINDOW + "test_an_excluded_channel_takes_its_threads_with_it",

@@ -470,18 +470,21 @@ async def test_pause_stamp_requires_the_bound_author(
         async with run.sessions() as db:
             pin, _ = await identify_read(db, facts=run.credential)
 
-        async def capture(author: str) -> ReadStamp | None:
+        async def capture(author: str, message: str | None) -> ReadStamp | None:
             return await read_pause_stamp(
                 run.sessions,
                 origin_id=run.origin_id,
                 binding=(pin.stamp.grant, pin.stamp.holder, pin.stamp.fence),
                 lease=run.lease,
-                message_id=pin.stamp.message_id,
+                message_id=message,
                 author_id=author,
             )
 
-        assert await capture("7") == pin.stamp
-        assert await capture("8") is None
+        asked = pin.stamp.message_id
+        assert await capture("7", asked) == pin.stamp
+        assert await capture("8", asked) is None
+        # Only a private chat may leave its message unnamed.
+        assert await capture("7", None) is None
 
 
 @pytest.mark.parametrize("change", ["cancel", "generation", "parent"])

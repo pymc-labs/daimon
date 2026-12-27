@@ -18,6 +18,7 @@ from daimon.adapters.web.turns import WebTurns
 from daimon.adapters.web.workflows import workflows_router
 from daimon.core._models import WorkflowRun
 from daimon.core.config import Settings
+from daimon.core.connections import standing
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.stores import accounts, tenants, workflow_runs
 from daimon.core.stores import web_roles as roles_store
@@ -29,6 +30,7 @@ from daimon.core.stores.file_uploads import (
 )
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.stored_rows import list_for_place
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
@@ -37,7 +39,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import Workspace, build_turns, funded_workspace, one_session, signed_in
 from .conftest import PUBLIC_URL, WebClientFactory, discord_settings, web_settings
-from .test_routines_routes import _member, _seed  # pyright: ignore[reportPrivateUsage]
+from .test_routines_routes import (  # pyright: ignore[reportPrivateUsage]
+    _connection,
+    _member,
+    _seed,
+)
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _DEFAULTS = Path(__file__).parents[4] / "defaults"
@@ -165,7 +171,11 @@ async def test_every_workflows_route_refuses_when_the_feature_is_off(
         ]
         assert len(routes) > 30, f"the routes are found: {len(routes)}"
         for method, path in routes:
-            url = re.sub(r"\{(workflow_id|run_id|item_id|routine_id)\}", str(uuid.uuid4()), path)
+            url = re.sub(
+                r"\{(workflow_id|run_id|item_id|routine_id|connection_id)\}",
+                str(uuid.uuid4()),
+                path,
+            )
             url = re.sub(r"\{number\}", "1", url)
             url = re.sub(r"\{\w+\}", "x", url)
             res = await r.client.request(method, url, json=_ANY_BODY)
@@ -527,3 +537,29 @@ async def test_running_a_paused_workflow_says_to_resume_it(rig: Rig) -> None:
         run = await r.client.post(f"/api/workflows/{made['id']}/runs", json={"inputs": {}})
         assert run.status_code == 409, run.text
         assert "This workflow is paused. Resume it to run it." in run.text, run.text
+
+
+async def test_a_workflow_page_shows_what_it_uses_to_the_person_who_said_yes(rig: Rig) -> None:
+    async with rig.open() as r:
+        made = await r.make()
+        place = made["id"]
+        owner = r.ws.person.account_id
+        conn = await _connection(r.factory, r.ws.tenant_id, owner)
+        async with r.factory.begin() as db:
+            await standing.allow(
+                db, tenant_id=r.ws.tenant_id, account_id=owner, agent_id=AGENT_ID,
+                kind="workflow", place_id=place, connection_ids=[conn],
+            )  # fmt: skip
+        shown = (await r.client.get(f"/api/workflows/{place}/uses")).json()
+        await r.sign_in("member")
+        theirs = await r.client.get(f"/api/workflows/{place}/uses")
+        refused = await r.client.post(f"/api/workflows/{place}/uses/{conn}/stop")
+        await r.sign_in("owner")
+        stopped = await r.client.post(f"/api/workflows/{place}/uses/{conn}/stop")
+        async with r.factory() as db:
+            kept = await list_for_place(db, kind="workflow", place_id=place)
+
+    assert shown == [{"id": str(conn), "name": "Linear", "state": "allowed"}]
+    assert (theirs.status_code, refused.status_code) == (404, 404), "another person has no part"
+    assert stopped.json() == [{"id": str(conn), "name": "Linear", "state": "declined"}]
+    assert kept == [], "the yes is taken back"

@@ -1,0 +1,28 @@
+{
+  "description": [
+    "Run a tool of a connection. It reads, or makes changes that an admin lets it make without asking. One that says ask first runs with make_change."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "arguments": {
+        "additionalProperties": true,
+        "description": "What the tool takes",
+        "type": "object"
+      },
+      "connection": {
+        "description": "The connection, as what_can_i_use shows it",
+        "type": "string"
+      },
+      "tool": {
+        "description": "The tool's name, as what_can_i_use shows it",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection",
+      "tool"
+    ],
+    "type": "object"
+  }
+}

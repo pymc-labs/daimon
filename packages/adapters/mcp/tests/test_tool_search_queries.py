@@ -75,8 +75,14 @@ CASES = [
     ),
     SearchCase(
         "connect research-bot to our MCP endpoint with a token",
-        "request_mcp_token",
-        frozenset(["attach_mcp_server"]),
+        "add_connection",
+        frozenset([]),
+    ),
+    SearchCase(
+        "Connect Daimon to Example Research MCP at https://mcp.example.com/research "
+        "using a bearer token. I need a private place to enter it.",
+        "add_connection",
+        frozenset([]),
     ),
     SearchCase("load our .env into research-bot", "request_agent_key", frozenset([])),
     SearchCase("what keys does research-bot have", "list_agent_keys", frozenset(["get_agent"])),
@@ -119,15 +125,13 @@ CASES = [
     SearchCase(
         "delete the eda skill from the workspace", "delete_skill", frozenset(["remove_skill"])
     ),
-    SearchCase(
-        "connect research-bot to Linear", "request_mcp_token", frozenset(["attach_mcp_server"])
-    ),
+    SearchCase("connect research-bot to Linear", "add_connection", frozenset([])),
     SearchCase(
         "add the Context7 MCP server to research-bot",
-        "attach_mcp_server",
-        frozenset(["request_mcp_token"]),
+        "add_connection",
+        frozenset([]),
     ),
-    SearchCase("disconnect Linear from research-bot", "detach_mcp_server", frozenset([])),
+    SearchCase("disconnect Linear from research-bot", "remove_connection", frozenset([])),
     SearchCase(
         "make churn-explorer answer in #growth",
         "set_agent_default",
@@ -553,118 +557,3 @@ async def test_member_can_request_new_key_on_managed_agent(
     assert row.tenant_id == tenant.id and row.requester_platform_user_id == "U_TEST", (
         "request must stay tenant- and requester-bound"
     )
-
-
-async def test_member_cannot_attach_mcp_through_token_request_on_managed_default_agent(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    key = SecretStr(Fernet.generate_key().decode())
-    fernet = build_multifernet((key.get_secret_value(),))
-    async with committing_sessionmaker.begin() as session:
-        tenant = await make_tenant(session, platform="slack", workspace_id="T_TEST")
-        account = await make_account(session, tenant=tenant)
-        await make_platform_principal(
-            session, tenant=tenant, account=account, platform=tenant.platform, external_id="U_TEST"
-        )
-        await set_fields(
-            session,
-            scope=TenantScopeRef(tenant_id=tenant.id),
-            tenant_id=tenant.id,
-            agent_name="daimon",
-            mode="agent",
-        )
-        await upsert_slack_bot_token(
-            session, team_id="T_TEST", encrypted_token=encrypt_token(fernet, "xoxb-test")
-        )
-        now = datetime.now(UTC)
-        origin = await create_origin(
-            session,
-            tenant_id=tenant.id,
-            account_id=account.id,
-            platform="slack",
-            parent_channel_id="C_TEST",
-            thread_id="123.000",
-            responder_ma_agent_id="ag_daimon",
-            responder_name="daimon",
-            configuration_target_ma_agent_id=None,
-            configuration_target_name=None,
-            role=Role.USER,
-            sender_foreign=False,
-            shared_channel=False,
-            now=now,
-            expires_at=now + timedelta(minutes=10),
-            chat_session_id="test-session",
-        )
-    agent = ma_agent(
-        id="ag_daimon",
-        name="daimon",
-        model="claude-sonnet-5",
-        metadata={
-            "daimon_tenant": str(tenant.id),
-            "daimon_name": "daimon",
-            "daimon_managed": "true",
-        },
-    )
-
-    def transport(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET" and request.url.path == "/v1/agents", (
-            "request should only resolve its target upstream"
-        )
-        return list_response([agent.model_dump(mode="json")])
-
-    app = _make_app(
-        committing_sessionmaker,
-        platform="slack",
-        role="user",
-        tenant_id=tenant.id,
-        account_id=account.id,
-        client=build_fake_anthropic(transport),
-        crypto_keys=(key,),
-    )
-    found = await mcp_session(
-        app,
-        token="test-token",
-        method="tools/call",
-        params={
-            "name": "search_tools",
-            "arguments": {
-                "query": "Connect Daimon to Example Research MCP at https://mcp.example.com/research "
-                "using a bearer token. I need a private place to enter it."
-            },
-        },
-    )
-    assert "### request_mcp_token" in _result_text(found), (
-        "member must discover private MCP enrollment on the built-in default agent"
-    )
-    with aioresponses() as slack:
-        slack.get(
-            re.compile(r"https://slack\.com/api/conversations\.info.*"),
-            payload={"ok": True, "channel": {"id": "C_TEST", "is_private": False}},
-        )
-        slack.get(
-            re.compile(r"https://slack\.com/api/users\.info.*"),
-            payload={"ok": True, "user": {"id": "U_TEST", "is_restricted": False}},
-        )
-        slack.post("https://slack.com/api/chat.postMessage", payload={"ok": True, "ts": "123.456"})
-        called = await mcp_session(
-            app,
-            token="test-token",
-            method="tools/call",
-            params={
-                "name": "call_tool",
-                "arguments": {
-                    "name": "request_mcp_token",
-                    "arguments": {
-                        "agent_name": "daimon",
-                        "expected_ma_agent_id": "ag_daimon",
-                        "origin_context_id": str(origin.id),
-                        "server_name": "Example Research MCP",
-                        "url": "https://mcp.example.com/research",
-                        "channel_id": "C_TEST",
-                    },
-                },
-            },
-        )
-        text = _result_text(called)
-        assert "admin" in text and "Nothing changed" in text, text
-        assert ("POST", URL("https://slack.com/api/chat.postMessage")) not in slack.requests

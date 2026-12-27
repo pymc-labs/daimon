@@ -481,6 +481,7 @@ async def test_room_mention_preserves_the_existing_audience_fields(monkeypatch):
             space_name="team",
             settings_json="{}",
             room_claim="team",
+            all_readers_internal=True,
             viewers=(),
             history=History((), (), ()),
             room=ChannelPermissions(THREAD, ROOM),

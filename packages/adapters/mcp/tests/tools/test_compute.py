@@ -21,6 +21,8 @@ from fastmcp.exceptions import ToolError
 
 from ..harness import auth_identity
 
+_AT = datetime(2026, 1, 1, tzinfo=UTC)
+
 
 @pytest.mark.parametrize(
     "mode",
@@ -153,6 +155,7 @@ async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
     events = [
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name="compute_launch_session",
             mcp_server_name="foreign"
             if mode == "foreign_tool"
@@ -228,6 +231,7 @@ async def skipped(monkeypatch):
     events = [
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name=name,
             mcp_server_name=_conversation_calls.DAIMON_SERVER_NAME,
             input=arguments,
@@ -429,6 +433,7 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
     events = [
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name="compute_run_bash",
             mcp_server_name="foreign"
             if mode == "foreign_tool"
@@ -438,6 +443,7 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
         ),
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name="compute_run_bash",
             mcp_server_name="foreign"
             if mode == "foreign_tool"
@@ -454,6 +460,7 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
         events = [
             SimpleNamespace(
                 type=e.type,
+                processed_at=e.processed_at,
                 name="call_tool",
                 mcp_server_name=e.mcp_server_name,
                 input={"name": inner, "arguments": e.input},
@@ -1469,6 +1476,7 @@ def _background_use(woken, origin_id, **arguments):
     woken.replay.return_value = [
         SimpleNamespace(
             type="agent.mcp_tool_use",
+            processed_at=_AT,
             name="compute_run_bash",
             mcp_server_name=_conversation_calls.DAIMON_SERVER_NAME,
             input=use,

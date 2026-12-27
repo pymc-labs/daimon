@@ -54,6 +54,7 @@ from daimon.core.turn.slots import holding, wait_for_slot
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from microsoft_teams.api import AdaptiveCardActionCardResponse, MessageActivity
+from mux.errors import ProviderError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -661,6 +662,21 @@ async def test_a_failing_command_is_answered(
 
 
 @pytest.mark.usefixtures("provisioned_tenant")
+async def test_a_message_the_ai_service_refuses_before_its_card_is_told_why(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    sender = FakeSender()
+    teams = _app(db_session_factory, sender)
+    busy = AsyncMock(side_effect=ProviderError("overloaded", retryable=True))
+    with patch("daimon.adapters.teams.app.admit", busy):
+        await teams._handle(make_inbound("hello"))
+    busy.assert_awaited_once()
+    assert [shown_text(a) for a in sender.activities] == [
+        "Daimon's AI service is busy.\n\nTry again in a minute."
+    ]
+
+
+@pytest.mark.usefixtures("provisioned_tenant")
 async def test_a_failing_channel_command_is_answered_to_its_sender_alone(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1178,6 +1194,23 @@ async def test_a_denied_turn_says_why_without_a_card(
         "Your team's Daimon credit has run out.\n\nAn admin can top up with `billing` in a 1:1 chat with me."
     ], "the refusal says why, in the organisation's nouns"
     assert await _open_intents(db_session_factory) == [], "no card, so no intent"
+
+
+async def test_a_refusal_logs_its_cause(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    teams = _app(db_session_factory, FakeSender())
+    refused = AdmissionDenied(
+        reason="backend_unsupported", cause="agent_backend", provider="openai"
+    )
+    with (
+        patch.object(app_module, "admit", AsyncMock(side_effect=refused)),
+        structlog.testing.capture_logs() as logs,
+    ):
+        await teams._run_turn(make_inbound(), TENANT)
+    (skipped,) = [row for row in logs if row["event"].startswith("turn.skipped.")]
+    assert skipped["event"] == "turn.skipped.backend_unsupported"
+    assert (skipped["cause"], skipped["provider"]) == ("agent_backend", "openai")
 
 
 @pytest.mark.usefixtures("provisioned_tenant")

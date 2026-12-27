@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -24,7 +24,12 @@ from daimon.core.pricing import ModelRates, provider_prices
 from daimon.core.privacy import PurgePreview, collect_purge_preview, summary_line
 from daimon.core.purge import AccountPurgeResult, PurgeReport, purge_account
 from daimon.core.shared_threads import shared_owner
-from daimon.core.stores import mux_erasure, mux_state, thread_provider_releases
+from daimon.core.stores import (
+    mux_erasure,
+    mux_state,
+    privacy_session_deletes,
+    thread_provider_releases,
+)
 from daimon.core.stores import selfhosted_usage as billing_contexts
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.tenants import delete_tenant, get_tenant, set_provision_status
@@ -522,46 +527,27 @@ async def _with_an_openai_generation(world: World) -> None:
     await world.store.put_binding(openai, expected_generation=1)
 
 
-async def test_the_erased_accounts_private_provider_sessions_go_to_the_provider_delete(
+async def test_the_erased_accounts_private_openai_sessions_are_saved_for_the_sweep(
     world: World,
 ) -> None:
     await _with_an_openai_generation(world)
-    sent: list[mux_erasure.ProviderSession] = []
-
-    async def delete(sessions: Iterable[mux_erasure.ProviderSession]) -> int:
-        sent.extend(sessions)
-        return len(sent)
-
-    await purge_account(
-        doors=(),
-        confirmation=None,
-        sm=world.sm,
-        account_id=world.a.account_id,
-        delete_provider=delete,
-    )
-
-    assert {(item.provider, item.session_id) for item in sent} == {
-        ("anthropic", "session-private-a"),
-        ("openai", "session-openai-a"),
-    }, "only A's private sessions, never B's or the shared one"
-    openai = next(i for i in sent if i.provider == "openai")
-    assert (openai.account_scope_id, openai.profile) == ("scope-1", "openai.agents_sdk")
-    assert openai.native_refs["env_file"] == "file:keys", "purge can delete its keys file"
-
-
-async def test_a_provider_outage_never_fails_the_erasure(world: World) -> None:
-    async def down(_: Iterable[mux_erasure.ProviderSession]) -> int:
-        raise OSError("provider unreachable")
 
     result = await purge_account(
-        doors=(),
-        confirmation=None,
-        sm=world.sm,
-        account_id=world.a.account_id,
-        delete_provider=down,
+        doors=(), confirmation=None, sm=world.sm, account_id=world.a.account_id
     )
 
-    assert result.db.mux_binding_generations >= 1, "the committed erasure stands"
+    assert result.openai_conversations_left
+    async with world.sm() as session:
+        work = await privacy_session_deletes.get_work(session, account_id=world.a.account_id)
+    assert work is not None
+    assert {(item.provider, item.session_id) for item in work.openai_sessions} == {
+        ("openai", "session-openai-a")
+    }, (
+        "only A's private OpenAI session: not B's, the shared one, or Anthropic's (listed by its sweep)"
+    )
+    (openai,) = work.openai_sessions
+    assert (openai.account_scope_id, openai.profile) == ("scope-1", "openai.agents_sdk")
+    assert openai.native_refs["env_file"] == "file:keys", "the sweep can delete its keys file"
     assert await count(world.sm, "provider_binding_slot", "account_id = :a", a=world.a.key) == 0
 
 

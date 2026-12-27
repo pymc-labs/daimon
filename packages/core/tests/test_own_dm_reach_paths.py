@@ -15,8 +15,13 @@ PACKAGES = Path(__file__).resolve().parents[2]
 
 #: (file, enclosing function, value) of every `own_dm_reach=` keyword in the source, with why.
 EXPECTED = {
-    # The live DM reply: Discord only, the platform of the reach rule.
-    ("core/daimon/core/direct_messages.py", "reply_to_dm_result", "platform == 'discord'"),
+    # The live DM reply: Discord only, the platform of the reach rule. Not where it goes on
+    # after a card: the person wrote no message then.
+    (
+        "core/daimon/core/direct_messages.py",
+        "reply_to_dm_result",
+        "platform == 'discord' and continues is None",
+    ),
     # The scheduler's owner-DM routine, the one fire that is the owner's own routine.
     ("core/daimon/core/direct_messages.py", "run_dm_routine", "True"),
     # The shared DM fire: a watch or a timer on this path is cut off here.

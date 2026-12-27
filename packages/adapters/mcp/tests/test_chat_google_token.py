@@ -80,6 +80,8 @@ async def test_chat_google_token_is_scoped_to_executing_agent(
         if request.method == "POST" and path == "/v1/sessions":
             assert json.loads(request.content)["vault_ids"] == ["vlt_chat"]
             return httpx.Response(200, json=ma_session().model_dump(mode="json"))
+        if request.method == "GET" and path == "/v1/agents":
+            return httpx.Response(200, json={"data": []})
         raise AssertionError(f"unexpected MA request: {request.method} {path}")
 
     settings = Settings(

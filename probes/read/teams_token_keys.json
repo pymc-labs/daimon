@@ -1,0 +1,10 @@
+{
+  "has a usable signing key": true,
+  "issuer": "https://api.botframework.com",
+  "jwks_uri": "https://login.botframework.com/v1/.well-known/keys",
+  "keys status": 200,
+  "metadata status": 200,
+  "signing algorithms": [
+    "RS256"
+  ]
+}

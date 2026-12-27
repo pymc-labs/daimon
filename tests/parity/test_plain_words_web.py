@@ -23,6 +23,10 @@ _ALLOWED_FILES: dict[str, str] = {}
 _ALLOWED_TERMS: dict[tuple[str, str], str] = {
     ("web/src/modules/agents/", "MCP"): "the agent builder's own word for a tool server",
     ("web/src/pages/Profile.tsx", "MCP"): "names the Access via MCP node its keys come from",
+    (
+        "web/src/modules/integrations/Connections.tsx",
+        "MCP",
+    ): "the command Claude Code is given to add the address",
 }
 
 _COMMENT = re.compile(r"/\*.*?\*/|(?<![:\w\"'`])//[^\n]*", re.DOTALL)

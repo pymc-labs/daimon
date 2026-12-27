@@ -66,10 +66,12 @@ def test_gpt_6_2_and_later_models_have_dated_sourced_rows_with_astras_long_conte
 
 @pytest.mark.parametrize("model", OPT_IN_MODELS)
 def test_gemini_opt_in_models_have_a_flat_sourced_standard_price(model: str) -> None:
-    price = provider_prices(INLINE_REUSE.profile_id)[("gemini", model)]
+    price = provider_prices(INLINE_REUSE.profile_id, on=date(2027, 1, 11))[("gemini", model)]
+    later = provider_prices(INLINE_REUSE.profile_id, on=date(2027, 1, 12))[("gemini", model)]
     assert price.max_priced_input_tokens is None, "no long-context tier"
     assert price.long_context_multipliers is None
-    assert price.cache_write is None, "implicit caching has no write rate"
+    assert price.cache_write is None, "cache writes are free through January 11"
+    assert later.cache_write == later.input * Decimal("1.25"), "writes cost 1.25x from January 12"
     assert "https://aistudio.google.com/docs/pricing" in PROVIDER_PRICING_SOURCES
 
 

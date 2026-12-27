@@ -14,6 +14,7 @@ from daimon.core.authz import build_subject
 from daimon.core.config import load_turn_settings
 from daimon.core.errors import DaimonError
 from daimon.core.model_switch import SELECT_LIMIT, SwitchRefusal
+from daimon.core.models_catalog import priced_label
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.thread_model_switch import (
     ThreadPick,
@@ -149,7 +150,7 @@ async def thread_options(
         return ThreadOptions(LEGACY_OPTIONS)
     room = limit - 1
     offered = tuple(
-        ThreadOption(f"{c.label} ({c.price})" if c.price else c.label, c.value, c.group)
+        ThreadOption(priced_label(c.label, c.price) if c.price else c.label, c.value, c.group)
         for c in picker.limited(room, query)
     )
     return ThreadOptions((*offered, LEGACY_OPTIONS[-1]), more=len(picker.choices) > room)

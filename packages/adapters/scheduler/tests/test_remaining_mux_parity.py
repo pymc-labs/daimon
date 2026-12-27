@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -225,6 +226,7 @@ async def test_scheduler_actual_callsite_requests_scopes_and_cleanup_order(
     monkeypatch.setattr(main, "archive_app_vault", scoped_vault)
     monkeypatch.setattr(main, "session_mutation_fence", fence)
     monkeypatch.setattr(main, "list_live_app_sessions", live)
+    monkeypatch.setattr(main, "list_live_app_session_ids", AsyncMock(return_value=set()))
     monkeypatch.setattr(main, "list_live_mcp_app_sessions", live_mcp)
     monkeypatch.setattr(main, "list_closed_app_sessions", closed_list)
     monkeypatch.setattr(main, "closed_app_session_for_id", current)

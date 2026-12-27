@@ -350,7 +350,8 @@ async def test_tenant_capture_orders_operator_renewal(
     monkeypatch.setattr(operator_token_renew, "lock_mcp_token", hold_token)
     monkeypatch.setattr(tenant_erasure, "lock_account", watch_fence)
     monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", watch_tenant_lock)
-    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+    # Only a deadlock may end this early: a busy machine can need several seconds for the queries.
+    async with asyncio.timeout(60), asyncio.TaskGroup() as tasks:
         renewing = tasks.create_task(_renew(app, token))
         await held_token.wait()
         retiring = tasks.create_task(

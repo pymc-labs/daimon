@@ -25,7 +25,7 @@ from daimon.core._models import (
     NeutralSkillVersion,
     SelfHostedAgentRecord,
 )
-from daimon.core.skills.ingest import SkillBundle, SkillPreview, bundle_from_upload
+from daimon.core.skills.ingest import SkillBundle, SkillPreview, bundle_from_stored
 from mux.contracts.ids import Provider, Scope, SkillRef
 from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
@@ -99,9 +99,17 @@ class PostgresNeutralCatalog:
         ) or not account_scope_id.strip():
             raise ValueError("an alternate provider and a nonblank workspace are required")
         self._sessions = sessions
-        self._provider = provider
+        self._provider: Provider = provider
         self._workspace = account_scope_id
         self._shared_slot = shared_slot
+
+    def with_records(self, sessions: async_sessionmaker[AsyncSession]) -> PostgresNeutralCatalog:
+        return PostgresNeutralCatalog(
+            sessions,
+            provider=self._provider,
+            account_scope_id=self._workspace,
+            shared_slot=self._shared_slot,
+        )
 
     def _key(self, scope: Scope, *, library: bool = False) -> dict[str, Any]:
         """The row key of `scope`'s own rows, or with `library` of its team's library rows."""
@@ -270,7 +278,7 @@ class PostgresNeutralCatalog:
             or agent_name == LIBRARY_AGENT_NAME
         ):
             raise ValueError("owned skill, agent name and concrete version required")
-        checked = bundle_from_upload(bundle.zip_bytes, filename="bundle.zip")
+        checked = bundle_from_stored(bundle.zip_bytes)
         if checked != bundle:
             raise ValueError("bundle bytes and preview must be the checked canonical bundle")
         async with self._sessions() as session, session.begin():
@@ -322,7 +330,7 @@ class PostgresNeutralCatalog:
         key = self._key(scope, library=True)
         if not skill_id.strip() or (version is not None and version.strip() in ("", "latest")):
             raise ValueError("library skill id and concrete version required")
-        if bundle_from_upload(bundle.zip_bytes, filename="bundle.zip") != bundle:
+        if bundle_from_stored(bundle.zip_bytes) != bundle:
             raise ValueError("bundle bytes and preview must be the checked canonical bundle")
         async with self._sessions() as session, session.begin():
             await self._lock(session, scope, "skill", skill_id, library=True)

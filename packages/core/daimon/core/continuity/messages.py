@@ -53,11 +53,8 @@ ChangeKind = Literal[
     "skill",
     "skill_removed",
     "skills_bulk",
-    "mcp",
-    "mcp_removed",
     "repo",
     "environment",
-    "watch_key",
 ]
 ChangeAvailability = Literal["saved", "ready_now", "next_message", "preparation_failed"]
 TransferKind = Literal["full", "transcript", "history"]
@@ -211,38 +208,6 @@ def _render_skills_bulk_added(change: ConfigurationChange) -> str:
     return "\n".join(lines)
 
 
-def _render_mcp_connected(
-    target_name: str, service: str | None, availability: ChangeAvailability
-) -> str:
-    if service is None:
-        raise ValueError("kind='mcp' requires detail (the service name)")
-    if availability == "preparation_failed":
-        return "\n".join(
-            [
-                f"{service} token saved for {target_name}.",
-                "The connection did not finish, so its tools are not available yet.",
-                f"Ask me to connect {service} again to retry.",
-            ]
-        )
-    return "\n".join(
-        [
-            f"{target_name} is connected to {service}.",
-            "Its tools are available from your next message here.",
-        ]
-    )
-
-
-def _render_mcp_removed(target_name: str, service: str | None) -> str:
-    if service is None:
-        raise ValueError("kind='mcp_removed' requires detail (the service name)")
-    return "\n".join(
-        [
-            f"{target_name} is no longer connected to {service}.",
-            "The change applies from your next message here.",
-        ]
-    )
-
-
 def _render_environment_changed(target_name: str, env: str | None) -> str:
     if env is None:
         raise ValueError("kind='environment' requires detail (the environment name)")
@@ -308,17 +273,6 @@ def _render_repo_changed(change: ConfigurationChange) -> str:
     )
 
 
-def _render_watch_key_saved(service: str | None) -> str:
-    if service is None:
-        raise ValueError("kind='watch_key' requires detail (the service name)")
-    return "\n".join(
-        [
-            f"Your read-only key for {service} is saved.",
-            "Only your own watches use it. Ask me to make the watch now.",
-        ]
-    )
-
-
 def render_change_confirmation(change: ConfigurationChange) -> str:
     """Render the person-facing confirmation for one configuration change."""
     kind = change.kind
@@ -340,16 +294,10 @@ def render_change_confirmation(change: ConfigurationChange) -> str:
         return _render_skill_removed(change.target_name, change.detail)
     if kind == "skills_bulk":
         return _render_skills_bulk_added(change)
-    if kind == "mcp":
-        return _render_mcp_connected(change.target_name, change.detail, change.availability)
-    if kind == "mcp_removed":
-        return _render_mcp_removed(change.target_name, change.detail)
     if kind == "repo":
         return _render_repo_changed(change)
     if kind == "environment":
         return _render_environment_changed(change.target_name, change.detail)
-    if kind == "watch_key":
-        return _render_watch_key_saved(change.detail)
     raise ValueError(f"unknown ChangeKind: {kind!r}")
 
 

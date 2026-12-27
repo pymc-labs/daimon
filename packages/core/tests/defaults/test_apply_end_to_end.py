@@ -22,13 +22,12 @@ from daimon.core.defaults.report import Action
 from daimon.core.errors import DefaultsError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.shared_helpers import door_settings
 from mux.testing.drivers.anthropic.ma import MARouter, json_body, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-_apply_defaults = partial(
-    apply_defaults, dry_run=False, run_preflight=False, door_names=frozenset()
-)
+_apply_defaults = partial(apply_defaults, dry_run=False, run_preflight=False, settings=None)
 
 
 _CREATED_AT = datetime(2026, 4, 21, 0, 0, 0, tzinfo=UTC)
@@ -102,9 +101,7 @@ async def test_skill_pass_lists_workspace_once_for_multiple_skills(
 
     router.routes.insert(0, ("GET", re.compile(r"/v1/skills"), on_list))
     client = build_fake_anthropic_http(router.dispatch)
-    report = await apply_defaults(
-        db_session_factory, client, tmp_path, dry_run=True, door_names=frozenset()
-    )
+    report = await apply_defaults(db_session_factory, client, tmp_path, dry_run=True, settings=None)
 
     assert not report.is_failure()
     assert calls == 1, "skill reconcile and sweep should share one complete workspace view"
@@ -148,12 +145,15 @@ async def test_apply_creates_all_on_fresh_db(
 
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("dry_run", [False, True])
-async def test_defaults_apply_refuses_a_reserved_connection_on_both_agent_paths(
+async def test_defaults_apply_leaves_out_a_server_an_agent_may_not_hold_on_both_agent_paths(
     tmp_path: Path,
     db_session_factory: async_sessionmaker[AsyncSession],
     owned: bool,
     dry_run: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if owned:
+        monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "test-key")
     _write_tree(tmp_path)
     (tmp_path / "agents" / "daimon.yaml").write_text(
         "name: daimon\nmodel: claude-sonnet-4-6\n"
@@ -169,6 +169,13 @@ async def test_defaults_apply_refuses_a_reserved_connection_on_both_agent_paths(
             200, json=ma_environment(id="env_1", name="default").model_dump(mode="json")
         ),
     )
+    created: list[str] = []
+
+    def create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        created.append(request.content.decode())
+        return httpx.Response(200, json=ma_agent(id="ag_1", name="daimon").model_dump(mode="json"))
+
+    router.add("POST", r"/v1/agents", create)
     client = (
         AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
         if owned
@@ -178,11 +185,12 @@ async def test_defaults_apply_refuses_a_reserved_connection_on_both_agent_paths(
         db_session_factory,
         client,
         tmp_path,
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
         dry_run=dry_run,
     )
-    assert [outcome.action for outcome in report.agents] == [Action.FAILED]
-    assert report.agents[0].error == "This connection isn’t ready yet. Nothing was changed."
+    assert [outcome.action for outcome in report.agents] == [Action.CREATED], report.agents
+    assert not report.is_failure(), "a start never fails on such a server"
+    assert not any("orchard-ledger" in body for body in created), created
 
 
 async def test_apply_second_run_skips_everything(
@@ -279,9 +287,7 @@ async def test_apply_dry_run_reports_actions_without_writes(
     # No create handlers — router raises if anything tries to write.
     client = build_fake_anthropic_http(router.dispatch)
 
-    report = await apply_defaults(
-        db_session_factory, client, tmp_path, dry_run=True, door_names=frozenset()
-    )
+    report = await apply_defaults(db_session_factory, client, tmp_path, dry_run=True, settings=None)
 
     assert report.skills == []
     assert [o.action for o in report.environments] == [Action.CREATED], (

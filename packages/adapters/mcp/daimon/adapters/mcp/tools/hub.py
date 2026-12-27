@@ -28,16 +28,21 @@ channels they administer (docs/architecture.md, "Trust model").
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.identity import (
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
+    workspaces_now,
 )
 from daimon.adapters.mcp.resource_ports import mcp_scope, walk_sessions
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -45,7 +50,10 @@ from daimon.adapters.mcp.tools import _provider_chat
 from daimon.adapters.mcp.tools._ctx import (
     _admission_recheck,  # pyright: ignore[reportPrivateUsage]
     _admit,  # pyright: ignore[reportPrivateUsage]
+    _shared_with,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools._hub_budget import in_time, keep, request_budget, uncut
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
 from daimon.adapters.mcp.tools._pagination import Page
 from daimon.adapters.mcp.tools._session_access import (
     admin_readable_legacy_sessions,
@@ -55,8 +63,10 @@ from daimon.adapters.mcp.tools._session_access import (
     sessions_outside_seals,
 )
 from daimon.adapters.mcp.tools.agent_chat import (
-    AWAIT_TURN_MAX_S,
+    _STILL_RUNNING_HINT,  # pyright: ignore[reportPrivateUsage]
     AgentDescription,
+    AskStillRunning,
+    TurnNews,
     _ask_impl,  # pyright: ignore[reportPrivateUsage]
     _ask_tool_result,  # pyright: ignore[reportPrivateUsage]
     _await_turn_impl,  # pyright: ignore[reportPrivateUsage]
@@ -71,11 +81,16 @@ from daimon.adapters.mcp.tools.agent_chat import (
     still_waiting,
 )
 from daimon.adapters.mcp.tools.artifacts import register_hub_artifact_tools
+from daimon.adapters.mcp.tools.hub_changes import register_change_tools, with_waiting_changes
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
+from daimon.core.connections.access import agents_shared, shareable_agent
+from daimon.core.connections.model import Person
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership_subject import resolve_subject
@@ -86,17 +101,49 @@ from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.session_settle_state import conversation_grant_of
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.workspace_members import list_chat_standings
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from pydantic import BaseModel
 
+from mcp.types import TextContent
+
 log = structlog.get_logger(__name__)
+
+HUB_REQUEST_S = 50.0
+HUB_FINISH_S = 5.0
+HUB_WAIT_S = HUB_REQUEST_S - HUB_FINISH_S
+
+_WORKING = (
+    "Daimon is still working on this. Call await_turn with handle {handle} to get the answer. "
+    "Don't ask again."
+)
+_TAKING = (
+    "Daimon is still taking your message. Wait a moment, then call list_events with handle "
+    "{handle}. Check for your message and send it again only if your message isn't there."
+)
+_STARTING = (
+    "Daimon is still starting. Wait a moment, call list_my_sessions to find this conversation, "
+    "then call await_turn with its id. Don't ask again before you looked."
+)
 
 _NOT_FOUND = "daimon not found"
 _SESSION_NOT_FOUND = "conversation not found"
+
+
+def _unfinished(text: str, handle: str | None) -> ToolResult:
+    message = text.format(handle=handle)
+    return ToolResult(
+        content=[TextContent(type="text", text=message)],
+        structured_content={
+            "handle": handle,
+            "status": "starting" if handle is None else "running",
+            "message": message,
+            "chart_urls": [],
+        },
+    )
 
 
 class DaimonSummary(BaseModel):
@@ -132,18 +179,11 @@ async def _agents_by_tenant(
     A hub call runs outside every channel, so an isolated channel's own agents
     are neither listed nor resolvable here, except for an admin of that
     workspace (the isolation exemption in their own hub). A tenant whose access policy can't
-    be read is left out whole, so one bad workspace doesn't hide the others. So is one
-    whose member list no longer has the caller, from the next call on.
+    be read is left out whole, so one bad workspace doesn't hide the others. So is one the
+    caller left (`workspaces_now`).
     """
     async with runtime.session_factory() as session:
-        standings = await list_chat_standings(
-            session, people=[(t.tenant_id, t.account_id) for t in hub.tenants]
-        )
-    tenants = [
-        t
-        for t in hub.tenants
-        if (standing := standings.get((t.tenant_id, t.account_id))) is None or standing.admitted
-    ]
+        tenants = await workspaces_now(session, hub)
     by_id = await list_agents_by_tenants(
         runtime.client,
         tenant_ids=[t.tenant_id for t in tenants],
@@ -166,6 +206,12 @@ async def _agents_by_tenant(
                     context=ScopeContext(tenant_id=tenant.tenant_id),
                     default=runtime.deployment_default,
                 )
+                shares_on = await feature_in(
+                    session,
+                    runtime.settings,
+                    FeaturePlace(tenant_id=tenant.tenant_id, platform=hub.platform),
+                    "connections",
+                )
         except AccessPolicyUnreadable:
             log.warning("hub.tenant_skipped.policy_unreadable", tenant_id=str(tenant.tenant_id))
             continue
@@ -180,18 +226,26 @@ async def _agents_by_tenant(
             if hub.platform == "discord"
             else stored.subject()
         )
-        agents = by_id[tenant.tenant_id]
+        shared = frozenset[uuid.UUID]()
+        if shares_on.on:
+            person = Person(tenant.tenant_id, tenant.account_id, hub.platform, hub.platform_user_id)
+            shared = await agents_shared(runtime.session_factory, person, now=datetime.now(UTC))
         out.append(
             (
                 tenant,
                 [
                     a
-                    for a in agents
+                    for a in by_id[tenant.tenant_id]
                     if hub_sees(
                         policy,
                         is_admin=subject.is_admin,
                         names=agent_pin_names(a),
                         responder=config.agent_name,
+                    )
+                    or (
+                        derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(a.id))
+                        in shared
+                        and shareable_agent(policy, a) is None
                     )
                 ],
             )
@@ -222,9 +276,13 @@ async def _resolve_daimon(
 
 
 async def _auth_for(
-    runtime: McpRuntime, hub: HubIdentity, tenant: HubTenant, agent: BetaManagedAgentsAgent
+    runtime: McpRuntime,
+    hub: HubIdentity,
+    tenant: HubTenant,
+    agent: BetaManagedAgentsAgent | None,
 ) -> AuthIdentity:
-    """Identity for the caller's account in ``tenant``.
+    """Identity for the caller's account in ``tenant``, talking to ``agent``, or acting alone:
+    then it also says whether they are from another organisation, as their own chat turn does.
 
     ``role`` and ``is_admin`` are both pinned to the non-admin value rather
     than copied from the account row: the hub registers no admin tools, and
@@ -250,7 +308,10 @@ async def _auth_for(
         role=Role.USER,
         platform=hub.platform,
         external_id=tenant.workspace_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(agent.id)),
+        agent_id=None
+        if agent is None
+        else derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(agent.id)),
+        foreign_home_id=row.foreign_home_id if agent is None else None,
         platform_user_id=hub.platform_user_id,
         is_admin=False,
         # The hub token is the person's own platform login, verified at sign-in.
@@ -310,9 +371,54 @@ async def _list_my_sessions_impl(
     ] + await _provider_chat.listed(runtime, auth, agent_id=str(agent.id), agent_name=agent.name)
 
 
+def wait_left() -> float:
+    """How long this request may still wait for something that goes on without it."""
+    return request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left()
+
+
 def register_hub_tools(
-    mcp: FastMCP, runtime: McpRuntime, *, billing_config: BillingConfig | None
+    mcp: FastMCP,
+    runtime: McpRuntime,
+    *,
+    billing_config: BillingConfig | None,
+    desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> None:
+    if desk is not None:
+        register_change_tools(
+            mcp,
+            desk,
+            files,
+            wait_left=wait_left,
+        )
+
+    async def _with_changes(
+        ctx: Context,
+        auth: AuthIdentity,
+        handle: str,
+        result: ToolResult,
+        turn_began: datetime | None,
+    ) -> ToolResult:
+        if desk is None or turn_began is None:
+            return result
+        try:
+            async with runtime.session_factory() as db:
+                grant = await conversation_grant_of(db, managed_session_id=handle)
+            return await with_waiting_changes(
+                ctx,
+                desk,
+                result,
+                grant,
+                auth.account_id,
+                turn_began,
+                file_edits_available=files is not None,
+            )
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            log.warning("mcp.company_data.waiting_changes_unread", **database_failure_fields(error))
+            return result
+
     _provider_chat.install(runtime, billing_config)
 
     async def _admitted(
@@ -330,7 +436,8 @@ def register_hub_tools(
         async def names() -> tuple[str | None, ...]:
             return agent_pin_names(agent)
 
-        hub_exempt = subject.is_admin
+        # The pin gives way only to an admin, or to a person this agent is shared with.
+        hub_exempt = subject.is_admin or await _shared_with(runtime.session_factory, auth)
 
         admitted = await _admit(
             auth,
@@ -359,7 +466,7 @@ def register_hub_tools(
 
     register_hub_artifact_tools(mcp, runtime, _page_caller)
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["list_daimons"])
     async def list_daimons(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
     ) -> list[DaimonSummary]:
@@ -371,7 +478,7 @@ def register_hub_tools(
         """
         return await _list_daimons_impl(runtime, await _hub_auth(ctx))
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["describe_daimon"])
     async def describe_daimon(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str
     ) -> AgentDescription:
@@ -380,57 +487,85 @@ def register_hub_tools(
         base = await _describe_agent_impl(runtime, auth)
         return base.model_copy(update={"workspace": tenant.workspace_name})
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["ask"])
     async def ask(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, message: str, handle: str | None = None
     ) -> ToolResult:
-        """Ask a Daimon one question and wait up to about two minutes for its answer.
+        """Ask a Daimon one question and wait up to about 45 seconds for its answer.
 
         Runs as you, in that Daimon's workspace: it reads only what you can see
         and spends that workspace's credit. Pass ``handle`` from a previous
         result to continue the same conversation. Replies require current membership
-        and invoker-policy access at delivery. A reply that takes longer ends
-        this call with an error that carries the handle, and the Daimon keeps
-        working: wait for it with ``await_turn`` rather than asking again. For a
+        and invoker-policy access at delivery. When the reply takes longer, this
+        returns ``status`` ``running`` and the ``handle``, and the Daimon keeps
+        working: wait for it with ``await_turn`` rather than asking again.
+        ``status`` ``starting`` has no handle yet: find it with ``list_my_sessions``. For a
         long job (a code review, a test run), use ``start_turn`` and ``await_turn``.
         Only handles opened through agent chat can be continued here; platform
         conversations and legacy sessions without this provenance are refused.
         """
-        auth, subject, recheck = await _admitted(ctx, daimon_id, "ask")
-        with hub_session_access(subject, "continue"):
-            if handle is not None:
-                await _verify_account_owns_session(runtime, auth, handle)
-            return _ask_tool_result(
-                await _ask_impl(
-                    runtime,
-                    auth,
-                    message,
-                    handle=handle,
-                    recheck=recheck,
-                    # A hub caller is a person, verified by their platform login.
-                    personal_memory=True,
-                )
-            )
+        budget = request_budget(HUB_REQUEST_S, HUB_FINISH_S)
+        sent: list[str] = []
 
-    @mcp.tool
+        async def work() -> ToolResult:
+            auth, subject, recheck = await _admitted(ctx, daimon_id, "ask")
+            with hub_session_access(subject, "continue"):
+                if handle is not None:
+                    await _verify_account_owns_session(runtime, auth, handle)
+                try:
+                    answer = await _ask_impl(
+                        runtime,
+                        auth,
+                        message,
+                        handle=handle,
+                        recheck=recheck,
+                        # A hub caller is a person, verified by their platform login.
+                        personal_memory=True,
+                        deadline=budget.wait_until,
+                        on_started=sent.append,
+                    )
+                except AskStillRunning as running:
+                    return _unfinished(_WORKING, running.handle)
+                return await _with_changes(
+                    ctx, auth, answer.handle, _ask_tool_result(answer), answer.turn_began
+                )
+
+        task = keep(work())
+        if await in_time(task, budget):
+            return await task
+        if sent:
+            return _unfinished(_WORKING, sent[0])
+        return _unfinished(_TAKING, handle) if handle is not None else _unfinished(_STARTING, None)
+
+    @mcp.tool(annotations=HUB_LABELS["start_turn"])
     async def start_turn(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, message: str
     ) -> dict[str, str]:
         """Start a turn without waiting.
 
-        Returns ``{"handle": ...}``. Wait for the reply with ``await_turn``: it
+        Returns ``{"handle": ...}``. If starting takes over 50 seconds it returns
+        ``status`` ``starting``. Find the conversation with ``list_my_sessions``.
+        Wait for the reply with ``await_turn``: it
         returns when the Daimon says something or the turn ends, so there is
         nothing to poll.
         """
-        auth, subject, recheck = await _admitted(ctx, daimon_id, "start_turn")
-        # On the hub surface, as an admin's admission was (`_admitted`).
-        with hub_session_access(subject, "continue"):
-            # A hub caller is a person, verified by their platform login.
-            return await _start_turn_impl(
-                runtime, auth, message, recheck=recheck, personal_memory=True
-            )
+        budget = request_budget(HUB_REQUEST_S, HUB_FINISH_S)
 
-    @mcp.tool
+        async def work() -> dict[str, str]:
+            auth, subject, recheck = await _admitted(ctx, daimon_id, "start_turn")
+            # On the hub surface, as an admin's admission was (`_admitted`).
+            with hub_session_access(subject, "continue"):
+                # A hub caller is a person, verified by their platform login.
+                return await _start_turn_impl(
+                    runtime, auth, message, recheck=recheck, personal_memory=True
+                )
+
+        task = keep(work())
+        if await in_time(task, budget):
+            return await task
+        return {"status": "starting", "hint": _STARTING}
+
+    @mcp.tool(annotations=HUB_LABELS["continue_turn"])
     async def continue_turn(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, handle: str, message: str | None = None
     ) -> dict[str, str]:
@@ -441,24 +576,33 @@ def register_hub_tools(
         ``continue_turn`` (a turn started here, waiting on tool confirmations
         after a restart), this resumes it first: the waiting calls are decided
         by the current tool policy, and ``message`` is then optional; a
-        ``message`` is sent once the resumed turn ends, waiting up to about 90
-        seconds. Only the session's own account can continue or resume it,
+        ``message`` is sent once the resumed turn ends, waiting for it up to about
+        90 seconds. After 50 seconds this returns ``status`` ``running`` and the
+        send goes on. Only the session's own account can continue or resume it,
         and never a turn waiting on an approval card in chat.
         Only handles opened through agent chat can be continued here; platform
         conversations and legacy sessions without this provenance are refused.
         """
-        auth, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
-        with hub_session_access(subject, "continue"):
-            await _verify_account_owns_session(runtime, auth, handle)
-            return await _continue_turn_impl(runtime, auth, handle, message, recheck=recheck)
+        budget = request_budget(HUB_REQUEST_S, HUB_FINISH_S)
 
-    @mcp.tool
+        async def work() -> dict[str, str]:
+            auth, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
+            with hub_session_access(subject, "continue"):
+                await _verify_account_owns_session(runtime, auth, handle)
+                return await _continue_turn_impl(runtime, auth, handle, message, recheck=recheck)
+
+        task = keep(work())
+        if await in_time(task, budget):
+            return await task
+        return {"handle": handle, "status": "running", "hint": _TAKING.format(handle=handle)}
+
+    @mcp.tool(annotations=HUB_LABELS["await_turn"])
     async def await_turn(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
         handle: str,
         after: str | None = None,
-        wait_seconds: float = AWAIT_TURN_MAX_S,
+        wait_seconds: float = HUB_WAIT_S,
     ) -> ToolResult:
         """Wait for news from the turn running on ``handle``, without polling.
 
@@ -472,7 +616,7 @@ def register_hub_tools(
         - the turn stopped and cannot go on: ``status`` ``paused``, and ``hint``
           says why and what to do;
         - the conversation is over: ``status`` ``terminated``;
-        - ``wait_seconds`` passed (at most about four minutes): ``status``
+        - ``wait_seconds`` passed (at most about 45 seconds): ``status``
           ``running`` with no new messages. Call it again.
 
         A turn paused on tool confirmations nobody is answering is resumed by
@@ -483,31 +627,51 @@ def register_hub_tools(
         for nothing and resumes nothing.
         Only your own conversations opened through agent chat can be waited on.
         """
-        _, _, auth = await _identity(runtime, ctx, daimon_id)
+        budget = request_budget(HUB_REQUEST_S, HUB_FINISH_S)
 
         async def resume() -> None:
-            admitted, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
-            with hub_session_access(subject, "continue"):
-                await _verify_account_owns_session(runtime, admitted, handle)
-                await _continue_turn_impl(runtime, admitted, handle, None, recheck=recheck)
+            async def work() -> None:
+                admitted, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
+                with hub_session_access(subject, "continue"):
+                    await _verify_account_owns_session(runtime, admitted, handle)
+                    await _continue_turn_impl(runtime, admitted, handle, None, recheck=recheck)
 
-        # The driver's tool, so the driver's access: an admin's read of someone
-        # else's conversation goes through `get_session` and `list_events`.
-        with hub_session_access(await load_hub_subject(runtime, auth), "continue"):
-            await _verify_account_owns_session(runtime, auth, handle)
+            await uncut(keep(work()))
+
+        cut = asyncio.timeout(budget.left())
+        try:
+            async with cut:
+                _, _, auth = await _identity(runtime, ctx, daimon_id)
+                # The driver's tool, so the driver's access: an admin's read of someone
+                # else's conversation goes through `get_session` and `list_events`.
+                with hub_session_access(await load_hub_subject(runtime, auth), "continue"):
+                    await _verify_account_owns_session(runtime, auth, handle)
+                    # A caller willing to wait still resumes a paused turn after slow checks.
+                    wait = (
+                        0.0
+                        if wait_seconds <= 0
+                        else max(1.0, min(wait_seconds, budget.wait_left()))
+                    )
+                    news = await _await_turn_impl(
+                        runtime,
+                        auth,
+                        handle,
+                        after=after,
+                        wait_seconds=wait,
+                        resume=resume,
+                        on_tick=still_waiting(ctx),
+                    )
+                    return await _with_changes(
+                        ctx, auth, handle, _turn_news_result(news), news.turn_began
+                    )
+        except TimeoutError:
+            if not cut.expired():
+                raise
             return _turn_news_result(
-                await _await_turn_impl(
-                    runtime,
-                    auth,
-                    handle,
-                    after=after,
-                    wait_seconds=wait_seconds,
-                    resume=resume,
-                    on_tick=still_waiting(ctx),
-                )
+                TurnNews(handle=handle, status="running", cursor=after, hint=_STILL_RUNNING_HINT)
             )
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["get_session"])
     async def get_session(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, handle: str
     ) -> SessionInfo:
@@ -524,7 +688,7 @@ def register_hub_tools(
             await _verify_account_owns_session(runtime, auth, handle)
             return await _get_session_impl(runtime, auth, handle)
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["list_events"])
     async def list_events(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -542,7 +706,7 @@ def register_hub_tools(
             await _verify_account_owns_session(runtime, auth, handle)
             return await _list_events_impl(runtime, auth, handle, page, limit, order)
 
-    @mcp.tool
+    @mcp.tool(annotations=HUB_LABELS["list_my_sessions"])
     async def list_my_sessions(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str
     ) -> list[SessionInfo]:

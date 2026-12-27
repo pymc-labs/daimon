@@ -374,7 +374,7 @@ async def test_renders_draw_the_turns_tool_lines_and_the_latest_draft() -> None:
 async def test_answer_replaces_the_card_and_the_controls_follow_it() -> None:
     sender = FakeSender()
     lifecycle = await _posted(sender)
-    await lifecycle.on_terminal_success(_answer("The posterior mean is 3."))
+    await lifecycle.on_terminal_success(_answer("The [posterior mean](/root/work/reply.txt) is 3."))
 
     answer, controls = sender.activities[1:]
     assert answer.id == "m-1" and not answer.attachments and not _rated(answer)

@@ -645,8 +645,12 @@ async def test_workflow_steps_keep_their_request_bytes(
     if configured.auth == "bearer":
         configured = configured.model_copy(update={"agents": ("helper",)})
     case = cast(str, request.node.nodeid)  # pyright: ignore[reportUnknownMemberType]
-    sent = await _send(world.sm, journey, configured, clock=lambda: now, wire_case=case)
+    with structlog.testing.capture_logs() as logs:
+        sent = await _send(world.sm, journey, configured, clock=lambda: now, wire_case=case)
     assert sent == _recorded_sent(case), f"{place}, {server}: request bytes changed"
+    relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
+    assert relayed["workflow_run_id"] == str(run_id)
+    assert relayed["agent_id"] == str(person.agent_id)
     direct = await _direct(world.sm, journey, ALL, clock=lambda: now)
     assert isinstance(direct.origin, WorkflowStep)
     assert isinstance(direct.requester, LateStep)

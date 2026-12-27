@@ -1,0 +1,1 @@
+- **Staging deploy reruns reuse tested images.** When a commit already has promotable image tags, a rerun deploys those exact images instead of rebuilding them. If an earlier run published only some tags, the remaining images follow the usual staging selection path.

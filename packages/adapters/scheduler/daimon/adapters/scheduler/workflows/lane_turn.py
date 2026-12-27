@@ -471,6 +471,7 @@ class HeadlessLaneTurn:
                 session_id=session_id,
                 step=step,
                 step_dm_channel=place.dm_channel,
+                mcp_vault_ids=self.resolver_cache.mcp_vault_ids,
             )
         posted = (
             await posted_places(
@@ -504,7 +505,7 @@ class HeadlessLaneTurn:
                     self.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
-                    door_names=self.settings.mcp_identity.door_names,
+                    settings=self.settings,
                 )
 
         return await resolve_agent(
@@ -530,7 +531,7 @@ class HeadlessLaneTurn:
                 settings.defaults_root,
                 tenant_id=run.tenant_id,
                 public_url=public_url,
-                door_names=settings.mcp_identity.door_names,
+                settings=settings,
             )
 
         agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None

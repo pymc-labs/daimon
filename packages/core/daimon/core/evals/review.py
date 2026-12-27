@@ -52,7 +52,6 @@ from daimon.core.evals.format import (
     ScoreValue,
     to_document,
 )
-from daimon.core.evals.scoring.judges import orient
 from daimon.core.evals.service import (
     EvalForbidden,
     EvalNotFound,
@@ -160,13 +159,6 @@ class CommentDraft(_Out):
     case_id: str | None = None
     anchors: list[Anchor] | None = None
     parent_id: str | None = None
-
-
-class Disagreement(_Out):
-    task_id: str
-    criterion: str
-    target: str | None
-    scores: list[JsonObject]
 
 
 @dataclass(frozen=True)
@@ -651,45 +643,6 @@ class ReviewService:
             made.append(to_document(score))
         await store.put_scores(session, tenant_id=actor.tenant_id, run_id=run.id, scores=made)
 
-    async def disagreements(self, actor: Subject, queue_ref: str) -> list[Disagreement]:
-        """Criteria on which reviewers of one task gave different answers, for adjudication.
-        Preferences given in either display order are compared as one pair."""
-        await self._evals.check_on(actor)
-        run_key, queue_key = _split(queue_ref, 2)
-        async with self._sessions() as session, session.begin():
-            run, _ = await self._evals.run_access(session, actor, run_key, "edit")
-            row, queue = await self._queue(session, run, queue_key)
-            secret = await store.instance_secret(session, tenant_id=actor.tenant_id)
-            units = await self._all_units(session, run, queue, secret, blind=queue.blind)
-            raw = await store.scores_of_run(session, run_id=run.id)
-        replaced = {str(d["supersedes"]) for d in raw if d.get("supersedes")}
-        humans = [
-            orient(Score.model_validate(d), str)
-            for d in raw
-            if _kind(d) == "human" and d["id"] not in replaced
-        ]
-        found: list[Disagreement] = []
-        for unit in units:
-            keys = set(unit.items)
-            groups: dict[str, list[Score]] = defaultdict(list)
-            for s in humans:
-                if s.item_id in keys or (s.pair is not None and s.pair.a in keys):
-                    on = s.item_id or (f"{s.pair.a}|{s.pair.b}" if s.pair else "")
-                    groups[f"{s.criterion}|{on}"].append(s)
-            for group in groups.values():
-                values = {
-                    s.value.model_dump_json(by_alias=True) for s in group if not s.value.unknown
-                }
-                if len(values) > 1:
-                    found.append(
-                        Disagreement(
-                            task_id=f"{_ref(run.key, row.key)}{_SEP}{unit.key}",
-                            criterion=group[0].criterion, target=None,
-                            scores=[_hide_score(to_document(s)) for s in group],
-                        )
-                    )  # fmt: skip
-        return found
-
     # ---------- comments ----------
 
     async def comment(self, actor: Subject, draft: CommentDraft, *, by: By = "human") -> Comment:
@@ -818,8 +771,3 @@ def _hide(
 def _kind(document: JsonObject) -> str:
     grader = document.get("grader")
     return str(grader.get("kind")) if isinstance(grader, dict) else ""
-
-
-def _hide_score(document: JsonObject) -> JsonObject:
-    """A score without the item ids that could name an arm."""
-    return {k: v for k, v in document.items() if k not in ("item_id", "pair", "anchors")}

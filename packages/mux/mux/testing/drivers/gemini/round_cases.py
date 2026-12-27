@@ -22,7 +22,7 @@ from mux.contracts.ids import ModelRef, PageRequest, ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, Session, SessionFilter, SessionSpec
 from mux.drivers.gemini import GeminiManagedAgents
-from mux.drivers.gemini.transport import Object, Transport, close_iterator
+from mux.drivers.gemini.transport import EnvironmentListing, Object, Transport, close_iterator
 from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.state.journal import JournalEntry
 from mux.state.lease import StaleFence
@@ -160,8 +160,11 @@ class DeliveryBarrier:
     async def cancel(self, interaction_id: str) -> Object:
         return await self.source.cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        return await self.source.download_snapshot(environment_id)
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        return await self.source.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self.source.open_file(environment_id, path)
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None

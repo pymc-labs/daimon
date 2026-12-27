@@ -57,7 +57,7 @@ class World:
 
     def deps(self, client: AsyncAnthropic = KEYLESS) -> AgentEditDeps:
         return AgentEditDeps(
-            door_names=frozenset(), client=client, session_factory=self.factory, public_url=None
+            settings=None, client=client, session_factory=self.factory, public_url=None
         )
 
     async def agent(self) -> Agent:

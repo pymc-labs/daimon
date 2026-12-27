@@ -23,8 +23,8 @@ from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import DaimonError
-from daimon.core.mux_backend import resource_scope
 
 if TYPE_CHECKING:
     pass
@@ -38,13 +38,7 @@ _log = structlog.get_logger()
 
 
 def owner_repo_from_url(url: str) -> str:
-    """Extract canonical ``owner/repo`` from a GitHub URL or short path.
-
-    Must stay byte-identical to
-    ``daimon.core.stores.agent_repo_binding._normalize_owner_repo`` — a probe
-    run against a differently-canonicalized string would verify a different
-    repo than the one the binding actually records.
-    """
+    """Extract canonical ``owner/repo`` from a GitHub URL or short path."""
     return (
         url.removeprefix("https://github.com/")
         .removeprefix("http://github.com/")
@@ -87,7 +81,7 @@ async def delete_agent(runtime: SlackRuntime, *, tenant_id: uuid.UUID, name: str
         tenant_id=tenant_id,
         name=name,
         agent=agent,
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, None),
     )
 
 

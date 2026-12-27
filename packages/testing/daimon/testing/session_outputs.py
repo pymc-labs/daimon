@@ -13,6 +13,7 @@ class SessionOutputs:
 
     session_id = "session-1"
     settles = False
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)

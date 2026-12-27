@@ -16,6 +16,9 @@ from daimon.core.access_policy import agent_invoker_roles
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, AgentRef, Subject, Surface, authorize
 from daimon.core.billing import BillingConfig
+from daimon.core.connections.access import agents_shared
+from daimon.core.connections.model import Person
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.permissions import agent_permissions, any_agent_rules, any_own_readers
@@ -116,6 +119,26 @@ def _refused(
         account_id=auth.account_id,
         agent_id=str(auth.agent_id) if auth.agent_id is not None else None,
     ).finish(reason=reason)
+
+
+async def _shared_with(sessionmaker: async_sessionmaker[AsyncSession], auth: AuthIdentity) -> bool:
+    """Whether an approved share gives the caller this hub agent, read fresh. Off with the
+    feature. Only for a person's own hub login, whose `agent_id` names the agent they ask:
+    an agent key or a chat turn never qualifies."""
+    if auth.agent_id is None or auth.platform_user_id is None or not auth.signed_in_person:
+        return False
+    place = FeaturePlace(tenant_id=auth.tenant_id, platform=auth.platform or "")
+    async with sessionmaker() as session:
+        if not (await feature_in(session, None, place, "connections")).on:
+            return False
+    person = Person(
+        auth.tenant_id,
+        auth.account_id,
+        auth.platform or "",
+        auth.platform_user_id,
+        auth.external_id,
+    )
+    return auth.agent_id in await agents_shared(sessionmaker, person, now=datetime.now(UTC))
 
 
 async def _policy_gate(
@@ -227,6 +250,10 @@ async def _policy_gate(
     )
     if live_subject is not None:
         hub_admin = pin_exempt and subject.is_admin
+    # A shared agent is asked by a signed-in person: the `agent_id` that marks other callers
+    # as an agent key only names the agent here.
+    shared = pin_exempt and not hub_admin and await _shared_with(sessionmaker, auth)
+    subject = replace(subject, via_agent_key=subject.via_agent_key and not shared)
     decision = (
         authorize(
             policy,
@@ -235,6 +262,7 @@ async def _policy_gate(
             surface=Surface.HUB if pin_exempt else Surface.AGENT_CHAT,
             agent=AgentRef.of(*names),
             place=mcp_place(auth),
+            shared=shared,
         )
         # A hub admin skips the check, except for a channel's own agent: it answers only in
         # its home, so a later admission recheck must still see a home it gained since.
@@ -383,7 +411,9 @@ async def _admit(  # pyright: ignore[reportUnusedFunction]
       and agent-key identities too, before the unbilled return below, with no
       admin exemption. Only the hub passes ``pin_exempt``, for a caller
       who is an admin (`_session_access.load_hub_subject`, with fresh
-      membership and admin evidence for Discord); its reply reaches only them.
+      membership and admin evidence for Discord) or whom the agent is shared
+      with (`_shared_with`, read again here on every call); its reply reaches
+      only them.
       ``agent_names`` is called only when a pin exists, so the agent lookup it
       may need costs nothing on unpinned tenants.
     - Then runs the one spend gate (``daimon.core.spend_gate``): balance,

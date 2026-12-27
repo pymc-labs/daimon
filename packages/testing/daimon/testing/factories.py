@@ -36,6 +36,7 @@ from daimon.core._models import (
     Tenant,
     TenantGitHubRepo,
     TenantLedger,
+    TurnOrigin,
     UsageEvent,
 )
 from daimon.core.access_policy import TenantAccessPolicy
@@ -288,6 +289,18 @@ async def mark_principal_foreign(
         update(PlatformPrincipal)
         .where(PlatformPrincipal.account_id == account_id)
         .values(foreign_home_id=home_id)
+    )
+    await session.flush()
+
+
+async def bind_origin_to_lease(
+    session: AsyncSession, *, origin_id: uuid.UUID, holder: str, fence: int
+) -> None:
+    """Record on a turn's origin the lease that runs it."""
+    await session.execute(
+        update(TurnOrigin)
+        .where(TurnOrigin.id == origin_id)
+        .values(lease_holder=holder, lease_fence=fence)
     )
     await session.flush()
 

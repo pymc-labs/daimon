@@ -235,9 +235,7 @@ async def test_shared_configuration_helpers_recheck_delegation(
 ) -> None:
     from daimon.core.agent_reach import may_bind_as_channel_default
     from daimon.core.github_panel import can_manage_agent_github
-    from daimon.core.mcp_attach import decide_mcp_replacement
     from daimon.core.scope import DeploymentDefault
-    from daimon.testing.ma_models import ma_agent
 
     tenant = await make_tenant(db_session)
     key = dict(
@@ -258,7 +256,6 @@ async def test_shared_configuration_helpers_recheck_delegation(
         default=DeploymentDefault(),
         is_daimon_managed=True,
     )
-    agent = ma_agent(id="ma-helper", name="Helper", metadata={"daimon_managed": "true"})
     for revoke in (False, True):
         await change_grant(db_session, **key, revoke=revoke)
         await db_session.commit()
@@ -266,24 +263,4 @@ async def test_shared_configuration_helpers_recheck_delegation(
         assert (
             await may_bind_as_channel_default(db_session, **common, channel_id="channel")
             is not revoke
-        )
-        decision = await decide_mcp_replacement(
-            db_session_factory,
-            tenant_id=tenant.id,
-            platform="discord",
-            agent=agent,
-            caller=caller,
-            default=DeploymentDefault(),
-        )
-        assert decision != "allow", "MCP connections stay platform-only even before revocation"
-        assert (
-            await decide_mcp_replacement(
-                db_session_factory,
-                tenant_id=tenant.id,
-                platform="discord",
-                agent=agent,
-                caller=AdminCaller(platform_user_id="native", is_server_admin=True),
-                default=DeploymentDefault(),
-            )
-            == "allow"
         )

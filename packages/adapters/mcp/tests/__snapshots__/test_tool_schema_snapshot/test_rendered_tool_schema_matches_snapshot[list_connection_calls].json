@@ -1,0 +1,37 @@
+{
+  "description": [
+    "Admin only: the latest uses of connections, newest first, with the agent that made",
+    "each (agent is empty for a person's own use, who is the person it was for) and whether",
+    "it ran and why not."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only this connection."
+      },
+      "person": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only this person, named as in share_connection."
+      }
+    },
+    "type": "object"
+  }
+}

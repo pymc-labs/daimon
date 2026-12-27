@@ -39,13 +39,17 @@ __all__ = [
     "UPLOAD_SUFFIXES",
     "bundle_from_files",
     "bundle_from_markdown",
+    "bundle_from_stored",
     "bundle_from_upload",
     "confirmation_hash",
     "is_script",
+    "left_off_reason",
     "require_upload_suffix",
 ]
 
 SKILL_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+# A stored skill's name can predate that rule; it only has to be a safe folder.
+_STORED_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 #: The provider's own bound on a skill description.
 MAX_DESCRIPTION_CHARS: Final[int] = 1024
 #: What an uploaded file may be: the SKILL.md itself, or a zip of the folder.
@@ -127,6 +131,17 @@ def confirmation_hash(preview: SkillPreview, *, agent_id: str) -> str:
     return hashlib.sha256(f"{agent_id}\n{preview.content_hash}".encode()).hexdigest()
 
 
+def bundle_from_stored(data: bytes) -> SkillBundle:
+    """A stored skill's zip, checked as an upload is, whatever name it was stored under."""
+    return bundle_from_files(_read_zip(data), stored=True)
+
+
+def left_off_reason(error: Exception, fallback: str) -> str:
+    """Why a skill was left out: the ingest's own sentence, else `fallback`. Never the text
+    of a provider's error."""
+    return str(error).rstrip(".") if isinstance(error, SkillIngestError) else fallback
+
+
 def bundle_from_upload(data: bytes, *, filename: str) -> SkillBundle:
     """A `.md` file is the SKILL.md; a `.zip` is one skill's folder."""
     require_upload_suffix(filename)
@@ -139,11 +154,12 @@ def bundle_from_upload(data: bytes, *, filename: str) -> SkillBundle:
     return bundle_from_files(_read_zip(data))
 
 
-def bundle_from_files(files: dict[str, bytes]) -> SkillBundle:
+def bundle_from_files(files: dict[str, bytes], *, stored: bool = False) -> SkillBundle:
     """Check a skill's files (relative posix paths) and pack them.
 
     A single wrapper folder is dropped, so a zip of `my-skill/` works. The
-    root must hold SKILL.md and nothing below it may hold another.
+    root must hold SKILL.md and nothing below it may hold another. `stored` files are
+    a skill's that exists already: a copy keeps its name.
     """
     files = {path: body for path, body in files.items() if not _is_junk(path)}
     for path in files:
@@ -161,7 +177,7 @@ def bundle_from_files(files: dict[str, bytes]) -> SkillBundle:
     total = sum(len(body) for body in files.values())
     if total > MAX_UNCOMPRESSED_BYTES:
         raise SkillIngestError(f"A skill may hold at most {MAX_UNCOMPRESSED_BYTES} bytes.")
-    name, description = _read_frontmatter(files["SKILL.md"])
+    name, description = _read_frontmatter(files["SKILL.md"], stored=stored)
     zip_bytes = _pack(files, name=name)
     ordered = sorted(files)
     return SkillBundle(
@@ -177,7 +193,7 @@ def bundle_from_files(files: dict[str, bytes]) -> SkillBundle:
     )
 
 
-def _read_frontmatter(skill_md: bytes) -> tuple[str, str]:
+def _read_frontmatter(skill_md: bytes, *, stored: bool) -> tuple[str, str]:
     try:
         text = skill_md.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -187,13 +203,15 @@ def _read_frontmatter(skill_md: bytes) -> tuple[str, str]:
     except DefaultsError as exc:
         raise SkillIngestError(str(exc)) from exc
     name = spec.name
-    if not SKILL_NAME_RE.fullmatch(name):
+    if stored and not _STORED_NAME_RE.fullmatch(name):
+        raise SkillIngestError(f"SKILL.md name {name!r} can't name a folder.")
+    if not stored and not SKILL_NAME_RE.fullmatch(name):
         raise SkillIngestError(
             f"SKILL.md name {name!r} must be 1-64 lowercase letters, digits or hyphens, "
             "starting with a letter or digit."
         )
     reserved = next((word for word in RESERVED_SKILL_SUBSTRINGS if word in name), None)
-    if reserved is not None:
+    if reserved is not None and not stored:
         raise SkillIngestError(f"SKILL.md name {name!r} may not contain {reserved!r}.")
     description = spec.description.strip()
     if not description:
@@ -249,7 +267,7 @@ def bundle_from_retained_archive(
         spec, _ = parse_skill_markdown(files["SKILL.md"].decode("utf-8"), source="SKILL.md")
     except (UnicodeDecodeError, DefaultsError) as exc:
         raise SkillIngestError("A retained skill needs a readable SKILL.md manifest.") from exc
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", spec.name):
+    if not _STORED_NAME_RE.fullmatch(spec.name):
         raise SkillIngestError("A retained skill name must be a safe mount directory.")
     ordered = sorted(files)
     return SkillBundle(

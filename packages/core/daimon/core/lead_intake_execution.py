@@ -24,6 +24,14 @@ current_intake_execution: ContextVar[tuple[UUID, UUID] | None] = ContextVar(
     "lead_intake_execution", default=None
 )
 
+
+def current_routine_fire() -> tuple[UUID, UUID] | None:
+    """The `(routine_id, execution_id)` of the routine fire this work runs in; None outside
+    one and in a workflow's step. A session credential minted here is signed with it."""
+    execution = current_intake_execution.get()
+    return None if isinstance(execution, WorkflowExecution) else execution
+
+
 #: Vault metadata of a credential's grant: its holder (a routine or a workflow run) and id.
 _ROUTINE_KEY, _RUN_KEY, _GRANT_KEY = (
     "daimon_routine_id",

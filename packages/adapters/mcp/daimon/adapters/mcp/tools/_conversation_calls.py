@@ -10,6 +10,7 @@ of Anthropic.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import cast
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -42,6 +43,10 @@ class RecordedCall:
     tool: str
     arguments: dict[str, JsonValue]
     approved: bool
+    at: datetime | None = None
+    """When the agent made the call, before any card for it was written."""
+    done: bool = False
+    """It has its result, so it is not the call running now."""
 
 
 @dataclass(frozen=True)
@@ -101,8 +106,11 @@ async def get_conversation_calls(
     approvals = {
         e.tool_use_id for e in events if e.type == "user.tool_confirmation" and e.result == "allow"
     }
+    results = {e.mcp_tool_use_id for e in events if e.type == "agent.mcp_tool_result"}
     calls = tuple(
-        RecordedCall(e.id, *call, approved=e.id in approvals)
+        RecordedCall(
+            e.id, *call, approved=e.id in approvals, at=e.processed_at, done=e.id in results
+        )
         for e in events
         if e.type == "agent.mcp_tool_use"
         and e.mcp_server_name == DAIMON_SERVER_NAME
@@ -165,7 +173,7 @@ async def _journal_calls(
                 call = _daimon_call(name, dict(use.input)) if server == DAIMON_SERVER_NAME else None
                 running.pop(key, None)
                 if call is not None:
-                    running[key] = RecordedCall(key, *call, approved=False)
+                    running[key] = RecordedCall(key, *call, approved=False, at=event.observed_at)
             elif event.type == "agent.tool_result":
                 result = ToolResultPayload.model_validate(event.payload)
                 running.pop(call_key(result.call_id, event.thread_id), None)

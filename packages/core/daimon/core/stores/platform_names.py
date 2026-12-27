@@ -204,6 +204,47 @@ async def search_user_names(
     return {user_id: KnownName(display, handle) for user_id, display, handle in rows.all()}
 
 
+async def search_account_names(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    query: str,
+    members_only: bool = False,
+    limit: int,
+) -> dict[uuid.UUID, str]:
+    """Up to `limit` accounts of the workspace whose stored chat name contains `query`,
+    ignoring case, with that name; ordered by name. `members_only` is as for
+    `search_user_names`."""
+    label = func.coalesce(PlatformUserName.display_name, PlatformUserName.handle)
+    stmt = (
+        select(PlatformPrincipal.account_id, label)
+        .join(
+            PlatformUserName,
+            (PlatformUserName.tenant_id == PlatformPrincipal.tenant_id)
+            & (PlatformUserName.platform == PlatformPrincipal.platform)
+            & (PlatformUserName.platform_user_id == PlatformPrincipal.external_id),
+        )
+        .where(
+            PlatformPrincipal.tenant_id == tenant_id,
+            or_(
+                PlatformUserName.display_name.icontains(query, autoescape=True),
+                PlatformUserName.handle.icontains(query, autoescape=True),
+            ),
+        )
+    )
+    if members_only:
+        stmt = stmt.where(
+            select(WorkspaceMember.platform_user_id)
+            .where(
+                WorkspaceMember.tenant_id == tenant_id,
+                WorkspaceMember.platform_user_id == PlatformUserName.platform_user_id,
+            )
+            .exists()
+        )
+    rows = await session.execute(stmt.order_by(func.lower(label)).limit(limit))
+    return {account: name for account, name in rows.all() if name}
+
+
 async def delete_user_names_for_platform_user(
     session: AsyncSession,
     *,
@@ -270,7 +311,7 @@ async def upsert_channel_names(
     """Store each channel's name and when it was seen.
 
     A part a sighting lacks (kind, parent) keeps the stored one. A sighting with no name
-    stores nothing new: it only fills in the parent of a channel already stored.
+    keeps the stored name, and adds a channel, unnamed, only when it says what kind it is.
     """
     now = datetime.now(UTC)
     values: list[dict[str, object]] = []
@@ -330,12 +371,26 @@ async def _fill_parent(
     channel_id: str,
     sighting: ChannelSighting,
 ) -> None:
-    """Give a stored channel the kind and parent a nameless sighting carries, leaving its
-    name and status as they are. A channel not stored is not created."""
+    """Give a channel the kind and parent a nameless sighting carries, leaving the name and
+    status of a stored one as they are."""
     kind = _clean(sighting.kind)
     parent_id, parent_name = _clean(sighting.parent_id), _clean(sighting.parent_name)
-    if parent_id is None and parent_name is None:
+    if kind is None and parent_id is None and parent_name is None:
         return
+    if kind is not None:
+        now = datetime.now(UTC)
+        await session.execute(
+            pg_insert(PlatformChannelName)
+            .values(
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                name="",
+                updated_at=now,
+                last_seen_at=now,
+            )
+            .on_conflict_do_nothing()
+        )
     await session.execute(
         update(PlatformChannelName)
         .where(

@@ -1,0 +1,39 @@
+{
+  "description": [
+    "Ask the person for a new shared key of a connection that is there. Only the person",
+    "who added the connection, or an admin, may; the connection must use a shared key. Posts",
+    "a card in this conversation: only the asker can open its private form, and it expires in",
+    "30 minutes. The key is typed into that form, never into chat or tool arguments, and",
+    "everyone who uses the connection through Daimon then uses it. Where a chat shows no",
+    "card, you get a link for the person. Needs an attended conversation."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "origin_context_id": {
+        "type": "string"
+      },
+      "requested_work": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The work that waits for this, in the person's own words. It runs by itself once they are done. Omit it when they asked for nothing else; the request itself is never a task."
+      }
+    },
+    "required": [
+      "origin_context_id",
+      "connection"
+    ],
+    "type": "object"
+  }
+}

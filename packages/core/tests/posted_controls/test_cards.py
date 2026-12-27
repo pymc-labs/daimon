@@ -34,9 +34,8 @@ RESPONDER = "Daimon"
 REQUESTER = "U04ABCDEF"
 EXPIRES = datetime(2026, 9, 14, 17, 30, tzinfo=UTC)
 TOKEN = "vJ8xQ2mZ1pKd7nRb3sTyLw"
-MCP_URL = "https://mcp.linear.app/sse"
 
-KINDS: tuple[CardKind, ...] = ("env", "env_file", "mcp", "mcp_oauth", "repo", "skill_repo")
+KINDS: tuple[CardKind, ...] = ("env", "env_file", "repo", "skill_repo")
 STATES: tuple[CardState, ...] = (
     "requested",
     "received",
@@ -65,12 +64,6 @@ OUTCOMES: dict[CardKind, ConfigurationChange] = {
     ),
     "env_file": ConfigurationChange(
         target_name=AGENT, kind="keys_bulk", availability="saved", count=3
-    ),
-    "mcp": ConfigurationChange(
-        target_name=AGENT, kind="mcp", availability="next_message", detail="Linear"
-    ),
-    "mcp_oauth": ConfigurationChange(
-        target_name=AGENT, kind="mcp", availability="next_message", detail="Notion"
     ),
     "repo": ConfigurationChange(
         target_name=AGENT,
@@ -110,7 +103,6 @@ def build(kind: CardKind, state: CardState, **overrides: Any) -> PostedCard:
         "expires_at": EXPIRES,
         "token": TOKEN,
         "branch": "main",
-        "mcp_server_url": MCP_URL,
         "skill_repo_isolated": True,
     }
     if state in ("applied", "partial"):
@@ -184,26 +176,6 @@ def test_requested_env_file_copy_describes_the_upload() -> None:
         "the upload card says what is kept and who can use it"
     )
     assert card.buttons[0].label == "🔐 Upload it privately", "env_file takes a file, not a value"
-
-
-def test_requested_mcp_copy_names_the_server_and_its_url() -> None:
-    card = build("mcp", "requested")
-
-    assert card.headline == f"🔌 Connect {AGENT} to Linear", "the headline names the service"
-    assert card.facts == (f"{MCP_URL} needs a token. Anyone using {AGENT} can use it.",), (
-        "the mcp card shows the fixed endpoint and shared use"
-    )
-    assert card.buttons[0].label == "🔐 Enter the token privately", "mcp collects a bearer token"
-
-
-def test_requested_sign_in_copy_names_the_url_and_that_the_connection_is_yours() -> None:
-    card = build("mcp_oauth", "requested")
-
-    assert card.headline == f"🔌 Connect {AGENT} to Notion", "the headline names the service"
-    assert card.facts == (f"Sign in through {MCP_URL}. Only you can use this connection.",), (
-        "the sign-in card names where you sign in and that the connection is yours alone"
-    )
-    assert card.buttons[0].label == "🔗 Connect my account", "sign-in opens the browser flow"
 
 
 def test_requested_footer_says_who_can_fill_it_in_and_when_it_expires() -> None:
@@ -375,7 +347,7 @@ def test_replacement_refusal_names_the_key_it_did_not_replace() -> None:
 
 
 def test_target_unavailable_refusal_says_nothing_was_saved_and_how_to_ask_again() -> None:
-    card = build("mcp", "refused", refusal="target_unavailable")
+    card = build("env", "refused", refusal="target_unavailable")
 
     assert card.headline == f"🛡️ Nothing was saved for {AGENT}.", (
         "the person who filled in the form must not be left guessing what landed"
@@ -523,11 +495,6 @@ def test_env_file_refusal_without_reasons_is_rejected() -> None:
         build("env_file", "refused", refusal="env_file_invalid")
 
 
-def test_mcp_request_without_its_url_is_rejected() -> None:
-    with pytest.raises(ValueError, match="mcp_server_url"):
-        build("mcp", "requested", mcp_server_url=None)
-
-
 @pytest.mark.parametrize("kind", ["repo", "skill_repo"])
 def test_repo_request_without_a_branch_is_rejected(kind: CardKind) -> None:
     with pytest.raises(ValueError, match="branch"):
@@ -561,7 +528,7 @@ def test_a_link_button_without_a_url_is_rejected() -> None:
         CardButton(label="Connect GitHub", style="link", custom_id="ztc:abc")
 
 
-def _request_row(kind: str, target: str, mcp_server_url: str | None = None) -> CredentialRequestRow:
+def _request_row(kind: str, target: str) -> CredentialRequestRow:
     return CredentialRequestRow(
         token=TOKEN,
         kind=kind,
@@ -569,7 +536,7 @@ def _request_row(kind: str, target: str, mcp_server_url: str | None = None) -> C
         agent_id=uuid.uuid4(),
         account_id=uuid.uuid4(),
         target=target,
-        mcp_server_url=mcp_server_url,
+        mcp_server_url=None,
         requester_platform_user_id=REQUESTER,
         channel_id="C1",
         idempotency_key=uuid.uuid4(),
@@ -582,9 +549,8 @@ def _request_row(kind: str, target: str, mcp_server_url: str | None = None) -> C
 
 def test_card_for_request_reads_the_row() -> None:
     """Every fact the card shows comes off the durable request row."""
-    card = card_for_request(_request_row("mcp", "linear", MCP_URL), state="requested")
-    assert card.headline == f"🔌 Connect {AGENT} to linear", "the row names agent and server"
-    assert card.facts[0].startswith(f"{MCP_URL} needs a token."), "the row carries the server url"
+    card = card_for_request(_request_row("env", "TOGGL_TOKEN"), state="requested")
+    assert card.headline == f"🔑 {AGENT} needs `TOGGL_TOKEN`", "the row names agent and key"
 
 
 def test_card_for_request_unpacks_the_repo_target() -> None:
@@ -597,7 +563,6 @@ def test_card_for_request_unpacks_the_repo_target() -> None:
         target=target,
         repo="acme/skills",
         branch="dev",
-        mcp_server_url=None,
         skill_repo_isolated=False,
     )
     assert card == expected, "the row's packed target yields the same card as explicit facts"

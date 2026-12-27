@@ -8,6 +8,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -24,7 +25,7 @@ from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
 from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
 from mux.drivers.selfhosted.wire import Workers
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
     JsonValue,
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     from mux.drivers.selfhosted import HarnessConfig
 
 PROFILE = SELFHOSTED.profile
+#: All the time an old session's files get to be read (`reading_runtime`).
+READING_S = 30
 
 
 def pins_holder(served: Agent, agent_id: str, version: int) -> Agent:
@@ -63,6 +66,7 @@ def host_tool_policy(
     asked = set(CONFIRMED_DAIMON_TOOLS) | set(rule_tools)
     if asks_before_publishing:
         asked.update(PUBLISH_TOOLS)
+        asked.add("artifact_publish")
     # A proxy is gated only when host policy needs to inspect the underlying tool.
     # With default settings, neutral proxy calls retain automatic execution.
     if safety.enabled or rule_tools or asks_before_publishing:
@@ -239,8 +243,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     ended_turns: set[str] = set()
     agent_policy: dict[str, JsonValue] = {}
     host_policy: dict[str, Literal["auto", "ask", "deny"]] = {}
-    token_deadline_s = min(setup.deadline_s, (request.deadline - request.now()).total_seconds())
-    if token_deadline_s <= 0:
+
+    def left_s() -> float:
+        """What is left of the reply's time limit, the one its place sets for every agent."""
+        return (request.deadline - request.now()).total_seconds()
+
+    if left_s() <= 0:
         raise ValueError("self-hosted MCP token requires a positive remaining turn deadline")
 
     def check(configured: ConfigRevision, authorized: Scope) -> None:
@@ -296,11 +304,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
         )
         if not toolset.daimon_tools:
-            from daimon.core.host_memory import HOST_MEMORY_TOOLS
-
-            # An agent marked isolated has no Daimon tools, as Claude hides its server; its
-            # own memory stays, as Claude mounts the store (`SessionToolset`).
-            own = {f"daimon-mcp/{name}" for name in HOST_MEMORY_TOOLS}
+            # Of Daimon's tools an agent marked isolated has these alone (`SessionToolset`).
+            own = {f"daimon-mcp/{name}" for name in toolset.isolated_tools}
             for key in {*host_policy, "daimon-mcp/*"} - own:
                 if key.startswith("daimon-mcp/"):
                     host_policy[key] = "deny"
@@ -431,9 +436,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             account_id=turn_scope.account_id,
         )
 
-    def left_s() -> float:
-        return min(token_deadline_s, (request.deadline - request.now()).total_seconds())
-
     async def mint_reply_credential() -> MintedMcpAuthorization:
         """This reply's MCP credential: its limits, valid to its deadline at most."""
         from daimon.core.turn.runtime_manifest import caller_scope
@@ -463,6 +465,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             answering_agent_id=request.admission.agent.id if agent_origin else None,
             host_builtins=host_builtins_allowed(),
             workflow_execution=current_workflow_step(),
+            isolated=not request.admission.toolset.daimon_tools,
         )
 
     async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:
@@ -689,7 +692,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             from daimon.core.stores.mux_state import PostgresStateStore
 
             store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
-            floor = await persisted_cursor(store, session_id)
+            projection = await store.projection(session_id)
+            # A turn an earlier reply lost is still open: its events tell this one to end it.
+            lost = projection is not None and projection.active_root_turn is not None
+            floor = 0 if lost else await persisted_cursor(store, session_id)
             if active is not None:
                 baseline = await active.store.get_operation(
                     active.scope, active.operation_key + ":baseline:0"
@@ -897,7 +903,84 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         authorization=authorize,
         model=model,
         max_tool_calls=setup.max_tool_calls,
-        deadline_s=min(setup.deadline_s, (request.deadline - request.now()).total_seconds()),
+        deadline_s=left_s(),
+    )
+
+
+async def reading_runtime(
+    request: ProviderPreparationRequest, revision: ConfigRevision
+) -> SelfHostedHostRuntime:
+    """A runtime that only reads an old session here, whatever the turn itself runs on.
+
+    It needs the team's setup, not the old model's offer: no cap or spend check, plan or
+    caller credential, and its transport refuses anything but a read.
+    """
+    from daimon.core.pricing import ProviderPrice
+    from daimon.core.selfhosted_models import CatalogRefreshFailed, harness_on, harness_transport
+    from daimon.core.stores.selfhosted_catalog import get_setup
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
+
+    sessions = request.deps.sessionmaker
+    async with sessions() as session:
+        setup = await get_setup(session, tenant_id=request.tenant_id)
+    if setup is None or revision.model is None or not harness_on(request.deps.settings):
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="provider_not_configured", provider="selfhosted"
+        )
+    # The old session's files are a courtesy: a harness that is down never holds the reply.
+    until = datetime.now(UTC) + timedelta(seconds=READING_S)
+
+    class ReadingTransport:
+        async def request(
+            self,
+            method: str,
+            path: str,
+            *,
+            session_id: str,
+            after_seq: int,
+            body: Mapping[str, JsonValue] | None = None,
+            mcp_authorization: str | None = None,
+            deadline: datetime | None = None,
+        ) -> JsonValue:
+            if method != "GET":
+                raise ProviderError("permission", retryable=False, native_code="read_only")
+            async with httpx.AsyncClient(timeout=READING_S) as client:
+                try:
+                    harness = await harness_transport(sessions, setup, client, os.environ)
+                except CatalogRefreshFailed as error:
+                    raise ProviderError(
+                        "auth", retryable=False, native_code=error.reason
+                    ) from error
+                return await harness.request(
+                    method, path, session_id=session_id, after_seq=after_seq, deadline=until
+                )
+
+    async def no_plan(_: ProviderPreparationRequest) -> SessionSpec:
+        raise AdmissionDenied(reason="backend_unsupported")
+
+    return SelfHostedHostRuntime(
+        transport_factory=lambda _revision, _scope: ReadingTransport(),
+        journal=None,
+        usage_store=None,
+        account_scope_id=request.scope.tenant_id,
+        session_plan=no_plan,
+        agents=SelfHostedAgents(sessions),
+        environments=SelfHostedEnvironments(sessions),
+        # The driver looks up the one binding it reads, in its own scope.
+        authorization=lambda authorized, kind, _: (
+            kind == "session" and authorized.tenant_id == request.scope.tenant_id
+        ),
+        model=revision.model,
+        # Nothing runs, so nothing is billed.
+        price=ProviderPrice(
+            provider="selfhosted",
+            model=revision.model,
+            checked_on=request.now().date(),
+            input=Decimal(0),
+            output=Decimal(0),
+            cache_read=Decimal(0),
+        ),
+        infrastructure_usd=Decimal(0),
     )
 
 
@@ -905,5 +988,6 @@ BACKEND = replace(
     HOST,
     runtime=build_selfhosted_runtime,
     prepare_runtime=prepare_selfhosted_turn,
+    reading_runtime=reading_runtime,
     shares_agent_threads=True,
 )

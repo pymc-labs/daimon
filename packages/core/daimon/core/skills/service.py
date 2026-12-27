@@ -119,9 +119,18 @@ class SkillAddHost[AgentT](Protocol):
 
 
 async def add_skill[AgentT](
-    host: SkillAddHost[AgentT], *, agent: AgentT, agent_name: str, bundle: SkillBundle
+    host: SkillAddHost[AgentT],
+    *,
+    agent: AgentT,
+    agent_name: str,
+    bundle: SkillBundle,
+    dry: bool = False,
 ) -> AddedSkill:
-    """Upload one checked bundle, then attach it with the host's fresh policy gate."""
+    """Upload one checked bundle, then attach it with the host's fresh policy gate.
+
+    With `dry`, every refusal runs and the answer says what the add would do (`created`,
+    `updated` or `unchanged`, and the skill's id when it exists); nothing is written.
+    """
     preview = bundle.preview
     existing = await host.load_upload(preview.name)
     if existing is not None and existing.source == "repo":
@@ -151,12 +160,22 @@ async def add_skill[AgentT](
         await host.recheck(fresh)
         if skill_id is not None:
             await host.refuse_shared(fresh, preview.name, skill_id)
+        if dry:
+            return AddedSkill(
+                preview.name,
+                skill_id or "",
+                None,
+                "created" if skill_id is None else "updated",
+                False,
+            )
         if skill_id is None:
             uploaded = await host.create_skill(bundle)
             action = "created"
         else:
             uploaded = await host.publish_skill(skill_id, bundle)
             action = "updated"
+    if dry:
+        return AddedSkill(preview.name, uploaded.id, uploaded.version, action, False)
     await host.save_upload(bundle, uploaded)
     attached = await host.attach(uploaded.id)
     return AddedSkill(preview.name, uploaded.id, uploaded.version, action, attached)

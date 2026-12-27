@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import time
 import uuid
+from typing import Literal
 
 import anthropic
 import httpx
@@ -26,6 +27,12 @@ from daimon.adapters.mcp.tools._ctx import (
     _require_admin,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._rule_view import CallerView, load_caller_view, load_skill_owners
+from daimon.adapters.mcp.tools._skill_change import (
+    Plan,
+    is_confirmed_write,
+    next_step,
+    refuse_if_changed,
+)
 from daimon.adapters.mcp.tools.agents import (
     _reject_system_agent,  # pyright: ignore[reportPrivateUsage]
 )
@@ -55,9 +62,12 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
 from daimon.core.skill_listing import find_library_row, library_rows, reads_catalog
 from daimon.core.skills.attachments import delete_skill_unless_attached, still_attached_message
+from daimon.core.skills.discover import DiscoveredSkill
 from daimon.core.skills.fetch import GitHubFetchError
 from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.plan import confirmation_hash, package_digest, plan_import, plan_text
 from daimon.core.skills.selfhosted import catalog_of, stored_versions
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.seeded_skills import list_seeded_skill_names, load_seeded_skill
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -128,6 +138,12 @@ class SkillSyncResult(BaseModel):
     """One-line plain-language statement of both counts, and either what was
     attached or how to attach (e.g. "3 skill(s) imported into the workspace's
     shared skill library; 3 attached to an agent. Attached to 'analyst'.")."""
+    status: Literal["preview", "imported"] = "imported"
+    """``preview`` when nothing was imported: ``plan`` says what an import would do."""
+    plan: str | None = None
+    """What an import would add, replace and attach, in plain words; show it to the person."""
+    content_hash: str | None = None
+    """The preview's hash: pass it, and ``plan`` as ``preview``, once the person agrees."""
 
 
 async def _resolve_sync_token(
@@ -177,6 +193,10 @@ async def _attach_synced_skills(
     new_skills: list[BetaManagedAgentsSkillParams] = [
         {"type": "custom", "skill_id": skill_id} for skill_id in sorted(skill_ids)
     ]
+    async with runtime.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=auth.tenant_id, agent_id=agent.id, by=auth.account_id
+        )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         merged = merge_skills_with_ma(new_skills, fresh)
@@ -212,6 +232,49 @@ async def _attach_synced_skills(
     return f"Attached to '{agent_name}'."
 
 
+class _Previewed(Exception):
+    """Raised inside the import, after the repository is read and before anything is imported."""
+
+    def __init__(self, plan: Plan) -> None:
+        super().__init__("preview")
+        self.plan = plan
+
+
+async def _sync_plan(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    found: list[DiscoveredSkill],
+    *,
+    url: str,
+    branch: str,
+    path: str,
+    agent_name: str | None,
+    agent_id: uuid.UUID | None,
+) -> Plan:
+    """What importing `found` would do, in words, and the hash that names it and its files."""
+    async with runtime.session_factory() as session:
+        seeded = await list_seeded_skill_names(session, tenant_id=auth.tenant_id)
+    items = await plan_import(
+        runtime.client,
+        runtime.session_factory,
+        found,
+        tenant_id=auth.tenant_id,
+        seeded_skill_names=seeded,
+    )
+    text = (
+        f"{plan_text(items)} "
+        + (f"Attaches the imported skills to {agent_name}. " if agent_name else "Attaches none. ")
+        + f"From {url}, branch {branch}, folder {path or 'the top of the repo'}."
+    )
+    held = (f"{item.name}:{item.version}" for item in items if item.action == "replaces")
+    return Plan(
+        text,
+        confirmation_hash(
+            url, branch, path, str(agent_id or ""), text, package_digest(found), *held
+        ),
+    )
+
+
 async def _sync_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -221,7 +284,12 @@ async def _sync_impl(
     agent_name: str | None = None,
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
+    content_hash: str | None = None,
+    shown: str | None = None,
 ) -> SkillSyncResult:
+    """Say what importing the repository's skills would do; with `content_hash`, import exactly
+    what that plan showed (a changed repository imports nothing)."""
+    preview = content_hash is None
     _require_admin(auth, action=DelegatedAction.SKILLS)
     agent_id: uuid.UUID | None = None
     if agent_name is not None:
@@ -236,6 +304,23 @@ async def _sync_impl(
         agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     async with runtime.session_factory() as session:
         seeded_skill_names = await list_seeded_skill_names(session, tenant_id=auth.tenant_id)
+
+    async def verify(found: list[DiscoveredSkill]) -> None:
+        plan = await _sync_plan(
+            runtime,
+            auth,
+            found,
+            url=url,
+            branch=branch,
+            path=path,
+            agent_name=agent_name,
+            agent_id=agent_id,
+        )
+        if preview:
+            raise _Previewed(plan)
+        if content_hash is not None:
+            refuse_if_changed("sync_skills", plan, content_hash=content_hash, preview=shown)
+
     async with httpx.AsyncClient(timeout=30.0) as http:
         token = await _resolve_sync_token(
             runtime,
@@ -248,6 +333,8 @@ async def _sync_impl(
             outcomes = await run_skill_sync(
                 runtime.client,
                 http,
+                verify=verify,
+                preview=preview,
                 url=url,
                 branch=branch,
                 path=path,
@@ -295,6 +382,19 @@ async def _sync_impl(
                     "the url and branch."
                 ) from exc
             raise ToolError(str(exc)) from exc
+        except _Previewed as stop:
+            return SkillSyncResult(
+                source_url=url,
+                branch=branch,
+                path=path,
+                outcomes=[],
+                registry_count=0,
+                attached_count=0,
+                status="preview",
+                plan=stop.plan.text,
+                content_hash=stop.plan.hash,
+                summary=next_step("sync_skills", stop.plan),
+            )
         except DaimonError as exc:
             raise ToolError(str(exc)) from exc
 
@@ -482,6 +582,8 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         agent_name: str | None = None,
         expected_ma_agent_id: str | None = None,
         origin_context_id: str | None = None,
+        content_hash: str | None = None,
+        preview: str | None = None,
     ) -> SkillSyncResult:
         """Install skills from a GitHub repo into the workspace's shared skill library.
 
@@ -493,17 +595,36 @@ def register_skill_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         also attach them, preserving existing skills; omit it only to stock the library.
         Importing alone attaches nothing. Report returned source, branch, path and
         summary. Inspect the repo to choose ``path`` (empty means root); ``branch``
-        defaults to main. Importing is admin-only."""
-        return await _sync_impl(
+        defaults to main. Importing is admin-only.
+
+        A call without ``content_hash`` only previews: it reads the repository and returns what
+        would be added, what would replace a skill already in the library and which agent gets
+        them. Show that to the person; only after they say yes, call again with the same
+        arguments, the preview's ``content_hash`` and its ``plan`` as ``preview``. The person
+        approves it on a card. A repository that changed since the preview imports nothing."""
+        auth = await _auth(ctx)
+        blocked = await is_confirmed_write(
             runtime,
-            await _auth(ctx),
+            auth,
+            tool="sync_skills",
+            content_hash=content_hash,
+            origin_context_id=origin_context_id,
+        )
+        synced = await _sync_impl(
+            runtime,
+            auth,
             url,
             branch,
             path,
             agent_name,
             expected_ma_agent_id,
             origin_context_id,
+            content_hash=content_hash,
+            shown=preview,
         )
+        if blocked:
+            return synced.model_copy(update={"summary": f"Nothing is changed. {blocked}"})
+        return synced
 
     @mcp.tool
     async def list_skills(  # pyright: ignore[reportUnusedFunction]

@@ -25,7 +25,7 @@ from daimon.core.mux_backend import (
     TurnRuntime,
 )
 from daimon.core.pricing import ProviderPrice
-from daimon.core.session_compat import ReplaceSession
+from daimon.core.session_compat import ReplaceSession, resolve_space_label
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -57,6 +57,7 @@ from daimon.core.turn.replace_binding import (
     ENV_REF,
     BindingFacts,
     OldSession,
+    adopt_space_binding,
     binding_decision,
     recorded_facts,
     replace_binding,
@@ -66,6 +67,7 @@ from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.session_skills import (
     fetches_skill_files,
     session_channel_skills,
+    tell_connections_over_limit,
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
@@ -86,6 +88,7 @@ from mux.drivers.openai import (
     OpenAIDriver,
     SessionControls,
     Transport,
+    artifact_route,
 )
 from mux.errors import (
     ContinuityLost,
@@ -191,6 +194,21 @@ def driver(
             binding if binding is not None and binding.native_refs.get("session") == id_ else None
         )
 
+    def authorize(request_scope: Scope, kind: str, id_: str | None) -> bool:
+        if runtime.authorization(request_scope, kind, id_):
+            return True
+        if request_scope != scope or kind != "artifact" or id_ is None:
+            return False
+        # Published artifacts are owned by the persisted session. Uploaded input
+        # files have a separate authority and cannot be resolved as session artifacts.
+        try:
+            session_id, _ = artifact_route(id_)
+        except ValueError:
+            return False
+        return lookup(request_scope, session_id) is not None and runtime.authorization(
+            request_scope, "session", session_id
+        )
+
     # Each turn rewrites the session's MCP bearer in place. It keeps the slot grant
     # the session was created with, so the bearer matches the grant the executing
     # driver binds to its origin; it never takes the origin's own id.
@@ -211,7 +229,7 @@ def driver(
         profile_id=revision.profile,
         journal=cast(OpenAIRecoveryJournal, runtime.journal),
         usage_revisions=cast(OpenAIUsageRevisions, runtime.usage_store),
-        authorization=runtime.authorization,
+        authorization=authorize,
         binding_lookup=lookup,
         session_controls=runtime.controls,
         mcp_secrets=mcp_secrets,
@@ -581,6 +599,11 @@ async def _prepare_with_runtime(
     downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
+    space_label = resolve_space_label(
+        binding.native_refs.get("space_binding") if binding is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     # Mounted when the session is created; a changed file replaces the session.
     env = await turn_env_file(request) if revision.profile in _MOUNTING_PROFILES else None
@@ -614,6 +637,11 @@ async def _prepare_with_runtime(
                 "account_scope": runtime.account_scope_id,
                 "model": revision.model or "",
                 "plan_digest": plan_digest,
+                **(
+                    {"space_binding": request.space_binding}
+                    if request.space_binding is not None
+                    else {}
+                ),
                 **({ENV_REF: env.sha256} if env is not None else {}),
                 **({ENV_FILE_REF: file_id} if file_id else {}),
                 **(
@@ -648,6 +676,7 @@ async def _prepare_with_runtime(
         model=revision.model or "",
         plan_digest=plan_digest,
         env_sha256=env.sha256 if env is not None else "",
+        space_binding=request.space_binding,
     )
     decision = (
         None
@@ -704,6 +733,7 @@ async def _prepare_with_runtime(
                 )
             verified, published = await publishable(created, old.id, era)
             await tell_skill_notices(request, split, created.native)
+            await tell_connections_over_limit(request, created.native)
             successors.append(verified)
             return published
 
@@ -726,6 +756,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
+            crossed_space=space_label.changed,
             create=successor,
             now=request.now(),
             model_id=revision.model or "",
@@ -756,6 +787,7 @@ async def _prepare_with_runtime(
         planned = spec
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
             if carried.mounts:
                 planned = spec.model_copy(update={"resources": (*spec.resources, *carried.mounts)})
         with native_mcp_session(request.scope, chat_session_id):
@@ -770,7 +802,13 @@ async def _prepare_with_runtime(
         )
         native, published = await publishable(created, binding_id, era)
         await tell_skill_notices(request, split, created.native)
+        await tell_connections_over_limit(request, created.native)
         binding = await store.put_binding(published, expected_generation=0)
+        backend = driver(runtime, revision, request.scope, binding)
+    if reused:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
         backend = driver(runtime, revision, request.scope, binding)
     assert native is not None and backend is not None
     if native.state == "terminated":
@@ -858,8 +896,10 @@ async def _prepare_with_runtime(
             else binding.native_refs.get("daimon_chat_session_id")
         ),
         continuity=continuity,
+        space_binding=binding.native_refs.get("space_binding"),
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
+        _start_credential_renewal=runtime.start_credential_renewal,
         env_sha256=binding.native_refs.get(ENV_REF),
         # A shared agent copy's turn drives the owner's session.
         _scope=request.scope if owned else None,

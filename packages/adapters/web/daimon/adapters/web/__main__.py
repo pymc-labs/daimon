@@ -116,14 +116,22 @@ async def _serve(settings: Settings, web: WebSettings) -> None:
             asyncio.create_task(sweep_expired_web_sessions_forever(runtime.sessionmaker)),
             asyncio.create_task(sweep_stale_web_uploads_forever(runtime.sessionmaker)),
         ]
+        watching = None if runtime.turns is None else WebWatchRunner(runtime.turns)
+
+        def draining() -> bool:
+            return runtime.turns is not None and runtime.turns.draining
+
+        if watching is not None:
+            sweepers.append(asyncio.create_task(watching.wakes(draining)))
         # Pages and their watches run only where a workspace has artifacts.
         if settings.artifact_pages.workspaces != ():
             sweepers.append(
                 asyncio.create_task(sweep_expired_artifacts_forever(runtime.sessionmaker))
             )
-            if (turns := runtime.turns) is not None:
-                watching = WebWatchRunner(turns).pollers(lambda: turns.draining)
-                sweepers.extend(asyncio.create_task(poller) for poller in watching)
+            if watching is not None:
+                sweepers.extend(
+                    asyncio.create_task(poller) for poller in watching.reports(draining)
+                )
         node = server_skills_node(runtime)
         if node is not None:
             sweepers.append(asyncio.create_task(sync_server_skills_forever(runtime, node)))

@@ -45,6 +45,7 @@ from daimon.core.thread_model_switch import pick_thread, pick_value, thread_pick
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.openai_late_usage import LATE_USAGE
 from daimon.core.turn.outcomes import drain_outcomes
+from daimon.testing.db import is_sqlalchemy_exit_task
 from daimon.testing.shared_helpers import OfflineSettings
 from daimon.testing.sim.anthropic import AnthropicAPI
 from daimon.testing.sim.gemini import GeminiAPI
@@ -52,6 +53,7 @@ from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.sim.openai import OpenAIAPI
 from daimon.testing.sim.script import Script
 from mux.contracts.ids import Provider
+from mux.drivers.openai import skills as openai_skills
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -215,9 +217,12 @@ async def pick_model(
 
 @contextmanager
 def _compressed_waits() -> Iterator[None]:
-    """Output settling and late usage re-reads at 1/100 speed: the same waits, in milliseconds."""
+    """Output settling, late usage re-reads and OpenAI's skill upload backoff at 1/100 speed:
+    the same waits, in milliseconds."""
     saved = output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S  # pyright: ignore[reportPrivateUsage]
     late = LATE_USAGE._delays  # pyright: ignore[reportPrivateUsage]
+    skill = openai_skills._RETRY_DELAYS_S  # pyright: ignore[reportPrivateUsage]
+    openai_skills._RETRY_DELAYS_S = tuple(d / 100 for d in skill)  # pyright: ignore[reportPrivateUsage]
     output_delivery._POLL_DELAYS_S = tuple(d / 100 for d in saved[0])  # pyright: ignore[reportPrivateUsage]
     output_delivery._MIN_SETTLE_S = saved[1] / 100  # pyright: ignore[reportPrivateUsage]
     LATE_USAGE._delays = tuple(d / 100 for d in late)  # pyright: ignore[reportPrivateUsage]
@@ -225,16 +230,40 @@ def _compressed_waits() -> Iterator[None]:
         yield
     finally:
         output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S = saved  # pyright: ignore[reportPrivateUsage]
+        openai_skills._RETRY_DELAYS_S = skill  # pyright: ignore[reportPrivateUsage]
         LATE_USAGE._delays = late  # pyright: ignore[reportPrivateUsage]
         for task in LATE_USAGE._tasks.values():  # pyright: ignore[reportPrivateUsage]
             task.cancel()
 
 
-async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str]:
+def _describe(task: asyncio.Task[Any]) -> str:
+    """A task by what it runs and where it waits, not by `Task-N`: the coroutine, then each
+    coroutine it awaits, then the line the innermost one stopped at."""
+    names: list[str] = []
+    waiting: Any = task.get_coro()
+    where = ""
+    while waiting is not None:
+        code = getattr(waiting, "cr_code", None) or getattr(waiting, "gi_code", None)
+        frame = getattr(waiting, "cr_frame", None) or getattr(waiting, "gi_frame", None)
+        if code is None:
+            names.append(type(waiting).__name__)
+            break
+        names.append(code.co_qualname)
+        if frame is not None:
+            where = f"{code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}"
+        waiting = getattr(waiting, "cr_await", None) or getattr(waiting, "gi_yieldfrom", None)
+    return f"{task.get_name()} {' > '.join(names)} waiting at {where}"
+
+
+async def _end_leftover_work(
+    started_before: set[asyncio.Task[Any]], *, closing_s: float = 5.0
+) -> list[str]:
     """Cancel the tasks a test left running, and name them.
 
     Tests share one event loop. A task that outlives its world runs inside the next test,
-    or between two tests, where the network is the real one."""
+    or between two tests, where the network is the real one. A SQLAlchemy exit that a
+    cancelled task left behind ends by itself: it gets `closing_s` to end before it counts,
+    and one that ends with an error is named."""
     names: set[str] = set()
     while True:  # a cancelled task's callback may start another
         await asyncio.sleep(0)
@@ -243,12 +272,23 @@ async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str
             for task in asyncio.all_tasks() - started_before
             if task is not asyncio.current_task() and not task.done()
         ]
-        if not left:
-            return sorted(names)
-        names.update(task.get_name() for task in left)
-        for task in left:
+        # Anything but a SQLAlchemy exit is named and cancelled at once, whatever an exit is
+        # doing beside it. An exit is waited for only when it is all that is left.
+        others = [task for task in left if not is_sqlalchemy_exit_task(task)]
+        if not others:
+            if not left:
+                return sorted(names)
+            await asyncio.wait(left, timeout=closing_s)
+            for task in left:
+                if task.done() and not task.cancelled() and (error := task.exception()):
+                    names.add(f"{task.get_name()} ended with {type(error).__name__}: {error}")
+            others = [task for task in left if not task.done()]
+            if not others:
+                continue
+        names.update(_describe(task) for task in others)
+        for task in others:
             task.cancel()
-        await asyncio.gather(*left, return_exceptions=True)
+        await asyncio.gather(*others, return_exceptions=True)
 
 
 @asynccontextmanager

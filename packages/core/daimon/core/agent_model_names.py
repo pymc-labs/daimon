@@ -14,15 +14,15 @@ from mux.profiles import (
     MANAGED_AGENTS,
     PROFILES,
     backend_selection,
+    offered_models,
     open_models,
     runnable_selection,
-    selectable_models,
 )
-from mux.profiles.gemini import OPT_IN_MODELS
+from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS, RETIRED_MODELS
 
 
 def model_name(model: ModelRef) -> str:
-    """The name people say: "Claude Opus 5.5", "GPT-6 Astra", "Gemini 4 Argon"."""
+    """The name people say: "Claude Opus 5.5", "GPT-6 Astra", "Gemini 4 Carbon"."""
     from daimon.core.constants import MODEL_DISPLAY_NAMES
 
     if model.id in MODEL_DISPLAY_NAMES:
@@ -120,7 +120,7 @@ def agent_catalog() -> tuple[AgentModel, ...]:
         selection = backend_selection(provider)
         for (_, name), rates in provider_prices(selection.profile).items():
             candidate = selection.model_copy(update={"model": name})
-            if runnable_selection(candidate) and name in selectable_models(provider):
+            if runnable_selection(candidate) and name in offered_models(provider):
                 entries.append(
                     AgentModel(
                         ModelRef(provider=provider, id=name),
@@ -157,11 +157,20 @@ _CHEAPEST_CLAUDE = {"cheapest claude", "cheap claude", "cheapest anthropic", "ch
 
 
 def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) -> ModelRef:
-    """Resolve names, preserving ambiguity; never silently choose a different provider."""
+    """Resolve names, preserving ambiguity; never silently choose a different provider.
+
+    A retired model's name means the model that replaced it, unless `available` has one
+    by that name.
+    """
     models = (
         tuple(entry.model for entry in agent_catalog()) if available is None else tuple(available)
     )
     key = _key(value)
+    for retired, successor in RETIRED_MODELS.items():
+        if key in _aliases(ModelRef(provider=INLINE_REUSE.provider, id=retired)) and not any(
+            set(key.split()) <= set(_key(model.id).split()) for model in models
+        ):
+            key = _key(successor)
     if key in _CHEAPEST_CLAUDE:
         # Price, then generation: "cheapest Claude" must be the current Haiku,
         # never the older, pricier 4.5 row the model used to guess (SMOKE J5).
@@ -263,7 +272,7 @@ def _provider_words() -> dict[str, Provider]:
 
 
 def resolve_switch_model(backend: Provider | None, model: str | None) -> str | None:
-    """A switch's model as said ("argon", "luna", "GPT") to its id; None means the default.
+    """A switch's model as said ("carbon", "luna", "GPT") to its id; None means the default.
 
     The tool and the card that confirms it both resolve here, so the card
     re-previews the very model the tool previewed. Raises `ValueError` with
@@ -287,7 +296,7 @@ def resolve_switch_model(backend: Provider | None, model: str | None) -> str | N
     # An open backend's models are the tenant's offer, checked by id where it is stored.
     if model is None or backend is None or open_models(backend):
         return model
-    if model in selectable_models(backend):
+    if model in offered_models(backend):
         return model
     candidates = tuple(entry.model for entry in agent_catalog() if entry.model.provider == backend)
     return resolve_model(model, available=candidates).id

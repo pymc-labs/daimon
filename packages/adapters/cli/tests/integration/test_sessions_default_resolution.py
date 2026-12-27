@@ -234,7 +234,7 @@ async def test_sessions_create_resolves_system_default_after_apply(
         tmp_path,
         dry_run=False,
         run_preflight=False,
-        door_names=frozenset(),
+        settings=None,
     )
     assert [o.action for o in report.agents], report.agents
     assert [o.action for o in report.environments], report.environments
@@ -294,7 +294,7 @@ async def test_sessions_create_resolves_via_resolver_after_archive(
         tmp_path,
         dry_run=False,
         run_preflight=False,
-        door_names=frozenset(),
+        settings=None,
     )
 
     async with db_session_factory() as s:

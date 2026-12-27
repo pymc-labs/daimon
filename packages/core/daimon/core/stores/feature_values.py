@@ -14,6 +14,7 @@ from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from daimon.core._models import FeatureValue, Tenant
+from daimon.core.stores import connection_consents
 from daimon.core.stores.domain import FeatureSurface, FeatureTarget, FeatureValueRow
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, text, update
@@ -157,8 +158,12 @@ async def set_feature_value(
     pin: dict[str, JsonValue] | None = None,
 ) -> FeatureValueRow:
     """Upsert one tier's value and its pin; a thread row keeps its known channel when given
-    none."""
+    none. Blocking an agent from connections ends every consent given to it."""
     session.info.pop(MODE_READS_KEY, None)
+    if key == "agent_connections" and value == "off" and target.agent_id:
+        await connection_consents.end_for_agent(
+            session, tenant_id=tenant_id, agent_id=target.agent_id
+        )
     agent, channel, thread, routine = _ids(target)
     stmt = pg_insert(FeatureValue).values(
         tenant_id=tenant_id,

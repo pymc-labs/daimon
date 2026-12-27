@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
+from anthropic import AsyncAnthropic
 from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.caller import WebCaller, requires
 from daimon.adapters.web.channel_names import channel_lookup_of
@@ -36,11 +37,17 @@ def edit_refusal(exc: AgentEditError) -> HTTPException:
     return HTTPException(status_code=_STATUS.get(exc.kind, 400), detail=str(exc))
 
 
+def agents_client(runtime: WebRuntime) -> AsyncAnthropic:
+    """The client that holds agents; 503 where this process reads none."""
+    if runtime.anthropic is None:
+        raise HTTPException(status_code=503, detail="Agents are not available here.")
+    return runtime.anthropic
+
+
 def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentChangeDeps:
     """The change deps. Only a `caller` can switch an agent's provider: its source is read
     as that person, so a switch back restores it. Without one, a switch is refused."""
-    if runtime.anthropic is None:
-        raise HTTPException(status_code=503, detail="Agents are not available here.")
+    client = agents_client(runtime)
     public_url = runtime.settings.mcp.public_url
     base = str(public_url) if public_url is not None else None
     secret = runtime.settings.mcp.jwt_secret
@@ -56,16 +63,16 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
     )
     return AgentChangeDeps(
         edit=AgentEditDeps(
-            client=runtime.anthropic,
+            client=client,
             session_factory=runtime.sessionmaker,
             public_url=base,
-            door_names=runtime.settings.mcp_identity.door_names,
+            settings=runtime.settings,
             denied_tools=runtime.settings.tool_safety.denied,
             resolver_cache=runtime.resolver_cache,
             deployment_default=runtime.deployment_default,
         ),
         view=AgentViewDeps(
-            client=runtime.anthropic,
+            client=client,
             session_factory=runtime.sessionmaker,
             markup=runtime.settings.billing.markup,
             avatar_base_url=avatar_base_url(runtime),

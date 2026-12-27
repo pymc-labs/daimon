@@ -1,0 +1,48 @@
+{
+  "description": [
+    "Admin only: set what each tool of a connection may do, and approve its skills. A",
+    "tool that waits has a suggested level. The person confirms the whole review on one card,",
+    "so put all of it in one call."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "skills": {
+        "default": [],
+        "description": "Skills that wait, to approve.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "tools": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "enum": [
+                "none",
+                "ask",
+                "full"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Each tool's name with its level: none (no access), ask (a person is asked before each use) or full (never asks). Server instructions take full or none."
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

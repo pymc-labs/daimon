@@ -10,12 +10,18 @@ import asyncio
 import os
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from daimon.core import agent_identity
 from daimon.core._models import Base
+from daimon.testing import db as db_fixtures
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
+    DatabasePreflight,
     _assert_committing_pool_clean,  # pyright: ignore[reportPrivateUsage]
     _create_schema_with_tables,  # pyright: ignore[reportPrivateUsage]
     _drain_background_tasks,  # pyright: ignore[reportPrivateUsage]
@@ -33,15 +39,16 @@ from daimon.testing.db import (
 )
 from daimon.testing.factories import make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     AsyncSessionTransaction,
     async_sessionmaker,
+    create_async_engine,
 )
-from sqlalchemy.pool import NullPool, QueuePool
+from sqlalchemy.pool import ConnectionPoolEntry, NullPool, QueuePool
 
 # A pid past this host's pid_max (4194304 on Linux) can never be alive.
 _DEAD_PID = 4194304
@@ -145,6 +152,54 @@ async def test_committing_pool_guard_rejects_session_state_left_on_a_pooled_conn
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
 
 
+async def test_committing_pool_guard_drops_a_connection_a_cancelled_query_broke(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver left mid-protocol by a cancelled query is no leak, and no later test may get it."""
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    fetchrow = asyncpg.Connection.fetchrow
+
+    async def broken(connection: asyncpg.Connection, *args: Any, **kwargs: Any) -> Any:
+        if connection is raw:
+            raise asyncpg.InternalClientError("got result for unknown protocol state 3")
+        return await fetchrow(connection, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", broken)
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert raw.is_closed()
+    async with db_committing_pool.connect() as conn:
+        assert (await conn.get_raw_connection()).driver_connection is not raw
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_committing_pool_guard_reports_a_query_still_running_on_a_pooled_connection(
+    db_committing_pool: AsyncEngine, db_schema: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    left_behind = asyncio.create_task(raw.fetchval("SELECT 1 FROM pg_sleep(0.3)"))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncpg.InterfaceError, match="another operation is in progress"):
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert await left_behind == 1
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
 async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled_connection(
     db_committing_pool: AsyncEngine, db_schema: str
 ) -> None:
@@ -152,14 +207,191 @@ async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled
     if not isinstance(pool, QueuePool):
         pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
     baseline = pool.checkedout()
-    conn = await db_committing_pool.connect()
+    session = AsyncSession(db_committing_pool)
     try:
-        await conn.execute(text("SELECT 1"))  # begins a transaction nobody ends
-        with pytest.raises(AssertionError, match="still checked out"):
+        await session.execute(text("SELECT 1"))  # begins a transaction nobody ends
+        await _drain_background_tasks()
+        with pytest.raises(AssertionError) as error:
             await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+        assert str(error.value) == (
+            "test left db_committing_engine dirty: 1 pooled connection(s) are still checked out; "
+            "close its sessions and release its fences, or use db_nullpool_engine"
+        )
     finally:
-        await conn.close()
+        await session.close()
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+class _LostPrePingPoolSlot(AssertionError):
+    """The cancelled checkout failed to return the pool's one slot."""
+
+
+# Before upgrading, put a limit on the wait for close and test it with a silent database.
+@pytest.mark.xfail(
+    strict=True,
+    raises=_LostPrePingPoolSlot,
+    reason=(
+        "SQLAlchemy 2.0.55 fixes the lost slot. From that version on, leaving a session or "
+        "connection context waits without limit for close, so asyncio.timeout limits can "
+        "stop working when the database stops answering."
+    ),
+)
+async def test_double_cancellation_during_pre_ping_returns_the_pool_slot(
+    db_preflight: DatabasePreflight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_async_engine(db_preflight.url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    pool = engine.pool
+    assert isinstance(pool, QueuePool)
+    ping_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release = asyncio.Event()
+    execute = asyncpg.Connection.execute
+    close = asyncpg.Connection.close
+    closing: asyncio.Task[Any] | None = None
+    record: ConnectionPoolEntry | None = None
+    checked_out: int | None = None
+
+    @event.listens_for(pool, "connect")
+    def remember_entry(_dbapi_connection: object, entry: ConnectionPoolEntry) -> None:
+        nonlocal record
+        record = entry
+
+    async def hold_ping(
+        connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if connection is raw and query.startswith("BEGIN"):
+            ping_started.set()
+            await release.wait()
+        return await execute(connection, query, *args, **kwargs)
+
+    async def hold_close(connection: asyncpg.Connection, *args: Any, **kwargs: Any) -> None:
+        nonlocal closing
+        if connection is raw:
+            closing = asyncio.current_task()
+            close_started.set()
+            await release.wait()
+        await close(connection, *args, **kwargs)
+
+    async def checkout() -> None:
+        async with engine.connect():
+            pytest.fail("the cancelled checkout unexpectedly completed")
+
+    try:
+        async with engine.connect() as warm:
+            raw = (await warm.get_raw_connection()).driver_connection
+            assert isinstance(raw, asyncpg.Connection)
+        assert record is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncpg.Connection, "execute", hold_ping)
+            patch.setattr(asyncpg.Connection, "close", hold_close)
+            task = asyncio.create_task(checkout())
+            try:
+                # Bound a broken gate, but send each cancellation as soon as its driver call starts.
+                with pytest.raises(asyncio.CancelledError):
+                    async with asyncio.timeout(2):
+                        await ping_started.wait()
+                        task.cancel()
+                        await close_started.wait()
+                        task.cancel()
+                        release.set()
+                        await asyncio.shield(task)
+                checked_out = pool.checkedout()
+            finally:
+                release.set()
+                try:
+                    async with asyncio.timeout(2):
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                        if closing is not None and closing is not task:
+                            await closing
+                finally:
+                    if not raw.is_closed():
+                        raw.terminate()
+                    # A lost slot leaves a closed driver on the entry. A returned one is
+                    # left as it is, so that the checkout below tests it.
+                    if checked_out != 0:
+                        record.invalidate()
+        if checked_out == 0:
+            async with engine.connect() as fresh:
+                assert await fresh.scalar(text("SELECT 1")) == 1
+    finally:
+        await engine.dispose()
+    if checked_out == 1:
+        raise _LostPrePingPoolSlot("one connection is still checked out")
+    assert checked_out == 0
+
+
+@asynccontextmanager
+async def _expire_during_context_exit(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> AsyncIterator[tuple[asyncio.Task[Any], asyncio.Event]]:
+    """Hold the real driver's transaction end and expire the context owner's deadline."""
+    deadline = asyncio.timeout(None)
+    release = asyncio.Event()
+    closing: asyncio.Task[Any] | None = None
+    ready = False
+    command = "COMMIT;" if context == "sessionmaker.begin" else "ROLLBACK;"
+    execute = asyncpg.Connection.execute
+
+    async def hold(connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal closing
+        if ready and query == command and closing is None:
+            closing = asyncio.current_task()
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await release.wait()
+        return await execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncpg.Connection, "execute", hold)
+        try:
+            sessions = async_sessionmaker(engine)
+            manager = {
+                "session": sessions(),
+                "sessionmaker.begin": sessions.begin(),
+                "connection": engine.connect(),
+            }[context]
+            with pytest.raises(TimeoutError):
+                async with deadline, manager as db:
+                    await db.execute(text("SELECT 1"))
+                    ready = True
+            assert closing is not None and not closing.done()
+            yield closing, release
+        finally:
+            release.set()
+            if closing is not None:
+                await closing
+
+
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin", "connection"])
+async def test_committing_pool_guard_waits_for_a_context_exit_after_timeout(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
+    baseline = pool.checkedout()
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, context) as (
+        _,
+        release,
+    ):
+        assert pool.checkedout() == baseline + 1
+        # Give the fixture a chance to see the connection while its exit task is still running.
+        asyncio.get_running_loop().call_soon(release.set)
+        await _drain_background_tasks()
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_db_teardown_reports_a_context_exit_that_does_not_finish(
+    db_committing_pool: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_fixtures, "_SQLALCHEMY_EXIT_TIMEOUT_S", 0.01)
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, "session") as (task, _):
+        with pytest.raises(AssertionError, match="AsyncSession.close") as error:
+            await _drain_background_tasks()
+        assert task.get_name() in str(error.value)
+        await _drain_background_tasks()  # reported once, so later tests don't fail for it
+        assert not task.done()
 
 
 async def test_committing_pool_guard_rejects_a_session_fence_permit_never_released(
@@ -618,7 +850,9 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
     started = asyncio.Event()
     rollback_started = asyncio.Event()
     release_rollback = asyncio.Event()
+    drain_reached_faces = asyncio.Event()
     original_exit = AsyncSessionTransaction.__aexit__
+    cancel_faces = agent_identity.cancel_pending_agent_faces
 
     async def delayed_exit(self: AsyncSessionTransaction, *args: object) -> None:
         rollback_started.set()
@@ -629,6 +863,10 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
         await session.execute(text("SELECT id FROM tenants FOR KEY SHARE"))
         started.set()
         await asyncio.Event().wait()
+
+    def observe_drain_cancellation() -> None:
+        cancel_faces()
+        drain_reached_faces.set()
 
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
@@ -644,19 +882,24 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
             default_agent_name=None,
         )
         assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await started.wait()
         # Existing suite-local autouse fixtures may request cancellation first.
         # The shared DB cleanup must still see and await that task's rollback.
-        agent_identity.cancel_pending_agent_faces()
-        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        cancel_faces()
+        await rollback_started.wait()
+        monkeypatch.setattr(
+            agent_identity, "cancel_pending_agent_faces", observe_drain_cancellation
+        )
         drain = asyncio.create_task(_drain_background_tasks())
-        await asyncio.sleep(0)
+        # Also wake if the drain exits before reaching face cancellation.
+        drain.add_done_callback(lambda _: drain_reached_faces.set())
+        await drain_reached_faces.wait()
         assert task.cancelling() == 1, "cleanup must not interrupt an in-flight rollback"
         assert not drain.done(), "cleanup must wait for the shielded SQLAlchemy rollback"
         release_rollback.set()
-        await asyncio.wait_for(drain, timeout=2)
+        await drain
         assert task.done(), "cleanup must await cancellation and transaction rollback"
-        await asyncio.wait_for(_drop_schema(engine, schema), timeout=10)
+        await _drop_schema(engine, schema)
     finally:
         release_rollback.set()
         if drain is not None and not drain.done():
@@ -683,26 +926,33 @@ async def test_background_face_transaction_finishes_before_fresh_schema_drop(
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
     schema: str | None = None
-    fresh = _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"])
+    schema_dropped = False
+
+    async def drop_after_face(engine: AsyncEngine, name: str) -> None:
+        nonlocal schema_dropped
+        assert task is not None and task.done(), "the face must finish before schema drop"
+        await _drop_schema(engine, name)
+        schema_dropped = True
+
     try:
-        session = await fresh.__aenter__()
-        schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
-        task = agent_identity.queue_agent_face(
-            async_sessionmaker(session.bind),
-            tenant_id=uuid.uuid4(),
-            agent_name="fresh-teardown-race",
-            metadata=None,
-            default_agent_name=None,
-        )
-        assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
-        await asyncio.wait_for(fresh.__aexit__(None, None, None), timeout=10)
-        assert task is not None and task.done()
+        async with _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"]) as session:
+            schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
+            task = agent_identity.queue_agent_face(
+                async_sessionmaker(session.bind),
+                tenant_id=uuid.uuid4(),
+                agent_name="fresh-teardown-race",
+                metadata=None,
+                default_agent_name=None,
+            )
+            assert task is not None
+            await started.wait()
+            monkeypatch.setattr(db_fixtures, "_drop_schema", drop_after_face)
+        assert schema_dropped
     finally:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if schema is not None:
+        if schema is not None and not schema_dropped:
             cleanup = build_test_engine(
                 os.environ["DAIMON_DATABASE__TEST_URL"], schema, poolclass=NullPool
             )

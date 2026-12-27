@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -31,6 +32,7 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 from pydantic import SecretStr
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -52,6 +54,7 @@ class _FakeSocketClient:
 
 def _make_app(sessionmaker: Any = None) -> SlackApp:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.crypto.keys = (SecretStr("dummykey"),)
     settings.slack.max_concurrent_turns_per_tenant = 3
     runtime = SlackRuntime(
@@ -114,7 +117,8 @@ def _submission_payload(value: str) -> dict[str, Any]:
     }
 
 
-async def test_credential_click_acks_first_then_spawns_handler() -> None:
+@pytest.mark.parametrize("action_id", ["credential_request", "credential_request:me"])
+async def test_credential_click_acks_first_then_spawns_handler(action_id: str) -> None:
     fake_client = _FakeSocketClient()
     app = _make_app()
     seen: list[dict[str, Any]] = []
@@ -122,9 +126,9 @@ async def test_credential_click_acks_first_then_spawns_handler() -> None:
     async def _fake_click(runtime: Any, payload: Any) -> None:
         seen.append(payload)
 
-    req = SocketModeRequest(
-        type="interactive", envelope_id="env_cred_click_001", payload=_click_payload()
-    )
+    clicked = _click_payload()
+    clicked["actions"][0]["action_id"] = action_id
+    req = SocketModeRequest(type="interactive", envelope_id="env_cred_click_001", payload=clicked)
     with patch("daimon.adapters.slack.app.handle_credential_request_click", new=_fake_click):
         await app.on_request(fake_client, req)  # type: ignore[arg-type]
         await _drain(app)

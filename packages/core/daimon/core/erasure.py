@@ -31,11 +31,17 @@ from daimon.core.stores import (
     agent_posts,
     artifact_pages,
     away,
+    company_data_changes,
+    connection_consents,
+    connection_requests,
+    connections,
     credential_requests,
     direct_messages,
     dm_access,
     dm_carry_overs,
+    door_offers,
     external_ids,
+    file_grants,
     github_connect,
     github_user_access,
     held_timers,
@@ -43,6 +49,7 @@ from daimon.core.stores import (
     identity,
     lead_intake,
     mcp_tokens,
+    message_choices,
     monitoring,
     ops_events,
     prompt_backups,
@@ -483,6 +490,14 @@ async def _erase_tenant_contexts(session: AsyncSession, subject: Subject) -> int
     )
 
 
+async def _count_held_ties(session: AsyncSession, subject: Subject) -> int:
+    return await external_ids.count_pending_for_account(session, account_id=subject.account_id)
+
+
+async def _erase_held_ties(session: AsyncSession, subject: Subject) -> int:
+    return await external_ids.delete_pending_for_account(session, account_id=subject.account_id)
+
+
 async def _count_links(session: AsyncSession, subject: Subject) -> int:
     # Distinct links: a link between two of the account's principals is deleted once.
     return await identity.count_principal_links_for_account(
@@ -706,16 +721,18 @@ ERASABLE: tuple[Erasable, ...] = (
         "user_configs",
         (accounts.count_user_config_for_account, accounts.delete_user_config_for_account),
     ),
-    # The person's accounts elsewhere (a company email, a GitHub account), and the ties an
-    # admin or an import held for their chat user ids before they had an account.
-    by_account(
-        "account_external_ids",
-        (external_ids.count_for_account, external_ids.delete_for_account),
-    ),
+    # The ties an admin or an import held for the person's chat user ids, or for another chat
+    # id with the same value as one of theirs; then their accounts elsewhere themselves (a
+    # company email, a GitHub account), which the held ones are matched against.
     by_user(
         "pending_identity_links",
         _tpu(external_ids.delete_pending_for_platform_user),
-        count=_tpu(external_ids.count_pending_for_platform_user),
+        total=_count_held_ties,
+        account=_erase_held_ties,
+    ),
+    by_account(
+        "account_external_ids",
+        (external_ids.count_for_account, external_ids.delete_for_account),
     ),
     # The notes the person typed on access settings changes they made; the account's own
     # deletion then clears who made them.
@@ -748,6 +765,36 @@ ERASABLE: tuple[Erasable, ...] = (
         ),
         tables=prompt_backups.TABLES,
     ),
+    # A person's open requests go and the decided ones lose their chat user id; a share made
+    # to the person goes. The workspace's connections stay: only who added them is cleared.
+    replace(
+        by_account(
+            "connection_requests",
+            (connection_requests.count_for_account, connection_requests.erase_for_account),
+        ),
+        tables=connection_requests.TABLES,
+    ),
+    replace(
+        by_account(
+            "connection_shares",
+            (connections.count_shares_for_account, connections.delete_shares_for_account),
+        ),
+        tables=connections.TABLES,
+    ),
+    replace(
+        by_account(
+            "connection_consents",
+            (connection_consents.count_for_account, connection_consents.delete_for_account),
+        ),
+        tables=("connection_consents",),
+    ),
+    replace(
+        by_account(
+            "message_choices",
+            (message_choices.count_for_account, message_choices.delete_for_account),
+        ),
+        tables=message_choices.TABLES,
+    ),
     by_account(
         "direct_message_conversations",
         (
@@ -760,6 +807,18 @@ ERASABLE: tuple[Erasable, ...] = (
     ),
     by_imported_user("held_timers", held_timers.count_for_users, held_timers.delete_for_users),
     by_account("tag_opt_outs", (tag_opt_outs.count_for_account, tag_opt_outs.delete_for_account)),
+    replace(
+        by_account("door_offers", (door_offers.count_for_account, door_offers.delete_for_account)),
+        tables=("door_offers",),
+    ),
+    by_account(
+        "company_data_changes",
+        (
+            company_data_changes.count_changes_for_account,
+            company_data_changes.delete_changes_for_account,
+        ),
+    ),
+    by_account("file_grants", (file_grants.count_for_account, file_grants.delete_for_account)),
     # The person's agent picks, personal routing rules and listed-grant entries.
     by_account("dm_picks", (dm_access.count_picks_for_account, dm_access.delete_picks_for_account)),
     by_dm_user("dm_rules", dm_access.count_user_rules, dm_access.delete_user_rules),

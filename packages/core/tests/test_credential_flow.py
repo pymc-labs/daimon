@@ -11,26 +11,21 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Unpack, cast
 
 import pytest
-from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from cryptography.fernet import MultiFernet
 from daimon.core import credential_flow
 from daimon.core.agent_pins import FormPinRefused
 from daimon.core.credential_flow import (
     WRITE_FAILED_MESSAGE,
     CardEdit,
     collision_lines,
-    spent_outcome,
     submit_env,
     submit_env_file,
 )
-from daimon.core.credential_submit import EnvSubmitPlan, EnvSubmitResult, write_mcp_submit
+from daimon.core.credential_submit import EnvSubmitPlan, EnvSubmitResult
 from daimon.core.env_file import EnvEntry
-from daimon.core.mcp_token_connect import McpTokenConnector
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE, CardState
 from daimon.core.stores.agent_files import AgentEnvEncryptionRequiredError
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _NOW = datetime(2024, 1, 1, tzinfo=UTC)
 _AGENT = cast(BetaManagedAgentsAgent, object())
@@ -202,18 +197,6 @@ def test_collision_lines_name_three_keys_then_count_the_rest() -> None:
     assert lines == (*(f"line {n}: K{n} is already set." for n in (1, 2, 3)), "…and 2 more.")
 
 
-@pytest.mark.parametrize(
-    ("reason", "outcome"),
-    [
-        ("token_rejected", "token_rejected"),
-        ("mcp_permission_required", "policy_refused"),
-        ("target_unavailable", "write_failed"),
-    ],
-)
-def test_spent_outcome_records_why_nothing_was_written(reason: Any, outcome: str) -> None:
-    assert spent_outcome(reason) == outcome
-
-
 @pytest.mark.parametrize("verified", [True, False])
 async def test_every_submit_hands_the_ports_location_check_to_the_pin_rule(
     monkeypatch: pytest.MonkeyPatch, verified: bool
@@ -224,65 +207,11 @@ async def test_every_submit_hands_the_ports_location_check_to_the_pin_rule(
         seen.append(kwargs["location_verified"])
         raise FormPinRefused("stop")
 
-    for name in ("apply_env_submit", "apply_env_file_submit", "consume_credential_submit"):
+    for name in ("apply_env_submit", "apply_env_file_submit"):
         monkeypatch.setattr(credential_flow, name, fake)
     port = _Port("discord")
     port.verified = verified
     row = _row()
     await submit_env(port, row=row, agent=_AGENT, value="v", plan=_PLAN)
     await submit_env_file(port, row=row, agent=_AGENT, entries=())
-    await credential_flow.submit_mcp(
-        port,
-        row=row,
-        agent=_AGENT,
-        value="v",
-        connect=cast(Any, None),
-        config=cast(Any, None),
-        door_names=frozenset(),
-        now=_NOW,
-    )
-    assert seen == [verified] * 3
-
-
-class _ConnectorFake:
-    def __init__(self) -> None:
-        self.received: frozenset[str] | None = None
-
-    async def __call__(
-        self,
-        client: AsyncAnthropic,
-        *,
-        sessionmaker: async_sessionmaker[AsyncSession],
-        fernet: MultiFernet | None,
-        tenant_id: uuid.UUID,
-        agent_id: uuid.UUID,
-        account_id: uuid.UUID,
-        server_name: str,
-        door_names: frozenset[str],
-        mcp_server_url: str,
-        token: str,
-        replace_allowed: bool,
-        jwt_secret: bytes,
-        public_url: str,
-        now: datetime,
-    ) -> None:
-        self.received = door_names
-
-
-async def test_token_connector_receives_configured_door_names() -> None:
-    fake = _ConnectorFake()
-    connector: McpTokenConnector = fake
-    await write_mcp_submit(
-        cast(AsyncAnthropic, object()),
-        session_factory=cast(async_sessionmaker[AsyncSession], object()),
-        row=_row("mcp").model_copy(update={"mcp_server_url": "https://example.com/mcp"}),
-        door_names=frozenset({"orchard-ledger"}),
-        fernet=None,
-        value="token",
-        replace_allowed=False,
-        jwt_secret=b"secret",
-        public_url="https://daimon.example/mcp",
-        now=_NOW,
-        connect=connector,
-    )
-    assert fake.received == frozenset({"orchard-ledger"})
+    assert seen == [verified] * 2

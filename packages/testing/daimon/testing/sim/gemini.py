@@ -9,11 +9,9 @@ headers back (#1767), on every read, so a restarted worker must still clear it.
 from __future__ import annotations
 
 import asyncio
-import io
 import itertools
 import json
 import re
-import tarfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -92,9 +90,9 @@ class GeminiAPI(StrictFake):
         self.route("DELETE", "/v1beta/agents/([^/]+)", self._delete_agent)
         self.route("POST", "/v1beta/environments", self._create_environment)
         self.route("PUT", "/upload" + env + "/files/(.*)", self._upload)
+        self.route("GET", env + "/files", lambda r, m: httpx.Response(200, json={}))
         self.route("GET", env + "/files/(.*)", self._files)
         self.route("DELETE", env, lambda r, m: httpx.Response(200, json={}))
-        self.route("GET", "/v1beta/files/environment-([^/:]+):download", self._download)
         self.route("POST", "/v1beta/interactions", self._create)
         self.route("GET", one, self._read)
         self.route("POST", one + ":cancel", self._cancel)
@@ -164,6 +162,9 @@ class GeminiAPI(StrictFake):
             for path, size in files.items()
             if path.startswith(match[2].strip("/"))
         ]
+        if not listed:  # observed: a turn that ran no tool leaves no workspace folder
+            error = {"code": "not_found", "message": f"Path '{match[2]}' not found."}
+            return httpx.Response(404, json={"error": error})
         return httpx.Response(200, json={"files": listed})
 
     # interactions
@@ -220,12 +221,6 @@ class GeminiAPI(StrictFake):
     def _workspace(self, environment: Json) -> str:
         """A named environment is reused; an inline or absent one gets a new workspace."""
         return environment if isinstance(environment, str) else self._id("workspace")
-
-    def _download(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w:gz"):
-            pass
-        return httpx.Response(200, content=archive.getvalue())
 
     def _finish(self, id_: str, turn: Turn) -> None:
         interaction = self.interactions[id_]

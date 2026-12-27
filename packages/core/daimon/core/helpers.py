@@ -517,6 +517,7 @@ class _Desk:
                 reseed_user_message=reseed,
                 recovery_lifecycle=recovered,
                 origin="helper",
+                attended=True,
                 deadline=self.deadline,
                 confirm_write=self.confirm_write,
                 provider_action=_in_thread(self.provider_action, asking.thread_id),

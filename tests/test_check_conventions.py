@@ -79,6 +79,70 @@ def test_tree_violations(tmp_path: Path, files: dict[str, str], rule: str, secti
     _assert_explains(found[0], section)
 
 
+@pytest.mark.parametrize(
+    "lock",
+    [
+        "    async with agent_ownership.agent_name_lock(records):\n        pass\n",
+        "    async def helper():\n        async with lock(records):\n            pass\n",
+    ],
+)
+def test_agent_name_lock_is_reserved_for_lifecycle(tmp_path: Path, lock: str) -> None:
+    core = "packages/core/daimon/core/"
+    direct_lock = "async def make():\n    async with agent_name_lock(records):\n        pass\n"
+    root = _repo(
+        tmp_path,
+        {
+            core + "unguarded.py": (
+                "from daimon.core.agent_ownership import agent_name_lock as lock\n"
+                "async def make():\n" + lock
+            ),
+            core + "agent_ownership.py": direct_lock,
+            core + "agent_lifecycle.py": direct_lock,
+            core + "agent_convert.py": direct_lock.replace("make", "convert_agent_to_anthropic"),
+            "packages/core/tests/test_name_lock.py": direct_lock,
+        },
+    )
+    found = conv.check_tree(root)
+    assert [(v.rule, v.file) for v in found] == [("agent-creation-lock", core + "unguarded.py")]
+    _assert_explains(found[0], "One rule, every path")
+
+
+@pytest.mark.parametrize(
+    ("claude", "rules"),
+    [
+        ("symlink", []),
+        ("copy", ["agent-rules-copy"]),
+        ("missing", ["agent-rules-copy"]),
+        ("another-link", ["agent-rules-copy"]),
+    ],
+)
+def test_claude_md_is_only_ever_the_link_to_agents_md(
+    tmp_path: Path, claude: str, rules: list[str]
+) -> None:
+    root = _repo(tmp_path, {"AGENTS.md": "# Rules\n"})
+    if claude == "symlink":
+        (root / "CLAUDE.md").symlink_to("AGENTS.md")
+    elif claude == "another-link":
+        (root / "CLAUDE.md").symlink_to("README.md")
+    elif claude == "copy":
+        (root / "CLAUDE.md").write_text("# Rules\n")
+    _git(root, "add", "-A")
+    found = conv.check_tree(root)
+    assert [v.rule for v in found] == rules, f"got {found}"
+    for violation in found:
+        _assert_explains(violation, "Working in this repo")
+
+
+@pytest.mark.parametrize("rule", sorted(conv.RULES))
+def test_every_message_names_a_section_that_exists(rule: str) -> None:
+    doc, _, section = conv.RULES[rule].read.partition(" ")
+    assert not (_ROOT / doc).is_symlink(), f"{rule} sends the reader to a link, not to {doc}"
+    headings = [
+        line.lstrip("# ") for line in (_ROOT / doc).read_text().splitlines() if line[:1] == "#"
+    ]
+    assert section.strip('"') in headings, f"{rule} names a section {doc} does not have"
+
+
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
@@ -203,6 +267,7 @@ def test_stale_head_says_to_merge_main_and_rechain(tmp_path: Path) -> None:
     found = conv.check_scripts(_repo(tmp_path, {"packages/core/alembic/head.txt": "0000_old\n"}))
     assert [v.rule for v in found] == ["migration-chain"], f"got {found}"
     assert "merge main, run scripts/rechain_migrations.py" in found[0].message(), "no fix command"
+    assert "If head.txt or hashes.txt conflicts" in found[0].message()
     _assert_explains(found[0], "Migrations")
 
 

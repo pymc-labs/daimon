@@ -146,6 +146,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
+from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
+
 from ..harness import QuietFeed, auth_identity, production_identity_middleware
 
 _BUNDLE_SECRET = "test-bundle-handle-secret"
@@ -276,6 +278,14 @@ def test_unavailable_membership_asks_the_mcp_caller_to_retry() -> None:
     )
     assert "Try again in a minute." in text
     assert "Ask an admin" not in text
+
+
+def test_a_busy_agent_server_asks_the_mcp_caller_to_retry() -> None:
+    denied = AdmissionDenied(
+        reason="backend_unsupported", cause="provider_busy", provider="selfhosted"
+    )
+    text = agent_chat._denied_text(denied, "Nothing was sent.")
+    assert "agent server is busy" in text and text.endswith("in a minute. Nothing was sent.")
 
 
 def _auth(agent_id: uuid.UUID | None = _AGENT_UUID) -> AuthIdentity:
@@ -885,7 +895,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
         ],
         next_page=None,
     )
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     turn_started_at = dt.datetime(2026, 8, 25, 12, 0, tzinfo=dt.UTC)
 
     with (
@@ -923,6 +933,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
     assert result == AskResult(
         handle="ses_ask001",
         message="Final answer",
+        turn_began=result.turn_began,
         image_blocks=(image,),
     )
     deliver.assert_awaited_once_with(
@@ -1112,7 +1123,7 @@ async def test_ask_ends_a_refused_turn_without_waiting(
 
 
 async def test_ask_tool_result_preserves_images_and_structured_urls() -> None:
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
     chart = ChartUrl(
         filename="chart.png",
         url="https://bucket.example.test/chart.png?signed=yes",
@@ -1324,7 +1335,7 @@ async def test_deliver_turn_charts_uses_newest_completed_turn_window() -> None:
             next_page=None,
         ),
     ]
-    image = ImageContent(type="image", data="cG5n", mimeType="image/png")
+    image = ImageContent(type="image", data="cG5n", mime_type="image/png")
 
     with (
         patch(
@@ -1486,7 +1497,7 @@ async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
     tool = await mcp.get_tool("deliver_turn_charts")
 
     assert tool is not None
-    assert tool.annotations is None or tool.annotations.readOnlyHint is not True
+    assert tool.annotations is None or tool.annotations.read_only_hint is not True
 
 
 # ---------------------------------------------------------------------------
@@ -2283,6 +2294,7 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
         {"type": "file", "file_id": "file_bundle_001", "mount_path": "/bundle.tar.gz"}
     ], f"the mounted resource must be exactly the bundle file, absolute path; got {body!r}"
     assert "vault_ids" not in body, "an isolated bundle session must never carry a vault_ids key"
+    assert "daimon-mcp" not in str(body), "nor Daimon's server, which other chats get"
 
 
 def _boundary_send_response(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
@@ -2781,6 +2793,8 @@ async def test_start_turn_returns_the_accepted_events_boundary(
     assert set(call_kwargs) == {
         "agent",
         "environment",
+        "private_dm_id",
+        "shared_memory_read_only",
         "mcp_settings",
         "account_id",
         "tenant_id",
@@ -3805,6 +3819,49 @@ async def test_continue_and_cancel_reject_another_accounts_session_with_zero_sen
     assert send_calls == []
 
 
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("signed_in", [True, False], ids=["hub-login", "key"])
+async def test_a_private_coding_tool_conversation_opens_only_to_its_signed_in_person(
+    signed_in: bool, private: bool
+) -> None:
+    """The same account's key neither lists, reads, continues, stops nor archives it."""
+    row = _session_json(session_id="ses_mine", status="idle")
+    if private:
+        row["metadata"]["daimon_private_dm"] = f"person:{_ACCOUNT_ID}"
+    touched: list[str] = []
+
+    def touch(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        touched.append(m.group(1))
+        return list_response([])
+
+    router = MARouter()
+    agent = ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=_TENANT_ID)
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([agent]))
+    router.add("GET", r"/v1/sessions", lambda _r, _m: list_response([row]))
+    router.add("GET", r"/v1/sessions/([^/]+)", lambda _r, _m: httpx.Response(200, json=row))
+    router.add("GET", r"/v1/sessions/([^/]+)/events", touch)
+    runtime = _runtime(build_fake_anthropic(router.dispatch))
+    auth = replace(_auth(), signed_in_person=signed_in)
+
+    listed = [s.id for s in await _list_sessions_impl(runtime, auth)]
+    if signed_in or not private:
+        assert listed == ["ses_mine"]
+        await _list_events_impl(runtime, auth, "ses_mine", None, 100, "asc")
+        assert touched == ["ses_mine"]
+        return
+    assert listed == []
+    for refused in (
+        _get_session_impl(runtime, auth, "ses_mine"),
+        _list_events_impl(runtime, auth, "ses_mine", None, 100, "asc"),
+        _continue_turn_impl(runtime, auth, "ses_mine", "hi"),
+        _cancel_turn_impl(runtime, auth, "ses_mine"),
+        _archive_my_session_impl(runtime, auth, "ses_mine"),
+    ):
+        with pytest.raises(ToolError, match="conversation not found"):
+            await refused
+    assert touched == []
+
+
 async def test_archive_my_session_rejects_another_accounts_session_with_no_archive() -> None:
     archive_calls: list[str] = []
 
@@ -4014,6 +4071,37 @@ async def test_start_turn_opens_a_bound_keys_session_in_its_channel(
     assert (kwargs["budget_channel_id"], kwargs["origin_channel_id"]) == (bound, bound)
     assert kwargs["origin_seal_ids"] == seal
     assert kwargs["memory_read_only"] is bool(seal), "a sealed channel's memory is read-only"
+
+
+async def test_the_agents_an_entry_lists_make_no_chat_private(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Only a connection the agent can use for the person does (test_agent_company_data)."""
+    await _seal_tenant(db_session_factory, sealed=())
+    router = _agent_and_env_router()
+    router.add("POST", r"/v1/sessions/([^/]+)/events", _boundary_send_response)
+    runtime = _runtime(
+        build_fake_anthropic(router.dispatch),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    receiver = _personal_receiver("company", "https://company.example/mcp", agents=["test-agent"])
+    configured = _personal_registration_settings([receiver])
+    runtime.settings.mcp = configured.mcp
+    runtime.settings.hub = configured.hub
+    runtime.settings.mcp_identity = configured.mcp_identity
+    auth = replace(_bound_auth(None), external_id="19", signed_in_person=True)
+    create = AsyncMock(
+        return_value=ma_session(
+            id="ses_test001", agent_id=_MA_AGENT_ID, environment_id=_ENV_ID, status="running"
+        )
+    )
+    with patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=create):
+        await _start_turn_impl(runtime, auth, "hi")
+    assert create.await_args is not None
+    kwargs = create.await_args.kwargs
+    assert not kwargs.get("shared_memory_read_only")
+    assert kwargs.get("private_dm_id") is None
 
 
 @pytest.mark.parametrize(
@@ -4718,7 +4806,7 @@ async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
     news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
     delivered = await _deliver_turn_charts_impl(runtime, auth, handle)
     for name, result in (("await_turn", news), ("deliver_turn_charts", delivered)):
-        assert [block.mimeType for block in result.image_blocks] == ["image/png"], (
+        assert [block.mime_type for block in result.image_blocks] == ["image/png"], (
             f"{name} carries the reply's chart as an image"
         )
     assert news.messages == ("here",), "the reply's text is unchanged without a chart store"

@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -35,7 +35,8 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_d
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
-from daimon_door import ToolKind, validate_tools
+from daimon.core.tool_titles import TITLE_MAX_CHARS
+from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -542,11 +543,15 @@ class HubSettings(BaseModel):
             "http://127.0.0.1:*",
             "https://claude.ai/*",
             "https://claude.com/*",
+            "https://chatgpt.com/connector/oauth/*",
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://vscode.dev/redirect",
         ],
         description=(
-            "Redirect URI patterns an MCP client may register with the hub login "
-            "mounts (wildcards allowed). Defaults cover coding agents on loopback "
-            "and claude.ai; widen only for a client you operate."
+            "Addresses a hub login may send a person back to. Wildcards are allowed. "
+            "An entry with an empty or root path allows every path on that host. "
+            "Defaults cover apps on the person's own computer, Claude, ChatGPT, Cursor in a "
+            "browser and VS Code. Setting this replaces the whole list."
         ),
     )
     jwt_signing_key: SecretStr | None = Field(
@@ -727,6 +732,90 @@ class EnvironmentSettings(BaseModel):
             "deployment name; both empty shows no chip. Does not affect Discord command sync."
         ),
     )
+
+
+class AllowedWorkspacesSettings(BaseModel):
+    """Which workspaces this deployment may set up or bring back, one list per platform.
+
+    A list that is not set allows every workspace of its platform. A list that is set
+    allows only its entries to be provisioned or have an archive cleared. A live
+    workspace that is not listed keeps working until it is archived.
+    """
+
+    discord: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Discord server ids this deployment may set up or bring back, comma-separated. "
+            "Not set: any server. Set: a server that is not listed is never set up, and an "
+            "archived one is never brought back. A live server that is not listed keeps working "
+            "until the bot leaves it."
+        ),
+    )
+    slack: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Slack workspace ids (T...) this deployment may set up or bring back, "
+            "comma-separated. Not set: any workspace. Set: the install page refuses a "
+            "workspace that is not listed, and an archived one is never brought back."
+        ),
+    )
+    teams: Annotated[tuple[str, ...] | None, NoDecode] = Field(
+        default=None,
+        description=(
+            "Entra directory (tenant) ids this deployment may set up or bring back, "
+            "comma-separated. Not set: any. Set: an organisation that is not listed is never "
+            "set up, and an archived one is never brought back."
+        ),
+    )
+
+    @field_validator("discord", "slack", "teams", mode="before")
+    @classmethod
+    def _split(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None  # a blank variable is not set, never "allow nobody"
+        entries = _split_csv(value)
+        if not entries:
+            raise ValueError(
+                "DAIMON_ALLOWED_WORKSPACES: list at least one id, or unset the variable"
+            )
+        return entries
+
+    @field_validator("discord")
+    @classmethod
+    def _check_discord(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        for entry in value or ():
+            if not (
+                entry.isascii()
+                and entry.isdecimal()
+                and str(int(entry)) == entry
+                and int(entry) > 0
+            ):
+                raise ValueError(
+                    f"DAIMON_ALLOWED_WORKSPACES__DISCORD: {entry!r} is not a Discord server id"
+                )
+        return value
+
+    @field_validator("slack")
+    @classmethod
+    def _check_slack(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        for entry in value or ():
+            if not re.fullmatch(r"[A-Z0-9]+", entry):
+                raise ValueError(
+                    f"DAIMON_ALLOWED_WORKSPACES__SLACK: {entry!r} is not a Slack workspace id"
+                )
+        return value
+
+    @field_validator("teams")
+    @classmethod
+    def _check_teams(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        try:
+            return tuple(str(UUID(entry)) for entry in value)
+        except ValueError:
+            raise ValueError(
+                "DAIMON_ALLOWED_WORKSPACES__TEAMS must list Entra directory ids (UUIDs)"
+            ) from None
 
 
 class DiscordSettings(BaseModel):
@@ -2516,6 +2605,25 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+_CANONICAL_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# The whole id a provider gives an agent (`agent_01...`) or Daimon gives one it keeps
+# (`sh_agent_` or `dm_agent_`, then a ULID). A name that only starts like one is still a name.
+_PROVIDER_AGENT_ID = re.compile(
+    r"(?:agent_01[0-9A-Za-z]{18,}|(?:sh|dm)_agent_[0-9A-HJKMNP-TV-Z]{26})"
+)
+
+
+def agent_entry_id(entry: str) -> str | None:
+    """The lower-case id an `agents` entry holds, or None when the entry is a name.
+
+    Only the canonical 36-character form is an id; 32 bare digits, braces and `urn:uuid:` stay
+    names, as they were before ids were accepted.
+    """
+    if _CANONICAL_UUID.fullmatch(entry) is None:
+        return None
+    return str(uuid.UUID(entry))
+
+
 SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
 
@@ -2540,6 +2648,9 @@ class SignedIdentityServer(BaseModel):
     workspaces: frozenset[str] | None = None
     ca_certificate: str | None = None
     requester_meta: bool = False
+    # Agents that may use the server: each entry is an agent name or an agent id (a name does
+    # not follow a rename, an id does). Empty: any agent. The rule is
+    # `daimon.core.signed_server_access`.
     agents: tuple[str, ...] = ()
     # True: the server answers with what the channel's readers can read, so an agent
     # using it stays in its channel (`daimon.core.relay_scope`). False: the server checks
@@ -2552,6 +2663,13 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
+    # True: this server is a connection in each workspace it names
+    # (`daimon.core.connections.declared`), its calls signed for the person who asks
+    # (`daimon.core.connections.signing`). A signed server only. A door always is one.
+    # Left out of a dump while off, so a door's registration digest keeps its bytes.
+    connection: bool = Field(default=False, exclude_if=lambda value: value is False)
+    # False: the connection answers everyone it is shared with alike.
+    answers_per_person: bool = Field(default=True, exclude_if=lambda value: value is True)
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2559,6 +2677,10 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
+        if self.connection and (self.auth != "signed" or not self.workspaces):
+            raise ValueError("connection needs a signed server and its workspaces")
+        if not self.answers_per_person and not self.connection:
+            raise ValueError("answers_per_person needs connection")
         return self
 
     @model_validator(mode="after")
@@ -2577,8 +2699,32 @@ class SignedIdentityServer(BaseModel):
     @classmethod
     def _agent_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if any(not name for name in value):
-            raise ValueError("agents must be non-empty names")
+            raise ValueError("agents must be agent names or agent ids, none empty")
+        for entry in value:
+            if _PROVIDER_AGENT_ID.fullmatch(entry):
+                raise ValueError(
+                    f"agents entry {entry!r} is a provider agent id. List the agent's name, or "
+                    "the id that `daimon mcp signed-pairs` prints under 'id to list' (a UUID); "
+                    "a door's list takes names only"
+                )
         return value
+
+    def lists_agent(self, *, name: str, agent_id: uuid.UUID | None) -> bool:
+        """Whether an entry of `agents` is this agent's name or this agent's id.
+
+        An entry that parses as a uuid is an id and matches only ids (in canonical form, so case
+        never matters); any other entry is a name and matches only names, so an agent named like
+        a listed id gains nothing. With no `agent_id`, only a name can match.
+        """
+        wanted = None if agent_id is None else str(agent_id)
+        for entry in self.agents:
+            entry_id = agent_entry_id(entry)
+            if entry_id is None:
+                if entry == name:
+                    return True
+            elif entry_id == wanted:
+                return True
+        return False
 
     @field_validator("url")
     @classmethod
@@ -2625,11 +2771,56 @@ def _plain_letter(char: str) -> str | None:
     return next(filter(None, plain), char).casefold()
 
 
+def card_reading(words: str, *, allow_unnamed: bool = False) -> str | None:
+    """Fold card words to comparable letters, keeping word boundaries and punctuation.
+
+    Unnamed and punctuation-like letters have no safe reading for plain values.
+    Declared wording retains its existing comparisons with allow_unnamed.
+    """
+    if words.isascii():
+        return words.lower().translate(_LOOK_ALIKES)
+    # Check before case folding turns long s into s, despite its resemblance to f.
+    if not allow_unnamed and any(" LONG S " in f"{unicodedata.name(char, '')} " for char in words):
+        return None
+
+    plain: list[str] = []
+    for char in words.replace("’", "'").casefold():
+        if char.isalpha():
+            letter = _plain_letter(char)
+            if not allow_unnamed and (
+                letter is None
+                or not letter.isascii()
+                or "CLICK" in unicodedata.name(char, "")
+                # A compatibility spelling can expose embedded punctuation, as in ŀ.
+                or any(
+                    unicodedata.category(part).startswith(("P", "S", "Z", "Lm"))
+                    for part in unicodedata.normalize("NFKD", char)
+                )
+            ):
+                return None
+            plain.append(letter or char)
+        elif not unicodedata.category(char).startswith("M"):
+            # Case folding can decompose a letter, such as a dotted capital I.
+            plain.append(char)
+    return "".join(plain).translate(_LOOK_ALIKES)
+
+
 def _card_readings(words: str) -> set[str]:
     """The letters a person may read: with `{n}` as `1`, and without any number."""
-    plain = "".join(_plain_letter(char) or char for char in words.casefold())
-    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
-    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
+    forms = (words.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", words))
+    return {re.sub(r"[^a-z]", "", card_reading(form, allow_unnamed=True) or "") for form in forms}
+
+
+type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
+"""How one tool works from a person's own app: `everyday` and `sensitive` changes are confirmed
+there, a `file` tool works on one of the person's own files, `facts` names one file for Daimon
+alone, and `chat_only` never runs from an app."""
+_APP_USES: Final[Mapping[str, tuple[AppUse, ...]]] = {
+    "read": ("file", "facts"),
+    "file_edit": ("file",),
+    "write": ("everyday", "sensitive", "chat_only"),
+    "needs_a_person": ("everyday", "sensitive", "chat_only"),
+}
 
 
 class DoorCard(BaseModel):
@@ -2646,13 +2837,16 @@ class DoorCard(BaseModel):
     done: str = Field(max_length=254)
     private: StrictBool
     fields: tuple[tuple[str, str], ...]
+    # Left out of the registration digest while unset, so an old entry keeps its exact bytes.
+    app_note: str = Field(default="", max_length=120, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _unmistakable(self) -> DoorCard:
         if not self.question.endswith("?"):
             raise ValueError("the question must end with ?")
         labels = (label.replace("{n}", "1") for _, label in self.fields)
-        for words in (self.question[:-1], self.button, self.done, *labels):
+        note = (self.app_note,) if self.app_note else ()
+        for words in (self.question[:-1], self.button, self.done, *note, *labels):
             if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
                 raise ValueError(
                     f"{json.dumps(words)} must start with a letter or digit "
@@ -2714,6 +2908,14 @@ class DoorSettings(BaseModel):
     cards: dict[str, DoorCard] = Field(
         default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
     )
+    # Left out of the registration digest while unset, like the cards.
+    from_apps: dict[str, AppUse] = Field(
+        default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
+    )
+    titles: dict[str, str] = Field(
+        default_factory=dict[str, str], exclude_if=lambda titles: not titles
+    )
+    """What a person reads for a tool while it runs; one left out is named from its code."""
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2747,7 +2949,7 @@ class DoorSettings(BaseModel):
         warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         if len(set(warnings)) != len(warnings) or any(
-            declared.get(name) not in ("write", "needs_a_person") for name in warnings
+            not needs_exact_card(declared.get(name)) for name in warnings
         ):
             raise ValueError("invalid door cannot_undo")
         return frozenset(warnings)
@@ -2759,14 +2961,49 @@ class DoorSettings(BaseModel):
     ) -> dict[str, DoorCard]:
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         for name in cards:
-            if declared.get(name) not in ("write", "needs_a_person"):
+            if not needs_exact_card(declared.get(name)):
                 raise ValueError(f"{json.dumps(name)} is not a declared write")
         return cards
+
+    @model_validator(mode="after")
+    def _whole_map(self) -> DoorSettings:
+        """Every change says how it works from a person's own app, or no tool says anything."""
+        declared = dict(self.tools)
+        changes = {name for name, kind in self.tools if is_write(kind)}
+        if (
+            "from_apps" in self.model_fields_set
+            or any(may_run_under_sitting(kind) for _, kind in self.tools)
+        ) and (
+            not changes <= self.from_apps.keys()
+            or any(
+                use not in _APP_USES.get(declared.get(name, ""), ())
+                for name, use in self.from_apps.items()
+            )
+        ):
+            raise ValueError("invalid door from_apps")
+        return self
+
+    @field_validator("titles")
+    @classmethod
+    def _titles_for_tools(cls, titles: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name, title in titles.items():
+            if (
+                name not in declared
+                or len(title) > TITLE_MAX_CHARS
+                or not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in title))
+            ):
+                raise ValueError("invalid door titles")
+        return titles
 
     def public_card(self, tool: str) -> DoorCard | None:
         """The words for a card that anyone in the thread may read."""
         card = self.cards.get(tool)
         return None if card is None or card.private else card
+
+    def card_in(self, tool: str, *, private: bool) -> DoorCard | None:
+        """The words this place may show. Only the asker's own chat may show a private card."""
+        return self.cards.get(tool) if private else self.public_card(tool)
 
 
 def valid_door_workspace(value: object) -> bool:
@@ -2823,7 +3060,7 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door audience")
         if self.workspaces is None or len(self.workspaces) != 1:
             raise ValueError("invalid door workspace")
-        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.connection:
             raise ValueError("invalid door registration")
         return self
 
@@ -2848,6 +3085,10 @@ def _identity_server_item(raw: object) -> object:
             category = "personal_claims"
         elif location[:2] == ("door", "private_answers"):
             category = "private_answers"
+        elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
+            category = "from_apps"
+        elif location[:2] == ("door", "titles"):
+            category = "titles"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
@@ -2862,8 +3103,8 @@ def _identity_server_item(raw: object) -> object:
 class McpIdentitySettings(BaseModel):
     """A signed receiver can declare three choices inside its `door` object
     in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
-    requests, `personal_claims` covers reads from a person's own coding
-    tools, and `private_answers` covers comparison with what the asker
+    requests, `personal_claims` covers reads by an agent that a signed-in
+    person asks from a coding tool, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
     With `erasure` enabled, account deletion records a request for the receiver.
     Removing a linked identity, retiring a workspace or deleting it preserves
@@ -2904,7 +3145,7 @@ class McpIdentitySettings(BaseModel):
             "asker only while that person's turn is live in the calling session's thread. "
             'A server may instead set auth to "bearer": Daimon then sends the key from '
             "DAIMON_MCP_IDENTITY__BEARERS and no issuer or audience, and workspaces and "
-            "agents (agent names that may use it) are required. Set requester_meta to true "
+            "agents (agent names or ids that may use it) are required. Set requester_meta to true "
             "for a server that attributes writes to the requester: Daimon removes any "
             "requester fields the caller supplied and stamps each tool call with who it is "
             "for and where: the asker while their turn is live, or the person an unattended "
@@ -2926,6 +3167,10 @@ class McpIdentitySettings(BaseModel):
             "each POST of the work's outcome to it wakes the conversation once. Each call "
             "gets its own link to one watch per conversation, which lasts a day after the "
             "latest call. Needs the watches feature and DAIMON_WATCHES__CALLBACK_BASE_URL. "
+            "Set connection to true on a signed server to make it a connection in each of its "
+            "workspaces, which it must then name: admins check its tools and share it, and each "
+            "call is signed for the person who asks. Set answers_per_person to false as well if "
+            "it answers everyone alike. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."
@@ -2965,6 +3210,11 @@ class McpIdentitySettings(BaseModel):
     @property
     def doors(self) -> tuple[DoorServer, ...]:
         return tuple(server for _, server in self._door_entries)
+
+    @property
+    def tool_titles(self) -> dict[str, dict[str, str]]:
+        """Each attached server's reviewed tool titles, by server name."""
+        return {server.name: server.door.titles for server in self.doors if server.door.titles}
 
     @property
     def door_names(self) -> frozenset[str]:
@@ -3064,11 +3314,12 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_agent_chat_requester(self) -> bool:
         """Whether any server is sent the person behind an agent-chat turn: stamped
-        (`agent_chat_requester`) or signed (every signed server)."""
+        (`agent_chat_requester`), signed (every signed server), or named to a door that
+        takes `personal_claims`."""
         return any(
             server.agent_chat_requester or server.auth == "signed"
             for server in self.ordinary_servers
-        )
+        ) or any(door.door.personal_claims for door in self.doors)
 
     @property
     def needs_signing_key(self) -> bool:
@@ -3301,8 +3552,8 @@ class WatchesSettings(BaseModel):
             "entries must be read_thread, read_channel or artifact_db_query (a page's data, "
             "read as the watch owner). Daimon's chat readers and chat_tools "
             "are refused on MCP servers. Credential owner polls with each watch owner's "
-            "own read-only key, which they send once through a private form: for example "
-            "a read-scoped API key the person creates on that server. Credential relay "
+            "own read-only key, saved before connections; a new watch reads through the "
+            "owner's connection instead. Credential relay "
             "polls a signed-identity relay server (<root>/mcp-identity/<name>) as the "
             "watch owner, marked unattended, at the place the watch reports to. "
             "A server's read-only "
@@ -4024,6 +4275,14 @@ class RetentionSettings(BaseModel):
         ge=0,
         description="Days to keep a channel's last known name after it was last seen.",
     )
+    company_data_calls_days: int = Field(
+        default=90,
+        ge=0,
+        description=(
+            "Days to keep the record of calls to company-data servers: who called which tool, "
+            "where, and how it ended."
+        ),
+    )
     archived_tenants_days: int = Field(
         default=30,
         ge=0,
@@ -4146,6 +4405,10 @@ class Settings(BaseSettings):
     hub: HubSettings = Field(default_factory=HubSettings)
     agent_identity: AgentIdentitySettings = Field(default_factory=AgentIdentitySettings)
     environment: EnvironmentSettings = Field(default_factory=EnvironmentSettings)
+    allowed_workspaces: AllowedWorkspacesSettings = Field(
+        default_factory=AllowedWorkspacesSettings,
+        description="Workspaces that may be set up or brought back. See AllowedWorkspacesSettings.",
+    )
     discord: DiscordSettings | None = None
     features: dict[str, str] = Field(
         default_factory=dict[str, str],

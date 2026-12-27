@@ -30,7 +30,7 @@ from daimon.core.turn.admission import Admission, AdmissionGrant, DmSource
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import PreparedTurn, bind_recorder
 from daimon.core.turn.run import RunOutcome
-from daimon.core.turn.state import TurnState
+from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_account, make_tenant
@@ -198,14 +198,25 @@ async def test_a_timer_waits_while_its_owner_has_a_dm_turn_running(
 
 
 @pytest.mark.parametrize(
-    ("entry", "expected_origin", "expected_text"),
+    ("entry", "expected_origin", "answer", "expected_text"),
     [
-        ("routine", (True, None, None, None), ""),
-        ("watch", (False, None, None, None), "The reply finished without text."),
+        ("routine", (True, None, None, None), "", ""),
+        (
+            "routine",
+            (True, None, None, None),
+            "[report](/workspace/outputs/report.txt)",
+            "[report](/workspace/outputs/report.txt)",
+        ),
+        ("watch", (False, None, None, None), "", "The reply finished without text."),
     ],
 )
 async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
-    db_session_factory: async_sessionmaker, monkeypatch, entry: str, expected_origin, expected_text
+    db_session_factory: async_sessionmaker,
+    monkeypatch,
+    entry: str,
+    expected_origin,
+    answer,
+    expected_text,
 ):
     """Watches and timers share the routine's DM path but never reach a limited room, and
     only a routine's run may end with no text (its outbox then posts nothing)."""
@@ -247,7 +258,10 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
             )
         )
         return RunOutcome(
-            state=TurnState(termination=TerminationReason.COMPLETED),
+            state=TurnState(
+                termination=TerminationReason.COMPLETED,
+                content=[TextBlock(kind="text", text=answer)] if answer else [],
+            ),
             ma_session_id="sesn",
             mapping_id=None,
             recovered=False,
@@ -277,7 +291,7 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
         )
 
     assert observed == [expected_origin], "watch and timer origins cannot borrow routine reach"
-    assert reply.text == expected_text, "only a routine can finish silently"
+    assert reply.text == expected_text, "the owner routine gives the outbox its original answer"
 
 
 async def test_a_dm_timer_has_no_read_evidence_during_provider_execution(

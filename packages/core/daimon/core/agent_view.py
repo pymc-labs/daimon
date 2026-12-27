@@ -51,7 +51,6 @@ from daimon.core.mcp_auth import (
     token_jti,
 )
 from daimon.core.mcp_identity import RelayBinding, relay_server_name
-from daimon.core.mcp_personal_servers import hidden_mcp_server_names
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.mcp_tool_listing import ListedTool, McpToolLister, McpToolListingError
 from daimon.core.model_presets import model_choice_id
@@ -69,8 +68,6 @@ from daimon.core.stores import (
     turn_outcomes,
     usage_events,
 )
-from daimon.core.stores import agent_mcp_credentials as credentials_store
-from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_avatars import AvatarLink, get_agent_avatars, normalize_agent_name
@@ -137,8 +134,6 @@ class McpServer(_Doc):
     key: str
     name: str
     url: str
-    auth: Literal["oauth", "token", "none"]
-    credential: Literal["connected", "missing", "expired"] | None
     tools: list[McpTool] = Field(default_factory=list[McpTool])
     # False when the server's own list could not be read for this viewer; None when not asked.
     listed: bool | None = Field(default=None, exclude_if=_omit_none)
@@ -246,7 +241,6 @@ class AgentFacts:
     skill_titles: Mapping[str, str] = field(default_factory=dict[str, str])
     backend: AgentBackendRevision | None = None
     tool_rules: Sequence[AgentToolRule] = ()
-    credential_urls: frozenset[str] = frozenset()
     places: Sequence[PlaceDoc] = ()
     owner_account_id: uuid.UUID | None = None
     # The account the agent's metadata says made it, when it resolves to a person. Names
@@ -268,8 +262,6 @@ class AgentFacts:
     )
     # Whether servers were asked: then one missing from `mcp_tools` could not be listed.
     tools_read: bool = False
-    # Servers people sign in to one by one, by name: whether this viewer has.
-    sign_ins: Mapping[str, bool] = field(default_factory=dict[str, bool])
 
 
 _NOBODY = PersonRef(id="", name="Daimon")
@@ -349,19 +341,11 @@ def _servers(facts: AgentFacts) -> list[McpServer]:
                 for name, rule in rules.items()
             ]
         )
-        connected = server.url in facts.credential_urls
-        signed_in = facts.sign_ins.get(server.name)
         servers.append(
             McpServer(
                 key=server.name,
                 name=server.name,
                 url=server.url,
-                auth="token" if connected else "none",
-                credential="connected"
-                if connected or signed_in
-                else "missing"
-                if signed_in is False
-                else None,
                 tools=tools,
                 listed=listed is not None if facts.tools_read else None,
             )
@@ -457,9 +441,7 @@ def redact_config[Config: AgentConfigDoc](
                 "system": None,
                 "places": None,
                 "mcp_servers": [
-                    server.model_copy(
-                        update={"url": "", "credential": None, "tools": [], "listed": False}
-                    )
+                    server.model_copy(update={"url": "", "tools": [], "listed": False})
                     for server in config.mcp_servers
                     if server.key == DAIMON_MCP_SERVER_NAME
                 ],
@@ -860,37 +842,6 @@ async def _listed_tools(
     return listed
 
 
-async def _sign_ins(
-    deps: AgentViewDeps, facts: AgentFacts, *, tenant_id: uuid.UUID, account_id: uuid.UUID
-) -> dict[str, bool]:
-    """Of the agent's servers people sign in to one by one, whether ``account_id`` has."""
-    urls = {server.name: server.url for server in facts.agent.mcp_servers}
-    if not urls:
-        return {}
-    async with deps.session_factory() as session:
-        grants = await flows_store.list_completed_grants(
-            session, tenant_id=tenant_id, server_urls=urls.values()
-        )
-    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=facts.agent.id)
-    hidden = hidden_mcp_server_names(
-        grants,
-        agent_id=agent_uuid,
-        account_id=account_id,
-        shared_server_urls=facts.credential_urls,
-        server_urls=urls,
-    )
-    mine = {
-        canonical_mcp_url(grant.mcp_server_url)
-        for grant in grants
-        if grant.agent_id == agent_uuid and grant.account_id == account_id
-    }
-    return {
-        name: name not in hidden
-        for name, url in urls.items()
-        if name in hidden or canonical_mcp_url(url) in mine
-    }
-
-
 async def load_agent_facts(
     deps: AgentViewDeps,
     *,
@@ -899,7 +850,7 @@ async def load_agent_facts(
     spend_since: datetime | None,
     updated_by: Mapping[str, uuid.UUID] | None = None,
 ) -> list[AgentFacts]:
-    """Read what each agent's view needs: owners, backend, rules, credentials, places, use.
+    """Read what each agent's view needs: owners, backend, rules, places, use.
 
     ``spend_since=None`` skips use and spend, for callers that need only the config.
     """
@@ -927,9 +878,6 @@ async def load_agent_facts(
         }
         owners = await agent_owners.owners_of_many(session, tenant_id, uuids.values())
         co_owners = await agent_owners.co_owners_of_many(session, tenant_id, uuids.values())
-        credentials = await credentials_store.list_credentials_many(
-            session, tenant_id=tenant_id, agent_ids=uuids.values()
-        )
         backends = await agent_backends.current_many(session, tenant_id, uuids.values())
         rules = await agent_tool_rules.list_rules(
             session, tenant_id=tenant_id, agent_ids=[agent.id for agent in agents]
@@ -978,9 +926,6 @@ async def load_agent_facts(
                     skill_descriptions=deps.skill_descriptions,
                     backend=backends.get(agent_uuid),
                     tool_rules=rules_by_agent.get(agent.id, []),
-                    credential_urls=frozenset(
-                        row.mcp_server_url for row in credentials.get(agent_uuid, ())
-                    ),
                     places=places_of(
                         names=tuple(n for n in agent_pin_names(agent.name, agent.metadata) if n),
                         ma_agent_id=agent.id,
@@ -1054,8 +999,5 @@ async def load_agent_view(
                 deps, tenant_id=tenant_id, agent=agent, account_id=viewer.account_id
             ),
             tools_read=True,
-            sign_ins=await _sign_ins(
-                deps, facts, tenant_id=tenant_id, account_id=viewer.account_id
-            ),
         )
     return build_agent_view(facts, viewer)

@@ -68,6 +68,7 @@ async def test_a_conversation_is_created_and_run_unpaid_with_the_claude_run_outp
         "operator",
         account_id,
     ), "nobody pays, and the operator's own account runs it"
+    assert row.personal_memory is False, "docs/isolation.md: the shared store alone"
     assert (state.admitted[0]["personless_account_id"], state.admitted[0]["billing_exempt"]) == (
         account_id,
         "cli-operator-run",
@@ -114,6 +115,9 @@ async def test_a_refused_agent_says_why_and_starts_nothing(
     state, rt, tenant_id, account_id = world
     state.deny = AdmissionDenied(reason="backend_unsupported", detail="its shell needs a person.")
     with pytest.raises(UserFacingError, match="cannot run here: its shell needs a person"):
+        await _create(rt, capsys)
+    state.deny = AdmissionDenied(reason="backend_unsupported", cause="certificate_unverified")
+    with pytest.raises(UserFacingError, match="can't verify the certificate.*fix that certificate"):
         await _create(rt, capsys)
     async with db_session_factory() as db:
         assert (

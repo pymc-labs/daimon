@@ -459,6 +459,17 @@ async def test_healthy_two_twelve_second_commits_do_not_escalate(tmp_path, monke
 
     assert service.CLEANUP_TIMEOUT == 10
     assert service.owner_tail_bound(1) >= 17 + 10 + 2 * 15 + 5
+    # The same limits at a twentieth of their size: two commits of 0.8 of a WAL timeout each.
+    for name in (
+        "CLEANUP_TIMEOUT",
+        "CANCEL_JOIN_TIMEOUT",
+        "WAL_TIMEOUT",
+        "BASH_CLEANUP_TIMEOUT",
+        "OWNER_TAIL_MARGIN",
+        "CLEANUP_RETRY_DELAY",
+        "CLEANUP_BACKOFF_CAP",
+    ):
+        monkeypatch.setattr(service, name, getattr(service, name) / 20)
     started = asyncio.Event()
     commits, exits = [], []
 
@@ -477,7 +488,7 @@ async def test_healthy_two_twelve_second_commits_do_not_escalate(tmp_path, monke
     async def slow_commit(operation, *args):
         if operation == supervisor.durable_append and args[1] in {"error", "turn_ended"}:
             commits.append(args[1])
-            await asyncio.sleep(12)  # Real constants, two legal (<15 s) WAL commits.
+            await asyncio.sleep(0.6)  # Two legal commits, each under the 0.75 s WAL timeout.
         return await original_io(operation, *args)
 
     monkeypatch.setattr(supervisor, "io", slow_commit)

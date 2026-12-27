@@ -243,23 +243,23 @@ async def fleet(
     async def resolved_env(*_args: object, **_kwargs: object) -> str:
         return "env_recovery"
 
-    with (
-        unittest.mock.patch("daimon.adapters.scheduler.main.resolve_agent", side_effect=resolved),
-        unittest.mock.patch(
-            "daimon.adapters.scheduler.main.resolve_environment", side_effect=resolved_env
-        ),
-    ):
-        service = Fleet(
-            world=world,
-            engine=db_committing_engine,
-            settings=settings,
-            tenant_id=tenant.id,
-            routine=routine,
-        )
-        try:
-            yield service
-        finally:
-            await service.close()
+    # Through the test's own `monkeypatch`, so that a test that sets the same name again
+    # undoes its change first and this one last. A separate `patch` context would restore
+    # the real function at this fixture's teardown, and the test's `monkeypatch` would then
+    # put this stand-in back for every later test in the process.
+    monkeypatch.setattr("daimon.adapters.scheduler.main.resolve_agent", resolved)
+    monkeypatch.setattr("daimon.adapters.scheduler.main.resolve_environment", resolved_env)
+    service = Fleet(
+        world=world,
+        engine=db_committing_engine,
+        settings=settings,
+        tenant_id=tenant.id,
+        routine=routine,
+    )
+    try:
+        yield service
+    finally:
+        await service.close()
 
 
 def routine_state(row: RoutineRow) -> dict[str, object]:
@@ -2061,6 +2061,7 @@ async def test_unreadable_return_rejects_an_owner_change_without_a_revision_chan
     assert await extra(fleet) == delivery
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("change", ["pause", "edit"])
 @pytest.mark.parametrize(
     "where",
@@ -2331,6 +2332,7 @@ async def test_slow_grant_checkout_cannot_leave_a_recorded_run_live(fleet):
     await assert_repaired(fleet, c)
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize(
     "case",
     [
@@ -2480,6 +2482,7 @@ async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypat
         assert "exc_info" not in warnings[0]
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("boundary", ["delete", "skip", "after_commit"])
 async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, boundary):
     committed = asyncio.Event()
@@ -2595,6 +2598,7 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
     assert (first, again, len(poster.posted)) == (1, 0, 1)
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("change", ["owner", "edit", "new_claim", "returned"])
 async def test_preserved_outcome_cannot_consume_a_competing_schedule(fleet, monkeypatch, change):
     from daimon.core.fire.store import FireResult
@@ -2658,6 +2662,7 @@ async def test_preserved_outcome_cannot_consume_a_competing_schedule(fleet, monk
         assert winner.next_fire_at == NEXT
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_ordinary_error_after_commit_preserves_the_result(fleet, monkeypatch):
     original_finish = RoutineFireStore.finish
     original_tell = scheduler.tell_owner
@@ -2865,7 +2870,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
     inserted = set()
     observed = []
 
-    def began(session, transaction, connection):
+    def began(session, flush_context, instances):
         if any(type(row).__name__ == "LeadIntakeExecution" for row in session.new):
             inserted.add(id(session))
 
@@ -2876,7 +2881,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
             await resume.wait()
         return result
 
-    event.listen(Session, "after_begin", began)
+    event.listen(Session, "before_flush", began)
     monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", leave)
     try:
         await fleet.tick(NOW)
@@ -2887,7 +2892,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
         await fleet.interrupt("cancel")
     finally:
         resume.set()
-        event.remove(Session, "after_begin", began)
+        event.remove(Session, "before_flush", began)
     assert task.cancelled()
     assert await grant_count(fleet) == 0
     await assert_retired(fleet, observed[0])
@@ -3537,6 +3542,8 @@ RUNS_NO_AGENT = frozenset(
         "_settle_promo_credit",
         "_sweep_compute",
         "_sweep_erasure",
+        "_sweep_company_data_changes",
+        "_sweep_file_grants",
         "_sweep_github_app_tokens",
         "_sweep_github_connect_flows",
         "_sweep_github_issued_tokens",
@@ -3558,6 +3565,7 @@ RUNS_NO_AGENT = frozenset(
         "_usage_sweep_once",
         # Every staged loop: each is a background refresh behind its switch, never a turn.
         "staged.run_staged_loop",
+        "server_move.move_servers",
     }
 )
 #: Lanes outside the scheduler's steps that run an agent unattended, kept as they were.

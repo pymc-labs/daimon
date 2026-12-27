@@ -47,6 +47,7 @@ from daimon.core.authz import (
     authorize,
     build_agent_ref,
     home_hold,
+    unresolved_reader,
 )
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import env_admits
@@ -61,7 +62,9 @@ from daimon.core.permissions import (
     any_own_readers,
     any_readers_limited,
     home_of,
+    needs_executing_agent,
 )
+from daimon.core.platform_words import inside_meaning
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
@@ -96,11 +99,16 @@ _RUNS_IN_SEND_MSG = (
 _UNREADABLE_MSG = (
     "the access settings here could not be read, so daimon won't read or post channels"
 )
-_INSIDE_MSG = (
-    "this channel's readers are limited to conversations inside it: it can only be read from a "
-    "conversation there. If you are answering in that channel, pass your "
-    "origin_context_id; otherwise tell the caller. Do not retry."
-)
+
+
+def _inside_msg(platform: str) -> str:
+    return (
+        "this channel's readers are limited to conversations inside it. "
+        f"{inside_meaning(platform)}. If you are answering in that channel, pass your "
+        "origin_context_id; otherwise tell the caller. Do not retry."
+    )
+
+
 _HELD_READ_MSG = (
     "this conversation is in a channel kept to its own agents, so nothing outside it is "
     "read here. Tell the caller. Do not retry."
@@ -108,6 +116,10 @@ _HELD_READ_MSG = (
 _OWN_AGENTS_MSG = (
     "this channel is kept to its own agents: only they read it, so nothing was read. "
     "Tell the caller. Do not retry."
+)
+_UNRESOLVED_READ_MSG = (
+    "this conversation's agent could not be found, so daimon can't tell which channels it "
+    "may read, and nothing was read. Tell the caller. Do not retry."
 )
 _HELD_OUTSIDE_MSG = (
     "this conversation is held to the channel it runs in, so nothing is read, posted or sent "
@@ -654,6 +666,8 @@ class ChannelReadPolicy:
     subject: Subject = field(default_factory=Subject)
     #: The channel a held credential stays in; None for an unheld call.
     hold: TurnHold | None = None
+    #: The caller's chat platform, for the words of a refusal; empty when unknown.
+    platform: str = ""
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -700,7 +714,9 @@ class ChannelReadPolicy:
             or not self.origin.own_dm_reach
         ):
             return decision
-        reached = decide(OwnDmRead(self.origin.platform, frozenset({channel_id})))
+        reached = decide(
+            OwnDmRead(self.origin.platform, frozenset({channel_id}), self.origin.attended)
+        )
         if reached:
             self.reached.add(channel_id)
         return reached
@@ -725,8 +741,12 @@ class ChannelReadPolicy:
     def withholds_hits(self) -> bool:
         """Whether search hits may be withheld, so a total or page size taken from
         the platform could count hits the caller may not see: some channel's
-        readers are limited, or the call is held to one channel."""
-        return self.hold is not None or any_readers_limited(self.policy)
+        readers are limited, the call is held to one channel, or its agent can't be found."""
+        return (
+            self.hold is not None
+            or any_readers_limited(self.policy)
+            or unresolved_reader(self.policy, self.agent)
+        )
 
     def allows(
         self,
@@ -752,7 +772,10 @@ class ChannelReadPolicy:
     def lists(self, channel_id: str, parent_channel_id: str | None = None) -> bool:
         """Whether a channel list may name this channel: a call held to a channel
         kept to its own agents names only it. Limited readers hide messages, not
-        the name. A held credential names only the channel it is held to."""
+        the name. A held credential names only the channel it is held to, and an agent
+        that can't be found names none (`unresolved_reader`)."""
+        if unresolved_reader(self.policy, self.agent):
+            return False
         if self.hold is not None and not self.hold.contains(channel_id, parent_channel_id):
             return False
         held = home_hold(self.policy, self.agent, self.origin_place)
@@ -782,11 +805,14 @@ class ChannelReadPolicy:
         if decision.reason in _HELD_REASONS:
             record_authz_denial(Action.READ_CHANNEL, decision.reason)
             raise ChannelReadRefused(_HELD_OUTSIDE_MSG)
+        if decision.reason == "agent_unresolved":
+            record_authz_denial(Action.READ_CHANNEL, decision.reason)
+            raise ChannelReadRefused(_UNRESOLVED_READ_MSG)
         if not self.lists(channel_id, parent_channel_id):
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
             raise ChannelReadRefused(_OWN_AGENTS_MSG)
-        raise ChannelReadRefused(_INSIDE_MSG)
+        raise ChannelReadRefused(_inside_msg(self.platform))
 
 
 # What an impl reads with when no dispatcher loaded a policy (direct test calls).
@@ -819,7 +845,7 @@ async def load_read_policy(
     policy = await load_channel_policy(runtime, auth)
     agent = (
         await _executing_agent(runtime, auth, policy)
-        if any_own_readers(policy)
+        if needs_executing_agent(policy)
         else AgentRef.none()
     )
     if auth.hold is not None:
@@ -831,6 +857,7 @@ async def load_read_policy(
             agent,
             origin_place=hold_place(auth.hold),
             subject=mcp_subject(auth),
+            platform=auth.platform or "",
             hold=auth.hold,
         )
     bound = token_channel_id(auth)
@@ -841,16 +868,25 @@ async def load_read_policy(
             agent,
             origin_place=Place(channel_id=bound),
             subject=mcp_subject(auth),
+            platform=auth.platform or "",
         )
     # Readers own are limited too, so an origin that holds a call is resolved.
     if not (any_readers_limited(policy) or resolve_without_seals):
-        return ChannelReadPolicy(policy, agent=agent, subject=mcp_subject(auth))
+        return ChannelReadPolicy(
+            policy, agent=agent, subject=mcp_subject(auth), platform=auth.platform or ""
+        )
     origin = await get_verified_origin(runtime, auth, origin_context_id)
     origin = await _held_origin(runtime, auth, policy, agent, origin)
     if origin is None:
         # A provider turn named no origin: its signed seals are the inside, so it
         # reads its own sealed conversations and none sealed elsewhere.
-        return ChannelReadPolicy(policy, auth.seal_ids, agent=agent, subject=mcp_subject(auth))
+        return ChannelReadPolicy(
+            policy,
+            auth.seal_ids,
+            agent=agent,
+            subject=mcp_subject(auth),
+            platform=auth.platform or "",
+        )
     inside = {origin.parent_channel_id, origin.thread_id}
     if auth.platform == "slack":
         # A Slack thread's rule is keyed by its channel_id:thread_ts form.
@@ -862,6 +898,7 @@ async def load_read_policy(
         origin,
         origin_place=turn_origin_place(origin),
         subject=mcp_subject(auth),
+        platform=auth.platform or "",
     )
 
 
@@ -875,6 +912,8 @@ async def require_within_hold(
 ) -> None:
     """Refuse a target outside the channel the call is held to, as a read is."""
     read = await load_read_policy(runtime, auth, origin_context_id=origin_context_id)
+    if unresolved_reader(read.policy, read.agent):
+        raise ToolError(_UNRESOLVED_READ_MSG)
     if not read.lists(channel_id, parent_channel_id):
         raise ToolError(_HELD_READ_MSG)
 

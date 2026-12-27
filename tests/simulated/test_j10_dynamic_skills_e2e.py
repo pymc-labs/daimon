@@ -111,7 +111,7 @@ async def _setup(w: World, *, dynamic: bool) -> Setup:
         w.sessions,
         public_url=str(w.settings.mcp.public_url),
         resolver_cache=w.deps.resolver_cache,
-        door_names=frozenset(),
+        settings=None,
     )
     held = await w.anthropic.beta.agents.retrieve(str(agent["id"]))
     await write_agent_patch(
@@ -122,7 +122,6 @@ async def _setup(w: World, *, dynamic: bool) -> Setup:
             skills=[{"type": "custom", "skill_id": i, "version": "latest"} for i in skill_ids]
         ),
         label="default",
-        mcp_replace_allowed=False,
     )
 
     async def admin(_: object) -> bool:

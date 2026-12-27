@@ -22,7 +22,6 @@ from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_panel import (
     connect_link,
-    pending_connect_link,
     safe_github_error,
     sync_connect_admin,
 )
@@ -350,13 +349,6 @@ async def test_connection_invitation_names_clicker_and_preselects_notice(
     )
     grouped = await get_invitation(db_session, digest(grouped_url.rsplit("/", 1)[-1]))
     assert grouped is not None
-    pending = await pending_connect_link(
-        db_session,
-        settings=settings,
-        tenant_id=tenant_id,
-        requester_account_id=grouped.requester_account_id,
-    )
-    assert pending == grouped_url
     restarted_url = await connect_link(
         db_session,
         settings=settings,
@@ -368,12 +360,4 @@ async def test_connection_invitation_names_clicker_and_preselects_notice(
     )
     assert restarted_url != grouped_url
     assert await get_invitation(db_session, digest(grouped_url.rsplit("/", 1)[-1])) is None
-    assert (
-        await pending_connect_link(
-            db_session,
-            settings=settings,
-            tenant_id=tenant_id,
-            requester_account_id=grouped.requester_account_id,
-        )
-        == restarted_url
-    )
+    assert await get_invitation(db_session, digest(restarted_url.rsplit("/", 1)[-1])) is not None

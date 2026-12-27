@@ -240,7 +240,7 @@ async def test_an_owner_of_a_hidden_setup_copy_cannot_make_or_list_coding_keys(
 def _edit_deps(agents: Agents, factory: async_sessionmaker[AsyncSession]) -> AgentEditDeps:
     """What the claim route holds, over the same fake agents the web app sees."""
     return AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=build_fake_anthropic(agents.router.dispatch),
         session_factory=factory,
         public_url="https://mcp.example.com/mcp",

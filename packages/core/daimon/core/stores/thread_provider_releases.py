@@ -49,10 +49,14 @@ async def put_request(session: AsyncSession, slot: Slot, *, generation: int, now
     )
 
 
-async def take_request(session: AsyncSession, slot: Slot) -> int | None:
-    """Lock, delete and return `slot`'s requested generation; None when none is pending."""
+async def take_request(session: AsyncSession, slot: Slot, *, seen: int | None = None) -> int | None:
+    """Lock, delete and return `slot`'s requested generation; None when none is pending.
+
+    With `seen`, a request for another generation (a newer one) is left alone."""
     query = select(ThreadProviderRelease.generation).where(*_where(slot)).with_for_update()
     generation = (await session.execute(query)).scalar_one_or_none()
+    if seen not in (None, generation):
+        return None
     if generation is not None:
         await session.execute(delete(ThreadProviderRelease).where(*_where(slot)))
     return generation

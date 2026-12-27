@@ -24,7 +24,7 @@ from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, Scope, ThreadRe
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, SessionFilter, SessionSpec
 from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini import GeminiManagedAgents
-from mux.drivers.gemini.transport import Object, Transport, object_value
+from mux.drivers.gemini.transport import EnvironmentListing, Object, Transport, object_value
 from mux.errors import ProviderError
 from mux.state.memory import MemoryStateStore
 from mux.testing.conformance.budget import (
@@ -227,8 +227,11 @@ class LimitedTransport:
     async def cancel(self, interaction_id: str) -> Object:
         return await self.source.cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        return await self.source.download_snapshot(environment_id)
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        return await self.source.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self.source.open_file(environment_id, path)
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None
@@ -569,8 +572,11 @@ class AttemptTransport:
     async def cancel(self, interaction_id: str) -> Object:
         return await self.source.cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        return await self.source.download_snapshot(environment_id)
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        return await self.source.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self.source.open_file(environment_id, path)
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None

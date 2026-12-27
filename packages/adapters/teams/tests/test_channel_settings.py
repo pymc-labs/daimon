@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -23,6 +24,7 @@ from daimon.adapters.teams.channel_settings_card import (
 )
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
@@ -176,8 +178,12 @@ def test_the_skills_dialog_says_when_more_exist_than_it_can_tick() -> None:
     assert "reach the rest" not in short, "nothing more to reach"
 
 
+@pytest.mark.parametrize("removal_fails", [False, True], ids=["success", "copy-remains"])
 async def test_a_server_admin_picks_a_channel_and_changes_environment_and_rule(
-    service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+    service_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+    removal_fails: bool,
 ) -> None:
     async with _running(service_session_factory, teams_api_fake) as service:
         picker = json.dumps(await post_activity(service, _open(ADMIN)))
@@ -185,6 +191,11 @@ async def test_a_server_admin_picks_a_channel_and_changes_environment_and_rule(
         saved = await post_activity(
             service, _submit(ADMIN, "environment", channel=LEGAL, environment="env:science")
         )
+        failure = AgentDiscardFailedError("legal")
+        if removal_fails:
+            monkeypatch.setattr(
+                channel_settings, "set_channel_rule", AsyncMock(side_effect=failure)
+            )
         kept = await post_activity(
             service,
             _submit(ADMIN, "rule", channel=LEGAL, readers="any", writers="any", extra="copy"),
@@ -195,6 +206,11 @@ async def test_a_server_admin_picks_a_channel_and_changes_environment_and_rule(
     form = json.dumps(opened)
     assert "Who can read it" in form, "and sees the rule control"
     assert "science environment" in json.dumps(saved)
+    if removal_fails:
+        message = json.dumps(kept)
+        assert str(failure) in message
+        assert "Nothing changed" not in message
+        return
     assert "Made legal, a copy of analyst, for this channel." in json.dumps(kept)
     async with service_session_factory() as session:
         scope = await get_scope(session, scope=ChannelScopeRef(tenant_id=TENANT, channel_id=LEGAL))

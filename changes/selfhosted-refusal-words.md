@@ -1,0 +1,1 @@
+- **Self-hosted refusals read right.** A model's own name now shows in "Today's ... budget is used up" and "Daimon can't price ...", instead of a mangled one. The all-teams daily ceiling says "self-hosted budget", and a team with no self-hosted setup is told to ask whoever runs Daimon to run `daimon selfhosted init`.

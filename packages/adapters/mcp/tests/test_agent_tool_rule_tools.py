@@ -19,6 +19,7 @@ from daimon.adapters.mcp.tools.agent_tool_rules import (
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
@@ -108,6 +109,29 @@ async def test_workspace_admin_sets_lists_and_clears(
 
 
 @pytest.mark.asyncio
+async def test_a_connections_rules_count_with_tool_safety_off_and_others_do_not(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claim 6: set, list and clear tell, rule by rule, whether it counts with the switches off."""
+    tenant, account_id = await _seed(committing_sessionmaker)
+    runtime = _runtime(committing_sessionmaker, tenant)
+    admin = _auth(tenant, account_id, admin=True)
+    assert not (runtime.settings.tool_safety.enabled and runtime.settings.tool_safety.agent_rules)
+
+    assert (await _set(runtime, admin, "shared", _TOOL, "deny"))["active"] is False, "no connection"
+    async with committing_sessionmaker.begin() as session:
+        await create_connection(
+            session, tenant_id=tenant.id, key="remote", name="Remote", sign_in="none",
+            url=_URL, signed_server=None, added_by=account_id,
+        )  # fmt: skip
+    every = await _set(runtime, admin, "shared", "remote/*", "ask")
+    assert every["active"] is True, "a connection's rule counts with the switches off"
+    listed = await _list(runtime, admin, "shared")
+    assert listed["active"] is False and sorted(listed["counting"]) == ["remote/*", _TOOL]  # type: ignore[arg-type]
+    assert (await _clear(runtime, admin, "shared", "remote/*"))["active"] is True
+
+
+@pytest.mark.asyncio
 async def test_agent_credentials_cannot_set_or_clear_even_with_admin_signal(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -138,7 +162,7 @@ async def test_missing_mcp_server_is_refused(
 ) -> None:
     tenant, account_id = await _seed(committing_sessionmaker)
     runtime = _runtime(committing_sessionmaker, tenant)
-    with pytest.raises(ToolError, match="has no connection named"):
+    with pytest.raises(ToolError, match="No connection here is named"):
         await _set(
             runtime, _auth(tenant, account_id, admin=True), "shared", "missing/append_note", "allow"
         )

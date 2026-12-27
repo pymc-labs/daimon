@@ -256,8 +256,10 @@ class GeminiPlan(BaseModel):
         # target carrying MCP must match its representation. Never more than
         # the template allows.
         mcp = target is not None and self.serves_template_mcp(target)
+        # An isolated agent may have none of Daimon's tools here and still run its own.
+        carries = self.template_capabilities == "mcp"
         represented = (
-            represented_source(source, target) if source is not None and (full or mcp) else None
+            represented_source(source, target) if source is not None and (full or carries) else None
         )
         if (
             (
@@ -293,7 +295,7 @@ class GeminiPlan(BaseModel):
                 not full
                 and target.tools != ()
                 and not (
-                    mcp
+                    carries
                     and represented is not None
                     and target.tools == represented.target.tools
                     and all(tool.kind == "builtin" for tool in target.tools or ())
@@ -591,7 +593,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
             raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
 
     mcp_template = plan.template_capabilities == "mcp"
-    from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL
+    from daimon.core.mcp_auth import GEMINI_PINNED_MCP_LABEL, NO_CONFIRMATION_LABEL
     from daimon.core.turn.template_mcp import (
         TemplateMCPCredential,
         needs_turn_credential,
@@ -599,7 +601,11 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         unattended_turn,
     )
 
-    template_mcp = TemplateMCPCredential(request, scope, label=NO_CONFIRMATION_LABEL)
+    template_mcp = TemplateMCPCredential(
+        request,
+        scope,
+        label=NO_CONFIRMATION_LABEL if mcp_template else GEMINI_PINNED_MCP_LABEL,
+    )
 
     def transport(config: ConfigRevision, authorized: Scope) -> GeminiTransportRuntime:
         if config != revision or authorized != scope:
@@ -733,6 +739,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         materialize_root=materialize_root if plan.root_materialization else None,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=template_mcp.finalize if shared is None else None,
+        start_credential_renewal=template_mcp.start_turn if shared is None else None,
         journal=GeminiJournal(
             records,
             request.deps.state_store,

@@ -655,7 +655,6 @@ def channels_router(runtime: WebRuntime) -> APIRouter:
         client = anthropic()
         row = await one_row(runtime, caller, channel_id)
         platform = row.platform
-        public_url = runtime.settings.mcp.public_url
         with channel_refusals():
             result = await set_access(
                 client,
@@ -672,7 +671,7 @@ def channels_router(runtime: WebRuntime) -> APIRouter:
                 copy=body.copy_agent,
                 copy_from=body.copy_from,
                 channel_label=row.name.name if row.name is not None else None,
-                public_url=str(public_url) if public_url is not None else None,
+                settings=runtime.settings,
                 release_agents=body.release_agents,
                 keep_rules=body.keep_rules,
             )

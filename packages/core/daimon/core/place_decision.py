@@ -42,7 +42,6 @@ from daimon.core import spaces
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
-from daimon.core.session_exit import on_engine
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -64,7 +63,7 @@ from daimon.core.stores.access_policy import (
 from daimon.core.stores.audience_facts import StoredChannelFact, list_channel_facts, read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, raw_facts_in
 from daimon.core.stores.identity import list_platform_principals_for_account
-from daimon.core.stores.spaces import RuleScope, RuleValue, rule_rows, space_ids
+from daimon.core.stores.spaces import RuleScope, RuleValue, SpaceIds, rule_rows, space_ids
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -232,6 +231,8 @@ class Placed:
     reason: str
     standing: Literal["member", "guest"] | None = None
     all_readers_internal: bool = False
+    fits: bool = False
+    thread_confirmed: bool = False
     private_coverage: Unknown = Unknown.NOT_COLLECTED
     """Why a private answer would cover more (its history, what is elsewhere): not built yet."""
 
@@ -275,6 +276,41 @@ def rule_for(decision: Placed | Unplaced, tool_key: str) -> Restriction | None:
 def restriction_for(restrictions: tuple[Restriction, ...], tool_key: str) -> Restriction | None:
     key = current_tool_key(tool_key)
     return next((r for r in restrictions if r.tool_key == key), None)
+
+
+def _one_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of the room, for a member of it."""
+    if (
+        isinstance(decision, Placed)
+        and decision.classification == "space"
+        and decision.standing == "member"
+        and len(decision.spaces) == 1
+        and decision.spaces[0].name != spaces.WORKSPACE
+    ):
+        return decision.spaces[0]
+    return None
+
+
+def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of a room that only its members read, for a member of it; None
+    anywhere else."""
+    space = _one_space(decision)
+    return space if isinstance(decision, Placed) and decision.all_readers_internal else None
+
+
+def one_reading_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space that only reads in this room, for a member of it: its guests read
+    the room too, or a routine posts there, which records nothing about a thread. None where
+    the room does not fit the Space, a turn's thread is not confirmed, or it is contained."""
+    space = _one_space(decision)
+    reading = (
+        isinstance(decision, Placed)
+        and not decision.all_readers_internal
+        and decision.fits
+        and (decision.thread_confirmed or decision.caller.entry == "routine")
+        and decision.room_claim != "contained"
+    )
+    return space if reading else None
 
 
 def receiver_restriction(
@@ -329,6 +365,40 @@ async def decide_operation(
         return Unreadable(caller, operation, "snapshot", retryable=True)
 
 
+async def room_space_binding(
+    sessions: async_sessionmaker[AsyncSession],
+    caller: CallPlace,
+    *,
+    clock: Callable[[], datetime],
+) -> str | None:
+    """The Space of the caller's room (`spaces.room_space_name`), whoever asks: `""` when it
+    fits none, None when its facts are unknown or unreadable or Spaces is not On.
+
+    It runs before each post and edit, so it is not a whole place decision: it reads the
+    switch, the server's facts, the policy and the pins, on connections of its own as
+    `decide_operation` does. The hold mode narrows what is read in a room, never its Space."""
+    if not caller.known:
+        return None
+    own = _own_factory(sessions)
+    try:
+        if not await _switch_on(own, caller.tenant_id):
+            return None
+        async with read_only_snapshot(own) as session:
+            if not await spaces_on(session, caller.tenant_id):
+                return None
+            now = clock()
+            raw = await raw_facts_in(session, caller.tenant_id)
+            policy, _ = await load_access_policy_and_revision(session, tenant_id=caller.tenant_id)
+            ids = await space_ids(session, tenant_id=caller.tenant_id)
+        facts = {**_server_facts(raw, policy, now), "audience_hold": "off"}
+        return spaces.room_space_name(
+            facts, caller.spaces_call(None), stored_named_pins=_named_pins(ids)
+        )
+    except Exception as err:  # boundary: any failure leaves the Space unknown, never ""
+        log.warning("place_decision.room_space_unreadable", error_type=type(err).__name__)
+        return None
+
+
 def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
     """`sessions`, or for a factory bound to one connection (a caller's, as tests bind
     theirs) the same factory on that connection's engine: a decision reads on connections of
@@ -336,7 +406,8 @@ def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmak
     bind = sessions.kw.get("bind")
     if not isinstance(bind, AsyncConnection):
         return sessions
-    return on_engine(sessions, bind.engine)
+    options: dict[str, Any] = {**sessions.kw, "bind": bind.engine}
+    return async_sessionmaker(class_=sessions.class_, **options)
 
 
 async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> bool:
@@ -400,6 +471,8 @@ async def _decide_on(
         found.reason,
         standing=found.standing,
         all_readers_internal=found.all_readers_internal,
+        fits=found.fits,
+        thread_confirmed=found.thread_confirmed,
     )
 
 
@@ -439,13 +512,7 @@ async def calculate_place_in(
     tenant_id = caller.tenant_id
     discord = await _asker_discord(session, caller)
     facts: dict[str, Any] = {
-        "now": now.isoformat(),
-        "state": {"complete": False, "fresh_until": None},
-        "rooms": [],
-        "members": [],
-        "roles": {},
-        **(raw.snapshot(now) if raw is not None else {}),
-        "policy": policy.model_dump(mode="json"),
+        **_server_facts(raw, policy, now),
         "audience_hold": mode,
         "room_facts": room_facts,
         "public_threads": public_threads,
@@ -455,10 +522,11 @@ async def calculate_place_in(
         },
     }
     call = caller.spaces_call(discord)
-    found, rules = spaces.decide_with_rules(facts, call)
+    ids = await space_ids(session, tenant_id=tenant_id)
+    found, rules = spaces.decide_with_rules(facts, call, stored_named_pins=_named_pins(ids))
     if rules is None or found.reason == spaces.UNREADABLE:
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
-    workspace = spaces_from(await space_ids(session, tenant_id=tenant_id), policy, on=True)
+    workspace = spaces_from(ids, policy, on=True)
     room = _effective_room(caller)
     place = Place(
         tenant_id,
@@ -472,6 +540,26 @@ async def calculate_place_in(
     else:
         place = place.decided(found)
     return PlaceCalculation(facts, found, rules, workspace, place, room, discord)
+
+
+def _server_facts(
+    raw: StoredRawFacts | None, policy: TenantAccessPolicy, now: datetime
+) -> dict[str, Any]:
+    return {
+        "now": now.isoformat(),
+        "state": {"complete": False, "fresh_until": None},
+        "rooms": [],
+        "members": [],
+        "roles": {},
+        **(raw.snapshot(now) if raw is not None else {}),
+        "policy": policy.model_dump(mode="json"),
+    }
+
+
+def _named_pins(ids: SpaceIds) -> dict[str, str]:
+    """Each pinned room's Space, by the name its row holds."""
+    names = {space_id: name for name, space_id in ids.named.items()}
+    return {room: names[space_id] for room, space_id in ids.pinned.items() if space_id in names}
 
 
 def _effective_room(caller: CallPlace) -> str | None:
@@ -609,5 +697,6 @@ __all__ = [
     "Unreadable",
     "decide_operation",
     "room_facts_for",
+    "room_space_binding",
     "rule_for",
 ]

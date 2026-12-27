@@ -21,13 +21,12 @@ import structlog
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller_proof import REFUSE_UNVERIFIED_PRIVATE_CHAT
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
+from daimon.core.door_approval import REFUSE_SETUP_THREAD
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     DoorAuthority,
     DoorTokenFacts,
-    PersonalKeyFacts,
     SessionCredential,
-    confirm_personal_key_status,
     live_session_token_row,
 )
 from daimon.core.mcp_identity import parse_door_binding
@@ -43,7 +42,6 @@ from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import (
-    McpTokenRow,
     PersonalKeyOwnerFailure,
     PlatformPrincipalRow,
     ReadStamp,
@@ -56,11 +54,9 @@ from daimon.core.stores.external_ids import personal_email
 from daimon.core.stores.identity import (
     PersonalIdentity,
     lock_personal_identity,
-    lock_personal_key_person,
     lock_platform_principal,
-    valid_personal_key_owner,
 )
-from daimon.core.stores.mcp_tokens import lock_personal_cli_key, read_locked_door_token
+from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
@@ -86,7 +82,6 @@ from sqlalchemy.pool import PoolProxiedConnection, StaticPool
 from sqlalchemy.util import greenlet_spawn
 
 if TYPE_CHECKING:
-    from daimon.core.config import Settings
     from daimon.core.door_hosted import HostedCredential
     from daimon.core.personal_access import (
         ConfirmedPersonalScope,
@@ -125,6 +120,11 @@ class ExecutionPin:
     fence: int
     turn_id: str
     acquired_at: datetime
+
+    @property
+    def private(self) -> bool:
+        """A verified private chat's turn. Its message mentions nobody."""
+        return self.thread_id.startswith("dm:")
 
 
 @dataclass(frozen=True)
@@ -242,9 +242,9 @@ class LockedPersonalRead:
     evidence: Callable[
         [PersonalEvidenceRequest], Awaitable[ConfirmedPersonalScope | PersonalEvidenceRefusal]
     ]
-    lock_key: Callable[[Settings, str, PersonalKeyFacts], Awaitable[float]]
-    lock_cli: Callable[[McpTokenRow, datetime, str], Awaitable[float]]
     lock_hub: Callable[[datetime], Awaitable[float]]
+    record: Callable[[Callable[[AsyncSession], Awaitable[None]]], Awaitable[None]]
+    """Write one step under the locks and evidence just confirmed; it commits with them."""
 
 
 class PersonalIdentityChanged(ExecutionRefused):
@@ -440,6 +440,11 @@ async def _hosted_origin(session: AsyncSession, credential: HostedCredential) ->
     return origin
 
 
+def _no_mention(origin: TurnOriginRow) -> str | None:
+    """What a thread that sets up an agent hears, where a mention never counts."""
+    return REFUSE_SETUP_THREAD if origin.is_setup else None
+
+
 def _hosted_invocation(origin: TurnOriginRow) -> None:
     private = origin.thread_id.startswith("dm:")
     if origin.lease_holder is not None and origin.lease_fence is None:
@@ -483,7 +488,7 @@ async def _check_hosted_stamp(
             session, origin_id=origin.id, grant=credential.grant, lease=lease
         )
         if stamp is None or stamp.author_id != credential.asker_user_id:
-            raise ExecutionRefused("invocation")
+            raise ExecutionRefused("invocation", _no_mention(origin))
 
 
 async def lock_hosted_read(
@@ -601,10 +606,20 @@ async def _compare_execution(
             origin.parent_channel_id,
             origin.thread_id,
         )
-        if not message_id or origin.direct_mention_message_id is None:
-            raise ExecutionRefused("invocation")
+        private = thread_id.startswith("dm:")
+        if not message_id or (origin.direct_mention_message_id is None and not private):
+            raise ExecutionRefused("invocation", _no_mention(origin))
+        if private and (
+            origin.direct_mention_message_id is not None
+            or not origin.own_dm_reach
+            or origin.public_thread
+            or origin.platform_channel_id != parent_id
+            or origin.helper_of is not None
+            or origin.helper_key is not None
+        ):
+            raise ExecutionRefused("changed")
         if (
-            origin.direct_mention_message_id != message_id
+            (not private and origin.direct_mention_message_id != message_id)
             or not message_id.strip()
             or not parent_id.strip()
             or not thread_id.strip()
@@ -613,7 +628,7 @@ async def _compare_execution(
             raise ExecutionRefused("invalid")
         holder, fence = origin.lease_holder, origin.lease_fence
         if holder is None and fence is None:
-            raise ExecutionRefused("invocation")
+            raise ExecutionRefused("invocation", _no_mention(origin))
         if holder is None or not holder.strip() or fence is None or fence <= 0:
             raise ExecutionRefused("invalid")
         if pin is not None and (holder, fence) != (pin.holder, pin.fence):
@@ -798,7 +813,8 @@ async def require_write_dispatch(session: AsyncSession, *, pin: ExecutionPin) ->
     )
     if isinstance(origin, str) or (
         origin.id,
-        origin.direct_mention_message_id,
+        # Stop clears a mention in a room and the lease stamp in a private chat.
+        origin.platform_message_id if pin.private else origin.direct_mention_message_id,
         origin.lease_holder,
         origin.lease_fence,
     ) != (pin.origin_id, pin.message_id, pin.holder, pin.fence):
@@ -1566,64 +1582,6 @@ async def locked_personal_read(
             credential_expiry = expiry
             return end
 
-        async def lock_key(settings: Settings, token: str, expected: PersonalKeyFacts) -> float:
-            with operation("unused"):
-                start_credential()
-                owner = expected.owner
-                if (
-                    owner.tenant_id != tenant_id
-                    or owner.account_id != account_id
-                    or owner.principal_id != principal_id
-                    or owner.platform_user_id != platform_user_id
-                    or not valid_personal_key_owner(owner)
-                ):
-                    transaction.refuse_use()
-                db = transaction.original.db
-                if failure := await lock_personal_key_person(db, expected=owner):
-                    raise PersonalIdentityChanged(failure)
-                confirmed = await confirm_personal_key_status(
-                    db,
-                    settings=settings,
-                    token=token,
-                    expected=expected,
-                )
-                if isinstance(confirmed, str):
-                    raise PersonalIdentityChanged(confirmed)
-                if confirmed is None or confirmed.facts != expected:
-                    raise ExecutionRefused("expired")
-                return bind_credential(
-                    confirmed.sampled_at,
-                    confirmed.checked_at,
-                    expected.expires_at,
-                )
-
-        async def lock_cli(
-            expected: McpTokenRow,
-            signed_expiry: datetime,
-            user: str,
-        ) -> float:
-            with operation("unused"):
-                start_credential()
-                if (
-                    expected.tenant_id != tenant_id
-                    or expected.account_id != account_id
-                    or user != platform_user_id
-                ):
-                    transaction.refuse_use()
-                sampled_at = _credential_now()
-                locked = await lock_personal_cli_key(transaction.original.db, jti=expected.jti)
-                if locked is None:
-                    raise ExecutionRefused("expired")
-                row, checked_at = locked
-                if row != expected or row.expires_at is None:
-                    raise ExecutionRefused("expired")
-                if not valid_evidence_timestamp(row.expires_at):
-                    raise ExecutionRefused("unavailable")
-                if not valid_evidence_timestamp(signed_expiry):
-                    raise ExecutionRefused("unavailable")
-                expiry = min(row.expires_at, signed_expiry)
-                return bind_credential(sampled_at, checked_at, expiry)
-
         async def lock_hub(expiry: datetime) -> float:
             with operation("unused"):
                 start_credential()
@@ -1739,13 +1697,18 @@ async def locked_personal_read(
         def snapshot() -> _OwnedContext[PersonalSnapshot]:
             return _OwnedContext(snapshot_body(), _Use(transaction))
 
+        async def record(step: Callable[[AsyncSession], Awaitable[None]]) -> None:
+            with operation("closed"):
+                if confirmed_deadline is None or not evidence_window_live(confirmed_deadline):
+                    transaction.refuse_use()
+                await step(transaction.original.db)
+
         yield LockedPersonalRead(
             lock_identity=lock_identity,
             snapshot=snapshot,
             evidence=evidence,
-            lock_key=lock_key,
-            lock_cli=lock_cli,
             lock_hub=lock_hub,
+            record=record,
         )
         with _execution_errors():
             transaction.check_operation("closed")

@@ -65,6 +65,7 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.stored_rows import mark_flow_completed
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
@@ -580,7 +581,7 @@ async def test_tools_update_leaves_off_a_server_only_another_member_signed_in_to
         expires_at=_NOW + timedelta(minutes=10),
     )
     await flows_store.consume_flow(db_session, state=flow.state, now=_NOW)
-    await flows_store.mark_flow_completed(db_session, state=flow.state, now=_NOW)
+    await mark_flow_completed(db_session, state=flow.state, now=_NOW)
     await db_session.commit()
 
     state = FakeSessionsState(ma=FakeMAState())
@@ -903,14 +904,16 @@ async def test_a_routed_session_keeps_the_router_and_renews_its_record(
 
 
 @pytest.mark.parametrize(
-    ("vault_id", "server_url", "synced"),
+    ("vault_id", "server_url", "shared", "synced"),
     [
-        (None, "https://notion.example/mcp", False),
-        ("vlt_mine", "https://daimon.example/mcp", False),
-        ("vlt_mine", "https://daimon.example/mcp-identity/crm", False),
-        ("vlt_mine", "https://notion.example/mcp", True),
+        (None, "https://notion.example/mcp", False, False),
+        # A shared thread never gets a vault for signed servers, so it is not replaced for one.
+        (None, "https://daimon.example/mcp-identity/crm", True, False),
+        ("vlt_mine", "https://daimon.example/mcp", False, False),
+        ("vlt_mine", "https://daimon.example/mcp-identity/crm", False, False),
+        ("vlt_mine", "https://notion.example/mcp", False, True),
     ],
-    ids=["no-vault", "own-mcp-only", "relay-only", "external-connector"],
+    ids=["no-vault", "shared-no-vault", "own-mcp-only", "relay-only", "external-connector"],
 )
 async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     db_session: AsyncSession,
@@ -918,6 +921,7 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     monkeypatch: pytest.MonkeyPatch,
     vault_id: str | None,
     server_url: str,
+    shared: bool,
     synced: bool,
 ) -> None:
     """A reused session with nothing external to mirror makes no Anthropic vault calls."""
@@ -936,8 +940,9 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     async def sync(*_args: object, **_kwargs: object) -> None:
         calls.append("sync")
 
-    async def refresh(*_args: object, **_kwargs: object) -> None:
+    async def refresh(*_args: object, **_kwargs: object) -> frozenset[str]:
         calls.append("refresh")
+        return frozenset({server_url})
 
     monkeypatch.setattr(session_update_ops, "sync_agent_mcp_credentials", sync)
     monkeypatch.setattr(session_update_ops, "refresh_mounted_mcp_vaults", refresh)
@@ -966,6 +971,7 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
         github_app_id=None,
         github_app_private_key=None,
         now=_NOW,
+        shared_owner=uuid.uuid4() if shared else None,
     )
 
     assert ("sync" in calls) is synced
@@ -1146,3 +1152,106 @@ async def test_remirror_excludes_original_receiver_addresses(
     if mounted:
         (scoped,) = [row for row in rows if row not in ordinary_rows]
         assert scoped.label == receiver_session_token_label(scoped.jti)
+
+
+@pytest.mark.parametrize("extra_path", ["pack-14", "../mcp/connectors/reports"])
+async def test_relay_vault_renews_on_agent_edits(
+    committing_sessionmaker,
+    monkeypatch,
+    extra_path,
+):
+    from daimon.core.config import SignedIdentityServer
+    from daimon.core.door_comparison import relay_scope_clear
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_identity import relay_url
+    from daimon.core.mcp_vault import RELAY_GRANT_METADATA_KEY, RELAY_SESSION_METADATA_KEY
+    from daimon.core.relay_scope import scoped_relay_names
+
+    from .test_session_preparation import _receiver_creation_world
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, management=True, packs=14
+    )
+    settings = deps.settings
+    public_url = str(settings.mcp.public_url)
+    root = create.args[1].agent
+    tenant_id = create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    extra = BetaManagedAgentsMCPServerURLDefinition(
+        name="pack-extra", type="url", url=relay_url(public_url, extra_path)
+    )
+    ordinary = extra_path == "pack-14"
+    if ordinary:
+        settings.mcp_identity.servers.append(
+            SignedIdentityServer(
+                name=extra_path,
+                url="https://service.example/pack-extra",
+                issuer="example",
+                audience=extra_path,
+                channel_scoped=False,
+            )
+        )
+
+    try:
+        created = await create()
+        session_id = created.ma_session_id
+        relay_vault = transport.state.sessions[session_id].vault_ids[0]
+
+        def slots(vault):
+            return {
+                slot["auth"]["mcp_server_url"]: slot["metadata"]
+                for slot in vaults.credentials[vault]
+            }
+
+        original = slots(relay_vault)
+        expiry = datetime.fromisoformat(next(iter(original.values()))["daimon_chat_expires_at"])
+        now = expiry - timedelta(minutes=1 if ordinary else 55)
+
+        async def edit(agent, snapshot):
+            result = await apply_update_ops(
+                deps.anthropic,
+                committing_sessionmaker,
+                ops=(ReplaceToolsAndMcpServers(),),
+                session_id=session_id,
+                recorded=snapshot,
+                agent=agent,
+                tenant_id=tenant_id,
+                agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+                account_id=account_id,
+                mcp=settings.mcp,
+                tool_safety=OPEN_TOOL_SAFETY,
+                fernet=None,
+                github_fallback_pat=None,
+                github_app_id=None,
+                github_app_private_key=None,
+                now=now,
+            )
+            assert isinstance(result, AppliedOps)
+            return result.snapshot
+
+        agent = root.model_copy(update={"mcp_servers": [*root.mcp_servers, extra]})
+        updated = await edit(agent, created.snapshot)
+        after = slots(relay_vault)
+        assert set(after) == {*original, extra.url}
+        for metadata in after.values():
+            assert metadata[RELAY_GRANT_METADATA_KEY] == updated.chat_session_id
+            assert metadata[RELAY_SESSION_METADATA_KEY] == str(created.mapping_id)
+        assert scoped_relay_names(
+            [extra.url], public_url=public_url, unscoped=settings.mcp_identity.unscoped_names
+        ) == (() if ordinary else (extra_path,))
+        assert (
+            relay_scope_clear(settings, updated, agent, transport.state.sessions[session_id])
+            is ordinary
+        )
+
+        sent = [s["url"] for s in transport.updates[-1]["agent"]["mcp_servers"]]
+        assert extra.url in sent
+        if ordinary:
+            for address, prior in original.items():
+                assert after[address]["daimon_chat_jti"] != prior["daimon_chat_jti"]
+            await edit(root, updated)
+            sent = [s["url"] for s in transport.updates[-1]["agent"]["mcp_servers"]]
+            assert extra.url not in sent
+        assert extra.url in slots(relay_vault)
+    finally:
+        await deps.anthropic.close()

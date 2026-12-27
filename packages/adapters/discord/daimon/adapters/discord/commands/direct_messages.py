@@ -32,6 +32,7 @@ from daimon.adapters.discord.checks import (
     is_member_guild_admin,
     member_role_ids,
     require_registered_guild,
+    require_registered_guild_or_dm,
 )
 from daimon.adapters.discord.commands.cold_dm_views import ServerSelector, ServerSwitch
 from daimon.adapters.discord.context import (
@@ -104,17 +105,19 @@ from daimon.core.stores.direct_messages import (
     get_conversation,
     get_dm_agent_name,
 )
-from daimon.core.stores.domain import Role, TenantRow
+from daimon.core.stores.domain import Role, TaskContinuationRow, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
 from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import get_live_thread_session, record_model_marks
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied
+from daimon.core.turn.notices import ai_service_copy
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.shown_model import shown_model
 from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.workspace_settings import set_dms
+from mux.errors import MuxError
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -140,6 +143,7 @@ _ACCESS_DENIALS: frozenset[AdmissionDenialReason] = frozenset(
 )
 _DM_FAILURES = (
     DaimonError,
+    MuxError,
     MAResolverMissError,
     discord.HTTPException,
     anthropic.APIError,
@@ -164,12 +168,16 @@ opened, access refused it, or it failed."""
 
 @dataclass(frozen=True)
 class _DmRequest:
-    """An explicit switch retains only its route and requester, never an old prompt."""
+    """An explicit switch retains only its route and requester, never an old prompt.
 
-    id: int
+    `continues` is the queued work a turn no message asked for carries on, with its key as
+    `id`."""
+
+    id: int | uuid.UUID
     author: discord.User | discord.Member
     channel: discord.DMChannel
     content: str = ""
+    continues: TaskContinuationRow | None = None
 
 
 def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachment]:
@@ -201,6 +209,8 @@ def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
         return admission_refusal_message(
             exc.reason, settings, in_dm=True, cause=exc.cause, provider=exc.provider
         )
+    if (service := ai_service_copy(exc)) is not None:
+        return "\n\n".join(service)
     return str(exc) if isinstance(exc, DaimonError) else fallback
 
 
@@ -950,10 +960,27 @@ class DirectMessageCog(commands.Cog):
                 await self._turn(request, conversation, ())
         return "started"
 
+    async def go_on(
+        self, row: TaskContinuationRow, conversation: DirectMessageRow, seed: str
+    ) -> None:
+        """Go on with queued work of `conversation`'s person, as its next turn."""
+        user_id = int(conversation.external_user_id)
+        user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+        channel = await user.create_dm()
+        request = _DmRequest(row.idempotency_key, user, channel, seed, continues=row)
+        with self.bot.runtime.turn_deps.running_turns.track():
+            async with self._lock((user.id, channel.id)):
+                current = await self._conversation(request)
+                if current is None or current.scope_id != conversation.scope_id:
+                    self._suppress(request, "conversation_moved")
+                    return
+                await self._turn(request, current, ())
+
     @app_commands.command(name="new", description=DESCRIPTIONS["new"])
     # Listed in servers too, for threads where `thread_new` is on; elsewhere in a
     # server the handler refuses it.
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
+    @require_registered_guild_or_dm
     async def new(self, interaction: discord.Interaction[commands.Bot]) -> None:
         channel = interaction.channel
         if isinstance(channel, discord.Thread) and await self._fresh_thread(interaction, channel):
@@ -1333,7 +1360,12 @@ class DirectMessageCog(commands.Cog):
 
                             async def answer(group: list[discord.Message]) -> None:
                                 nonlocal scope_id
-                                answered_scope = await self._answer(group, scope_id, tenant_id)
+                                answered_scope = await self._answer(
+                                    group,
+                                    scope_id,
+                                    tenant_id,
+                                    on_interrupted=partial(burst.discard_started, group),
+                                )
                                 if pending is None:
                                     scope_id = answered_scope
 
@@ -1353,9 +1385,9 @@ class DirectMessageCog(commands.Cog):
                     )
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
-                if await self._bursts.end(burst_key, burst):
+                if left := await self._bursts.end(burst_key, burst):
                     await self._tell_dropped(
-                        message,
+                        left[0],
                         reason="burst_interrupted",
                         tenant_id=found.tenant_id if found is not None else None,
                         notice=pending.drop_notice if pending is not None else _DROPPED_NOTICE,
@@ -1415,12 +1447,19 @@ class DirectMessageCog(commands.Cog):
                 await message.remove_reaction(_SEEN_REACTION, self.bot.user)
 
     async def _answer(
-        self, group: list[discord.Message], scope_id: str | None, tenant_id: uuid.UUID
+        self,
+        group: list[discord.Message],
+        scope_id: str | None,
+        tenant_id: uuid.UUID,
+        *,
+        on_interrupted: Callable[[], None],
     ) -> str | None:
         """One turn for `group`, sent into `scope_id`; the conversation the next one goes to."""
         first = group[0]
         try:
-            return await self._reply(first, expected_scope_id=scope_id, batch=tuple(group))
+            return await self._reply(
+                first, expected_scope_id=scope_id, batch=tuple(group), on_interrupted=on_interrupted
+            )
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.reply_failed",
@@ -1663,6 +1702,7 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None,
         batch: tuple[discord.Message, ...],
+        on_interrupted: Callable[[], None],
     ) -> str | None:
         """Answer the held `batch` `message` opens, in one turn, in `expected_scope_id`.
 
@@ -1678,7 +1718,7 @@ class DirectMessageCog(commands.Cog):
                 tenant_id=conversation.tenant_id if conversation is not None else None,
             )
             return None if conversation is None else conversation.scope_id
-        await self._turn(message, conversation, batch)
+        await self._turn(message, conversation, batch, on_interrupted=on_interrupted)
         return conversation.scope_id
 
     async def _turn(
@@ -1686,6 +1726,8 @@ class DirectMessageCog(commands.Cog):
         message: discord.Message | _DmRequest,
         conversation: DirectMessageRow,
         batch: tuple[discord.Message, ...],
+        *,
+        on_interrupted: Callable[[], None] | None = None,
     ) -> None:
         assert isinstance(message.channel, discord.DMChannel), "a DM turn runs in a DM"
         runtime = self.bot.runtime
@@ -1836,8 +1878,12 @@ class DirectMessageCog(commands.Cog):
                             account_id=admission.account_id,
                             admission=admission,
                         ),
+                        approval_host_for=lambda _claimed, channel=message.channel: (
+                            self.bot.write_host(channel)
+                        ),
                         card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
                         platform_channel_id=str(message.channel.id),
+                        continues=(message.continues if isinstance(message, _DmRequest) else None),
                     )
             finally:
                 ticket.release()
@@ -1877,6 +1923,18 @@ class DirectMessageCog(commands.Cog):
                     )
             if reply is not None:
                 self._deliver_files(message, reply, cards[-1] if cards else None)
+        except asyncio.CancelledError:
+            if runtime.turn_deps.running_turns.is_drain_cancel():
+                card = cards[-1] if cards else None
+                if card is not None and (card.message_ref is not None or card.ended):
+                    if on_interrupted is not None:
+                        on_interrupted()
+                    card.close_after_restart()
+                elif on_interrupted is None:
+                    await self._tell_dropped(
+                        message, reason="burst_interrupted", tenant_id=conversation.tenant_id
+                    )
+            raise
         except _DM_FAILURES as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 current = cards[-1] if cards else None

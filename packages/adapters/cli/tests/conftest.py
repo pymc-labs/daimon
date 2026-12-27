@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from daimon.testing.db import (  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    committing_sessionmaker,
     db_clean,
     db_engine,
     db_nullpool_engine,
@@ -34,6 +35,17 @@ def _reset_structlog_config() -> Iterator[None]:
     structlog.reset_defaults()
     yield
     structlog.reset_defaults()
+
+
+@pytest.fixture(autouse=True)
+def _plain_command_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Print as to a file, also on GitHub Actions.
+
+    There, Typer takes the output for a terminal, and with `TERM=dumb` Rich then ignores
+    `COLUMNS` and wraps at 80. Typer reads this once, at import, so it also hung on test order.
+    """
+    monkeypatch.setattr("typer.rich_utils.FORCE_TERMINAL", False)
+    monkeypatch.setattr("typer.rich_utils.MAX_WIDTH", None)
 
 
 @pytest_asyncio.fixture

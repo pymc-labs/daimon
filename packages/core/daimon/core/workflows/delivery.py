@@ -80,6 +80,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import people
 from daimon.core.workflows.engine import (
@@ -1240,7 +1241,8 @@ async def post_text(
     """The post's words with its mentions first, then `lines` (`PostFiles.lines`), every
     mention rule, the run link and, unless it is the owner's notice, the line naming the
     workflow."""
-    words = "\n\n".join(p for p in (str(post.row.payload.get("text") or ""), *lines) if p)
+    answer = display_reply_links(str(post.row.payload.get("text") or ""))
+    words = "\n\n".join(p for p in (answer, *lines) if p)
     if tags := await _mention_tags(sm, post.row, platform):
         # An ask's words open with its `## title`, which must start a line.
         gap = "\n" if post.row.kind == "ask" else " "

@@ -28,7 +28,7 @@ from daimon.core.output_delivery import (
     NoticedFiles,
     OutputPostingUnavailable,
     SkippedFile,
-    render_oversize_notice,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
@@ -269,7 +269,7 @@ def _build_skip_notice(
             channel=channel_id,
             thread_ts=thread_ts,
             attachments=notice_attachments(
-                render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=pending)
+                render_skip_notice(skipped, max_bytes=max_bytes, for_whom=pending)
             ),
         )
         if mention is not None:

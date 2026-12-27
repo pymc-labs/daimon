@@ -32,6 +32,7 @@ from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_titles import refusal_tool_name
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -113,9 +114,8 @@ async def tool_rule_refusal(
             tenant=_prefix(identity.tenant_id),
             error=type(err).__name__,
         )
-        return (
-            f"Refused: could not check this agent's tool rules for {tool_name}. Nothing was done."
-        )
+        name = refusal_tool_name(key, bare_fallback=True)
+        return f"Refused: could not check this agent's tool rules for {name}. Nothing was done."
     wildcard = False
     for row in rows:
         # Rows hold the agent's own daimon-mcp entry URL. A server that merely
@@ -192,7 +192,8 @@ def _denied(identity: AuthIdentity, key: str, agent: uuid.UUID, *, wildcard: boo
     )
     if wildcard:
         return "Refused: this agent's tool rules deny all Daimon tools. Nothing was done."
-    return f"Refused: this agent's tool rule denies {key.partition('/')[2]}. Nothing was done."
+    name = refusal_tool_name(key, bare_fallback=True)
+    return f"Refused: this agent's tool rule denies {name}. Nothing was done."
 
 
 def _prefix(tenant_id: uuid.UUID) -> str:

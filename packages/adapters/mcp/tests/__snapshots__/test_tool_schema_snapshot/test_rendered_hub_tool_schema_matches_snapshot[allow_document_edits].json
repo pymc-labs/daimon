@@ -1,0 +1,25 @@
+{
+  "description": [
+    "Let Daimon read the outline of and edit one Google file for 30 minutes, from the",
+    "conversation that asked.",
+    "",
+    "Pass ``change`` and ``request`` exactly as Daimon gave them. Only for a file the person",
+    "said yes to."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "change": {
+        "type": "string"
+      },
+      "request": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "change",
+      "request"
+    ],
+    "type": "object"
+  }
+}

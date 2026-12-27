@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import re
 import uuid
@@ -26,6 +27,7 @@ from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationAnswer,
     ConfirmationPrompt,
+    ConnectionCard,
     ToolRuleCardReference,
     prompt_for_tool_call,
 )
@@ -34,6 +36,7 @@ from daimon.core.native_admins import GroupMembersCache
 from daimon.core.posted_controls.confirmation import (
     EXPIRED_MESSAGE,
     NO_LONGER_PENDING_MESSAGE,
+    NOT_READY_MESSAGE,
     NOT_YOURS_MESSAGE,
     ConfirmationCardState,
     build_confirmation_card,
@@ -64,6 +67,7 @@ from .conftest import (
     ENTRA_TENANT_ID,
     OTHER_AAD_OBJECT_ID,
     SERVICE_URL,
+    THREAD_ID,
     USER_NAME,
     FakeSender,
     TeamsApiFake,
@@ -144,6 +148,40 @@ def test_details_use_a_bounded_number_of_blocks_and_keep_every_line() -> None:
     assert "\n".join(texts).split("\n") == list(lines), "every line, in order"
 
 
+@pytest.mark.parametrize("conversation", [CONVERSATION_ID, THREAD_ID], ids=["own chat", "channel"])
+@pytest.mark.parametrize(
+    ("tool", "arguments", "values"),
+    [
+        ("use_my_connections", {"connection": "Tracker"}, False),
+        ("make_change", {"connection": "Tracker", "arguments": {"title": "Late"}}, True),
+    ],
+)
+async def test_a_connection_card_is_drawn_as_the_other_approval_cards_are(
+    tool: str, arguments: dict[str, Any], values: bool, conversation: str
+) -> None:
+    title, note = "Let Helper use Tracker here?", "It uses your own sign-in until tomorrow."
+    card = ConnectionCard(title=title, note=note, denied="Not allowed", values=values)
+    call = ToolCall(tool_use_id="tu_c", server_name="daimon-mcp", tool_name=tool, input=arguments)
+    prompt = prompt_for_tool_call(
+        call, requester_platform_user_id=AAD_OBJECT_ID, now=datetime.now(UTC), connection_card=card
+    )
+    sender = FakeSender()
+    hook = TeamsConfirmationCards(sender).hook(
+        conversation_id=conversation, service_url=SERVICE_URL
+    )
+    waiting = asyncio.create_task(hook(prompt))
+    while not sender.sent:
+        await asyncio.sleep(0)
+    assert sender.sent[0][0] == conversation
+    [box] = json.loads(_json(sender, 0))["attachments"][0]["content"]["body"]
+    heading, says = (item["inlines"][0]["text"] for item in box["items"][:2])
+    assert heading == title and says.startswith(note)
+    assert ("Late" in says) is values, "a change shows its own values"
+    waiting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiting
+
+
 async def _post(
     cards: TeamsConfirmationCards, sender: FakeSender
 ) -> tuple[asyncio.Task[ConfirmationAnswer], str]:
@@ -188,6 +226,58 @@ async def test_only_the_requesters_click_answers_and_replaces_the_card(
     assert headline in body, "the card shows the answer"
     assert f"by {USER_NAME}" in body, "an answer names who"
     assert "Action.Execute" not in body, "an answered card has no live buttons"
+
+
+@dataclasses.dataclass
+class _HeldSender(FakeSender):
+    """The card is on screen (recorded) while Teams' answer to the send is still on its way."""
+
+    release: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def send(self, conversation_id: str, activity: Any, *, service_url: str | None) -> Any:
+        sent = await super().send(conversation_id, activity, service_url=service_url)
+        if len(self.sent) == 1:
+            await self.release.wait()
+        return sent
+
+
+async def _posting_held(cards: TeamsConfirmationCards, sender: _HeldSender) -> tuple[Any, str]:
+    waiting = asyncio.create_task(
+        cards.hook(conversation_id=CONVERSATION_ID, service_url=SERVICE_URL)(_prompt())
+    )
+    while not sender.sent:
+        await asyncio.sleep(0)
+    token = re.search(r'"token":"([^"]+)"', _json(sender, 0))
+    assert token is not None
+    return waiting, token.group(1)
+
+
+async def test_a_press_before_teams_has_answered_the_send_is_the_answer() -> None:
+    sender = _HeldSender()
+    cards = TeamsConfirmationCards(sender)
+    waiting, token = await _posting_held(cards, sender)
+    press = asyncio.create_task(cards.on_action(_click(token, "approve", AAD_OBJECT_ID)))
+    await asyncio.sleep(0.02)
+    assert not press.done(), "the press waits for the card"
+    sender.release.set()
+    answered = await asyncio.wait_for(press, 1)
+    assert answered.value == "Approved"
+    result = await asyncio.wait_for(waiting, 1)
+    assert (result.answer if isinstance(result, ApprovedConfirmation) else result) == "approved"
+
+
+async def test_a_press_that_outwaits_a_slow_teams_send_says_to_press_again() -> None:
+    sender = _HeldSender()
+    cards = TeamsConfirmationCards(sender, post_wait_s=0.05)
+    waiting, token = await _posting_held(cards, sender)
+    early = await cards.on_action(_click(token, "approve", AAD_OBJECT_ID))
+    assert early.value == NOT_READY_MESSAGE and not waiting.done()
+    sender.release.set()
+    await asyncio.sleep(0)
+    again = await cards.on_action(_click(token, "approve", AAD_OBJECT_ID))
+    assert again.value == "Approved", "the card stays usable"
+    result = await asyncio.wait_for(waiting, 1)
+    assert (result.answer if isinstance(result, ApprovedConfirmation) else result) == "approved"
 
 
 @pytest.mark.parametrize(

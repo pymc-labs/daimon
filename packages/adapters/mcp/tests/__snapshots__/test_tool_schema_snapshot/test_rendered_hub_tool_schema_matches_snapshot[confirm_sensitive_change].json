@@ -1,0 +1,37 @@
+{
+  "description": [
+    "Make one change that gives others access, publishes, or reaches other people (Google",
+    "Drive sharing, Google Calendar events with guests, LinkedIn posts, HubSpot records) that a",
+    "Daimon prepared.",
+    "",
+    "Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a",
+    "change the person confirmed."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "change": {
+        "type": "string"
+      },
+      "details": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "request": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "change",
+      "request"
+    ],
+    "type": "object"
+  }
+}

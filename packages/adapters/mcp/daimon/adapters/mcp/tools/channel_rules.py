@@ -36,7 +36,12 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.authz import Action
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
-from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule, set_channel_rule
+from daimon.core.channel_rules import (
+    ChannelRuleRefused,
+    rule_failure_message,
+    set_agent_rule,
+    set_channel_rule,
+)
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.github_connect_cards import repos_come_too_line
@@ -121,7 +126,7 @@ async def _channel_label(runtime: McpRuntime, auth: AuthIdentity, channel_id: st
 def _refused(exc: DaimonError, action: Action) -> ToolError:
     if isinstance(exc, ChannelRuleRefused) and exc.reason in ("admin_required", "sealed_channel"):
         record_authz_denial(action, exc.reason)
-    return ToolError(f"{exc} Nothing was changed. Tell the caller.")
+    return ToolError(f"{rule_failure_message(exc)} Tell the caller.")
 
 
 async def _set_channel_rule_impl(
@@ -139,7 +144,6 @@ async def _set_channel_rule_impl(
     if readers is None and writers is None and not release_agents:
         raise ToolError("Pass readers, writers or release_agents. Nothing was changed.")
     label = await _channel_label(runtime, auth, channel) if copy_from is not None else None
-    public_url = runtime.settings.mcp.public_url
 
     async def start_copy(
         source_name: str, source_ma_agent_id: str, copy_name: str, copy_ma_agent_id: str
@@ -163,7 +167,6 @@ async def _set_channel_rule_impl(
             carry=carry,
             copy_name=copy_name,
             copy_ma_agent_id=copy_ma_agent_id,
-            archive_on_failure=False,
         )
 
     try:
@@ -181,7 +184,7 @@ async def _set_channel_rule_impl(
             copy=copy_from is not None,
             copy_from=copy_from,
             channel_label=label,
-            public_url=str(public_url) if public_url is not None else None,
+            settings=runtime.settings,
             release_agents=release_agents,
             start_copy=start_copy,
         )
@@ -299,11 +302,12 @@ def register_channel_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Set who can read a channel and who can post there. Requires an
         admin. Leave one out to keep it.
 
-        ``readers``: ``any``; ``inside``, only turns in this channel read its messages
-        and conversations; or ``own``, which also keeps it to its own agents: only they
-        run and show there, and they run and show nowhere else. ``writers``: ``any``;
-        ``own`` (only with readers ``own``); or ``none``, nothing posts there, daimon
-        included.
+        ``readers``: ``any``; ``inside``, Daimon repeats this channel only inside it,
+        and where the platform has them, in a private chat to a person who can open it
+        (the result says whether this one does); or ``own``,
+        which also keeps it to its own agents: only they run and show there, and they
+        run and show nowhere else. ``writers``: ``any``; ``own`` (only with readers
+        ``own``); or ``none``, nothing posts there, daimon included.
 
         To isolate a channel so nothing leaks in or out, set readers and writers
         ``own``. Its default agent becomes its own agent, by an agent rule naming the

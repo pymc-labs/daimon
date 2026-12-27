@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -713,6 +714,9 @@ async def test_dated_primary_price_settles_cached_and_thought_tokens_once(tmp_pa
     config["providers"]["gemini"]["models"] = json.loads(example.read_text())["providers"][
         "gemini"
     ]["models"]
+    # The example's price window ends on a fixed day; the guard compares it with today.
+    price = config["providers"]["gemini"]["models"][LIVE_MODEL]
+    price["effective_until"] = (datetime.now(UTC).date() + timedelta(days=30)).isoformat()
     guard.config_path.write_text(json.dumps(config))
     source = FakeTransport()
     value = native()

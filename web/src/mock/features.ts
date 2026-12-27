@@ -3,6 +3,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { FeaturesDoc, FeatureSchema, FeatureView, Tier } from "@/modules/features/types"
 import { wait } from "./util"
+import { connectionsMode, me } from "./world"
 
 const ON_OFF = [{ value: "on", label: "On" }, { value: "off", label: "Off" }]
 const ALL: Tier[] = ["deployment", "workspace", "agent", "channel", "thread"]
@@ -24,6 +25,10 @@ const SCHEMA = [
   schema("direct_messages", "Direct messages", ["deployment", "workspace", "agent"]), schema("tool.bash", "Built-in tool: bash"), schema("cost_footer", "Cost footer"),
   schema("platform_skills", "Platform skills", ALL, "on", SKILLS), schema("agent_skills", "Agent skills", ALL, "on", SKILLS), schema("channel_skills", "Channel skills", ALL, "on", SKILLS),
   schema("artifacts", "Artifacts", ALL, "off", { category: "capabilities", categoryName: "Capabilities", values: DYNAMIC }),
+  schema("agent_connections", "Connections for this agent", ["agent"], "ask", {
+    category: "capabilities", categoryName: "Capabilities", platforms: ["discord"],
+    values: [{ value: "on", label: "On" }, { value: "ask", label: "Ask first" }, { value: "off", label: "Blocked" }],
+  }),
   schema("monitor_direct_messages", "Monitor direct messages", KEPT, "off", GUARDRAILS), schema("monitor_mcp", "Monitor coding tools", KEPT, "off", GUARDRAILS),
 ]
 /** Locked at the workspace, so every level below reads it as locked; `value` is what the lock holds. */
@@ -46,6 +51,8 @@ const SEEDED: [string, string, string][] = [
 for (const [agent, key, value] of SEEDED) own.set(`${agent}//|agent|${key}`, value)
 /** Whether a monitoring key is on for an agent, as the features set it. */
 export const monitoringOn = (agent: string, key: "monitor_direct_messages" | "monitor_mcp") => (own.get(`${agent}//|agent|${key}`) ?? "off") === "on"
+/** Who may pick a value only a server admin may. */
+const serverAdmin = () => !!me()?.capabilities.includes("workspace.manage")
 const place = (url: URL) => ["agent", "channel", "thread"].map((k) => url.searchParams.get(k) ?? "").join("/")
 /** The workspace tier is set once for the whole workspace; the others per place. */
 const at = (url: URL, tier: Tier) => (tier === "workspace" ? "//" : place(url))
@@ -61,7 +68,7 @@ function viewOf(url: URL, s: FeatureSchema): FeatureView {
   const locked = tiers.find((t) => t.locked)
   const set = locked ?? [...tiers].reverse().find((t) => t.value !== "default")
   const value = set?.value ?? s.default
-  const unavailable = s.key === "tool.bash" && url.searchParams.get("channel") === NO_SANDBOX ? REASON : s.key === "support_escalation" && flag() === "unmet" ? "Pick a support channel." : null
+  const unavailable = s.key === "agent_connections" && connectionsMode() === "off" ? "Connections are off. Ask a server admin." : s.key === "tool.bash" && url.searchParams.get("channel") === NO_SANDBOX ? REASON : s.key === "support_escalation" && flag() === "unmet" ? "Pick a support channel." : null
   // An unmet requirement resolves to off, as the server does.
   const shown = unavailable && s.key === "support_escalation" ? "off" : value
   // Dynamic on an agent whose model provider can't load skills on demand runs as On, as the server reports it.
@@ -88,7 +95,7 @@ export const featuresHandlers: HttpHandler[] = [
   http.get("/api/features", async ({ request }) => {
     await wait()
     const url = new URL(request.url)
-    return HttpResponse.json<FeaturesDoc>({ platform: "discord", features: SCHEMA.map((s) => viewOf(url, s)) })
+    return HttpResponse.json<FeaturesDoc>({ platform: "discord", features: SCHEMA.map((s) => viewOf(url, s)), server_admin: serverAdmin() })
   }),
   http.put("/api/features", async ({ request }) => {
     await wait()
@@ -96,6 +103,9 @@ export const featuresHandlers: HttpHandler[] = [
     const b = (await request.json()) as { key: string; tier: Tier; value: string; locked?: boolean }
     const s = SCHEMA.find((x) => x.key === b.key)
     if (!s) return HttpResponse.json({ detail: "No such feature." }, { status: 404 })
+    if (b.key === "agent_connections" && b.value === "on" && !serverAdmin()) {
+      return HttpResponse.json({ detail: "Only a server admin can set Connections for this agent to On. Ask a server admin." }, { status: 403 })
+    }
     if (b.tier === "workspace" && (b.locked || locks.has(b.key))) {
       if (b.locked) locks.set(b.key, b.value)
       else locks.delete(b.key)

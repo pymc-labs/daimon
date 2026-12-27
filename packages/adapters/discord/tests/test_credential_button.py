@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -19,9 +18,7 @@ from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
-    McpCredentialModal,
 )
-from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     build_button_label,
@@ -41,15 +38,11 @@ from daimon.core.posted_controls import (
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.credential_requests import (
     create_credential_request,
-    peek_credential_request,
 )
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.turn_fakes import deps_for
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic, list_response
-from pydantic import SecretStr
-from sqlalchemy import text
+from mux.testing.drivers.anthropic.ma import list_response
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -162,9 +155,8 @@ def _match(token: str) -> Any:
 def _row(
     *,
     token: str,
-    kind: Literal["env", "env_file", "mcp", "repo"] = "env",
+    kind: Literal["env", "env_file", "mcp", "mcp_oauth", "watch_credential", "repo"] = "env",
     target: str = "OPENAI_API_KEY",
-    mcp_server_url: str | None = None,
     requester_platform_user_id: str = _REQUESTER_ID,
     target_name: str | None = None,
     responder_name: str | None = None,
@@ -190,7 +182,7 @@ def _row(
         agent_id=agent_id or uuid.uuid4(),
         account_id=account_id or uuid.uuid4(),
         target=target,
-        mcp_server_url=mcp_server_url,
+        mcp_server_url=None,
         requester_platform_user_id=requester_platform_user_id,
         channel_id="333" if with_card else "chan-1",
         platform="discord" if with_card else None,
@@ -264,9 +256,8 @@ async def _seed_repo_row(
 async def _seed_request(
     db_session_factory: async_sessionmaker[AsyncSession],
     *,
-    kind: Literal["env", "mcp"] = "env",
+    kind: Literal["env"] = "env",
     target: str = "OPENAI_API_KEY",
-    mcp_server_url: str | None = None,
     requester_platform_user_id: str = _REQUESTER_ID,
 ) -> str:
     """Seed a real credential_requests row and return its token."""
@@ -281,7 +272,7 @@ async def _seed_request(
             agent_id=uuid.uuid4(),
             account_id=uuid.uuid4(),
             target=target,
-            mcp_server_url=mcp_server_url,
+            mcp_server_url=None,
             requester_platform_user_id=requester_platform_user_id,
             channel_id="chan-1",
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
@@ -480,23 +471,6 @@ async def test_callback_dispatches_env_file_modal_for_env_file_kind() -> None:
     )
 
 
-async def test_callback_dispatches_mcp_modal_for_mcp_kind() -> None:
-    row = _row(
-        token="mcpcallback1234567890123",
-        kind="mcp",
-        mcp_server_url="https://ext.example.com/mcp",
-    )
-    item = CredentialRequestButton(token=row.token, label="Add credential", request_row=row)
-    bot = _fake_bot(MagicMock())
-    interaction = _interaction(user_id=_REQUESTER_ID, client=bot)
-
-    await item.callback(interaction)
-
-    interaction.response.send_modal.assert_awaited_once()
-    sent_modal = interaction.response.send_modal.call_args.args[0]
-    assert isinstance(sent_modal, McpCredentialModal), "mcp-kind rows must open McpCredentialModal"
-
-
 # --- callback (repo kind) ----------------------------------------------------
 
 
@@ -513,16 +487,25 @@ def test_custom_id_that_does_not_fullmatch_template_never_dispatches() -> None:
     )
 
 
-async def test_expired_click_flips_the_card() -> None:
+@pytest.mark.parametrize(
+    ("kind", "age"),
+    [("env", -1), ("mcp", 30), ("mcp_oauth", 30), ("watch_credential", 30)],
+    ids=["expired", "old token form", "old sign-in", "old watch form"],
+)
+async def test_expired_click_flips_the_card(
+    kind: Literal["env", "mcp", "mcp_oauth", "watch_credential"], age: int
+) -> None:
     """The one person who could have used this card is the one who can retire it.
 
     Nothing sweeps expiries, so a card goes stale in the channel with its
     button still showing. The late click is the event that can still correct
-    it, and the clicker's own refusal must not wait on that edit.
+    it, and the clicker's own refusal must not wait on that edit. A card of a
+    kind no longer asked for, posted before the release, answers the same.
     """
     row = _row(
         token="expiredcard1234567890",
-        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        kind=kind,
+        expires_at=datetime.now(UTC) + timedelta(minutes=age),
         target_name="research-bot",
         responder_name="Daimon",
         with_card=True,
@@ -541,7 +524,8 @@ async def test_expired_click_flips_the_card() -> None:
     edit.assert_awaited_once()
     card = _card_text(edit.call_args.kwargs["view"])
     assert EXPIRED_HEADLINE in card, "the card must now say the form expired"
-    assert "research-bot" in card, "and name the agent, so the way back is on the card too"
+    named = "OPENAI_API_KEY" if kind == "watch_credential" else "research-bot"
+    assert named in card, "and name what it was for, so the way back is on the card too"
     refusal = "\n".join(
         component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
     )
@@ -574,143 +558,3 @@ async def test_wrong_requester_click_does_not_edit() -> None:
         )
         == WRONG_REQUESTER_MESSAGE
     ), "the wrong clicker is told whose request this is, and changes nothing"
-
-
-# --- callback (mcp_oauth kind): a private sign-in link, no modal ------------------
-
-
-@pytest.mark.parametrize("reserved", [False, True])
-async def test_callback_mcp_oauth_kind_spends_the_request_and_sends_a_private_sign_in_link(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    reserved: bool,
-) -> None:
-    """The OAuth card's click opens no modal: the request is spent atomically,
-    a flow row is minted and only the requester gets the start link."""
-    from daimon.core.stores import mcp_oauth_flows as flows_store
-    from daimon.testing.crypto import make_fernet
-
-    token = mint_request_token()
-    async with db_session_factory() as session, session.begin():
-        tenant = await make_tenant(session, platform="discord", workspace_id=f"guild-{token[:8]}")
-        row = await create_credential_request(
-            session,
-            token=token,
-            kind="mcp_oauth",
-            tenant_id=tenant.id,
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_test"),
-            account_id=uuid.uuid4(),
-            target="notion",
-            mcp_server_url="https://mcp.notion.com/mcp",
-            requester_platform_user_id=_REQUESTER_ID,
-            channel_id="chan-1",
-            expires_at=datetime.now(UTC) + timedelta(minutes=30),
-            idempotency_key=uuid.uuid4(),
-            target_ma_agent_id="ag_test",
-            target_name="daimon",
-            requested_work=None,
-        )
-    agents = [ma_agent(id="ag_test", name="daimon", tenant_id=tenant.id).model_dump(mode="json")]
-    runtime = SimpleNamespace(
-        anthropic=build_fake_anthropic(lambda _r: list_response(agents)),
-        sessionmaker=db_session_factory,
-        settings=SimpleNamespace(
-            mcp=SimpleNamespace(app_root_url="https://d.example", jwt_secret=SecretStr("s" * 32)),
-            mcp_identity=McpIdentitySettings(
-                servers=[
-                    DoorServer(
-                        name="notion",
-                        url="https://mcp.notion.com/mcp",
-                        issuer="daimon",
-                        audience="notion",
-                        workspaces=["discord:1"],
-                        door={"tools": []},
-                    )
-                ]
-                if reserved
-                else []
-            ),
-        ),
-        turn_deps=replace(deps_for(None, None), fernet=make_fernet()),
-    )
-    bot = SimpleNamespace(runtime=runtime)
-    interaction = _interaction(user_id=_REQUESTER_ID, client=bot)
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock()
-    item = CredentialRequestButton(token=token, label="Connect", request_row=row)
-
-    await item.callback(interaction)
-
-    interaction.response.send_modal.assert_not_awaited()
-    interaction.followup.send.assert_awaited_once()
-    kwargs = interaction.followup.send.call_args.kwargs
-    assert kwargs["ephemeral"] is True, "the link is for the requester alone"
-    view = kwargs["view"]
-    if reserved:
-        assert "This connection isn’t ready yet. Nothing was changed." in "\n".join(
-            component_text(view.to_components())
-        )
-        async with db_session_factory() as session:
-            spent = await peek_credential_request(session, token=token)
-            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
-        assert spent is not None and spent.used_at is None
-        assert flows == 0
-        return
-    button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
-    assert button.url is not None and button.url.startswith(
-        "https://d.example/oauth/mcp/start?state="
-    )
-    state = button.url.rsplit("state=", 1)[1]
-    async with db_session_factory() as session:
-        flow = await flows_store.get_flow(session, state=state)
-        spent = await peek_credential_request(session, token=token)
-    assert flow is not None and flow.request_token == token, "the link points at a minted flow"
-    assert spent is not None and spent.used_at is not None, "the request is spent on the click"
-
-
-async def test_callback_mcp_oauth_kind_refuses_the_click_when_the_deployment_has_no_crypto_keys(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """The sign-in routes only mount with crypto keys; without them the click must
-    not spend the request on a link to nowhere."""
-    token = mint_request_token()
-    async with db_session_factory() as session, session.begin():
-        tenant = await make_tenant(session, platform="discord", workspace_id=f"guild-{token[:8]}")
-        row = await create_credential_request(
-            session,
-            token=token,
-            kind="mcp_oauth",
-            tenant_id=tenant.id,
-            agent_id=uuid.uuid4(),
-            account_id=uuid.uuid4(),
-            target="notion",
-            mcp_server_url="https://mcp.notion.com/mcp",
-            requester_platform_user_id=_REQUESTER_ID,
-            channel_id="chan-1",
-            expires_at=datetime.now(UTC) + timedelta(minutes=30),
-            idempotency_key=uuid.uuid4(),
-            target_ma_agent_id="ag_test",
-            target_name="daimon",
-            requested_work=None,
-        )
-    runtime = SimpleNamespace(
-        sessionmaker=db_session_factory,
-        settings=SimpleNamespace(
-            mcp=SimpleNamespace(app_root_url="https://d.example", jwt_secret=SecretStr("s" * 32))
-        ),
-        turn_deps=replace(deps_for(None, None), fernet=None),
-    )
-    interaction = _interaction(user_id=_REQUESTER_ID, client=SimpleNamespace(runtime=runtime))
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock()
-
-    await CredentialRequestButton(token=token, label="Connect", request_row=row).callback(
-        interaction
-    )
-
-    text = "\n".join(
-        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
-    )
-    assert "isn't set up yet" in text, "the person learns the operator must finish setup"
-    async with db_session_factory() as session:
-        spent = await peek_credential_request(session, token=token)
-    assert spent is not None and spent.used_at is None, "the request survives for a later click"

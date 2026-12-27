@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
 from typing import Any
@@ -16,24 +18,41 @@ from anthropic.types.beta import (
     BetaManagedAgentsSession,
     BetaManagedAgentsSessionAgent,
 )
+from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands.sessions import (
     sessions_create,
     sessions_get,
+    sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY
 from daimon.core.config import (
     AnthropicSettings,
     CLISettings,
+    CryptoSettings,
     DatabaseSettings,
     McpSettings,
     Settings,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
+from daimon.core.stores import workflow_runs
+from daimon.core.stores.github_issued_tokens import (
+    mark_headless_app_session_closed,
+    register_app_session_vault,
+)
+from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.thread_session_lineage import mark_retired, request_fresh_start
+from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
+from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.server_keys import save_agent_mcp_credential
+from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -117,6 +136,7 @@ async def _seed_system_defaults(db_session: AsyncSession) -> uuid.UUID:
 def _create_router(
     tenant_id: uuid.UUID,
     session_id: str = "sess_test_01",
+    mcp_servers: Sequence[dict[str, str]] = (),
 ) -> MARouter:
     """Build a MARouter for the sessions-create flow.
 
@@ -136,7 +156,7 @@ def _create_router(
         created_at="2026-04-21T00:00:00Z",  # pyright: ignore[reportArgumentType]
         updated_at="2026-04-21T00:00:00Z",  # pyright: ignore[reportArgumentType]
         version=1,
-        mcp_servers=[],
+        mcp_servers=list(mcp_servers),  # pyright: ignore[reportArgumentType]
         skills=[],
         tools=[],
         system=None,
@@ -213,6 +233,33 @@ async def test_sessions_create_bare_prints_session_id(
 
     out = capsys.readouterr().out.strip()
     assert out == "sess_bare_42"
+
+
+async def test_sessions_create_mounts_no_memory_store(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    make_stub_anthropic: Any,
+) -> None:
+    """docs/isolation.md says `daimon sessions create` mounts no memory; this holds it."""
+    tenant_id = await _seed_system_defaults(db_session)
+    router = _create_router(tenant_id, "sess_nomem")
+    seen: list[httpx.Request] = []
+
+    def record(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return router.dispatch(req)
+
+    rt = build_cli_runtime(
+        db_session_factory, anthropic=make_stub_anthropic(record), settings=_fake_settings()
+    )
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+
+    await _sessions_create(rt=rt, console=console)
+
+    [created] = [r for r in seen if r.method == "POST" and r.url.path == "/v1/sessions"]
+    resources = json.loads(created.content).get("resources") or []
+    assert [r for r in resources if r.get("type") == "memory_store"] == []
+    assert not [r for r in seen if "memory_stores" in r.url.path]
 
 
 async def test_sessions_create_without_defaults_exits_one_with_apply_hint(
@@ -509,3 +556,165 @@ async def test_sessions_create_threads_agent_uuid(
     assert "agent_sys" not in created_name, (
         "vault display_name must use the derived UUID, not the raw MA agent id"
     )
+
+
+async def test_sessions_create_copies_stored_tokens_and_clears_the_copy_of_a_removed_one(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The notice after a removal promises this for every session on Claude."""
+    tenant_id = await _seed_system_defaults(db_session)
+    principal = await get_or_create_cli_principal(
+        db_session, tenant_id=tenant_id, os_user="testuser"
+    )
+    await db_session.commit()
+    server = {"type": "url", "name": "docs", "url": "https://docs.example/mcp"}
+    kept = {"type": "url", "name": "wiki", "url": "https://wiki.example/mcp"}
+    vaults = SignInVaults(_create_router(tenant_id, mcp_servers=[server, kept]))
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_sys")
+    copy = vaults.hold(
+        principal.account_id,
+        agent_id,
+        server["url"],
+        kind="static_bearer",
+        metadata={METADATA_VERSION_KEY: "v1"},
+    )
+    key = SecretStr(Fernet.generate_key().decode())
+    settings = _configured_settings().model_copy(update={"crypto": CryptoSettings(keys=[key])})
+    await save_agent_mcp_credential(
+        sessionmaker=db_session_factory,
+        fernet=build_multifernet([key.get_secret_value()]),
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        mcp_server_url=kept["url"],
+        plaintext_token="shared",
+    )
+    rt = build_cli_runtime(db_session_factory, anthropic=vaults.client(), settings=settings)
+
+    await _sessions_create(rt=rt, console=Console(file=StringIO()))
+
+    assert capsys.readouterr().out.strip() == "sess_test_01"
+    assert copy not in vaults.credentials
+    stamped = [c for c in vaults.credentials.values() if METADATA_VERSION_KEY in c["metadata"]]
+    assert [c["auth"]["mcp_server_url"] for c in stamped] == [kept["url"]]
+
+
+async def test_sessions_start_fresh_is_workspace_scoped_and_repeatable(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    stub_anthropic: AsyncAnthropic,
+) -> None:
+    tenant = await make_tenant(db_session)
+    other = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    row_ids: dict[str, uuid.UUID] = {}
+    for name, platform, workspace in (
+        ("room", "discord", tenant),
+        ("private", "slack", tenant),
+        ("web", "web", tenant),
+        ("previously-marked", "discord", tenant),
+        ("retired", "discord", tenant),
+        ("other-workspace", "discord", other),
+    ):
+        row = await make_thread_session(db_session, tenant=workspace, platform=platform)
+        row_ids[name] = row.id
+    await mark_retired(db_session, id=row_ids["retired"])
+    await request_fresh_start(db_session, id=row_ids["previously-marked"], at=now)
+    for name, workspace in (("open", tenant), ("closed", tenant), ("other", other)):
+        account = await make_account(db_session, tenant=workspace)
+        await register_app_session_vault(
+            db_session,
+            tenant_id=workspace.id,
+            session_id=f"chat-{name}",
+            vault_id="vault",
+            is_mcp=True,
+            is_unmapped=True,
+            agent_id=uuid.uuid4(),
+            account_id=account.id,
+        )
+    await mark_headless_app_session_closed(db_session, session_id="chat-closed")
+    await db_session.commit()
+
+    lane_runs: dict[str, uuid.UUID] = {}
+    nodes = {"a": {"kind": "agent", "instructions": "Review the report"}}
+    for workspace in (tenant, other):
+        world = await make_world(db_session, nodes, "a", tenant=workspace)
+        cases = (
+            ("queued", "running", "waiting", "failed", "timed_out", "succeeded")
+            if workspace == tenant
+            else ("other",)
+        )
+        for case in cases:
+            run = await world.run()
+            async with world.sm.begin() as session:
+                await workflow_runs.update_run(
+                    session, run.id, status="failed" if case == "other" else case
+                )
+                await workflow_runs.put_lane(
+                    session,
+                    tenant_id=workspace.id,
+                    run_id=run.id,
+                    lane="main",
+                    agent_id="agent",
+                    session_id=f"session-{case}",
+                )
+                if case == "failed":
+                    await workflow_runs.put_lane(
+                        session,
+                        tenant_id=workspace.id,
+                        run_id=run.id,
+                        lane="unused",
+                        agent_id="agent",
+                        session_id=None,
+                    )
+            lane_runs[case] = run.id
+    rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_fake_settings())
+
+    async def run_command(*, dry_run: bool) -> str:
+        out = StringIO()
+        await sessions_start_fresh(
+            rt=rt,
+            console=Console(file=out),
+            tenant=tenant.id,
+            dry_run=dry_run,
+        )
+        return out.getvalue()
+
+    async def marked_at(name: str) -> datetime | None:
+        row = await get_thread_session_by_id(db_session, id=row_ids[name])
+        assert row is not None
+        return row.fresh_start_requested_at
+
+    async def lane_session(case: str) -> str | None:
+        return await workflow_runs.get_lane(db_session, run_id=lane_runs[case], lane="main")
+
+    preview = await run_command(dry_run=True)
+    assert "Live sessions to mark: 3" in preview
+    assert "Workflow lanes to archive: 2" in preview
+    for name in ("room", "private", "web"):
+        assert await marked_at(name) is None
+    assert await lane_session("failed") == "session-failed"
+    assert await lane_session("timed_out") == "session-timed_out"
+
+    output = await run_command(dry_run=False)
+    assert "Live sessions marked: 3" in output
+    assert "Open Claude agent chats with GitHub App vaults: 1" in output
+    assert "Resumable workflow lanes with sessions: 3" in output
+    assert "Workflow lanes archived: 2" in output
+    for name in ("room", "private", "web"):
+        assert await marked_at(name) is not None
+    assert await marked_at("previously-marked") == now
+    assert await marked_at("retired") is None
+    assert await marked_at("other-workspace") is None
+    for case in ("failed", "timed_out"):
+        assert await lane_session(case) is None
+    for case in ("queued", "running", "waiting", "succeeded", "other"):
+        assert await lane_session(case) == f"session-{case}"
+
+    repeated = await run_command(dry_run=False)
+    assert "Live sessions marked: 0" in repeated
+    assert "Workflow lanes archived: 0" in repeated
+    preview = await run_command(dry_run=True)
+    assert "Live sessions to mark: 0" in preview
+    assert "Workflow lanes to archive: 0" in preview

@@ -10,12 +10,8 @@ from __future__ import annotations
 
 import unicodedata
 import uuid
-from collections.abc import Callable, Coroutine
-from datetime import UTC
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-import asyncpg  # pyright: ignore[reportMissingTypeStubs]
-import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.web.audit import audit
 from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
@@ -23,14 +19,11 @@ from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
 from daimon.core.authz import Subject
+from daimon.core.connections import sign_in
+from daimon.core.connections.model import Person
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.personal_keys import (
-    PersonalKeyRefused,
-    issue_personal_key,
-    protect_personal_key_management,
-)
 from daimon.core.platform_words import words_for
 from daimon.core.privacy import (
     PurgePreview,
@@ -48,13 +41,11 @@ from daimon.core.purge import (
     purge_account,
 )
 from daimon.core.stores import identity as identity_store
-from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
+from daimon.core.stores import platform_names, tenants, web_people, web_sessions
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
 from daimon.core.web_roles_rules import chat_standings, has_left
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Caller = Annotated[WebCaller, Depends(current_caller)]
@@ -79,9 +70,11 @@ class MemoryOut(BaseModel):
 
 
 class ConnectionOut(BaseModel):
-    kind: Literal["microsoft", "slack", "mcp"]
+    """A saved account. `key` is a connection's id for `connection`, signed out at
+    `DELETE /api/integrations/connections/{id}/sign-in`."""
+
+    kind: Literal["microsoft", "slack", "connection"]
     label: str
-    agent: AgentRef | None
     key: str
 
 
@@ -105,16 +98,6 @@ class KeyOut(BaseModel):
     client: str | None
 
 
-class PersonalKeyOut(BaseModel):
-    id: str
-    created_at: str
-    expires_at: str
-
-
-class IssuedPersonalKeyOut(PersonalKeyOut):
-    token: str = Field(repr=False)
-
-
 class ProfileOut(BaseModel):
     name: str
     memory: list[MemoryOut]
@@ -129,9 +112,7 @@ class ForgetOut(BaseModel):
 
 
 class DisconnectBody(BaseModel):
-    kind: Literal["microsoft", "slack", "mcp"]
-    agent_id: str | None = None
-    key: str | None = None
+    kind: Literal["microsoft", "slack"]
 
 
 class DeletePreviewOut(BaseModel):
@@ -153,6 +134,8 @@ class DeleteBody(BaseModel):
 class DeleteReceiptOut(BaseModel):
     ok: Literal[True]
     receiver_cleanup_queued: bool
+    # What Daimon is still deleting from Anthropic, in the words the chat apps use.
+    warnings: list[str] = Field(default_factory=list[str])
 
 
 def _place_name_key(name: str) -> str:
@@ -220,148 +203,6 @@ async def _record_profile(
     )
 
 
-class PersonalKeyRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handle = super().get_route_handler()
-
-        async def route(request: Request) -> Response:
-            try:
-                return await handle(request)
-            except PersonalKeyRefused as refusal:
-                if refusal.reason == "link":
-                    raise HTTPException(
-                        status_code=403,
-                        detail=(
-                            "Daimon can’t match this key to your workspace account. "
-                            "Sign in with your workspace account."
-                        ),
-                    ) from refusal
-                status, detail = {
-                    "session": (401, "Sign in to continue."),
-                    "suspended": (403, "This account is suspended."),
-                    "membership": (403, "You don’t have access to company data in this workspace."),
-                    "unavailable": (
-                        503,
-                        "The company-data connection isn’t ready. Try again later.",
-                    ),
-                }[refusal.reason]
-                raise HTTPException(status_code=status, detail=detail) from refusal
-            except (
-                SQLAlchemyError,
-                StoreError,
-                OSError,
-                TimeoutError,
-                asyncpg.PostgresError,
-                asyncpg.InterfaceError,
-                pyjwt.exceptions.PyJWTError,
-            ):
-                raise HTTPException(
-                    status_code=503,
-                    detail="Daimon can’t check your access right now. Try again later.",
-                ) from None
-
-        return route
-
-
-async def _no_personal_key_options(request: Request) -> None:
-    if request.scope["query_string"]:
-        raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
-    async for chunk in request.stream():
-        if chunk:
-            raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
-
-
-def personal_keys_router(runtime: WebRuntime) -> APIRouter:
-    router = APIRouter(prefix="/api/profile/personal-keys", route_class=PersonalKeyRoute)
-
-    @router.get("")
-    async def list_personal_keys(request: Request, caller: Caller) -> list[PersonalKeyOut]:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            await protect_personal_key_management(
-                db,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            rows = await mcp_tokens.list_account_personal_keys(
-                db,
-                tenant_id=caller.person.tenant_id,
-                account_id=caller.person.account_id,
-            )
-        keys: list[PersonalKeyOut] = []
-        for row in rows:
-            assert row.expires_at is not None
-            keys.append(
-                PersonalKeyOut(
-                    id=str(row.jti),
-                    created_at=row.created_at.astimezone(UTC).isoformat(),
-                    expires_at=row.expires_at.astimezone(UTC).isoformat(),
-                )
-            )
-        return keys
-
-    @router.post("", status_code=201)
-    async def create_personal_key(request: Request, caller: Caller) -> IssuedPersonalKeyOut:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            issued = await issue_personal_key(
-                db,
-                settings=runtime.settings,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            await _record_profile(db, caller, "Created a company-data key", runtime=runtime)
-        return IssuedPersonalKeyOut(
-            id=str(issued.facts.jti),
-            created_at=issued.facts.created_at.isoformat(),
-            expires_at=issued.facts.expires_at.isoformat(),
-            token=issued.token,
-        )
-
-    @router.delete("/{key_id}")
-    async def revoke_personal_key(key_id: str, request: Request, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            await protect_personal_key_management(
-                db,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            done = await mcp_tokens.revoke_account_personal_key(
-                db,
-                jti=_uuid(key_id),
-                tenant_id=caller.person.tenant_id,
-                account_id=caller.person.account_id,
-            )
-            if not done:
-                raise HTTPException(status_code=404, detail=GONE)
-            await _record_profile(db, caller, "Revoked a company-data key", runtime=runtime)
-        return {"ok": True}
-
-    return router
-
-
 def profile_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/profile")
 
@@ -407,8 +248,18 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 if found is not None
                 else []
             )
-            connections = await profile.list_connections(
+            accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
+            )
+            principal = await caller.principal(db)
+            signed_in = await sign_in.held(
+                db,
+                Person(
+                    person.tenant_id,
+                    person.account_id,
+                    principal.platform,
+                    principal.external_id,
+                ),
             )
             keys = await coding_keys.list_my_coding_keys(
                 db, tenant_id=person.tenant_id, account_id=person.account_id, now=runtime.now()
@@ -433,13 +284,8 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             name=person.display_name,
             memory=[MemoryOut(agent=ref(names, m.agent_id), files=list(m.paths)) for m in memory],
             connections=[
-                ConnectionOut(
-                    kind=c.kind,
-                    label=c.label,
-                    agent=ref(names, c.agent_id) if c.agent_id is not None else None,
-                    key=c.key,
-                )
-                for c in connections
+                *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
+                *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),
             ],
             sign_ins=[
                 SignInOut(id=str(i.id), provider=i.provider, label=i.label)
@@ -480,32 +326,17 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/connections/disconnect")
     async def disconnect(body: DisconnectBody, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
         person = caller.person
-        if body.kind == "mcp":
-            if body.agent_id is None or not body.key:
-                raise HTTPException(status_code=422, detail=GONE)
-            async with runtime.sessionmaker() as db:
-                subject = await acting(db, caller)
-            gone = await profile.disconnect_mcp_sign_in(
-                client(),
-                sessionmaker=runtime.sessionmaker,
-                subject=subject,
-                tenant_id=person.tenant_id,
-                account_id=person.account_id,
-                agent_id=_uuid(body.agent_id),
-                server_url=body.key,
-            )
-        else:
-            async with runtime.sessionmaker() as db, db.begin():
-                gone = (
-                    await profile.disconnect_token(
-                        db,
-                        subject=await acting(db, caller),
-                        tenant_id=person.tenant_id,
-                        account_id=person.account_id,
-                        kind=body.kind,
-                    )
-                    > 0
+        async with runtime.sessionmaker() as db, db.begin():
+            gone = (
+                await profile.disconnect_token(
+                    db,
+                    subject=await acting(db, caller),
+                    tenant_id=person.tenant_id,
+                    account_id=person.account_id,
+                    kind=body.kind,
                 )
+                > 0
+            )
         if not gone:
             raise HTTPException(status_code=404, detail=GONE)
         async with runtime.sessionmaker() as db, db.begin():
@@ -628,7 +459,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 ),
                 anthropic=runtime.anthropic,
                 legacy_anthropic=runtime.legacy_anthropic,
-                openai_project=runtime.settings.channel_openai_project,
             )
         except StalePurgeConfirmation as error:
             raise HTTPException(
@@ -645,6 +475,10 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         except (ErasureRecordingFailed, AccountPurgeFailed) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         clear_cookie(response, runtime.web, name=session_cookie_name(runtime.web))
-        return DeleteReceiptOut(ok=True, receiver_cleanup_queued=result.receiver_cleanup_queued)
+        return DeleteReceiptOut(
+            ok=True,
+            receiver_cleanup_queued=result.receiver_cleanup_queued,
+            warnings=result.still_deleting("Daimon"),
+        )
 
     return router

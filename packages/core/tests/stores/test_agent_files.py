@@ -257,7 +257,9 @@ async def test_delete_agent_file_removes_row_when_present(
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
     await new_agent_file(db_session, tenant, agent_id=agent_id, key="k", content="v")
-    await delete_agent_file(db_session, tenant_id=tenant.id, agent_id=agent_id, key="k")
+    await delete_agent_file(
+        db_session, tenant_id=tenant.id, agent_id=agent_id, key="k", deleted_by_account_id=None
+    )
     row = await get_agent_file(db_session, tenant_id=tenant.id, agent_id=agent_id, key="k")
     assert row is None, "row should be gone after delete"
 
@@ -429,7 +431,9 @@ async def test_put_agent_file_if_unchanged_returns_none_when_key_removed_since(
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
     before = await new_agent_file(db_session, tenant, agent_id=agent_id, key="K", content="v1")
-    await delete_agent_file(db_session, tenant_id=tenant.id, agent_id=agent_id, key="K")
+    await delete_agent_file(
+        db_session, tenant_id=tenant.id, agent_id=agent_id, key="K", deleted_by_account_id=None
+    )
 
     row = await put_agent_file_if_unchanged(
         db_session,

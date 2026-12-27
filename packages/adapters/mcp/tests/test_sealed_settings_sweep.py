@@ -29,17 +29,19 @@ from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportU
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.after_company_data import AFTER_COMPANY_DATA_ALLOWLIST
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.testing.effect_recorder import database_metadata
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload, ma_environment
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -131,14 +133,9 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
         SEALED_REFUSAL,
     ),
     "archive_agent": ({"name": NAME, **_EXP}, SEALED_REFUSAL),
-    "attach_mcp_server": (
-        {"agent_name": NAME, "server_name": "n", "url": "https://x.example.com/mcp", **_EXP},
-        SEALED_REFUSAL,
-    ),
-    "detach_mcp_server": (
-        {"agent_name": NAME, "server_name": "n", **_EXP},
-        SEALED_REFUSAL,
-    ),
+    "share_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
+    "unshare_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
+    "list_agent_shares": ({"agent": NAME, **_EXP}, "I can only do that in a private chat"),
     "remove_agent_key": ({"agent_name": NAME, "key": "K", **_EXP}, SEALED_REFUSAL),
     "remove_skill": ({"agent_name": NAME, "skill_id": "sk", **_EXP}, SEALED_REFUSAL),
     "set_agent_builtin_tool": (
@@ -208,6 +205,7 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
 #: refusal. Each is still a refusal that changes nothing; every other swept tool must say
 #: `SEALED_REFUSAL`.
 OTHER_REFUSAL: dict[str, str] = {
+    "list_agent_shares": "no room hears who an agent is shared with, so it is refused first",
     "set_setup_target": (
         "the isolation view hides a private channel's own agent from anyone outside it, its owner "
         "included (`sees_agent` has no owner bypass): a setup target is chosen among the agents "
@@ -250,7 +248,15 @@ _TENANT = "tenant-wide: people, admins, credits, allowances, promo codes, invite
 _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
 _PAGES = "a workspace page of the caller: tenant-scoped, a person-gated publish or a page-data read or write; no channel or agent setting"
+_PAGE_SOURCE = "a 15-minute read link to a page its caller may already open, so no approval card; no channel or agent setting"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
+_CONNECTION_USE = (
+    "an outside server, for the person who asks in the running turn (`agent_use`); no "
+    "channel's or agent's own setting"
+)
+_CONNECTIONS = (
+    "a workspace connection or its people: tenant-scoped, no channel's or agent's own setting"
+)
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
 
 #: Every other tool of `/mcp`, with why it is not swept.
@@ -288,7 +294,7 @@ EXEMPT: dict[str, str] = {
     "artifact_delete": _PAGES,
     "artifact_list": _PAGES,
     "artifact_publish": _PAGES,
-    "artifact_source": _PAGES,
+    "artifact_source": _PAGE_SOURCE,
     "artifact_transfer": _PAGES,
     "artifact_upload_url": _PAGES,
     "ask": _TURN,
@@ -357,6 +363,7 @@ EXEMPT: dict[str, str] = {
     "get_credits_spend": _READS,
     "get_environment": _READS,
     "get_feedback_summary": _READS,
+    "get_tool_usage": _READS,
     "get_issue": _READS,
     "get_long_job": _READS,
     "get_message": _READS,
@@ -418,6 +425,27 @@ EXEMPT: dict[str, str] = {
     "list_threads": _READS,
     "list_timers": _READS,
     "list_watches": _READS,
+    "list_connections": _READS,
+    "show_connection": _READS,
+    "list_connection_calls": _READS,
+    "add_connection": _CONNECTIONS,
+    "change_connection": _CONNECTIONS,
+    "connection_messages": _CONNECTIONS,
+    "pick_message_admins": _CONNECTIONS,
+    "remove_connection": _CONNECTIONS,
+    "share_connection": _CONNECTIONS,
+    "unshare_connection": _CONNECTIONS,
+    "review_connection": _CONNECTIONS,
+    "set_connection_key": _CONNECTIONS,
+    "sign_in_to_connection": _CONNECTIONS,
+    "decide_connection_request": _CONNECTIONS,
+    "what_can_i_use": _READS,
+    "find_tools": _READS,
+    "read_skill": _READS,
+    "read_knowledge": _READS,
+    "use_tool": _CONNECTION_USE,
+    "make_change": _CONNECTION_USE,
+    "use_my_connections": _CONNECTION_USE,
     "list_web_groups": _READS,
     "list_web_invites": _READS,
     "list_web_people": _READS,
@@ -453,10 +481,7 @@ EXEMPT: dict[str, str] = {
     "report_routine_problem": _SCHEDULED,
     "request_agent_key": _CARD,
     "request_github_access": _CARD,
-    "request_mcp_oauth": _CARD,
-    "request_mcp_token": _CARD,
     "request_provider_allowlist": _TENANT,
-    "request_watch_credential": _SCHEDULED,
     "restore_library_skill_version": _NEW,
     "resume_watch": _SCHEDULED,
     "revoke_admin": _TENANT,
@@ -575,6 +600,9 @@ async def _server(
     """
     tenant = await make_tenant(db_session, platform="discord")
     account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u-admin", tenant=tenant, account=account
+    )
     await set_role(db_session, account.id, Role.ADMIN)
     await set_access_policy(
         db_session,
@@ -602,6 +630,9 @@ async def _server(
         expires_at=now + timedelta(minutes=10),
         now=now,
         chat_session_id=SESSION,
+    )
+    await bind_origin_session(
+        db_session, origin_id=origin.id, chat_session_id=SESSION, human_invocation=True
     )
     # The admin owns the private channel's agent, so isolation does not hide it: only the seal can refuse.
     await agent_owners.record_creator(
@@ -803,3 +834,9 @@ def test_every_other_refusal_and_origin_free_tool_is_swept() -> None:
             f"{name}: a refusal in other words needs its reason in OTHER_REFUSAL"
         )
     assert set(NO_ORIGIN) <= set(SWEPT)
+
+
+def test_a_conversation_that_read_company_data_keeps_only_reads() -> None:
+    """Every tool it may still call is one this file knows as a read, or a pure conversion."""
+    kept = AFTER_COMPANY_DATA_ALLOWLIST.keys() - COMPANY_DATA_TOOLS - {"search_tools", "convert"}
+    assert {name for name in kept if EXEMPT.get(name) != _READS} == set()

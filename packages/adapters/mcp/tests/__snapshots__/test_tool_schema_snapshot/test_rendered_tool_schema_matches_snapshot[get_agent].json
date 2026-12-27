@@ -1,6 +1,6 @@
 {
   "description": [
-    "Show what an agent can access: attached MCP servers and skills.",
+    "Show what an agent can access: the MCP servers and skills on it.",
     "",
     "Use ``list_agent_keys`` for stored key names. Configuration does not prove",
     "the answering session's access. Returns server names/URLs and skills; custom",

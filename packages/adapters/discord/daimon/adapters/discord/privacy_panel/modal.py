@@ -52,6 +52,9 @@ _STALE = (
 
 
 class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
+    #: The bot's way-in gate lets this through in a server the allowed list refuses.
+    answers_when_refused = True
+
     def __init__(
         self,
         *,
@@ -105,7 +108,9 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
         await interaction.response.defer()
         try:
             with privacy_read():
-                tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+                tenant_id = await resolve_tenant_for_interaction(
+                    interaction.client, interaction, include_archived=True
+                )
                 if tenant_id != self.tenant_id:
                     raise StalePurgeConfirmation(_STALE)
                 platform_user_id = str(interaction.user.id)
@@ -125,7 +130,6 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
                     confirmation=ChatConfirmation(self.tenant_id, "discord", platform_user_id),
                     anthropic=self.runtime.anthropic,
                     legacy_anthropic=self.runtime.turn_deps.legacy_anthropic,
-                    openai_project=self.runtime.turn_deps.openai_project,
                 )
             except (DaimonError, anthropic.APIError):
                 raise
@@ -172,8 +176,6 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
             links=result.db.principal_links,
             user_skills=result.db.user_skills,
             mcp_tokens=result.db.mcp_tokens,
-            sessions_deleted=result.sessions.deleted,
-            sessions_failed=result.sessions.failed,
         )
         bot_display_name = (
             self.runtime.settings.discord.bot_display_name

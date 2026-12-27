@@ -32,6 +32,19 @@ def is_private_routine_stamp(value: str) -> bool:
     return value.startswith(_PRIVATE_ROUTINE_PREFIX)
 
 
+# A coding-tool conversation that can read company data carries it as "person:<account>":
+# only that person, signed in to the hub, reads or continues it, never a key.
+_PRIVATE_PERSON_PREFIX = "person:"
+
+
+def private_person_stamp(account_id: uuid.UUID) -> str:
+    return f"{_PRIVATE_PERSON_PREFIX}{account_id}"
+
+
+def is_private_person_stamp(value: str) -> bool:
+    return value.startswith(_PRIVATE_PERSON_PREFIX)
+
+
 # Stamped on a session opened for a channel turn: the channel it runs in, the
 # thread under it (when there is one), and -- once any of its turns ran sealed --
 # the sealed id that sealed it (the channel, or a thread sealed on its own). The

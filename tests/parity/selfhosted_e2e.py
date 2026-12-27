@@ -15,7 +15,7 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -71,6 +71,7 @@ from daimon_harness.pi_history import Entry, append_message
 from daimon_harness.providers import load_registry
 from daimon_harness.relay import provider_auth
 from daimon_harness.service import create_app
+from fastapi import FastAPI
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, ToolSpec
@@ -78,12 +79,16 @@ from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.runner import serve_app
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.requests import Request
+from starlette.responses import Response
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
 MODEL = "openrouter/m"
 """The model Daimon admits: model `m` of the harness's gateway preset, at the fake gateway."""
-INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
+OTHER_MODEL = "openrouter/m2"
+"""Another model the harness lists, at the same gateway and price."""
+INPUT_USD, CACHED_USD, OUTPUT_USD = Decimal(2), Decimal("0.2"), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
 PLATFORM: Platform = "slack"
@@ -99,10 +104,16 @@ price = "table"
 [[provider.model]]
 id = "m"
 supports = ["tools"]
+price = {{ input = "2", cache_read = "0.2", output = "10", as_of = "2026-12-01" }}
+[[provider.model]]
+id = "m2"
+supports = ["tools"]
 price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """
 
 type Step = dict[str, Any]
+type CallNext = Callable[[Request], Awaitable[Response]]
+type Fault = Callable[[Request, CallNext], Awaitable[Response]]
 # pi's steps (`fake_pi.py`): it reads the prompt, asks the gateway through the relay, streams
 # the answer and writes its session.
 PROMPT: Step = {"expect": "prompt"}
@@ -126,6 +137,15 @@ def answer(text: str) -> list[Step]:
         {"emit": {"type": "message_end", "message": {**message, "stopReason": "stop"}}},
         {"write_session": append_message(append_message([header], asked), message)},
     ]
+
+
+def asking(call: Entry) -> Step:
+    """pi's session as it stands when `call` asks: the prompt and the call."""
+    header: JsonValue = {"type": "session", "version": 3, "id": "s1", "cwd": "/work"}
+    asked: Entry = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    part = {"type": "toolCall", **call, "id": call["call_id"]}
+    entries = append_message([header], asked)
+    return {"write_session": append_message(entries, {"role": "assistant", "content": [part]})}
 
 
 def replying(text: str, *, stream: bool = False) -> list[Step]:
@@ -175,6 +195,7 @@ class E2E:
 
     sessionmaker: async_sessionmaker[AsyncSession]
     deps: Any
+    settings: Settings
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     gateway: FakeModelServer
@@ -186,16 +207,26 @@ class E2E:
     harness: AsyncExitStack | None = None
     steering: steering.Reply | None = None
     """The running reply's steering, set when `reply` starts it."""
+    fault: Fault | None = None
+    """Answers a request in the harness's place, as a proxy or a failing harness would."""
 
     async def start_harness(self) -> None:
         """The harness on its home and port; a second start is a restart."""
         await self.stop_harness()
         self.harness = AsyncExitStack()
+        app = self.app()
+        app.middleware("http")(self._faulty)
+        await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
+
+    def app(self) -> FastAPI:
+        """A harness on `home`, not started."""
         registry = load_registry(os.environ)
         auth = provider_auth(registry, os.environ)
         loop = PiModelAdapter(registry, auth, str(self.pi.binary), self.home.parent / "pi", None, 2)
-        app = create_app(home=self.home, token=HARNESS_TOKEN, adapter=loop)
-        await self.harness.enter_async_context(serve_app(app, port=self.harness_port))
+        return create_app(home=self.home, token=HARNESS_TOKEN, adapter=loop)
+
+    async def _faulty(self, request: Request, call_next: CallNext) -> Response:
+        return await (self.fault(request, call_next) if self.fault else call_next(request))
 
     async def stop_harness(self) -> None:
         if self.harness is not None:
@@ -212,14 +243,17 @@ class E2E:
         thread: str = THREAD,
         origin: bool = True,
         lifecycle: RecordingLifecycle | None = None,
+        wake: str | None = None,
     ) -> Reply:
         """The person's message in `thread` through admission, the session and the turn; its
         reply. `confirm` decides approvals; `files` go into the workspace. Unless the caller opened
         one, the turn's origin is registered around it as a chat adapter does; `origin=False`
-        registers none, as a Discord wizard's submit."""
+        registers none, as a Discord wizard's submit. `wake` names what started the turn when no
+        person did."""
         admitted = await admit(
             self.deps,
-            origin="chat",
+            origin=wake or "chat",
+            attended=False if wake else None,
             tenant_id=self.tenant_id,
             requester_org=RequesterOrg.HOST,
             platform=PLATFORM,
@@ -328,9 +362,11 @@ class E2E:
         return -sum((row.delta_usd for row in await self.ledger()), Decimal(0))
 
 
-def cost(input_tokens: int, output_tokens: int) -> Decimal:
-    """What a request costs at the listed price, before the markup."""
-    return (input_tokens * INPUT_USD + output_tokens * OUTPUT_USD) / 1_000_000
+def cost(input_tokens: int, output_tokens: int, cached: int = 0) -> Decimal:
+    """What a request costs at the listed price, `cached` of its input read from the cache,
+    before the markup."""
+    fresh = (input_tokens - cached) * INPUT_USD
+    return (fresh + cached * CACHED_USD + output_tokens * OUTPUT_USD) / 1_000_000
 
 
 @contextmanager
@@ -354,13 +390,23 @@ async def selfhosted_e2e(
     platform: Platform = PLATFORM,
     workspace_id: str = WORKSPACE,
     person: str = PERSON,
+    claude: Callable[[uuid.UUID, str], Any] | None = None,
 ) -> AsyncIterator[E2E]:
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
     set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
-    is the member's id on `platform`."""
+    is the member's id on `platform`. `claude` makes the client for a team with an agent of
+    Claude's, from the team and Daimon's address; without it nothing may reach Claude."""
     with _reserved_port() as mcp_port, _reserved_port() as harness_port:
         async with _on_ports(
-            sm, tmp_path, monkeypatch, platform, workspace_id, person, mcp_port, harness_port
+            sm,
+            tmp_path,
+            monkeypatch,
+            platform,
+            workspace_id,
+            person,
+            mcp_port,
+            harness_port,
+            claude,
         ) as kit:
             yield kit
 
@@ -375,6 +421,7 @@ async def _on_ports(
     person: str,
     mcp_port: int,
     harness_port: int,
+    claude: Callable[[uuid.UUID, str], Any] | None,
 ) -> AsyncIterator[E2E]:
     database_url = os.environ["DAIMON_DATABASE__TEST_URL"]
     mcp = McpSettings.model_validate(
@@ -392,7 +439,6 @@ async def _on_ports(
         TOKEN_ENV: HARNESS_TOKEN,
         "HARNESS_TEST_MODE": "1",
         "HARNESS_LOOP": "pi",
-        "HARNESS_DAIMON_MCP_URL": str(mcp.public_url),
         "HARNESS_PROVIDERS_FILE": str(providers),
         "HARNESS_CONFIRM_TOOLS": "",
         "E2E_GATEWAY_KEY": "sk-e2e-gateway-key",
@@ -465,10 +511,13 @@ async def _on_ports(
             provider="selfhosted",
             model=MODEL,
         )
-    no_anthropic = cast("AsyncAnthropic", _NoAnthropic())
+    anthropic = cast(
+        "AsyncAnthropic",
+        claude(tenant.id, str(mcp.public_url)) if claude is not None else _NoAnthropic(),
+    )
     deps = replace(
         deps_for(None, sm, leg=MUX_LEG),
-        anthropic=no_anthropic,
+        anthropic=anthropic,
         public_url=str(mcp.public_url),
         mcp=mcp,
         markup=MARKUP,
@@ -483,13 +532,15 @@ async def _on_ports(
         mcp=mcp,
         _env_file=None,  # pyright: ignore[reportCallIssue] -- BaseSettings admission argument
     )
-    mcp_app = create_mcp_app(settings=settings, sessionmaker=sm, anthropic=no_anthropic)
+    mcp_app = create_mcp_app(settings=settings, sessionmaker=sm, anthropic=anthropic)
     async with AsyncExitStack() as stack:
         gateway_url = await stack.enter_async_context(serve_app(gateway))
         providers.write_text(PROVIDERS.format(url=gateway_url))
         await stack.enter_async_context(serve_app(mcp_app, port=mcp_port))
         home = tmp_path / "home"
-        kit = E2E(sm, deps, tenant.id, account.id, gateway, pi, home, harness_port, agent.ref.id)
+        kit = E2E(
+            sm, deps, settings, tenant.id, account.id, gateway, pi, home, harness_port, agent.ref.id
+        )
         stack.push_async_callback(kit.stop_harness)
         await kit.start_harness()
         async with httpx.AsyncClient() as http:

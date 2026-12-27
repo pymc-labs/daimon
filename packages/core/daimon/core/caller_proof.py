@@ -128,10 +128,14 @@ _UNSUPPORTED_GOOGLE = CallerRefused(
 
 
 def classify_caller(
-    evidence: TurnEvidence | RoutineEvidence | None, *, tool_name: str, now: datetime
+    evidence: TurnEvidence | RoutineEvidence | None,
+    *,
+    tool_name: str,
+    now: datetime,
+    personal_file: bool = False,
 ) -> CallerProof | CallerRefused:
     """Place a live Discord turn or routine using only its own execution evidence."""
-    personal_google = tool_name in PERSONAL_GOOGLE_TOOLS
+    personal_google = personal_file or tool_name in PERSONAL_GOOGLE_TOOLS
     if isinstance(evidence, TurnEvidence):
         return _classify_turn(evidence, personal_google=personal_google, now=now)
     if isinstance(evidence, RoutineEvidence):

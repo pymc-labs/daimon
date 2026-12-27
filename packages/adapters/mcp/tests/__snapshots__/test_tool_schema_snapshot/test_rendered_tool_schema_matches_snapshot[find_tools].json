@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Search the tools of your connections by what you want to do. Each match shows its",
+    "connection, its name, whether it changes things or asks first, and what it takes."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "query": {
+        "description": "What you want to do",
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  }
+}

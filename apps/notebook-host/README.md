@@ -61,8 +61,8 @@ the same. Other proxy paths, methods and admin routes retain their existing
 responses. marimo runs
 with `-q`, so its startup banner (which prints the tokenized URL) never reaches
 the slug's log, and the host's logs redact `access_token=` (plain or
-url-encoded). marimo is pinned exactly in `pyproject.toml`, which the Docker
-image installs from without `uv.lock`. The host refuses to boot if links would
+url-encoded). marimo is pinned exactly in `pyproject.toml`, and the Docker
+image installs it from the root `uv.lock`. The host refuses to boot if links would
 go out over plain http to anything but localhost: set `public_url_base` to the
 `https://` origin, or `allow_http_links` on a trusted private network.
 

@@ -18,7 +18,7 @@ Phase reference:
 Status surface shape (non-terminal):
   section  — *Working on it…*  (headline)
   section  — > {escaped draft lines}, the last few  (when any; expand=True)
-  context  — *Plan* and the plan, each line in code  (when progress plans are on)
+  context  — *Plan* and the plan, one line each  (when progress plans are on)
   context  — *Details* and the tool lines, likewise  (when the turn has made tool calls)
   actions  — Cancel button (action_id="cancel_turn"; style="danger"; no value)
 
@@ -66,6 +66,7 @@ from daimon.core.turn.status_lines import (
     format_headline,
     format_summary,
     in_card_order,
+    literal_text,
 )
 
 EmbedEvent = _CardEvent
@@ -186,9 +187,9 @@ def _headline(state: State, now: float | None, *, bold: Callable[[str], str]) ->
 _SECTION_TEXT_MAX_CHARS = 3000
 
 
-def _code_lines(lines: tuple[str, ...]) -> str:
-    """Each line as escaped inline code, one per line."""
-    return "\n".join(f"`{escape_mrkdwn(line.replace('`', "'"))}`" for line in lines)
+def _card_lines(lines: tuple[str, ...]) -> str:
+    """Each line as text with no live markup, one per line; the context block draws it small."""
+    return "\n".join(escape_mrkdwn(literal_text(line)) for line in lines)
 
 
 def _draft_quote(lines: tuple[str, ...]) -> str:
@@ -236,8 +237,8 @@ def to_blocks(
     Non-terminal (THINKING / TOOL_RUNNING):
         - section  : ``*Working on it…*``
         - section  : > {escaped draft lines}, the last three, oldest first  (when any; expand=True)
-        - context  : *Plan* and the plan, each line in code  (when progress plans are on)
-        - context  : *Details* and the tool lines, each in code  (when there are any)
+        - context  : *Plan* and the plan, one line each  (when progress plans are on)
+        - context  : *Details* and the tool lines, likewise  (when there are any)
         - actions  : Cancel button  (action_id="cancel_turn", style="danger")
 
     Terminal (DONE / ERROR):
@@ -305,16 +306,17 @@ def to_blocks(
             "expand": True,
             "text": {"type": "mrkdwn", "text": _draft_quote(draft_lines)},
         }
-    # The plan and the tool lines are drawn alike, each line inline code so
-    # their emoji look alike.
+    # The plan and the tool lines are drawn alike. Verbatim, so Slack turns no address
+    # and no channel name in them into a link.
     labelled: dict[LabelledSection, tuple[str, ...]] = {
         "plan": state.plan_lines,
         "tools": state.tool_lines,
     }
     for name, lines in labelled.items():
         if lines:
-            text = f"*{SECTION_LABELS[name]}*\n{_code_lines(lines)}"
-            sections[name] = {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
+            text = f"*{SECTION_LABELS[name]}*\n{_card_lines(lines)}"
+            element = {"type": "mrkdwn", "text": text, "verbatim": True}
+            sections[name] = {"type": "context", "elements": [element]}
     blocks.extend(in_card_order(sections))
 
     # Cancel button — present only while the turn is running (non-terminal).

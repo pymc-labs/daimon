@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections import Counter
 from dataclasses import replace
 
 import httpx
@@ -398,24 +397,21 @@ async def test_gemini_session_when_made_before_setups_carried_then_it_is_replace
     assert again.ma_session_id == moved.ma_session_id, "and the set-up one is reused"
 
 
-async def _check_receiver_replacement(request, *, normalized_sign_in=None):
+async def _check_beside_data_server(request):
+    """A person's own chat, where a data server is open to the workspace. The session holds
+    nothing of it. The turn records who asks, for the reads that come through the connection."""
     from daimon.core.authz import Surface
     from daimon.core.config import McpIdentitySettings
-    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.stores.accounts import get_account
     from daimon.core.stores.domain import HostedReceiverOriginRow, Role
-    from daimon.core.stores.mcp_oauth_flows import forget_account_sign_in
     from daimon.core.stores.tenants import get_tenant
     from daimon.core.stores.turn_origins import get_active_origin, get_session_origin
     from daimon.core.turn_origin import turn_origin
     from daimon.testing.db import statements
     from daimon.testing.factories import make_platform_principal
     from daimon.testing.settings_mock import bare_settings
-    from mux.contracts.ids import ThreadRef
-    from mux.state.lease import Slot
 
-    from ..test_agent_mcp_credentials import _record_sign_in
     from .test_run_prepared_turn import with_invocation
 
     sessions = request.deps.sessionmaker
@@ -525,90 +521,34 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
             else:
                 assert seen and all(bound.lease_holder is None for bound in seen)
 
-    first = await _bind(request, reuse=False)
-    assert not first.hosted_receiver_mounted
-    await turn(first, stamped=False, message="710")
-    slot = Slot(
-        thread=ThreadRef(
-            channel=request.admission.backend_revision.channel, thread_id=request.thread_id
-        ),
-        account_id=request.scope.account_id,
-    )
-    store = request.deps.state_store
-
-    def settings_for(workspace):
-        return bare_settings().model_copy(
+    def beside(workspace):
+        agent = request.admission.agent.name, request.admission.config.agent_name
+        server = {
+            "name": "company-data",
+            "audience": "company-data",
+            "issuer": "example",
+            "url": "https://receiver.example/mcp",
+            "agents": sorted(set(agent)),
+            "workspaces": [workspace],
+            "channel_scoped": False,
+            "door": {"tools": [["read", "read"]]},
+        }
+        settings = bare_settings().model_copy(
             update={
                 "mcp": request.deps.mcp,
                 "features": {"mcp_connector_relay": "on", "host_call_gate": "on"},
-                "mcp_identity": McpIdentitySettings.model_validate(
-                    {
-                        "servers": [
-                            {
-                                "name": "company-data",
-                                "audience": "company-data",
-                                "issuer": "example",
-                                "url": "https://receiver.example/mcp",
-                                "agents": sorted(
-                                    {
-                                        request.admission.agent.name,
-                                        request.admission.config.agent_name,
-                                    }
-                                ),
-                                "workspaces": [workspace],
-                                "channel_scoped": False,
-                                "door": {"tools": [["read", "read"]]},
-                            }
-                        ]
-                    }
-                ),
+                "mcp_identity": McpIdentitySettings.model_validate({"servers": [server]}),
             }
         )
+        return replace(request, deps=replace(request.deps, settings=settings))
 
-    def receiver_in(workspace):
-        return replace(request, deps=replace(request.deps, settings=settings_for(workspace)))
-
-    async def bind_queries(candidate):
-        with statements(sessions.kw["bind"]) as sql:
-            bound = await _bind(candidate, reuse=True)
-        assert bound.ma_session_id == first.ma_session_id and not bound.hosted_receiver_mounted
-        return Counter(sql)
-
-    off = settings_for("discord:other").model_copy(update={"mcp_identity": McpIdentitySettings()})
-    without = replace(request, deps=replace(request.deps, settings=off))
-    # The connector switch alone can move a conversation; settle that first.
-    first = await _bind(without, reuse=True)
-    original = await store.get_binding(slot)
-    assert await bind_queries(receiver_in("discord:other")) == await bind_queries(without)
-
-    request = receiver_in(f"discord:{tenant.external_id}")
-    if normalized_sign_in is not None:
-        sign_in = {
-            "tenant_id": tenant.id,
-            "account_id": account.id,
-            "agent_id": derive_agent_uuid(
-                tenant_id=tenant.id, ma_agent_id=request.admission.agent.id
-            ),
-        }
-        async with sessions() as db:
-            await _record_sign_in(
-                db,
-                **sign_in,
-                requester=request.external_user_id,
-                server_name=normalized_sign_in,
-                server_url="https://own.example/mcp",
-            )
-        kept = await _bind(request, reuse=True)
-        assert kept.ma_session_id == first.ma_session_id and not kept.hosted_receiver_mounted
-        assert await store.get_binding(slot) == original
-        async with sessions.begin() as db:
-            await forget_account_sign_in(db, **sign_in, server_url="https://own.example/mcp")
-    moved = await _bind(request, reuse=True)
-    replacement = await store.get_binding(slot)
-    assert moved.ma_session_id != first.ma_session_id
-    assert replacement.generation == original.generation + 1
-    assert moved.hosted_receiver_mounted
-    await turn(moved, stamped=True, message="711")
+    elsewhere = await _bind(beside("discord:other"), reuse=False)
+    assert elsewhere.hosted_receiver_names == ()
+    request = beside(f"discord:{tenant.external_id}")
+    first = await _bind(request, reuse=True)
+    assert first.ma_session_id == elsewhere.ma_session_id, "the server is no part of the session"
+    assert first.hosted_receiver_names == ("company-data",)
+    await turn(first, stamped=True, message="711")
     admission = request.admission
     routine = replace(
         request,
@@ -622,38 +562,28 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
         ),
     )
     unattended = await _bind(routine, reuse=True)
-    assert unattended.ma_session_id == moved.ma_session_id
-    assert unattended.hosted_receiver_mounted
+    assert unattended.ma_session_id == first.ma_session_id
     await turn(unattended, stamped=False, message=None, routine=True)
-    again = await _bind(request, reuse=True)
-    assert again.ma_session_id == moved.ma_session_id
-    assert await store.get_binding(slot) == replacement
-    await turn(again, stamped=True, message="712")
 
 
 @pytest.mark.parametrize(
     "switched_request", [dict(OPENAI_MCP_PARAMS, platform="discord")], indirect=True
 )
-async def test_openai_replaces_once_when_a_receiver_appears(openai_template):  # noqa: F811
+async def test_a_new_openai_session_names_no_data_server(openai_template):  # noqa: F811
     request, _, wire, _ = openai_template
-    wire.distinct_creates = True
-    await _check_receiver_replacement(request)
-    assert len(wire.posts) == 2
-    tools = wire.posts[-1]["agent"]["tools"]
-    assert [tool["server_label"] for tool in tools if tool["type"] == "mcp"] == [
-        "daimon-mcp",
-        "company-data",
-    ]
+    await _check_beside_data_server(request)
+    (post,) = [sent for sent in wire.posts if "agent" in sent]
+    tools = post["agent"]["tools"]
+    assert [tool["server_label"] for tool in tools if tool["type"] == "mcp"] == ["daimon-mcp"]
+    assert "company-data" not in json.dumps(post)
 
 
 @pytest.mark.parametrize(
     "switched_request", [dict(GEMINI_MCP_PARAMS, platform="discord")], indirect=True
 )
-async def test_gemini_replaces_once_when_a_receiver_appears(gemini_template):  # noqa: F811
+async def test_a_new_gemini_session_names_no_data_server(gemini_template):  # noqa: F811
     request, _, native, *_ = gemini_template
-    # Gemini reads this sign-in's name and the receiver's as one name.
-    await _check_receiver_replacement(request, normalized_sign_in="company_data")
-    assert [tool["name"] for tool in native["tools"] if tool["type"] == "mcp_server"] == [
-        "daimon_mcp",
-        "company_data",
-    ]
+    await _check_beside_data_server(request)
+    servers = [tool["name"] for tool in native["tools"] if tool["type"] == "mcp_server"]
+    assert servers == ["daimon_mcp"]
+    assert "company" not in json.dumps(native, default=str)

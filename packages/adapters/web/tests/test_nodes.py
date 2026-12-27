@@ -29,6 +29,7 @@ from daimon.core.agent_view import AgentConfigDoc, McpServer, ModelChoice
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, identity_signer
 from daimon.core.server_skills.node import skills_node_of
 from daimon.core.stores import agent_owners
@@ -433,7 +434,7 @@ async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
         if link_status == 409
         else b'{"detail":"Cannot attach connections: the merged set (21) exceeds this '
         b"organization's per-agent connection limit (20). Nothing was changed on "
-        b"'helper'. Attach fewer, or use detach_mcp_server before adding more.\"}"
+        b"'helper'. Attach fewer.\"}"
     )
     expected_order = [
         "POST /oauth/token",
@@ -522,7 +523,7 @@ async def test_exhausted_reserved_names_refuse_before_remote_calls(
     ) as c:
         response = await c.post(f"{_BASE_PATH}/connect", headers=_OWN)
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "This connection isn’t ready yet. Nothing was changed."
+    assert response.json()["detail"] == DOOR_CONNECTION_REFUSAL
     assert server.calls == [] and server.subject_tokens == []
     assert connection_order == []
     assert agents.agent.model_dump(mode="json") == original

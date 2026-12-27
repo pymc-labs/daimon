@@ -14,6 +14,7 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.config import WebModuleKey
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_invites as invites_store
@@ -176,6 +177,15 @@ async def _caller(
     raise _unauthorized()
 
 
+async def connections_on(runtime: WebRuntime, db: AsyncSession, tenant_id: uuid.UUID) -> bool:
+    """Whether the connections feature is on for the workspace, on its chat platform."""
+    tenant = await tenants_store.get_tenant(db, tenant_id)
+    if tenant is None:
+        return False
+    place = FeaturePlace(tenant_id=tenant_id, platform=tenant.platform)
+    return (await feature_in(db, runtime.settings, place, "connections")).on
+
+
 def artifacts_in(runtime: WebRuntime, tenant_id: uuid.UUID) -> bool:
     """Whether artifacts exist in the workspace (`in_workspace`)."""
     return in_workspace(FEATURES["artifacts"], runtime.settings, tenant_id)
@@ -208,12 +218,18 @@ async def build_caller(
         and (m != "artifacts" or artifacts_in(runtime, person.tenant_id))
     ]
     modules = tuple(modules_for(role, enabled))
+    capabilities: frozenset[Capability] = capabilities_for(
+        role, modules, files=await may_attach(db, person, role)
+    )
+    # Not tied to a module: a member has no Integrations section, only this tab of it.
+    if role != "visitor" and await connections_on(runtime, db, person.tenant_id):
+        capabilities = capabilities | frozenset[Capability](("connections.use",))
     return WebCaller(
         session=web_session,
         person=person,
         role=role,
         modules=modules,
-        capabilities=capabilities_for(role, modules, files=await may_attach(db, person, role)),
+        capabilities=capabilities,
         identities=tuple(identities),
         left=has_left(standings, person),
     )

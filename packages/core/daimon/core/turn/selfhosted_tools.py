@@ -369,6 +369,7 @@ async def mint_turn_mcp_authorization(
     answering_agent_id: str | None = None,
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
+    isolated: bool = False,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
 
@@ -382,7 +383,8 @@ async def mint_turn_mcp_authorization(
     origin records that agent, so the credential must too, or every origin-bound tool
     refuses and the agent's own connectors and tool rules never apply.
     `host_builtins` and `workflow_execution` are signed as on a provider turn's
-    credential: unattended built-ins, and the agent step whose rules the server applies."""
+    credential: unattended built-ins, and the agent step whose rules the server applies.
+    `isolated` marks an isolated agent's, which reaches only its few tools of Daimon's."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
     from daimon.core.stores.accounts import get_account_with_tenant
@@ -438,6 +440,7 @@ async def mint_turn_mcp_authorization(
             seal_ids=seal_ids,
             host_builtins=host_builtins,
             workflow_execution=workflow_execution,
+            isolated=isolated,
         )
     token = await bind_execution_session(
         sessions,

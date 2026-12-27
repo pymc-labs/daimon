@@ -23,7 +23,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
 )
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Select, Uuid, func, or_, select
+from sqlalchemy import ColumnElement, Select, Uuid, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -675,6 +675,29 @@ async def clear_rule(
     )
 
 
+async def follow_server(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    server_name: str,
+    old_url: str,
+    new_url: str,
+) -> None:
+    """The agent's server `server_name` answers at another address now (`connections.move`): its
+    rules, which hold for one address, hold for that one. No rule changes, so no history."""
+    await session.execute(
+        update(AgentToolRuleRecord)
+        .where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.agent_id == agent_id,
+            AgentToolRuleRecord.tool_key.startswith(f"{server_name}/", autoescape=True),
+            AgentToolRuleRecord.server_url == old_url,
+        )
+        .values(server_url=new_url)
+    )
+
+
 async def copy_rules(
     session: AsyncSession,
     *,
@@ -690,53 +713,110 @@ async def copy_rules(
     copy that has no rules yet (it was just created); each row gets its history entry.
     Returns how many rules were copied.
     """
+    rows = await _live_rules(session, tenant_id, AgentToolRuleRecord.agent_id == source_agent_id)
+    for row in rows:
+        _add_copy(
+            session, row, agent_id=agent_id, agent_name=agent_name, tool_key=row.tool_key,
+            set_by=set_by,
+        )  # fmt: skip
+    await session.flush()
+    return len(rows)
+
+
+async def copy_server_rules(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    server: str,
+    server_url: str,
+    to: str,
+    set_by: str,
+) -> int:
+    """Give the server at `server_url` that agents called `server` the same rules under the name
+    `to`, which has none yet (`rule_servers`). The old ones stay, for an agent that still has a
+    server of that name. In the caller's transaction."""
+    rows = await _live_rules(
+        session,
+        tenant_id,
+        AgentToolRuleRecord.tool_key.startswith(f"{server}/", autoescape=True),
+        AgentToolRuleRecord.server_url == server_url,
+    )
+    for row in rows:
+        _add_copy(
+            session, row, agent_id=row.agent_id, agent_name=row.agent_name,
+            tool_key=f"{to}/{row.tool_key.partition('/')[2]}", set_by=set_by,
+        )  # fmt: skip
+    await session.flush()
+    return len(rows)
+
+
+async def rule_servers(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[str]:
+    """Every server name a rule of the workspace is kept under."""
+    keys = await session.scalars(
+        select(AgentToolRuleRecord.tool_key)
+        .where(AgentToolRuleRecord.tenant_id == tenant_id)
+        .distinct()
+    )
+    return {key.partition("/")[0] for key in keys}
+
+
+async def _live_rules(
+    session: AsyncSession, tenant_id: uuid.UUID, *which: ColumnElement[bool]
+) -> Sequence[AgentToolRuleRecord]:
     await session.scalar(
         select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
-    rows = (
-        await session.scalars(
-            select(AgentToolRuleRecord).where(
-                AgentToolRuleRecord.tenant_id == tenant_id,
-                AgentToolRuleRecord.agent_id == source_agent_id,
-                AgentToolRuleRecord.rule.is_not(None),
-            )
+    found = await session.scalars(
+        select(AgentToolRuleRecord).where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.rule.is_not(None),
+            *which,
         )
-    ).all()
+    )
+    return found.all()
+
+
+def _add_copy(
+    session: AsyncSession,
+    row: AgentToolRuleRecord,
+    *,
+    agent_id: str,
+    agent_name: str,
+    tool_key: str,
+    set_by: str,
+) -> None:
     now = datetime.now(UTC)
-    for row in rows:
-        session.add(
-            AgentToolRuleRecord(
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                tool_key=row.tool_key,
-                channel_id=row.channel_id,
-                server_url=row.server_url,
-                rule=row.rule,
-                scope=row.scope,
-                revision=1,
-                set_by=set_by,
-                set_at=now,
-            )
+    session.add(
+        AgentToolRuleRecord(
+            tenant_id=row.tenant_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            tool_key=tool_key,
+            channel_id=row.channel_id,
+            server_url=row.server_url,
+            rule=row.rule,
+            scope=row.scope,
+            revision=1,
+            set_by=set_by,
+            set_at=now,
         )
-        session.add(
-            AgentToolRuleHistoryRecord(
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                tool_key=row.tool_key,
-                channel_id=row.channel_id,
-                revision=1,
-                set_by=set_by,
-                set_at=now,
-                before_rule=None,
-                before_scope=None,
-                before_agent_name=None,
-                before_server_url=None,
-                after_rule=row.rule,
-                after_scope=row.scope,
-                after_agent_name=agent_name,
-                after_server_url=row.server_url,
-            )
+    )
+    session.add(
+        AgentToolRuleHistoryRecord(
+            tenant_id=row.tenant_id,
+            agent_id=agent_id,
+            tool_key=tool_key,
+            channel_id=row.channel_id,
+            revision=1,
+            set_by=set_by,
+            set_at=now,
+            before_rule=None,
+            before_scope=None,
+            before_agent_name=None,
+            before_server_url=None,
+            after_rule=row.rule,
+            after_scope=row.scope,
+            after_agent_name=agent_name,
+            after_server_url=row.server_url,
         )
-    await session.flush()
-    return len(rows)
+    )

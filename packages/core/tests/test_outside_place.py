@@ -9,14 +9,51 @@ import structlog
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.outside_place import place_github
+from daimon.core.outside_place import identity_server_closure, place_github
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
 INTERNAL = "9001"
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("spaces", ["off", "on"])
+async def test_identity_server_closure_keeps_the_room_exceptions(
+    db_session: AsyncSession, mode: str, spaces: str
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="relay-rooms")
+    for key, value in (("audience_hold", mode), ("spaces", spaces)):
+        await set_feature_value(
+            db_session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+            key=key, value=value, set_by=None, surface="cli",
+        )  # fmt: skip
+    now = datetime.now(UTC)
+    await publish_facts(
+        db_session, tenant_id=tenant.id, now=now, fresh_until=now + timedelta(hours=1),
+        rooms={
+            "outside": StoredRoom(RoomFacts(True, False)),
+            "team": StoredRoom(RoomFacts(False, False, team_by_mark=True)),
+            "inside": StoredRoom(RoomFacts(False, False)),
+        },
+    )  # fmt: skip
+
+    async def answer(room: str | None, platform: str = "discord") -> str | None:
+        return await identity_server_closure(
+            db_session, tenant_id=tenant.id, platform=platform, room=room
+        )
+
+    assert await answer("outside") == ("outside_readers" if mode == "on" else None)
+    assert await answer("unknown") == ("unknown_readers" if mode == "on" else None)
+    assert await answer("team") == ("marked_team_room" if mode == "on" and spaces == "on" else None)
+    assert await answer("inside") is None
+    assert await answer(None) is None
+    assert await answer("") == ("unresolved_room" if mode == "on" and spaces == "on" else None)
+    assert await answer("outside", "slack") is None
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])

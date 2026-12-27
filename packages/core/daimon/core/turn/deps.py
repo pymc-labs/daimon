@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
@@ -65,6 +65,9 @@ from mux.contracts.ports import ManagedAgents
 from mux.state.store import StateStore
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.connections.named_context import NamedContext
 
 
 @dataclass(frozen=True)
@@ -152,6 +155,8 @@ class TurnDeps:
     # `DAIMON_MCP_CONTEXT__ENABLED`: asks the agent's MCP servers about each chat
     # message (`daimon.core.turn.mcp_context`). None asks nothing.
     turn_context: TurnContextFetch | None = None
+    # The same for connections named for an agent. None asks none.
+    named_context: NamedContext | None = None
     # Each default agent's platform-limited skills, read from `defaults_root`
     # once (`load_platform_skills`); admission adds them on their platforms.
     platform_skills: Mapping[str, tuple[SkillRef, ...]] = field(
@@ -218,12 +223,22 @@ def build_turn_deps(
     legacy_anthropic: AsyncAnthropic | None = None,
 ) -> TurnDeps:
     """Derive `TurnDeps` from `settings`, once per adapter runtime."""
+    # Deferred: the connection rules import the turn's own machinery.
+    from daimon.core.connections.deps import build as build_connections
+    from daimon.core.connections.named_context import NamedContext
+
     turn_settings = cast(object, settings.turn)
     crypto_keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
     fernet = build_multifernet(crypto_keys) if crypto_keys else None
     limits = cast(object, getattr(settings, "provider_limits", None))
     context = cast(object, settings.mcp_context)
     web = cast(object, settings.web)
+    whole = settings if isinstance(cast(object, settings), Settings) else None
+    id_key = (
+        hmac.new(crypto_keys[0].encode(), b"daimon mcp context thread ids", hashlib.sha256).digest()
+        if crypto_keys
+        else b""
+    )
     return TurnDeps(
         membership_resolver=(
             DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
@@ -232,7 +247,7 @@ def build_turn_deps(
         ),
         direct_message_policies=settings.direct_message_policies,
         repo_memory=get_repo_memory_settings(settings),
-        settings=settings if isinstance(cast(object, settings), Settings) else None,
+        settings=whole,
         anthropic=anthropic,
         messages=anthropic,
         legacy_anthropic=legacy_anthropic,
@@ -278,11 +293,20 @@ def build_turn_deps(
                 credentials=functools.partial(
                     resolve_agent_mcp_credentials, sessionmaker=sessionmaker, fernet=fernet
                 ),
-                id_key=hmac.new(
-                    crypto_keys[0].encode(), b"daimon mcp context thread ids", hashlib.sha256
-                ).digest(),
+                id_key=id_key,
             )
             if fernet is not None and isinstance(context, McpContextSettings)
+            else None
+        ),
+        named_context=(
+            NamedContext(
+                build_connections(
+                    sessions=sessionmaker, client=anthropic, fernet=fernet, settings=whole
+                ),
+                whole.mcp_context,
+                id_key,
+            )
+            if fernet is not None and whole is not None
             else None
         ),
         platform_skills=load_platform_skills(

@@ -186,6 +186,7 @@ async def test_registered_vault_rotates_before_expiry_and_after_revoke(
             github_fallback_pat=None,
             github_app_id=None,
             github_app_private_key=None,
+            session_kind="private",
             now=now + dt.timedelta(minutes=11),
         )
         assert result.snapshot.vault_id == "vlt_chat" and result.applied == ()
@@ -193,12 +194,18 @@ async def test_registered_vault_rotates_before_expiry_and_after_revoke(
             None if context_id is None else str(context_id)
         )
         assert minted[-1].get("chat_session_id") == session_grant
+        learned = "private" if session_bound else None
+        assert slots[0]["metadata"].get("daimon_session_kind") == learned, (
+            "a session from before its place was signed learns it, a shared vault never does"
+        )
         assert len(minted) == 2 and minted[1]["jti"] != claims["jti"]
         async with db_session_factory() as db, db.begin():
             await revoke_mcp_token(
                 db, jti=uuid.UUID(minted[1]["jti"]), now=now + dt.timedelta(minutes=12)
             )
-        await ensure_agent_mcp_vault(client, now=now + dt.timedelta(minutes=12), **kwargs)
+        await ensure_agent_mcp_vault(
+            client, now=now + dt.timedelta(minutes=12), session_kind=learned, **kwargs
+        )
         assert len(minted) == 3 and minted[2]["jti"] != minted[1]["jti"]
         # Rotation preserves the first, individually revocable credential for a running turn.
         async with db_session_factory() as db:

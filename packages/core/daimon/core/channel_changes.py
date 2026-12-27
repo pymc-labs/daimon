@@ -28,6 +28,7 @@ from daimon.core.channel_rules import (
     set_agent_rule,
     set_channel_rule,
 )
+from daimon.core.config import Settings
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.permissions import (
@@ -390,7 +391,7 @@ async def set_access(
     copy: bool = False,
     copy_from: str | None = None,
     channel_label: str | None = None,
-    public_url: str | None = None,
+    settings: Settings | None = None,
     release_agents: bool = False,
     keep_rules: bool = False,
     resource_host: NeutralResourceHost | None = None,
@@ -421,7 +422,7 @@ async def set_access(
         copy=copy,
         copy_from=copy_from,
         channel_label=channel_label,
-        public_url=public_url,
+        settings=settings,
         release_agents=release_agents,
         resource_host=resource_host,
         surface=actor.surface,

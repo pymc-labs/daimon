@@ -50,7 +50,7 @@ once-per-thread notice. Missing custom agent bundles still refuse preparation.
 The returned `TurnTools` contains credential-free MCPServer and InlineSkill tuples. Convert
 them to lists when filling TurnRequest. The reserved `daimon-mcp` entry uses the
 operator-supplied public MCP URL and `headers_env.Authorization` set to
-`DAIMON_MCP_AUTHORIZATION`. Other servers use streamable HTTP; `credential_ref`
+`DAIMON_MCP_AUTHORIZATION`, as does a connector mounted at Daimon's relay. Other servers use streamable HTTP; `credential_ref`
 must name a `HARNESS_MCP_CRED_` environment variable holding the complete
 Authorization value (including `Bearer ` when needed). Inject
 `settings.selfhosted.mcp_credential_bindings` as `mcp_credential_bindings`.
@@ -87,6 +87,6 @@ path. Pass `header.get_secret_value()` only to the transport
 as `X-Daimon-MCP-Authorization`. This header is separate from the harness's own
 Authorization header. Never put it in TurnRequest, session native refs, events,
 logs or journals. The harness resolves the reserved env name in a per-turn
-in-memory mapping and checks its configured Daimon MCP URL; it must not mutate
-process env. Direct and Foundry transports must both carry the header; a gateway
+in-memory mapping and checks the server against `HARNESS_DAIMON_MCP_URL` when
+that is set; it must not mutate process env. Direct and Foundry transports must both carry the header; a gateway
 that strips it cannot run authenticated Daimon MCP calls through this protocol.

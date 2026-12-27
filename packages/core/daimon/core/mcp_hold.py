@@ -82,6 +82,14 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # Dynamic skills: only this session's recorded skills, the text On attaches.
         "list_loadable_skills": "lists only this conversation's own recorded skills",
         "load_skill": "reads only this conversation's own recorded skills, as On attaches them",
+        # Connections: only what an admin allowed in front of people from outside
+        # (`connections.agent_use`). The tools that manage connections stay out.
+        "what_can_i_use": "lists only the connections an admin allowed in such a room",
+        "find_tools": "searches only the tools of the connections above",
+        "use_tool": "runs only a tool with full access, on the connections above",
+        "make_change": "the same tools as use_tool; one that asks first is refused",
+        "read_skill": "reads only an approved skill of the connections above",
+        "read_knowledge": "reads only the knowledge of the connections above",
         # Pure utilities.
         "now": "wall-clock time; reads nothing",
         "convert": "time-zone conversion; reads nothing",
@@ -95,6 +103,18 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "step_context": "reads the caller's own running step's brief facts; nothing else",
     }
 )
+
+
+def held_tool_refusal(tool_name: str) -> str | None:
+    """Why a held turn may not call `tool_name`, or None when it may: the words the MCP server
+    refuses the call with, and a card that could only end there is refused with first."""
+    if tool_name in HELD_TOOL_ALLOWLIST or tool_name in HELD_PROXY_TOOLS:
+        return None
+    return (
+        "This conversation is limited to its own channel, so that tool isn't "
+        "available here. Tell the person it can't be done from this conversation."
+    )
+
 
 #: The workflow step tools a held step keeps (all but `ask_human`).
 HELD_STEP_TOOLS: Final = WORKFLOW_STEP_TOOLS & HELD_TOOL_ALLOWLIST.keys()
@@ -180,6 +200,10 @@ def hold_key(hold: TurnHold | None) -> str | None:
         f"{hold.platform}:{hold.channel_id}:{'client' if hold.client else 'member'}"
         f"{':relay' if hold.relay else ''}"
     )
+
+
+#: The pattern of what `hold_vault_suffix` returns.
+HOLD_VAULT_SUFFIX: Final = r":hold:[a-z]+:[0-9a-f]{20}:(?:client|member)(?::relay)?"
 
 
 def hold_vault_suffix(hold: TurnHold) -> str:

@@ -30,13 +30,14 @@ from daimon.core.permissions import (
     any_agent_rules,
     any_own_readers,
     channel_permissions,
+    channel_rule,
     crosses_home,
     held_to,
     limited_under,
+    needs_executing_agent,
     outside_runs_in,
     post_refusal,
     readable_from,
-    readers_set_by_hand,
     ruled_agents,
     run_refusal,
     sealed_outside,
@@ -428,11 +429,13 @@ class OwnDmRead:
     Built by a caller that holds both facts: the turn's server-set capability (the turn
     origin's `own_dm_reach`, recorded at admission) and `checked`, the exact channel or thread
     ids whose live View, History and thread membership it checked for the caller in this
-    very call. `platform` is the turn origin's. Never built from a model-supplied value.
+    very call. `platform` is the turn origin's. `attended` is whether a person started the
+    turn, not a job. Never built from a model-supplied value.
     """
 
     platform: str
     checked: frozenset[str]
+    attended: bool = False
 
 
 @dataclass(frozen=True)
@@ -477,6 +480,9 @@ class Request:
     own_dm_read: OwnDmRead | None = None
     # POST, DIRECT_MESSAGE: the calling turn read a limited room through own-DM reach.
     reach_latched: bool = False
+    # RUN_AGENT on the hub: an admin approved sharing the agent with this person, read fresh
+    # by the caller (`daimon.core.connections.access.agents_shared`). No other surface reads it.
+    shared: bool = False
 
 
 #: What a client requester may never do, whatever its place or surface.
@@ -610,6 +616,15 @@ def _held_to(agent: AgentRef, origin: Place | None) -> str | None:
     return held_to(agent.permissions, origin.permissions if origin is not None else None)
 
 
+def unresolved_reader(policy: TenantAccessPolicy, agent: AgentRef) -> bool:
+    """Whether a call executes as an agent that can't be found while the policy judges calls
+    by their agent: it may be a channel's own, held there, so it reads nothing. Pure.
+
+    `READ_CHANNEL` and `READ_SESSION` refuse it; a channel list names nothing for it.
+    """
+    return agent.present and not agent.resolved and needs_executing_agent(policy)
+
+
 def holds_limited_readers(policy: TenantAccessPolicy, channel: str, *places: Place | None) -> bool:
     """Whether `channel`, or a thread under it, has limited readers: a Slack
     ``channel:ts`` by its id, a Discord thread only when one of `places` names it."""
@@ -708,23 +723,29 @@ def _decide_shared_agent_change(req: Request) -> Decision:
     return _deny("admin_required")
 
 
-def _own_dm_reads(policy: TenantAccessPolicy, req: Request) -> bool:
+def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
     """Own-DM reach: the only way past `not_a_reader` for a turn outside the room.
 
     Needs the adapter's evidence for this exact target on Discord, and a person (never an
     agent key or a client) whose turn the caller verified. The caller built the evidence
-    only for a turn whose origin holds the capability. Only a limit the room facts made is
-    passed: a room whose readers an admin limited by hand keeps its rule. Everything else
-    is refused as before.
+    only for a turn whose origin holds the capability. A room kept to its own agents stays
+    shut. A limit the room facts made is lifted for a chat and a job alike, excluded or not,
+    as before. A limit an admin set by hand is lifted only for a person's own attended chat,
+    and not for an excluded room or one under an excluded room.
     """
     evidence = req.own_dm_read
-    place = req.place
+    place = _placed(policy, req.place)
+    ids = tuple(i for i in (place.channel_id, place.parent_channel_id) if i is not None)
     return (
         evidence is not None
         and evidence.platform == "discord"
         and place.channel_id is not None
         and place.channel_id in evidence.checked
-        and not readers_set_by_hand(policy, place.channel_id, place.parent_channel_id)
+        and not place.permissions.keeps_content
+        and (
+            all(channel_rule(policy, i).readers == "any" for i in ids)
+            or (evidence.attended and not any(i in policy.excluded_room_ids for i in ids))
+        )
         and req.subject.platform_user_id is not None
         and not req.subject.via_agent_key
         and not req.subject.client
@@ -741,7 +762,7 @@ def _channel_bound(agent: AgentRef) -> bool:
 def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
     if req.subject.client or req.hold is not None:
         # No administrator authority applies to a client or a held request.
-        req = replace(req, subject=replace(req.subject, is_admin=False))
+        req = replace(req, subject=replace(req.subject, is_admin=False), shared=False)
         refused = _held_refusal(req)
         if refused is not None:
             return refused
@@ -797,8 +818,10 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             if agent.permissions.runs_in:
                 return ALLOW
         if (
-            subject.is_admin
-            and admin_only_surface
+            (
+                (subject.is_admin and admin_only_surface)
+                or (req.shared and req.surface is Surface.HUB)
+            )
             and subject.platform_user_id is not None
             and not subject.via_agent_key
             # a channel's own agent answers only in its home, admins included.
@@ -965,7 +988,7 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
         # Wherever a post outside the channel is refused, admins included, the
         # requester's own approval is needed: a link is read by whoever holds
         # it, never only the acting admin.
-        if not agent.resolved and (any_agent_rules(policy) or any_own_readers(policy)):
+        if not agent.resolved and needs_executing_agent(policy):
             return _deny("agent_unresolved")
         if agent.permissions.publishes(_origin_permissions(req)) or req.approved:
             return ALLOW
@@ -995,6 +1018,9 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
         return ALLOW
 
     if req.action is Action.READ_CHANNEL:
+        # An agent that can't be found may be C's own, whose hold is lost with its rule.
+        if unresolved_reader(policy, agent):
+            return _deny("agent_unresolved")
         # Held to C, a read stays in C as a post does: nothing read elsewhere,
         # a prompt injected in C included, can be carried back into C.
         held = _held_to(agent, req.origin) if agent.present else None
@@ -1004,7 +1030,7 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             return ALLOW
         if not readable_from(
             policy, req.origin_channel_ids, place.channel_id, place.parent_channel_id
-        ) and not _own_dm_reads(policy, req):
+        ) and not own_read(policy, req):
             return _deny("not_a_reader")
         if (
             place.permissions.home is not None
@@ -1044,6 +1070,8 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             )
         )
     )
+    if unresolved_reader(policy, agent):
+        return _deny("agent_unresolved")
     if hub_read and admin_hub_read:
         return ALLOW
     if not facts.owned:
@@ -1218,6 +1246,7 @@ def authorize(
     audience: ChannelAudience | None = None,
     own_dm_read: OwnDmRead | None = None,
     reach_latched: bool = False,
+    shared: bool = False,
 ) -> Decision:
     """Decide one action against the tenant access policy. Pure; see the module docstring."""
     agent = agent if agent is not None else AgentRef.none()
@@ -1251,6 +1280,7 @@ def authorize(
             audience=audience,
             own_dm_read=own_dm_read,
             reach_latched=reach_latched,
+            shared=shared,
         ),
     )
     # The channel, not a thread under it: its own rule is the thread's to keep.

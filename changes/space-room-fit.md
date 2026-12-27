@@ -1,0 +1,1 @@
+- **Data servers in Discord rooms.** A Space can serve an unpinned staff room or a room it lists whose viewers hold its member or guest roles. Staff can approve writes only where every viewer is internal. The Spaces check shows which rooms fit.

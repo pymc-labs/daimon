@@ -13,7 +13,7 @@ import io
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -302,6 +302,18 @@ async def test_helper_answers_an_ask_in_its_own_conversation_and_draws_nothing(
     """The asker waits on its ask; the helper's reply lands in it from the helper's own session."""
     seen_by_asker: list[str] = []
     helper_evidence: list[tuple[str | None, str | None, int | None]] = []
+    helper_attended: list[bool | None] = []
+    helper_unattended: list[bool] = []
+    from daimon.core.turn import run as run_module
+
+    original_run = run_module.run_prepared_turn
+
+    async def record_helper_run(*args, **kwargs):
+        helper_attended.append(kwargs.get("attended"))
+        prepared = replace(args[1], _start_credential_renewal=helper_unattended.append)
+        return await original_run(args[0], prepared, **kwargs)
+
+    monkeypatch.setattr(run_module, "run_prepared_turn", record_helper_run)
 
     async def ask_and_wait(scene: Scene) -> None:
         await scene.ask()
@@ -332,6 +344,8 @@ async def test_helper_answers_an_ask_in_its_own_conversation_and_draws_nothing(
     assert helper_evidence == [(None, None, None)], (
         "a helper receives its own origin without evidence"
     )
+    assert helper_attended == [True], "a person's helper keeps the parent's member check"
+    assert helper_unattended == [False], "the shared runner renews that helper as attended"
     assert seen_by_asker == ["done"], "the asker saw its ask finish while its own turn ran"
     assert run.final_ask.status == "done", "the ask ends done"
     assert run.final_ask.reply == HELPER_TEXT, "its reply is the helper's final message"

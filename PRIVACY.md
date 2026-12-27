@@ -21,10 +21,15 @@ organisation a Teams deployment serves), Daimon stores:
 - **Shared conversation journal.** Daimon's own copy of conversations on its
   provider-neutral path, including stored messages and tool results, and the
   stored history of conversations with Gemini agents.
+- **Changes to company data from your own app.** What an agent prepared for you
+  to confirm: the exact values, the words you were shown, when you confirmed and
+  how it ended.
 - **Private chat context.** When an admin enables DM conversations, the
   selected workspace, an excerpt of the channel conversation and the 12 most
   recent private messages, up to 16,000 characters each. Both go to the agent
   with each private message. `/dm-me` replaces that copy.
+- **Files you let Daimon edit.** The file's title and ID, when you allowed it and
+  how it ended, and the time and outcome of each edit.
 - **Names.** The display name and username each platform last sent for a
   person, and the last name of each channel.
 - **Teams installations.** The ID, group ID and name of each team the app is
@@ -35,6 +40,11 @@ organisation a Teams deployment serves), Daimon stores:
 - **Security audit.** Tool names, outcomes, reason codes, timestamps and
   tenant, account, platform-user and agent identifiers. Arguments, messages,
   credentials and response bodies are excluded.
+- **Calls to company data.** For each call to a signed company-data server: the
+  time, the tool, the account, agent and routine identifiers, whether it came
+  from a room, a private chat or your own app, how it ended and how long it
+  took. Arguments, answers, file names and room names are excluded. Deleting
+  your account removes your identifier from these rows.
 - **Failure records.** When an answer, direct message, routine, delivery, watch
   or follow-up fails: the kind of failure, a short reason code, the time, and
   the agent, routine, channel and account identifiers. Messages, tool
@@ -95,10 +105,16 @@ workspace retired.
 | Thread mappings, turn outcomes, the shared journal, private chat context, web threads, and agent chat conversations with their charts | 365 days after last activity | [Conversation history kept](docs/features.md#conversation-history-kept) |
 | Gemini conversation history | 30 days after last activity | [`DAIMON_GEMINI__RECORDS_RETENTION_DAYS`](docs/configuration.md#daimon_gemini__records_retention_days) |
 | Monitored conversations | 90 days | [`DAIMON_MONITORING__RETENTION_DAYS`](docs/configuration.md#daimon_monitoring__retention_days) |
+| Calls to company data | 90 days | [`DAIMON_RETENTION__COMPANY_DATA_CALLS_DAYS`](docs/configuration.md#daimon_retention__company_data_calls_days) |
 | Failure records | 30 days | [`DAIMON_OPS_EVENTS__RETENTION_DAYS`](docs/configuration.md#daimon_ops_events__retention_days) |
 | Deleted web threads | 30 days | [`DAIMON_RETENTION__DELETED_THREADS_DAYS`](docs/configuration.md#daimon_retention__deleted_threads_days) |
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |
+| Changes to company data confirmed in your own app: the values and the answer | 24 hours after the change ended | Fixed |
+| The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
+| The token of a tool-server sign-in that did not finish | 24 hours | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
+| File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
+| A permission to edit a file, and the record of its edits | 24 hours after it ended; it lasts at most 30 minutes | Fixed |
 | Feedback and support notes | 365 days | [`DAIMON_RETENTION__FEEDBACK_DAYS`](docs/configuration.md#daimon_retention__feedback_days) |
 | Channel names | 365 days after last seen | [`DAIMON_RETENTION__CHANNEL_NAMES_DAYS`](docs/configuration.md#daimon_retention__channel_names_days) |
 | Reports | 365 days after last update | [`DAIMON_REPORT__RETENTION_DAYS`](docs/configuration.md#daimon_report__retention_days) |
@@ -144,17 +160,26 @@ You can:
 - **Delete** your account and its linked personal records.
 
 Deletion covers every server, workspace and organisation linked to your
-account in this deployment. Daimon also tries to delete your conversations
-from Anthropic, and from OpenAI for conversations stored there. That can fail.
-If Daimon reports a failure, ask the operator to check and remove the rest.
+account in this deployment. Daimon also deletes your data at Anthropic, except
+what the list below says stays.
+First go the vaults, with your tool-server sign-ins and copies of agents' shared
+keys, including vaults Daimon no longer uses. Your conversations go afterwards,
+because finding them can take some minutes. That includes conversations Daimon
+had archived. Daimon tells you what it is still deleting, and tries again if that
+fails. That includes your conversations stored at OpenAI, which Daimon keeps
+trying to delete until OpenAI no longer has them. If an OpenAI key is no longer
+set, they wait for the operator to set it again.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
 Deletion removes your stored name, your private conversations with the
 routing records behind them, the records admins can read for a monitored
 agent, the failure records tied to your account, your skill records and your
-personal agent memory. It clears your account and platform-user identifiers
-from security logs and your link to promo redemptions. You can read your
+personal agent memory. It removes your links to a company email, a GitHub
+account and other accounts. In the same workspace, it also removes the same
+link where it waits for a chat ID that has no Daimon account yet. It clears your
+account and platform-user identifiers from security logs and your link to promo
+redemptions. You can read your
 personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 
 ## What stays after deletion
@@ -167,8 +192,8 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
   confirm.
 - **Shared agents.** Their memory may mention you. Records they own stay, with
   the link to your account cleared.
-- **Anthropic.** Uploaded skill files stay. Transcripts remain if deletion
-  fails.
+- **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
+  keeps refusing to delete them; the operator can remove them.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.
   Blogs stay until deleted. Charts stay in the operator's object storage until
   its lifecycle rule removes them.

@@ -11,6 +11,7 @@ from typing import Literal
 
 from daimon.adapters.web.stream import Event
 from daimon.core.stores.domain import WebStep
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, extract_final_response
 from daimon.core.turn.status_lines import tool_label
 
@@ -49,7 +50,8 @@ def view_of(
     shown_text: str = "",
 ) -> ReplyView:
     """The reply in `content`. `hidden` are steps an earlier segment showed finished;
-    `shown_text` is the answer it showed, so this segment carries only what follows."""
+    `shown_text` is the earlier answer before display formatting, when no tool call
+    separates it from the current answer."""
     text = extract_final_response(list(content))
     if shown_text and text.startswith(shown_text):
         text = text[len(shown_text) :].lstrip()
@@ -58,7 +60,7 @@ def view_of(
         for block in content
         if isinstance(block, ToolUseBlock) and block.id not in hidden
     )
-    return ReplyView(text=text, steps=steps)
+    return ReplyView(text=display_reply_links(text), steps=steps)
 
 
 def events_between(prev: ReplyView, curr: ReplyView) -> list[Event]:

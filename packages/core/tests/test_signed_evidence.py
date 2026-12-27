@@ -37,6 +37,7 @@ from daimon.core.place_decision import (
     Placed,
     Restriction,
     decide_operation,
+    room_space_binding,
 )
 from daimon.core.signed_contents import (
     ScanFacts,
@@ -147,7 +148,7 @@ def _publication() -> RawFacts:
     )
 
 
-def _ordinary(raw: RawFacts) -> dict[str, StoredRoom]:
+def _ordinary(raw: RawFacts, *, team_rooms: tuple[str, ...] = ()) -> dict[str, StoredRoom]:
     channels = [
         AudienceChannel(
             channel.id,
@@ -171,6 +172,7 @@ def _ordinary(raw: RawFacts) -> dict[str, StoredRoom]:
         channels=channels,
         internal_role_ids=(TEAM,),
         team_role_ids=(TEAM,),
+        team_room_ids=team_rooms,
     )
     return stored_rooms(rooms, channels)
 
@@ -408,7 +410,9 @@ async def _install(sessions: Sessions, owner_key: int, raw: RawFacts) -> Certifi
 
 
 @pytest.fixture
-async def certified_room(sessions: Sessions) -> AsyncIterator[CertifiedRoom]:
+async def certified_room(
+    sessions: Sessions, room_admission_db_budget: None
+) -> AsyncIterator[CertifiedRoom]:
     owner_key = randbits(62)
     async with sessions.begin() as writer:
         await writer.execute(
@@ -427,6 +431,114 @@ async def certified_room(sessions: Sessions) -> AsyncIterator[CertifiedRoom]:
         yield replace(room, gateway=gateway)
 
 
+async def test_room_space_binding_follows_the_fitting_space(certified_room: CertifiedRoom) -> None:
+    room = certified_room
+
+    async def current() -> str | None:
+        return await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3))
+
+    assert await current() == "north"
+    await _set_spaces(
+        room,
+        {"south": {"member_roles": [TEAM], "rooms": [GENERAL, SMALL], "mcp_servers": ["tools"]}},
+    )
+    assert await current() == "south"
+    await _set_spaces(room, {})
+    assert await current() == ""
+
+
+async def test_room_space_binding_belongs_to_the_room_for_staff_and_guest(
+    certified_room: CertifiedRoom,
+) -> None:
+    from daimon.core.session_compat import ReuseAsIs
+    from daimon.core.turn.replace_binding import BindingFacts, binding_decision
+
+    room = certified_room
+    raw = replace(
+        room.raw,
+        roles={**room.raw.roles, "91": VR},
+        members=tuple(
+            replace(member, role_ids=("91",)) if member.id == OTHER else member
+            for member in room.raw.members
+        ),
+    )
+    room = await room.republish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+    await _set_spaces(
+        room,
+        {"north": {"member_roles": [TEAM], "guest_roles": ["91"], "rooms": [GENERAL, SMALL]}},
+    )
+    staff = await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3))
+    guest = await room_space_binding(
+        room.sessions, replace(room.caller, asker_user_id=OTHER), clock=lambda: _at(3)
+    )
+    assert (staff, guest) == ("north", "north")
+    same_session = BindingFacts(
+        "openai.persistent_workspace",
+        "openai",
+        1,
+        "agent",
+        "scope",
+        "model",
+        "plan",
+        space_binding=staff,
+    )
+    assert binding_decision(same_session, replace(same_session, space_binding=guest)) == ReuseAsIs()
+
+
+async def test_stale_room_facts_do_not_change_its_space_binding(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == "north"
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(200)) is None
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == "north"
+
+
+async def test_missing_or_unreadable_room_facts_do_not_set_a_space_binding(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    absent = replace(
+        room.raw,
+        channels=tuple(
+            channel for channel in room.raw.channels if channel.id not in (GENERAL, THREAD)
+        ),
+    )
+    await room.publish(absent, _ordinary(absent))
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) is None
+
+    class UnreadableSessions:
+        kw: dict[str, object] = {}
+
+        def __call__(self, *args: object, **kwargs: object) -> object:
+            raise ConnectionError("room facts unavailable")
+
+    assert (
+        await room_space_binding(
+            UnreadableSessions(),
+            room.caller,
+            clock=lambda: _at(3),  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+async def test_room_loses_its_space_when_an_outside_reader_has_no_guest_role(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    raw = replace(
+        room.raw,
+        roles={**room.raw.roles, "91": VR},
+        members=tuple(
+            replace(member, role_ids=("91",)) if member.id == OTHER else member
+            for member in room.raw.members
+        ),
+    )
+    room = await room.republish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == ""
+
+
 @pytest.mark.parametrize("unpinned", [False, True])
 async def test_ordinary_placement_does_not_establish_a_signed_audience(
     certified_room: CertifiedRoom, unpinned: bool
@@ -440,7 +552,9 @@ async def test_ordinary_placement_does_not_establish_a_signed_audience(
         await room.publish(raw, _ordinary(raw))
     result = await decide_operation(room.sessions, room.caller, OPERATION, clock=lambda: _at(3))
     assert isinstance(result, Placed), "ordinary placement still opens the Space"
-    assert result.classification == "space" and not result.all_readers_internal
+    assert result.classification == "space" and result.fits
+    assert result.thread_confirmed is unpinned
+    assert result.all_readers_internal is unpinned
     assert isinstance(result.readers, Incomplete), "ordinary placement does not list room viewers"
 
 
@@ -522,6 +636,7 @@ async def test_committed_room_is_independently_consumable(
         "space_name": "north",
         "settings_json": "{}",
         "room_claim": "team",
+        "all_readers_internal": True,
         "viewers": (
             SignedViewer(ASKER, (TEAM,)),
             SignedViewer(OTHER, (TEAM,)),
@@ -853,9 +968,9 @@ def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
         ("different ordinary parent", "not_public"),
         ("public false", "not_public"),
         ("contained", "not_internal"),
-        ("mark", "not_internal"),
+        ("mark", None),
         ("parent contained", "not_internal"),
-        ("parent mark", "not_internal"),
+        ("parent mark", None),
         ("narrow", "invalid"),
         ("ordinary parent absent", "not_public"),
         ("raw parent absent", "not_public"),
@@ -1019,7 +1134,16 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
         ("shadow", "space_denied"),
         ("implicit", "space_denied"),
         ("ambiguous", "space_denied"),
-        ("unique unpinned", "space_denied"),
+        ("unique unpinned", None),
+        ("unpinned guest viewer", "space_denied"),
+        ("unpinned non-internal member", "space_denied"),
+        ("pinned elsewhere", "space_denied"),
+        ("stale named pin", "space_denied"),
+        ("removed named pin", "space_denied"),
+        ("room-set pin", None),
+        ("pinned guest viewer", None),
+        ("team room outsider", "space_denied"),
+        ("non-internal asker", "space_denied"),
         ("missing pin", "space_denied"),
         ("wrong pin", "space_denied"),
         ("unattached", "space_denied"),
@@ -1056,10 +1180,35 @@ async def test_spaces_switch_and_attachment(
         authored = {"north": north}
         if case == "implicit":
             authored.clear()
-        if case in ("unique unpinned", "ambiguous"):
+        outside = case in (
+            "unpinned guest viewer",
+            "unpinned non-internal member",
+            "pinned guest viewer",
+            "team room outsider",
+            "non-internal asker",
+        )
+        if case in (
+            "unique unpinned",
+            "ambiguous",
+            "unpinned guest viewer",
+            "unpinned non-internal member",
+            "stale named pin",
+            "removed named pin",
+            "room-set pin",
+            "pinned elsewhere",
+        ):
             north["rooms"] = []
             if case == "ambiguous":
                 authored["south"] = {"member_roles": [TEAM]}
+        if case == "pinned elsewhere":
+            authored["south"] = {"member_roles": ["91"], "rooms": [GENERAL]}
+        if outside and case != "team room outsider":
+            roles_key = (
+                "member_roles"
+                if case in ("unpinned non-internal member", "non-internal asker")
+                else "guest_roles"
+            )
+            north.setdefault(roles_key, []).append("91")
         if case == "unattached":
             north["mcp_servers"] = []
         if case == "guest asker":
@@ -1081,7 +1230,41 @@ async def test_spaces_switch_and_attachment(
                 tenant_id=room.tenant_id,
                 rooms={name: tuple(spec.get("rooms", ())) for name, spec in authored.items()},
             )
+        if case == "stale named pin":
+            await room.write(
+                "INSERT INTO space_rooms (tenant_id, channel_id, space_id) VALUES (:tenant, :room, :space)",
+                room=GENERAL,
+                space=named_space_id(room.tenant_id, "north"),
+            )
+        if case in ("removed named pin", "room-set pin"):
+            space = uuid4()
+            await room.write(
+                "INSERT INTO spaces (id, tenant_id, kind, label) VALUES (:space, :tenant, :kind, 'retired')",
+                space=space,
+                kind="space" if case == "removed named pin" else "room_set",
+            )
+            await room.write(
+                "INSERT INTO space_rooms (tenant_id, channel_id, space_id) VALUES (:tenant, :room, :space)",
+                room=GENERAL,
+                space=space,
+            )
         raw = room.raw
+        if outside:
+            target = ASKER if case == "non-internal asker" else OTHER
+            raw = replace(
+                raw,
+                roles={**raw.roles, "91": VR},
+                members=tuple(
+                    replace(member, role_ids=("91",)) if member.id == target else member
+                    for member in raw.members
+                ),
+            )
+            if target == ASKER:
+                await room.write(
+                    "UPDATE workspace_members SET role_ids=:roles WHERE tenant_id=:tenant AND platform_user_id=:asker",
+                    roles=["91"],
+                    asker=ASKER,
+                )
         if case in ("outsider", "internal guest viewer"):
             raw = replace(
                 raw,
@@ -1093,13 +1276,16 @@ async def test_spaces_switch_and_attachment(
                 roles=[TEAM, "91"],
                 asker=ASKER,
             )
-        room = await room.republish(raw, room.rows)
+        rows = _ordinary(raw, team_rooms=(GENERAL,)) if outside else room.rows
+        if outside:
+            assert rows[GENERAL].facts.team_by_mark
+        room = await room.republish(raw, rows)
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
-        assert SignedViewer(OTHER, (TEAM,)) in result.facts.viewers
-        await _stored_change(room, internal_role_ids=["91"])
-        assert await room.read() == EvidenceRefused("not_internal")
+        outside_guest = case == "pinned guest viewer"
+        assert result.facts.all_readers_internal is not outside_guest
+        assert SignedViewer(OTHER, ("91",) if outside_guest else (TEAM,)) in result.facts.viewers
     else:
         assert result == EvidenceRefused(reason)
 
@@ -1383,7 +1569,6 @@ async def _write_evidence(room: CertifiedRoom, installed, **changes):
         operation=operation,
         settings=settings,
         registration=registration,
-        agent_name="reader",
         policy=ToolSafetyPolicy(),
         live=room.live(),
     )
@@ -1446,7 +1631,6 @@ async def test_write_evidence_needs_the_declared_attended_operation(
         {"operation": replace(operation, server_url="https://other.example/mcp")},
         {"operation": replace(operation, server="other")},
         {"registration": replace(registration, digest="stale")},
-        {"agent_name": "other"},
         {"caller": replace(room.caller, held=GENERAL)},
         {"policy": ToolSafetyPolicy(denied=("tools/revise",))},
     ):

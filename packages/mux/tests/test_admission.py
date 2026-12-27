@@ -147,7 +147,7 @@ def test_admission_rejects_a_backend_that_disagrees_with_the_profile() -> None:
 
 def test_admission_rejects_a_stale_digest() -> None:
     config = _revision(backend="openai", model="gpt-6", requires={"memory_stores": REQUIRED})
-    forged = ConfigRevision.model_construct(
+    forged = ConfigRevision.model_construct(  # bad-input: keep a stale digest after changing requirements
         **{name: getattr(config, name) for name in ConfigRevision.model_fields} | {"requires": {}}
     )
     with pytest.raises(InvalidConfig, match="digest"):

@@ -173,6 +173,7 @@ def test_notice_says_what_failed_in_plain_words(
     assert failure_notice_text(reason, platform=platform) == expected
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
@@ -312,6 +313,7 @@ async def test_no_notice_without_a_destination_or_for_a_quiet_error(
     assert (await _fail(sm, deployed, "scheduler_shutdown", None)).delivery_status is None
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_a_fire_that_raises_queues_the_notice_through_the_tick(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

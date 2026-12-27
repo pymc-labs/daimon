@@ -34,6 +34,7 @@ CALLERS: dict[str, tuple[dict[str, Any], ...]] = {
     "_card.py": ({"tool_name": "change_setting"}, {"tool_name": "set_thread_model"}),
     "_channel_policy.py": ({"tool_name": "publish_report"},),
     "_outbound.py": ({"tool_name": "approve_reach"},),
+    "artifacts.py": ({"tool_name": "artifact_publish"},),
     "agents.py": (
         {
             "tool_name": "request_agent_backend_switch",

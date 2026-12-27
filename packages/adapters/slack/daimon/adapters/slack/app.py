@@ -25,7 +25,7 @@ import aiohttp
 import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
-from daimon.adapters.slack import workflow_asks, workflow_cards
+from daimon.adapters.slack import connection_cards, workflow_asks, workflow_cards
 from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
 from daimon.adapters.slack.agent_setup.actions import (
     handle_agent_setup_action,
@@ -79,6 +79,7 @@ from daimon.adapters.slack.boot_sweep import (
     recover_slack_card_intents,
     retire_orphaned_turns,
     snapshot_slack_card_intents,
+    stop_orphan_sessions,
 )
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
@@ -92,22 +93,27 @@ from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continu
 from daimon.adapters.slack.credential_requests import (
     evaluate_credential_submission,
     handle_credential_request_click,
+    refuse_retired_submission,
+    run_connect_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
     run_repo_bind_credential_submission,
     run_skill_repo_credential_submission,
 )
 from daimon.adapters.slack.direct_messages import (
     DM_PICK_ACTION_ID,
+    go_on_in_private,
     handle_direct_message,
     handle_dm_agent_pick,
     handle_dm_command,
     is_direct_message_event,
 )
 from daimon.adapters.slack.errors import (
-    generate_request_id,
+    TURN_ERRORS,
+    TurnFailure,
+    bound_request_id,
     not_set_up_notice,
+    render_error,
     render_error_notice,
     setup_out_of_date_notice,
 )
@@ -238,7 +244,6 @@ from daimon.adapters.slack.thread_model import (
 )
 from daimon.adapters.slack.tool_confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
-    SlackConfirmationCards,
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
@@ -268,6 +273,7 @@ from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
     check_wake_responder,
@@ -310,7 +316,7 @@ from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
     delete_slack_turn_context,
 )
-from daimon.core.stores.tenants import get_tenant, get_turn_cap
+from daimon.core.stores.tenants import get_tenant, get_tenant_liveness, get_turn_cap
 from daimon.core.stores.thread_agent_bindings import get_binding as get_setup_binding
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
@@ -332,6 +338,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
+from daimon.core.turn.bookkeeping import release_turn_markers
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
@@ -369,7 +376,8 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import answers, chat_cards
-from mux.errors import ProviderError, ScopeViolation
+from daimon.core.workspace_admission import AllowedWorkspaces
+from mux.errors import MuxError, ProviderError, ScopeViolation
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -383,9 +391,10 @@ TENANT_CAP_NOTICE = (
 )
 
 # Grace window for graceful shutdown drain. Must be strictly less
-# than the deployment's 60s kill timeout to leave headroom for client.close()
-# and health-server cleanup after the drain completes.
+# than the deployment's 90s stop grace: the drain, the cleanup wait for
+# cancelled turns, client.close() and the health-server cleanup all follow it.
 _DRAIN_GRACE_S: float = 50.0
+_DRAIN_CLEANUP_S: float = 5.0
 
 # Recovery gates turn admission, so retry transient failures with a capped
 # delay instead of leaving the process permanently unable to turn.
@@ -497,6 +506,12 @@ def _mentions_app(payload: dict[str, Any], event: dict[str, Any]) -> bool:
     return any(f"<@{a.get('user_id')}>" in text for a in found)
 
 
+def _is_removal(event: dict[str, Any]) -> bool:
+    """An uninstall, or a revoked bot token: the events that tear an install down."""
+    etype = event.get("type")
+    return etype == "app_uninstalled" or (etype == "tokens_revoked" and _revokes_bot_token(event))
+
+
 def _revokes_bot_token(event: dict[str, Any]) -> bool:
     """Return True if a ``tokens_revoked`` event revoked the workspace bot token.
 
@@ -569,8 +584,8 @@ class SlackApp:
         self._host_members: dict[tuple[str, str], float] = {}
         self._host_member_clock: Callable[[], float] = time.monotonic
         # Tool-write confirmation cards awaiting a click (in-process, like the
-        # cancel registry above).
-        self._confirmations = SlackConfirmationCards()
+        # cancel registry above); a private chat's are here too.
+        self._confirmations = runtime.confirmations
         self._provider_actions = SlackProviderActions()
         # Chains output sweeps per MA session so two never overlap.
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
@@ -749,8 +764,16 @@ class SlackApp:
                 await run_env_file_credential_submission(
                     self.runtime, file_id=decision.file_id or "", **common
                 )
-            elif decision.kind == "mcp":
-                await run_mcp_credential_submission(self.runtime, value=decision.value, **common)
+            elif decision.kind == "connect":
+                await run_connect_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    message_ts=decision.message_ts,
+                    token=decision.token,
+                    value=decision.value,
+                )
             elif decision.kind == "skill_repo":
                 await run_skill_repo_credential_submission(
                     self.runtime, value=decision.value, **common
@@ -760,7 +783,14 @@ class SlackApp:
                     self.runtime, value=decision.value, **common
                 )
             else:
-                log.info("slack.on_request.unknown_credential_kind", kind=decision.kind)
+                await refuse_retired_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    token=decision.token,
+                    kind=decision.kind,
+                )
 
         return decision.response_payload, job
 
@@ -1010,13 +1040,20 @@ class SlackApp:
                 platform="slack",
                 post=routine_poster(sm, results, platform="slack", settings=settings),
                 workflow=make_slack_workflow_poster(self.runtime),
-                run_cards=chat_cards.follower(
-                    sm,
+                run_cards=connection_chat_cards.follower(
+                    lambda: self.runtime.connections,
                     settings,
                     platform="slack",
-                    links=web_at(self.runtime),
                     send=card_sender(self.runtime),
-                    edit=card_editor(self.runtime),
+                    links=web_at(self.runtime),
+                    workflow_round=chat_cards.follower(
+                        sm,
+                        settings,
+                        platform="slack",
+                        links=web_at(self.runtime),
+                        send=card_sender(self.runtime),
+                        edit=card_editor(self.runtime),
+                    ),
                 ),
                 should_stop=lambda: self.draining,
                 owner_dm=make_slack_owner_dm(self.runtime),
@@ -1057,7 +1094,9 @@ class SlackApp:
         delay_s = _ORPHAN_RECOVERY_RETRY_DELAY_S
         while True:
             try:
-                await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                unstopped = await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
+                if unstopped:
+                    self._spawn(stop_orphan_sessions(self.runtime, unstopped))
                 intents = await snapshot_slack_card_intents(self.runtime.sessionmaker)
                 if intents:
                     self._card_recovery_task = self._spawn(
@@ -1182,6 +1221,41 @@ class SlackApp:
                 logged=False,
             )
 
+    async def _workspace_refused(self, payload: dict[str, Any]) -> bool:
+        """Whether the allowed list refuses the workspace this envelope came from.
+
+        The one check at the way in, for every kind of envelope. It reads the database
+        only when a list is set for Slack and the workspace is not on it, and afresh each
+        time, so a retire takes effect at the next event. A workspace that is archived,
+        retired or unknown is refused; so is one whose row cannot be read.
+        """
+        allowed = AllowedWorkspaces.of(self.runtime.settings)
+        if not allowed.restricts("slack"):
+            return False
+        event: dict[str, Any] = payload.get("event") or {}
+        team: object = payload.get("team")
+        user: object = payload.get("user")
+        sender_team = (
+            str(cast("dict[str, Any]", user).get("team_id") or "") if isinstance(user, dict) else ""
+        )
+        in_team: str = (
+            str(cast("dict[str, Any]", team).get("id") or "")
+            if isinstance(team, dict)
+            else str(team or "")
+        )
+        team_id = str(payload.get("team_id") or event.get("team") or in_team or sender_team or "")
+        if allowed.allows("slack", team_id):
+            return False
+        try:
+            row = await get_tenant_liveness(
+                self.runtime.sessionmaker,
+                derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            )
+        except Exception:  # an unreadable row is not a reason to answer an unlisted workspace
+            log.warning("slack.workspace_gate_unread", team_id=team_id)
+            return True
+        return allowed.refuses_row("slack", team_id, row)
+
     async def on_request(
         self,
         client: AsyncBaseSocketModeClient,
@@ -1223,6 +1297,13 @@ class SlackApp:
         # view_submission acks WITH the computed response_action payload.
         # evaluate_delete_submission is PURE (no I/O), safe to call before the ack.
         # All other envelope types fall through to the unconditional empty ack below.
+        if (
+            req.type == "interactive"
+            and payload.get("type") in {"view_submission", "block_suggestion"}
+            and await self._workspace_refused(payload)
+        ):
+            await client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
+            return
         if req.type == "interactive" and payload.get("type") == "view_submission":
             view_vs: dict[str, Any] = payload.get("view") or {}
             cb_id: str = str(view_vs.get("callback_id") or "")
@@ -1275,8 +1356,8 @@ class SlackApp:
 
         # ACK FIRST for all non-view_submission envelope types.
         if is_app_mention:
-            # Cover the ack-to-task handoff too: a signal can arrive while this
-            # await is suspended after Slack has received the response.
+            # Cover the ack-to-task handoff too: a signal can arrive while the ack or the
+            # gate's read is suspended after Slack has received the response.
             self._mention_acks_pending += 1
         try:
             await client.send_socket_mode_response(  # ACK FIRST — no I/O before this line
@@ -1286,9 +1367,26 @@ class SlackApp:
             if is_app_mention:
                 self._mention_acks_pending -= 1
             raise
-        if is_app_mention:
-            # No await occurs before the handler task is registered below.
-            self._mention_acks_pending -= 1
+        try:
+            refused = await self._workspace_refused(payload)
+        finally:
+            if is_app_mention:
+                # Counted through the gate's read too, since a signal can arrive while it is
+                # suspended. No await occurs between here and the handler task's
+                # registration below.
+                self._mention_acks_pending -= 1
+        if refused:
+            # Acked, and nothing more: no reply, no row, no name, no run. A removal is the
+            # one exception: it must always reach the teardown, which for a workspace that
+            # is already archived or retired cleans up and changes neither state nor clock.
+            if req.type == "events_api" and _is_removal(event_for_ack):
+                raw_team = payload.get("team_id") or event_for_ack.get("team")
+                self._spawn(
+                    self._handle_teardown(
+                        team_id=str(raw_team or ""), event_time=_envelope_event_time(payload)
+                    )
+                )
+            return
         # For /billing's top spenders; in the background, never failing the event.
         remember_payload_names(self.runtime.sessionmaker, req.type, payload)
         if req.type == "events_api" and all(event_channel(payload)):
@@ -1483,6 +1581,7 @@ class SlackApp:
             team_id=team_id,
             now=datetime.now(UTC),
             event_time=event_time,
+            allowed=AllowedWorkspaces.of(self.runtime.settings),
         )
         if self.member_sync is not None:
             self.member_sync.forget(team_id)
@@ -1609,7 +1708,7 @@ class SlackApp:
             from daimon.adapters.slack.agent_setup.github_requests import handle_action
 
             self._spawn(handle_action(self.runtime, payload))
-        elif action_id == SLACK_CREDENTIAL_ACTION_ID:
+        elif action_id.partition(":")[0] == SLACK_CREDENTIAL_ACTION_ID:
             self._spawn(handle_credential_request_click(self.runtime, payload))
         elif action_id == ACTION_UPDATE:
             self._spawn(handle_github_update_click(self.runtime, payload))
@@ -1631,6 +1730,8 @@ class SlackApp:
             self._spawn(self._confirmations.handle_click(payload))
         elif is_workflow_action(action_id):
             self._spawn(handle_workflow_click(self.runtime, payload))
+        elif connection_cards.is_request_card_action(action_id):
+            self._spawn(connection_cards.press_request_card(self.runtime, payload))
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:
@@ -1865,7 +1966,7 @@ class SlackApp:
         8. Handoff to _orchestrate.
 
         The full handler body is wrapped in the listener-boundary catch
-        (DaimonError | anthropic.APIError | SlackApiError).  Core helpers
+        (``TURN_ERRORS``).  Core helpers
         are try/except-free — exceptions propagate to this boundary.
         """
         if self.draining and not received_before_drain:
@@ -1912,6 +2013,7 @@ class SlackApp:
             )
             return
 
+        failure = TurnFailure()
         try:
             # (2) TOKEN RESOLVE — token-existence = tenant liveness.
             async with self.runtime.sessionmaker() as s:
@@ -1939,7 +2041,7 @@ class SlackApp:
             # nothing is posted into a thread that may never have mentioned it.
             try:
                 bot_user_id = await self._bot_user_id(team_id, client)
-            except SlackApiError as exc:
+            except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
                 log.error(
                     "slack.event_dropped.bot_user_id_unresolved",
                     team_id=team_id,
@@ -2003,22 +2105,16 @@ class SlackApp:
                 event_ts=event_ts,
                 web_client=client,
                 tenant_id=tenant_id,
+                failure=failure,
             )
 
-        except (
-            DaimonError,
-            anthropic.APIError,
-            SlackApiError,
-            InvalidToken,
-            SQLAlchemyError,
-        ) as exc:
-            request_id = generate_request_id()
+        except TURN_ERRORS as exc:
             log.error(
                 "slack.handle_app_mention_failed",
                 team_id=team_id,
                 channel=channel,
                 event_ts=event_ts,
-                request_id=request_id,
+                request_id=failure.request_id,
                 exc_info=exc,
                 causes=backend_refusal_causes(exc),
             )
@@ -2026,12 +2122,12 @@ class SlackApp:
             # Before the per-event client exists there is no token to post
             # with, so the log line is all that can be done. (post_state is
             # always may-post here: anything else returned above.)
-            if client is not None and post_state.may_post:
-                with contextlib.suppress(SlackApiError):
+            if client is not None and post_state.may_post and not failure.shown:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                         channel=channel,
                         thread_ts=event.get("thread_ts") or event_ts,
-                        **render_error_notice(exc, request_id=request_id),
+                        **render_error_notice(exc, request_id=failure.request_id),
                     )
 
     async def _channel_shared(
@@ -2055,7 +2151,8 @@ class SlackApp:
         """This app's bot user in `team_id`, resolved via auth.test once per workspace.
 
         Empty when Slack names no user; that result is not cached, so the next
-        event asks again. Raises `SlackApiError` when auth.test fails.
+        event asks again. Raises what auth.test raises: `SlackApiError`, or a
+        network error or timeout.
         """
         bot_user_id = self._bot_user_ids.get(team_id)
         if bot_user_id is not None:
@@ -2103,6 +2200,7 @@ class SlackApp:
         event_ts: str,
         web_client: AsyncWebClient,
         tenant_id: uuid.UUID,
+        failure: TurnFailure | None = None,
     ) -> None:
         """Per-thread queue + ⌛ reaction + coalesce drain + per-tenant cap + turn.
 
@@ -2232,6 +2330,7 @@ class SlackApp:
         # (3) Run turn + (4) drain loop, (5) finally release.
         with holding(ticket):
             self._processing.add(thread_key)
+            error: Exception | None = None
             try:
                 # A protected channel hears nothing from the agent: no reply, no
                 # acknowledgement, role, refusal or error notice. Checked right after
@@ -2270,6 +2369,7 @@ class SlackApp:
                     thread_id=thread_id,
                     team_id=team_id,
                     files=_collect_files([event]),
+                    failure=failure,
                 )
                 await self._drain_pending_mentions(
                     channel=channel,
@@ -2278,11 +2378,18 @@ class SlackApp:
                     thread_id=thread_id,
                     team_id=team_id,
                 )
+            except TURN_ERRORS as exc:
+                error = exc
+                raise
             finally:
                 self._release_thread(thread_key)
                 still_pending = self._pending.pop(thread_key, [])
                 await self._notify_undrained_mentions(
-                    still_pending, channel=channel, web_client=web_client, thread_id=thread_id
+                    still_pending,
+                    channel=channel,
+                    web_client=web_client,
+                    thread_id=thread_id,
+                    error=error,
                 )
 
     @property
@@ -2319,6 +2426,7 @@ class SlackApp:
             )
 
         async def run(user_events: list[dict[str, Any]]) -> None:
+            failure = TurnFailure()
             try:
                 await self._run_thread_turn(
                     user_events[0],
@@ -2332,29 +2440,24 @@ class SlackApp:
                     # in first-seen order — user_events[0] alone would
                     # silently drop files on their later mentions.
                     files=_collect_files(user_events),
+                    failure=failure,
                 )
-            except (
-                DaimonError,
-                anthropic.APIError,
-                SlackApiError,
-                InvalidToken,
-                SQLAlchemyError,
-                aiohttp.ClientError,
-                TimeoutError,
-            ) as exc:
+            except TURN_ERRORS as exc:
                 log.exception(
                     "slack.drain.turn_failed",
                     thread_id=thread_id,
                     team_id=team_id,
+                    request_id=failure.request_id,
                     exc_info=exc,
                     causes=backend_refusal_causes(exc),
                 )
-                with contextlib.suppress(SlackApiError):
-                    await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                        channel=channel,
-                        **notice_fields("Something went wrong handling that.\n\nTry again."),
-                        thread_ts=thread_id,
-                    )
+                if not failure.shown:
+                    with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                        await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                            channel=channel,
+                            thread_ts=thread_id,
+                            **render_error_notice(exc, request_id=failure.request_id),
+                        )
             finally:
                 for event in user_events:
                     unsettled.pop(id(event), None)
@@ -2414,17 +2517,24 @@ class SlackApp:
         channel: str,
         web_client: AsyncWebClient,
         thread_id: str,
+        error: Exception | None,
     ) -> None:
-        """Apologise to mentions queued (⌛) but never drained because the owner raised.
+        """Tell mentions queued (⌛) but never drained why: `error`, when the owner raised a
+        known one.
 
         Best-effort: posting failures are ignored.
         """
+        notice = (
+            notice_fields("Something went wrong handling that.\n\nTry again.")
+            if error is None or not events
+            else render_error_notice(error, request_id=bound_request_id())
+        )
         for queued_event in events:
             q_channel: str = queued_event.get("channel") or channel
-            with contextlib.suppress(SlackApiError):
+            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                 await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                     channel=q_channel,
-                    **notice_fields("Something went wrong handling that.\n\nTry again."),
+                    **notice,
                     thread_ts=thread_id,
                 )
         await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
@@ -2440,6 +2550,7 @@ class SlackApp:
         team_id: str,
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
+        failure: TurnFailure | None = None,
     ) -> None:
         try:
             with observe_turn(
@@ -2458,6 +2569,7 @@ class SlackApp:
                     team_id=team_id,
                     content_override=content_override,
                     files=files,
+                    failure=failure,
                 )
         finally:
             # One slot per turn: a drained follow-up re-enters admission
@@ -2475,6 +2587,7 @@ class SlackApp:
         team_id: str,
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
+        failure: TurnFailure | None = None,
     ) -> None:
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
@@ -2495,6 +2608,7 @@ class SlackApp:
                 team_id=team_id,
                 content_override=content_override,
                 files=files,
+                failure=failure,
             )
 
     async def _run_thread_turn_observed_guarded(
@@ -2508,6 +2622,7 @@ class SlackApp:
         team_id: str,
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
+        failure: TurnFailure | None = None,
     ) -> None:
         """Turn body: admission → card+Cancel → bind_session → marker → context → turn → watermark.
 
@@ -2530,8 +2645,9 @@ class SlackApp:
         by both the ``bind_session`` and ``run_prepared_turn`` calls below.
 
         Mirrors Discord ``_orchestrate`` (bot.py:831-1098).
-        No try/except — errors propagate to the listener boundary in
-        ``_handle_app_mention``.
+        Errors propagate to whoever started the turn (``_handle_app_mention`` or
+        the drain). One raised while the status card is still up is shown on that
+        card first, and ``failure`` says so.
         """
         # The bot account the mention names, resolved before anything is
         # posted. The mention gate has cached it, so this is normally no Slack
@@ -2683,7 +2799,7 @@ class SlackApp:
                     channel_id=channel,
                     thread_id=thread_id,
                 )
-            else:
+            elif err.reason == "cap_exceeded":
                 log.info(
                     "turn.skipped.over_cap",
                     tenant_id=str(tenant_id),
@@ -2691,6 +2807,18 @@ class SlackApp:
                     team_id=team_id,
                     channel_id=channel,
                     thread_id=thread_id,
+                )
+            else:
+                log.info(
+                    f"turn.skipped.{err.reason}",
+                    tenant_id=str(tenant_id),
+                    user_id=str(event.get("user") or ""),
+                    team_id=team_id,
+                    channel_id=channel,
+                    thread_id=thread_id,
+                    cause=err.cause,
+                    provider=err.provider,
+                    site=err.site,
                 )
             if err.reason != "writers_none":
                 await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
@@ -2823,18 +2951,13 @@ class SlackApp:
         # at the finally. The accumulator is bound on every path instead.
         _marker_mapping_ids: set[uuid.UUID] = set()
 
-        # Outer bookkeeping try/finally -- registry hygiene and marker hygiene
-        # only. It renders nothing, posts nothing, collapses nothing, and adds
-        # no error handling: `_handle_app_mention`'s boundary catch keeps
-        # handling every failure exactly as it does today. It exists because
-        # post_initial() now runs before bind_session, so a raise from the
-        # bind, the history replay, the image download, or the turn-context
-        # write below would otherwise strand a live-looking Cancel registry
-        # entry and a turn marker for the life of the process. The stale card
-        # left behind by such a failure is deliberately NOT collapsed here --
-        # exact Discord parity, and the boundary catch already posts an
-        # in-thread failure notice with a request id (rendered through the
-        # existing generic error path, no Slack-specific copy). The clear
+        # The outer try exists because post_initial() runs before bind_session:
+        # a raise from the bind, the history replay, the image download, or the
+        # turn-context write below would otherwise strand a live-looking card,
+        # its Cancel registry entry and a turn marker. Its except turns the card
+        # into the failure's notice, as Discord does, and re-raises; the caller
+        # logs it and posts the notice only if the card could not be edited. The
+        # finally is registry and marker hygiene. The marker clear
         # runs on any exception, not just the happy path, and covers BOTH
         # prepared.mapping_id and outcome.mapping_id because recovery moves
         # the turn to a new mapping row and leaves the marker on the old
@@ -3328,7 +3451,7 @@ class SlackApp:
                             ),
                         ),
                     )
-                    intent_terminal = lifecycle_holder[0].final_ts is not None
+                    intent_terminal = lifecycle_holder[0].told
             finally:
                 # Leak-policy bookkeeping only — a delete failure must not mask the
                 # turn's own outcome; stale rows age out via the reader-side TTL.
@@ -3412,6 +3535,19 @@ class SlackApp:
                 team_id=team_id,
                 requester_user_id=author_id,
             )
+        except TURN_ERRORS as exc:
+            failure = failure or TurnFailure()
+            if lifecycle_holder[0].ended:
+                # Once the person has the answer or a notice, whoever started the turn only
+                # logs this. A card that ended without either still gets the notice.
+                failure.shown = lifecycle_holder[0].told
+            else:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await lifecycle_holder[0].end_unstarted(
+                        stopped=False, text=render_error(exc, request_id=failure.request_id)
+                    )
+                    failure.shown = intent_terminal = True
+            raise
         finally:
             # Bookkeeping only -- see the comment above the try. Deregister
             # first (idempotent pop), then clear the marker on every mapping
@@ -3419,7 +3555,8 @@ class SlackApp:
             # so one failed clear cannot skip the other row.
             if lifecycle.status_ts is not None:
                 self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
-            intent_terminal = intent_terminal or lifecycle_holder[0].final_ts is not None
+            # A card whose notice was shown is as final as one with an answer.
+            intent_terminal = intent_terminal or lifecycle_holder[0].told
             if intent_terminal and lifecycle_holder[0].status_ts is not None:
                 try:
                     async with self.runtime.sessionmaker() as intent_session:
@@ -3434,11 +3571,15 @@ class SlackApp:
                         "slack.turn_card_intent.retire_failed",
                         intent_id=str(card_intent.id),
                     )
+            # A turn the shutdown drain cancelled keeps its marker: the next
+            # process reads the card and the provider's result through it.
             for _marker_id in _marker_mapping_ids:
                 with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=_marker_id)
-                        await _clear_session.commit()
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {_marker_id: None},
+                    )
 
     def _reply_people_cap(self, admission: Admission, attended: bool = True) -> int | None:
         """People an automatic reply may ping besides its author; None leaves it uncapped."""
@@ -3601,17 +3742,45 @@ class SlackApp:
         follow_deadline = turn_deadline(
             now=datetime.now(UTC), ceiling_s=follow_admission.turn_ceiling_s
         )
-        follow_prepared = await bind_session(
-            self.runtime.turn_deps,
-            follow_admission,
-            tenant_id=tenant_id,
-            platform="slack",
-            external_user_id=row.requester_external_user_id,
-            thread_id=thread_id,
-            session_account_id=follow_admission.account_id,
-            reuse_existing=True,
-            deadline=follow_deadline,
-        )
+        try:
+            follow_prepared = await bind_session(
+                self.runtime.turn_deps,
+                follow_admission,
+                tenant_id=tenant_id,
+                platform="slack",
+                external_user_id=row.requester_external_user_id,
+                thread_id=thread_id,
+                session_account_id=follow_admission.account_id,
+                reuse_existing=True,
+                deadline=follow_deadline,
+            )
+        except (MuxError, anthropic.APIError) as exc:
+            # No card is up yet, and the dispatcher only settles the row. The bind can be
+            # slow, so whether the agent may post here is asked again now.
+            notice = render_error_notice(exc, request_id=bound_request_id())
+            state = await protection_state(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                channel_id=channel,
+                thread_id=thread_id,
+            )
+            if state.may_post:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel,
+                        # A direct message's conversation id is not a Slack thread.
+                        thread_ts=None if in_dm else thread_id,
+                        **notice,
+                    )
+            else:
+                log.info(
+                    "slack.continuation.notice_withheld",
+                    thread_id=thread_id,
+                    reason="dispatch_failed",
+                    state=state.value,
+                    causes=backend_refusal_causes(exc),
+                )
+            raise
         async with self.runtime.sessionmaker() as intent_session:
             card_intent = await create_turn_card_intent(
                 intent_session,
@@ -3892,11 +4061,19 @@ class SlackApp:
                         ),
                     ),
                 )
+        except TURN_ERRORS as exc:
+            # The dispatcher settles the row; the card this turn posted is ours to end.
+            if not lifecycle_holder[0].ended:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await lifecycle_holder[0].end_unstarted(
+                        stopped=False, text=render_error(exc, request_id=bound_request_id())
+                    )
+            raise
         finally:
             final_lifecycle = lifecycle_holder[0]
             if final_lifecycle.status_ts is not None:
                 self._deregister_cancel(final_lifecycle.status_ts, team_id=team_id, channel=channel)
-            if final_lifecycle.final_ts is not None and final_lifecycle.status_ts is not None:
+            if final_lifecycle.told and final_lifecycle.status_ts is not None:
                 try:
                     async with self.runtime.sessionmaker() as intent_session:
                         await retire_turn_card_intent(
@@ -3912,9 +4089,11 @@ class SlackApp:
                     )
             if follow_prepared.mapping_id is not None:
                 with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=follow_prepared.mapping_id)
-                        await _clear_session.commit()
+                    await release_turn_markers(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.running_turns,
+                        {follow_prepared.mapping_id: None},
+                    )
 
     async def _dispatch_continuations(
         self,
@@ -3939,6 +4118,10 @@ class SlackApp:
         that landed on a mapping row the caller never tracked, both leave the
         marker standing).
         """
+        if thread_id.startswith(DM_SCOPE_PREFIX):
+            await go_on_in_private(
+                self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
+            )
         async with self.runtime.sessionmaker() as _live_session:
             live_row = await get_live_thread_session(
                 _live_session,
@@ -3995,6 +4178,7 @@ class SlackApp:
             request,
         ):
             return
+        error: Exception | None = None
         try:
             await dispatch_and_drain(
                 lambda: self._dispatch_continuations(
@@ -4013,6 +4197,9 @@ class SlackApp:
                     team_id=team_id,
                 ),
             )
+        except TURN_ERRORS as exc:
+            error = exc
+            raise
         finally:
             self._release_thread(thread_key)
             await self._notify_undrained_mentions(
@@ -4020,6 +4207,7 @@ class SlackApp:
                 channel=channel,
                 web_client=web_client,
                 thread_id=thread_id,
+                error=error,
             )
 
     def _release_thread(self, thread_key: tuple[str, str, str]) -> None:
@@ -4040,8 +4228,8 @@ class SlackApp:
         Sets draining=True so new mentions are rejected, ends every direct
         message burst's wait so it is answered now, waits for acked
         mention handlers and ``_processing`` to drain (or the grace window to
-        elapse), then closes the WebSocket client. Stays within the
-        deployment's 60s kill timeout.
+        elapse), then closes the WebSocket client. Cancels what still runs
+        and waits for it to unwind, all within the deployment's 90s stop grace.
         """
         self.draining = True
         self.runtime.dm_bursts.stop()
@@ -4060,6 +4248,19 @@ class SlackApp:
             remaining_threads=len(self._processing),
             remaining_mentions=len(self._mention_tasks) + self._mention_acks_pending,
         )
+        # Whatever still runs now is cancelled with the process. Each such turn
+        # keeps its marker, so the next start finds its card and its result.
+        # The provider client is still open here, so a private chat can
+        # interrupt its session while it unwinds. Closing it first would turn
+        # that into a connection error and let a thread turn clear its marker.
+        self.turn_queue.stop_dispatch()
+        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+            timeout=_DRAIN_CLEANUP_S
+        )
+        if cancelled:
+            log.info("slack.drain_cancelled", turns=cancelled)
+        if pending:
+            log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
         if self._card_recovery_task is not None and not self._card_recovery_task.done():
             self._card_recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

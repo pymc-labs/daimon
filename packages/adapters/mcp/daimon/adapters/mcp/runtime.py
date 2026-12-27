@@ -20,6 +20,7 @@ from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.artifacts import ArtifactStore
 from daimon.core.compute_provider import ComputeProvider
 from daimon.core.config import DiscordSettings, Settings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_identity import IdentitySigner
@@ -90,6 +91,9 @@ class McpRuntime:
     node_held: NodeHolds = field(default_factory=_no_holds)
     # Answers eval callers' tool calls (`middleware/eval_world.py`); None answers none.
     eval_world: FakeWorld | None = None
+    # Connections, made once so the hub and the chat tools share one listing cache; None
+    # where no encryption key is set.
+    connections: CallDeps | None = None
     # Agent chat with agents on other providers; set when the chat tools register.
     agent_chats: AgentChats | None = None
 

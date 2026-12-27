@@ -5,13 +5,13 @@
 (* client registration and save_flow_client; each browser that reaches the *)
 (* provider may send its callback, and a callback may be delivered twice.  *)
 (* The consuming callback exchanges the code with the client stored on the *)
-(* row and, on success, stores one grant in the requester's vault and      *)
-(* stamps completed_at.                                                    *)
+(* row and, on success, stores one grant for the requester. `completed`    *)
+(* stands for that grant.                                                  *)
 (*                                                                         *)
 (* Source: packages/core/daimon/core/stores/mcp_oauth_flows.py             *)
-(* (save_flow_client, consume_flow, mark_flow_completed),                  *)
+(* (save_flow_client, consume_flow),                                       *)
 (* packages/core/daimon/core/mcp_oauth/handshake.py (prepare_authorization)*)
-(* packages/core/daimon/core/mcp_oauth/complete.py,                        *)
+(* packages/core/daimon/core/connections/sign_in.py (complete),            *)
 (* packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py.                 *)
 (***************************************************************************)
 EXTENDS Naturals, TLC
@@ -114,7 +114,7 @@ Decline(d) ==
     /\ cb' = [cb EXCEPT ![d] = "declined"]
     /\ UNCHANGED <<rowClient, used, completed, openPc, openSnap, issued, cbClient, grants, consumes>>
 
-\* complete_mcp_oauth_flow: exchange with the row's client, store, stamp completed_at.
+\* sign_in.complete: exchange with the row's client, store the grant.
 Exchange(d) ==
     LET o == d[1] IN
     /\ cb[d] = "consumedApprove"

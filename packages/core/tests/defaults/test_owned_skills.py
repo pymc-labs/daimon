@@ -60,7 +60,7 @@ async def test_apply_gives_a_seeded_record_its_skills_once(
             account_id=None,
             managed=managed,
             create_only=False,
-            door_names=frozenset(),
+            settings=None,
         )
         return outcome.action
 

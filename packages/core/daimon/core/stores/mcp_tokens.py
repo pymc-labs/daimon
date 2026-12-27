@@ -13,6 +13,7 @@ No try/except — exceptions propagate (guideline:architecture).
   revoking one of them only when it is that agent's.
 - list_account_coding_keys / revoke_account_coding_key: one person's own live coding keys
   across every agent of a workspace.
+- revoke_agent_tokens: every live credential of one agent, when it is archived.
 - lock_mcp_token / add_issued_usd: the per-token promo issuing ceiling.
 - revoke_family_except: a renewal revokes the rest of the caller's renewal family.
 - update_mcp_token_scopes: replace the scopes of a live operator token's renewal family.
@@ -30,15 +31,24 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
-from uuid import UUID
 
-from daimon.core._models import McpToken
-from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
-from daimon.core.stores import check_persisted_read, read_persisted_columns
-from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core._models import (
+    DiscordMemberFacts,
+    McpToken,
+    PlatformPrincipal,
+)
+from daimon.core.stores import read_persisted_columns
+from daimon.core.stores.chat_standing import chat_standings
+from daimon.core.stores.domain import (
+    CHAT_PLATFORMS,
+    McpTokenKind,
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+)
 from sqlalchemy import (
     ColumnElement,
     CursorResult,
@@ -48,10 +58,11 @@ from sqlalchemy import (
     func,
     or_,
     select,
-    text,
+    true,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 async def create_mcp_token_row(
@@ -122,111 +133,99 @@ async def get_mcp_token(
     return McpTokenRow.model_validate(orm)
 
 
-async def personal_key_time(session: AsyncSession) -> datetime:
-    checked_at = (
-        await session.execute(select(func.date_trunc("second", func.clock_timestamp())))
-    ).scalar_one()
-    return cast("datetime", checked_at).astimezone(UTC)
-
-
-async def _read_timed_personal_key(
-    session: AsyncSession,
-    *eligibility: ColumnElement[bool],
-    jti: uuid.UUID,
-    lock: bool,
-) -> tuple[McpTokenRow, datetime] | None:
-    credentials = select(*(McpToken.__table__.c[name] for name in McpTokenRow.model_fields)).where(
-        McpToken.jti == jti,
-        McpToken.kind == "cli",
-        McpToken.revoked_at.is_(None),
-        McpToken.agent_id.is_(None),
-        func.cardinality(McpToken.scopes) == 0,
-        McpToken.platform.is_(None),
-        McpToken.channel_id.is_(None),
-        McpToken.surface.is_(None),
-        McpToken.client.is_(None),
-        McpToken.eval_item_id.is_(None),
-        McpToken.renewal_root.is_(None),
-        McpToken.max_issued_usd.is_(None),
-        McpToken.expires_at.is_not(None),
-        *eligibility,
-    )
-    credentials = check_persisted_read(session, credentials, reject_new=True)
-    if lock:
-        credentials = credentials.with_for_update(read=True)
-    registered = credentials.cte("registered").prefix_with("MATERIALIZED")
-    checked = (
-        select(*registered.c, func.clock_timestamp().label("checked_at"))
-        .cte("checked")
-        .prefix_with("MATERIALIZED")
-    )
-    statement = select(*checked.c).where(
-        checked.c.created_at <= checked.c.checked_at,
-        checked.c.checked_at < checked.c.expires_at,
-    )
-    reading = (
-        (await read_persisted_columns(session, statement, reject_new=True)).mappings().one_or_none()
-    )
-    if reading is None:
-        return None
-    return McpTokenRow.model_validate(reading), cast("datetime", reading["checked_at"]).astimezone(
-        UTC
-    )
-
-
-async def _read_personal_key(
+async def renew_provider_turn_token(
     session: AsyncSession,
     *,
     jti: uuid.UUID,
-    lock: bool,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(
-        session,
-        McpToken.purpose == "internal",
-        McpToken.label == "company-data-read",
-        McpToken.issued_usd == 0,
-        McpToken.skill_bytes_read == 0,
-        McpToken.skill_calls == 0,
-        McpToken.created_at == func.date_trunc("second", McpToken.created_at),
-        McpToken.expires_at == McpToken.created_at + text("interval '2592000 seconds'"),
-        jti=jti,
-        lock=lock,
+    now: datetime,
+    ttl: timedelta,
+    unattended: bool = False,
+) -> bool:
+    """Renew a live turn, if its known chat member remains in the workspace.
+
+    An unloaded roster, a Teams tenant without one, a foreign Slack principal,
+    a known Discord bot, and an account with no principal for this chat platform
+    have no membership fact to disqualify them.
+    An account with two ids stands by its oldest, as for its next request (`chat_standings`).
+    Unattended turns act for an owner rather than a listed requester.
+    """
+    standing = (
+        chat_standings(
+            PlatformPrincipal.tenant_id == McpToken.tenant_id,
+            PlatformPrincipal.account_id == McpToken.account_id,
+        )
+        .correlate(McpToken)
+        .subquery()
     )
+    known_bot = (
+        select(DiscordMemberFacts.user_id)
+        .where(
+            DiscordMemberFacts.tenant_id == standing.c.tenant_id,
+            DiscordMemberFacts.user_id == standing.c.platform_user_id,
+            DiscordMemberFacts.is_bot.is_(True),
+        )
+        .exists()
+    )
+    left = (
+        select(standing.c.account_id)
+        .where(
+            standing.c.synced,
+            ~standing.c.member,
+            standing.c.foreign_home_id.is_(None),
+            ~known_bot,
+        )
+        .exists()
+    )
+    result = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.jti == jti,
+            McpToken.surface == "provider_turn",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+            true() if unattended else ~left,
+        )
+        .values(renewed_until=func.greatest(func.coalesce(McpToken.renewed_until, now), now + ttl))
+        .returning(McpToken.jti)
+    )
+    return result.scalar_one_or_none() is not None
 
 
-async def read_personal_key(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:
-    reading = await _read_personal_key(session, jti=jti, lock=False)
-    return reading[0] if reading is not None else None
+async def revoke_member_turn_tokens(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str], now: datetime
+) -> int:
+    """Revoke live provider and vault chat rows when their workspace member leaves.
 
-
-async def lock_personal_key(
-    session: AsyncSession,
-    *,
-    jti: uuid.UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_personal_key(session, jti=jti, lock=True)
-
-
-_ORDINARY_CLI_ELIGIBILITY = (
-    McpToken.purpose.is_(None),
-    McpToken.label.is_distinct_from(BILLING_PANEL_TOKEN_LABEL),
-)
-
-
-async def read_personal_cli_key(
-    session: AsyncSession,
-    *,
-    jti: UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=False)
-
-
-async def lock_personal_cli_key(
-    session: AsyncSession,
-    *,
-    jti: UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=True)
+    Whoever started the turn, or whatever did: a routine, timer or watch of theirs too."""
+    if not user_ids:
+        return 0
+    named = aliased(PlatformPrincipal)
+    standing = chat_standings(
+        PlatformPrincipal.tenant_id == tenant_id,
+        PlatformPrincipal.account_id.in_(
+            select(named.account_id).where(
+                named.tenant_id == tenant_id,
+                named.platform.in_(CHAT_PLATFORMS),
+                named.external_id.in_(user_ids),
+            )
+        ),
+    ).subquery()
+    accounts = select(standing.c.account_id).where(standing.c.platform_user_id.in_(user_ids))
+    revoked = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.tenant_id == tenant_id,
+            McpToken.account_id.in_(accounts),
+            McpToken.kind == "agent",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+            (McpToken.surface == "provider_turn")
+            | (McpToken.label.like("vault-chat%") & (McpToken.purpose == "internal")),
+        )
+        .values(revoked_at=now)
+        .returning(McpToken.jti)
+    )
+    return len(revoked.scalars().all())
 
 
 async def read_locked_door_token(
@@ -464,6 +463,25 @@ async def revoke_coding_key(
     return None if orm is None else McpTokenRow.model_validate(orm)
 
 
+async def revoke_agent_tokens(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime
+) -> int:
+    """Revoke every live credential made for this agent (coding keys, in-session and
+    report credentials); how many. An archived agent's keys stop with it."""
+    stmt = (
+        update(McpToken)
+        .where(
+            McpToken.tenant_id == tenant_id,
+            McpToken.kind == "agent",
+            McpToken.agent_id == str(agent_id),
+            McpToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+        .returning(McpToken.jti)
+    )
+    return len((await session.execute(stmt)).all())
+
+
 async def list_account_coding_keys(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, now: datetime
 ) -> list[McpTokenRow]:
@@ -507,54 +525,6 @@ async def revoke_account_coding_key(
     )
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else McpTokenRow.model_validate(orm)
-
-
-async def list_account_personal_keys(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> list[McpTokenRow]:
-    statement = (
-        select(*(McpToken.__table__.c[name] for name in McpTokenRow.model_fields))
-        .where(
-            McpToken.tenant_id == tenant_id,
-            McpToken.account_id == account_id,
-            McpToken.kind == "cli",
-            McpToken.purpose == "internal",
-            McpToken.revoked_at.is_(None),
-            McpToken.expires_at > func.clock_timestamp(),
-        )
-        .order_by(McpToken.created_at.desc(), McpToken.jti)
-    )
-    rows = (await read_persisted_columns(session, statement, reject_new=True)).mappings().all()
-    return [McpTokenRow.model_validate(row) for row in rows]
-
-
-async def revoke_account_personal_key(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    jti: uuid.UUID,
-) -> bool:
-    check_persisted_read(session, select(McpToken.jti), reject_new=True)
-    statement = (
-        update(McpToken)
-        .where(
-            McpToken.jti == jti,
-            McpToken.tenant_id == tenant_id,
-            McpToken.account_id == account_id,
-            McpToken.kind == "cli",
-            McpToken.purpose == "internal",
-            McpToken.revoked_at.is_(None),
-        )
-        .values(revoked_at=func.clock_timestamp())
-        .returning(McpToken.jti)
-        .execution_options(synchronize_session=False)
-    )
-    with session.no_autoflush:
-        return (await session.execute(statement)).scalar_one_or_none() is not None
 
 
 async def lock_mcp_token(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:

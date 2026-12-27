@@ -9,17 +9,31 @@ import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Final, cast
+from typing import Final, Literal, TypedDict, cast
 
 import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
 from daimon.core.door_selection import PRIVATE_DRAFT
-from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
-from daimon_door import Document, GateOff, JsonValue, LiveCaller, Placed, Read, strict_json
+from daimon_door import (
+    EFFECT,
+    UNCONFIRMED,
+    Document,
+    FileFacts,
+    FileGrantWrite,
+    GateOff,
+    JsonValue,
+    LiveCaller,
+    Placed,
+    Read,
+    may_run_under_sitting,
+    read_file_facts,
+    strict_json,
+)
 from starlette.requests import ClientDisconnect, Request
 
 log = structlog.get_logger(__name__)
@@ -54,6 +68,9 @@ class BufferedDoorReply:
     call_id_digest: str | None = None
     audience: str | None = field(default=None, repr=False)
     catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
+    file: FileFacts | None = field(default=None, repr=False)
+    """For Daimon alone: what the server says of the file beside its answer."""
+    edit: Literal["confirmed", "failed", "uncertain"] | None = None
 
 
 @dataclass(frozen=True)
@@ -529,6 +546,12 @@ def project_door_reply(
     return public
 
 
+def is_error(answer: dict[str, JsonValue]) -> bool:
+    """Whether a tool's answer says that the call went wrong."""
+    result = answer.get("result")
+    return "error" in answer or (isinstance(result, dict) and result.get("isError") is True)
+
+
 def door_bearer(request: Request) -> str | None:
     authorization = request.headers.getlist("authorization")
     if len(authorization) != 1:
@@ -584,6 +607,76 @@ async def parse_door_body(
     return DoorRequest(body, protocol)
 
 
+def _result(reply: BufferedDoorReply) -> dict[str, JsonValue] | None:
+    result = None if reply.answer is None else reply.answer.get("result")
+    return result if isinstance(result, dict) else None
+
+
+def file_facts(reply: BufferedDoorReply) -> FileFacts | None:
+    """What the server says of the file beside a good answer. Read it before the public answer is
+    made, which drops it: no agent is shown it."""
+    result = _result(reply)
+    if result is None or result.get("isError") is True:
+        return None
+    return read_file_facts(result.get("_meta"))
+
+
+def rpc_refusal_message(error: JsonValue) -> str | None:
+    """A usable refusal from before the tool ran."""
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    if type(code) is not int or code not in REFUSED_BEFORE_RUNNING:
+        return None
+    message = error.get("message")
+    return message if isinstance(message, str) and message.strip() else None
+
+
+def _edit_unconfirmed(meta: dict[str, JsonValue]) -> bool:
+    return all(meta.get(key) == value for key, value in UNCONFIRMED.items())
+
+
+def edit_outcome(
+    reply: BufferedDoorReply | None, *, sent: bool
+) -> Literal["confirmed", "failed", "uncertain"]:
+    """What became of one recorded edit."""
+    if not sent:
+        return "failed"
+    if reply is None or reply.status != 200 or reply.answer is None:
+        return "uncertain"
+    result = _result(reply)
+    if result is None:
+        return "failed" if rpc_refusal_message(reply.answer.get("error")) else "uncertain"
+    try:
+        public = _public_result("tools/call", result)
+    except (ValueError, RecursionError):
+        return "uncertain"
+    if public.get("isError") is not True:
+        return "confirmed"
+    meta = result.get("_meta")
+    unsure = isinstance(meta, dict) and _edit_unconfirmed(meta)
+    return "uncertain" if unsure else "failed"
+
+
+def edit_never_ran(reply: BufferedDoorReply) -> bool:
+    """A refusal without the mark that every edit tool puts on its answer (`daimon/effect`): the
+    server's own door refused the call, as one does that doesn't know file permissions yet. Its
+    words are about another thing, so they are not shown."""
+    result = _result(reply)
+    if result is None or result.get("isError") is not True:
+        return False
+    meta = result.get("_meta")
+    return not isinstance(meta, dict) or not (
+        meta.get(EFFECT) in ("changed", "unchanged", "needs_input", "partial")
+        or _edit_unconfirmed(meta)
+    )
+
+
+class _SigningOptions(TypedDict, total=False):
+    edit: SignedEdit
+    draft_arguments: str | None
+
+
 async def buffer_door_reply(
     admitted: DoorRequest,
     server: DoorServer,
@@ -595,8 +688,10 @@ async def buffer_door_reply(
     transport: httpx.AsyncBaseTransport | None = None,
     sign_by: float | None = None,
     listed_names: tuple[str, ...] | None = None,
+    app_changes: tuple[str, ...] = (),
     signed_arguments: str | None = None,
     on_write_exchange: Callable[[], None] | None = None,
+    origin: Literal["chat", "app"] = "chat",
 ) -> BufferedDoorReply:
     """Buffer one exchange using an authorized audience and the signing deadline."""
     try:
@@ -617,6 +712,7 @@ async def buffer_door_reply(
         tool for tool, kind in server.door.tools if kind == "read" and tool != PRIVATE_DRAFT
     )
     draft = False
+    edit: SignedEdit | None = None
     if method == "tools/call":
         params = body["params"]
         assert isinstance(params, dict)
@@ -633,11 +729,22 @@ async def buffer_door_reply(
             and document.place.kind == "private"
             and signed_arguments is not None
         )
-        if not draft and not (
+        if (
             document is not None
-            and isinstance(document.operation, Read)
-            and name in reads
-            and signed_arguments is None
+            and isinstance(document.operation, FileGrantWrite)
+            and may_run_under_sitting(dict(server.door.tools).get(name))
+            and signed_arguments is not None
+        ):
+            edit = SignedEdit(name, signed_arguments, origin)
+        if (
+            not draft
+            and edit is None
+            and not (
+                document is not None
+                and isinstance(document.operation, Read)
+                and name in reads
+                and signed_arguments is None
+            )
         ):
             return BufferedDoorReply(403)
     elif document is not None:
@@ -646,17 +753,22 @@ async def buffer_door_reply(
     try:
         if sign_by is not None and not (asyncio.get_running_loop().time() < sign_by):
             return BufferedDoorReply(503)
-        draft_kwargs = {"draft_arguments": signed_arguments} if draft else {}
+        signing_options: _SigningOptions = {}
+        if edit is not None:
+            signing_options["edit"] = edit
+        elif draft:
+            signing_options["draft_arguments"] = signed_arguments
         token, audience, call_digest = signer.door_token(
-            server, workspace, now, document, **draft_kwargs
+            server, workspace, now, document, **signing_options
         )
     except ReservedAudience:
         return BufferedDoorReply(503)
+    writes = draft or edit is not None
     if audience is not None:
         params = body["params"]
         assert isinstance(params, dict)
         metadata: dict[str, JsonValue] = {"daimon/audience": audience}
-        if draft and signed_arguments is not None:
+        if writes and signed_arguments is not None:
             metadata["daimon/arguments"] = signed_arguments
         params["_meta"] = metadata
     outbound = encode_door_body(body)
@@ -667,13 +779,13 @@ async def buffer_door_reply(
         trust.load_verify_locations(cadata=server.ca_certificate)
     if audience is not None:
         log.info(
-            "door.write_signed" if draft else "door.read_signed",
+            "door.write_signed" if writes else "door.read_signed",
             server=server.name,
             call_id_digest=call_digest,
         )
     catalogue = None
     try:
-        if draft and on_write_exchange is not None:
+        if writes and on_write_exchange is not None:
             on_write_exchange()
         status, answer = await _exchange(
             server, trust, token, outbound, protocol, body.get("id"), transport
@@ -689,9 +801,14 @@ async def buffer_door_reply(
                     for name, kind in server.door.tools
                     if kind != "read"
                     and name in listed_names
-                    and (name == PRIVATE_DRAFT or server.door.public_card(name))
+                    # `listed_session_tools` already chose the cards this place may show.
+                    and (
+                        name == PRIVATE_DRAFT
+                        or may_run_under_sitting(kind)
+                        or name in server.door.cards
+                    )
                 )
-            _catalogue(result, names)
+            _catalogue(result, names.union(app_changes))
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
     return BufferedDoorReply(status, answer, call_digest, audience, catalogue)

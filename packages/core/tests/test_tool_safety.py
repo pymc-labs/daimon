@@ -15,6 +15,7 @@ from daimon.core.tool_safety import (
     OPEN_TOOL_SAFETY,
     PUBLISH_TOOLS,
     WATCH_APPROVAL_TOOLS,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     ToolAnnotations,
     ToolCall,
@@ -23,12 +24,18 @@ from daimon.core.tool_safety import (
     decide_tool_call,
     has_confirmation_gate,
     heal_reserved_server,
+    page_publish_needs_card,
     session_tools_for_policy,
     toolset_permission_policy,
     trusted_servers_for,
     unwrap_daimon_call,
 )
-from daimon.core.turn.approvals import interactive_decider, unattended_decider
+from daimon.core.turn.approvals import (
+    chat_tool_confirmation,
+    interactive_decider,
+    unattended_decider,
+)
+from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import protected_tools
 
 _ON = ToolSafetyPolicy(enabled=True)
@@ -292,24 +299,37 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "add_skill",
                 "approve_reach",
                 "approve_server_skill_update",
+                "change_connection",
                 "change_setting",
                 "change_workspace_settings",
                 "compute_extend_session",
                 "compute_launch_session",
                 "create_watch",
+                "decide_connection_request",
                 "delete_allowance",
                 "delete_post",
+                "make_change",
+                "pick_message_admins",
+                "remove_connection",
                 "remove_my_data",
                 "restore_library_skill_version",
                 "resume_watch",
+                "resync_agent_skills",
                 "revert_agent",
+                "review_connection",
                 "revoke_web_link",
                 "rotate_watch_key",
+                "save_agent_skill_files",
+                "save_library_skill_files",
                 "set_agent_owners",
                 "set_agent_web_access",
+                "share_agent",
+                "share_connection",
                 "start_long_job",
+                "sync_skills",
                 "update_watch",
                 "update_web_person",
+                "use_my_connections",
             )
         ],
     }, "Daimon confirms skill installation and standing watch authority"
@@ -455,8 +475,12 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
                 "create_watch",
                 "delete_post",
                 "resume_watch",
+                "resync_agent_skills",
                 "rotate_watch_key",
+                "save_agent_skill_files",
+                "save_library_skill_files",
                 "start_long_job",
+                "sync_skills",
                 "update_watch",
                 *CARDED_TOOLS,
             )
@@ -473,8 +497,9 @@ def test_publish_tools_ask_only_in_a_session_that_asks_before_publishing() -> No
         OPEN_TOOL_SAFETY, _tools(), trusted_servers=trusted, asks_before_publishing=True
     )
     assert asking is not None
-    assert [c["name"] for c in asking[1]["configs"]] == sorted(PUBLISH_TOOLS)
+    assert {c["name"] for c in asking[1]["configs"]} == {*PUBLISH_TOOLS, "artifact_publish"}
     assert all(has_confirmation_gate(asking, tool_name=name) for name in PUBLISH_TOOLS)
+    assert has_confirmation_gate(asking, tool_name="artifact_publish")
     assert not has_confirmation_gate(asking, tool_name="add_skill"), "tool safety is still off"
     assert asking[2] == _tools()[2], "and third-party toolsets are untouched"
     gated = session_tools_for_policy(_ON, _tools(), trusted_servers=trusted)
@@ -489,6 +514,59 @@ def test_a_publish_call_asks_in_chat_and_is_denied_unattended_with_safety_off_or
         assert (asked.outcome, asked.reason) == ("ask", "publish_needs_confirmation")
         denied = decide_tool_call(policy, call, attended=False, trusted_servers=trusted)
         assert (denied.outcome, denied.reason) == ("deny", "unattended_publish")
+
+
+@pytest.mark.parametrize(
+    "access,current,people,needs",
+    [
+        (None, None, None, False),
+        ("workspace", "public", None, False),
+        ("people", None, ["member-id"], False),
+        ("public", None, None, True),
+        (None, "public", None, True),
+        (None, "unknown", None, True),
+        ("people", None, ["reader@example.com"], True),
+        ("people", None, ["<@member>"], False),
+    ],
+)
+def test_page_publish_card_depends_on_who_can_open_it(access, current, people, needs):
+    assert page_publish_needs_card(access=access, current_access=current, people=people) is needs
+
+
+@pytest.mark.parametrize(
+    "access,people,expected",
+    [
+        ("public", None, True),
+        ("people", ["reader@example.com"], True),
+        ("workspace", None, False),
+        (None, None, False),
+        ("people", ["member-id"], False),
+    ],
+)
+async def test_page_publish_decider_cards_only_open_access(access, people, expected):
+    call = ToolCall(
+        tool_use_id="page",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="artifact_publish",
+        input={"access": access, "people": people},
+    )
+    card = AsyncMock(return_value="approved")
+
+    async def page_publish_for(call: ToolCall) -> PagePublishDecision:
+        del call
+        return PagePublishDecision(expected, "Votes", "Anyone with the link", expected)
+
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="requester",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        asks_before_publishing=True,
+        page_publish_for=page_publish_for,
+    )
+    assert isinstance(posture, PolicyApproval)
+    assert (await posture.decide(call)).allow
+    assert card.await_count == int(expected)
 
 
 def test_the_approval_card_timeout_defaults_to_ten_minutes_and_is_bounded() -> None:
@@ -797,8 +875,12 @@ def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
         "compute_extend_session",
         "compute_launch_session",
         "resume_watch",
+        "resync_agent_skills",
         "rotate_watch_key",
+        "save_agent_skill_files",
+        "save_library_skill_files",
         "start_long_job",
+        "sync_skills",
         "update_watch",
         *CARDED_TOOLS,
     }
@@ -829,8 +911,12 @@ def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
             "delete_post",
             "publish_report",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -888,8 +974,12 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "create_watch",
             "delete_post",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -913,8 +1003,12 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "delete_post",
             "get_session",
             "resume_watch",
+            "resync_agent_skills",
             "rotate_watch_key",
+            "save_agent_skill_files",
+            "save_library_skill_files",
             "start_long_job",
+            "sync_skills",
             "update_watch",
             *CARDED_TOOLS,
         ]
@@ -1237,6 +1331,9 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         # The switch-day swap reports each operator entry against the new server names;
         # it never decides a call.
         "packages/adapters/cli/daimon/adapters/cli/commands/cutover/swap.py",
+        # Moving servers to connections asks whether any entry names one of two servers;
+        # it never decides a call.
+        "packages/core/daimon/core/connections/moved.py",
     }
     found: set[str] = set()
     for path in sorted(root.glob("packages/**/daimon/**/*.py")):
@@ -1278,3 +1375,67 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
     assert found - projections - passed_on == set(), (
         "ask operator_denied_key instead of reading the deny list"
     )
+
+
+# --- every way to change an agent's skills asks first ----------------------------
+
+_SKILL_WRITES = {
+    "sync_skills": {"url": "https://github.com/o/r", "preview": "Adds: a."},
+    "save_agent_skill_files": {"agent_id": "ag", "files": {"SKILL.md": "x"}},
+    "resync_agent_skills": {"agent_id": "ag"},
+    "save_library_skill_files": {"skill_id": "sk", "files": {"SKILL.md": "x"}},
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_SKILL_WRITES))
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_skill_write_asks_on_a_card_and_never_runs_unattended(tool: str, wrapped: bool) -> None:
+    """The preview reads; the call that names its `content_hash` is the write."""
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    arguments = _SKILL_WRITES[tool]
+
+    def make(extra: dict[str, object]) -> ToolCall:
+        shown = {**arguments, **extra}
+        if wrapped:
+            return unwrap_daimon_call(_proxy(tool, **shown), trusted)
+        return ToolCall(
+            tool_use_id="tu_s", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=shown
+        )
+
+    def decide(call: ToolCall, *, attended: bool) -> tuple[str, str | None]:
+        verdict = decide_tool_call(_ON, call, attended=attended, trusted_servers=trusted)
+        return verdict.outcome, verdict.reason
+
+    assert decide(make({}), attended=True)[0] == "allow", "the preview changes nothing"
+    assert decide(make({"content_hash": "h"}), attended=True)[0] == "ask"
+    assert decide(make({"content_hash": "h"}), attended=False) == ("deny", "unattended_write")
+
+
+@pytest.mark.parametrize("tool", sorted(CONFIRMED_DAIMON_TOOLS))
+def test_a_preview_never_asks_even_where_the_provider_asks_every_call(tool: str) -> None:
+    """A self-hosted harness asks each confirmed tool; only the call naming the confirming
+    field is a write that waits for a card."""
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    field = CONFIRMED_DAIMON_TOOLS[tool]
+    for wrapped in (False, True):
+        call = ToolCall(
+            tool_use_id="tu_p",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name=tool,
+            input={"x": 1},
+            permission="ask",
+        )
+        if wrapped:
+            call = call.model_copy(
+                update={"tool_name": "call_tool", "input": {"name": tool, "arguments": {"x": 1}}}
+            )
+        preview = decide_tool_call(_ON, call, attended=True, trusted_servers=trusted)
+        assert preview.outcome == "allow", (tool, wrapped, preview)
+    write = ToolCall(
+        tool_use_id="tu_w",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name=tool,
+        input={field: "v"},
+        permission="ask",
+    )
+    assert decide_tool_call(_ON, write, attended=True, trusted_servers=trusted).outcome == "ask"

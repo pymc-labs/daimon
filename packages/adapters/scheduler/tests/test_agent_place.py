@@ -32,6 +32,7 @@ from daimon.core.lead_intake_execution import (
     current_intake_execution,
     lane_grant,
 )
+from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.provider_routine import (
@@ -129,7 +130,7 @@ def _lane(
         world.sm,
         world.settings,
         SimpleNamespace(agent_name=None),  # type: ignore[arg-type]
-        {},  # type: ignore[arg-type]
+        new_resolver_cache(),
         membership_resolver=resolver,
     )
 
@@ -451,6 +452,7 @@ class _Outputs:
     """A provider session's workspace holding a file, and one over the upload limit."""
 
     session_id = "prov_ses"
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> list[Any]:
         meta = SimpleNamespace(

@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Concatenate, Final
+from typing import Concatenate, Final, Literal
 
 SELF_KNOWLEDGE_HINT: Final = (
     "This release's docs and source can be read: search_tools finds read_daimon_docs, "
@@ -33,6 +33,35 @@ def controls_hint(*, on: bool, held: bool, daimon_tools: bool) -> str | None:
     tools (an isolated one, `SessionToolset.daimon_tools`). Every renderer of a
     `<turn_controls>` element that opens a person's or a routine's turn calls this."""
     return SELF_KNOWLEDGE_HINT if on and daimon_tools and not held else None
+
+
+CONNECTIONS_HINT: Final = (
+    "People here can have connections: outside tools you can use for them. If a request needs "
+    "one, run what_can_i_use with call_tool. Offer it once, do not push it."
+)
+RUN_CONNECTIONS_HINT: Final = (
+    "Some connections may work here: outside tools you can use. If the work needs one, run "
+    "what_can_i_use with call_tool."
+)
+"""Where nobody asks (a routine, a helper) or people from outside read: only what needs no
+question, or was allowed for it before, can be used."""
+CONNECTIONS_OFF_HINT: Final = (
+    "Connections are off here, so you have no company data and no other outside tools through "
+    "them. If a request needs one, say so, and that an admin can turn Connections on."
+)
+
+
+def connections_hint(
+    told: Literal["on", "off"] | None, *, held: bool, daimon_tools: bool, asked: bool
+) -> str | None:
+    """The one line about connections in a turn's controls, called where `controls_hint` is.
+    `told` is `tool_gate.connections_told`, so a blocked agent reads nothing about them, not even
+    that it is blocked. The line never depends on what anyone has. An isolated agent
+    (`daimon_tools` False) has the tools it names in its own list, not behind `call_tool`."""
+    if told != "on":
+        return CONNECTIONS_OFF_HINT if told == "off" else None
+    hint = CONNECTIONS_HINT if asked and not held else RUN_CONNECTIONS_HINT
+    return hint if daimon_tools else hint.replace(" with call_tool", "")
 
 
 OVERVIEW_PAGE: Final = "how-daimon-works.md"

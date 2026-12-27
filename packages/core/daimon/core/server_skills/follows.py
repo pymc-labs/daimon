@@ -13,6 +13,7 @@ from daimon.core.server_skills.selfhosted import SELFHOSTED, SelfHostedTarget
 from daimon.core.server_skills.sync import SkillTarget, TargetError
 from daimon.core.skill_library_files import skill_lock
 from daimon.core.stores import server_skills as store
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import ServerSkillStatus
 from pydantic import BaseModel
 
@@ -98,6 +99,9 @@ async def set_agent_follow(
             is None
         ):
             raise AgentEditError("No such server skill.", kind="not_found")
+        await end_for_change(
+            session, tenant_id=actor.tenant_id, agent_id=target.agent.id, by=actor.account_id
+        )
         await store.set_follow(
             session,
             tenant_id=actor.tenant_id,
@@ -152,6 +156,10 @@ async def apply_held_update(
             or held.digest != mirror.digest
         ):
             raise AgentEditError("No update is waiting for this agent.", kind="conflict")
+        async with deps.session_factory.begin() as session:
+            await end_for_change(
+                session, tenant_id=actor.tenant_id, agent_id=agent, by=actor.account_id
+            )
         try:
             await _target_of(deps, agent_id).repin(mirror, agent, held.version)
         except TargetError as exc:

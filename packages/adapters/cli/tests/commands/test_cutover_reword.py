@@ -170,6 +170,14 @@ def test_a_watch_is_left_to_its_owner_with_the_tool_it_checks() -> None:
     assert watch_places(watch, "x", {}) == [places[0].__class__(f"watch {watch}", "x")]
 
 
+def test_text_that_names_a_tool_whose_off_setting_carries_is_left_for_a_person() -> None:
+    table = parse_table({**NAMES, "off_to": {"acme_purge": "acme_wipe"}})
+    assert table.reword("Run acme_purge.") == "Run acme_purge."
+    assert [(h.old, h.new) for h in table.hits("p", "Run acme_purge.")] == [("acme_purge", None)]
+    assert parse_table(table.document()).off_to == {"acme_purge": "acme_wipe"}
+    assert "off_to" not in TABLE.document(), "a table recorded without the key reads the same"
+
+
 def _with(**changes: object) -> dict[str, object]:
     return {**NAMES, **changes}
 
@@ -211,6 +219,10 @@ def _renames(**renames: str) -> dict[str, object]:
         (_with(gone={"bad name": "x"}), "gone: entry 1: not a tool or server name"),
         (_with(after_server=["other_x"]), "after_server: entry 1: not a name in renames"),
         (_with(servers={}), "after_server: name the server its names follow in servers"),
+        (_with(off_to=[]), "off_to: "),
+        (_with(off_to={"acme_purge": "sk-live-4eC39HqLyjWDarjtT1zdp7dc"}), "off_to: entry 1: "),
+        (_with(off_to={"acme_send": "acme_wipe"}), "off_to: entry 1: not a name in gone"),
+        (_with(off_to={"acme_purge": "lookup"}), "off_to: entry 1: the new name is an old name"),
     ],
 )
 def test_a_bad_names_file_fails_naming_the_bad_entry(

@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import anthropic
@@ -30,10 +31,10 @@ from daimon.core.authz import Action, AgentRef, Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY, MA_METADATA_KEY_MANAGED
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import archive_memory_store_for_agent
-from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
@@ -44,11 +45,13 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
 )
 from daimon.core.stores.agent_avatars import normalize_agent_name
+from daimon.core.stores.mcp_tokens import revoke_agent_tokens
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
+
 
 ArchiveRefusal = Literal[
     "admin_required",
@@ -213,8 +216,12 @@ async def archive_channel_copy(
         )
         if refusal is not None:
             raise ChannelCopyArchiveRefused(refusal)
-        await archive_agent(
-            client, live.id, scope=resource_scope(tenant_id=str(tenant_id)), records=records
+        await archive_agent(client, live.id, scope=owned_scope(tenant_id, None), records=records)
+        await revoke_agent_tokens(
+            session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live.id),
+            now=datetime.now(UTC),
         )
         updated = without_agent_rules(policy, remaining)
         if updated != policy:

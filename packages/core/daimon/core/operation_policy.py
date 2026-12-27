@@ -31,9 +31,6 @@ OperationKind = Literal[
     "key_replace",
     "key_remove",
     "keys_import",
-    "mcp_connect",
-    "mcp_replace",
-    "mcp_remove",
     "repo_bind",
     "skill_repo_connect",
     "agent_spec_edit",
@@ -53,9 +50,6 @@ _ATTACHMENT_OPERATIONS: frozenset[OperationKind] = frozenset(
     {
         "key_replace",
         "key_remove",
-        "mcp_connect",
-        "mcp_replace",
-        "mcp_remove",
         "repo_bind",
         "skill_repo_connect",
     }

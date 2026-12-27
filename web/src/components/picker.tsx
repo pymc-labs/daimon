@@ -1,4 +1,4 @@
-import { Check, Plus, X } from "lucide-react"
+import { Check, ChevronDown, Plus, X } from "lucide-react"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -9,13 +9,50 @@ import { cn } from "@/lib/utils"
 /** `node` replaces the icon and label in a chip, e.g. a link. */
 export type PickItem = { id: string; label: string; icon?: React.ReactNode; node?: React.ReactNode }
 
+/** One item from a list too long for a select: it looks like one, and the list can be searched. */
+export function Picker({ items, value, onPick, label, placeholder = "Search", disabled, className }: {
+  items: PickItem[]; value: string; onPick: (id: string) => void
+  /** Names the field, and stands in it while nothing is picked. */
+  label: string
+  placeholder?: string; disabled?: boolean; className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const picked = items.find((i) => i.id === value)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="outline" size="sm" role="combobox" aria-expanded={open} aria-label={label} disabled={disabled} className={cn("w-full justify-between px-2.5 font-normal", !picked && "text-muted-foreground", className)}>
+          <span className="truncate">{picked?.label ?? label}</span><ChevronDown className="size-4 text-muted-foreground" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-(--radix-popover-trigger-width) min-w-64 p-0" align="start">
+        <Command>
+          <CommandInput placeholder={placeholder} />
+          <CommandList className="max-h-64">
+            <CommandEmpty>No match</CommandEmpty>
+            <CommandGroup>
+              {items.map((i) => (
+                <CommandItem key={i.id} value={`${i.label} ${i.id}`} onSelect={() => { onPick(i.id); setOpen(false) }}>
+                  {i.icon}
+                  <span className="truncate">{i.label}</span>
+                  <Check className={cn("ml-auto", i.id !== value && "invisible")} />
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
 /**
  * Picked items as removable chips, then `+ Add`: a searchable list where picking an item toggles it.
  * Chips render in `value` order; ids missing from `items` are labelled with `unknown`.
  */
 export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = [], placeholder = "Search", unknown = "Unknown", addLabel = "Add", disabled, className }: {
   items: PickItem[]; value: string[]; onAdd: (id: string) => void; onRemove: (id: string) => void
-  /** Searching is the caller's: `items` are then the results for the typed text, and the list is not filtered here. */
+  /** Searching is the caller's: `items` are then the results for the typed text, and only the picked are filtered here. */
   onSearch?: (text: string) => void
   /** Chips that cannot be removed: their X is disabled. */
   locked?: string[]
@@ -25,6 +62,8 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
   const [text, setText] = useState("")
   const search = (t: string) => { setText(t); onSearch?.(t) }
   const byId = new Map(items.map((i) => [i.id, i]))
+  /** With `onSearch`, a caller keeps the picked in `items` for their chips: only those that match are listed. */
+  const listed = onSearch ? items.filter((i) => !value.includes(i.id) || i.label.toLowerCase().includes(text.trim().toLowerCase())) : items
   return (
     <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", className)}>
       {value.map((id) => {
@@ -43,13 +82,13 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
         <PopoverTrigger asChild>
           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground" disabled={disabled}><Plus className="size-3.5" />{addLabel}</Button>
         </PopoverTrigger>
-        <PopoverContent className="w-64 p-0" align="start">
+        <PopoverContent className="w-64 p-0" align="start" collisionPadding={8}>
           <Command shouldFilter={!onSearch}>
             <CommandInput placeholder={placeholder} value={onSearch ? text : undefined} onValueChange={onSearch ? search : undefined} />
             <CommandList className="max-h-64">
               <CommandEmpty>No match</CommandEmpty>
               <CommandGroup>
-                {items.map((i) => {
+                {listed.map((i) => {
                   const picked = value.includes(i.id)
                   return (
                     <CommandItem key={i.id} value={`${i.label} ${i.id}`} onSelect={() => (picked ? onRemove(i.id) : onAdd(i.id))}>

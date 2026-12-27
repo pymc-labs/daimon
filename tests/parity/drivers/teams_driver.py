@@ -36,7 +36,6 @@ from daimon.adapters.mcp.tools.agents import (
 )
 from daimon.adapters.mcp.tools.credential_requests import (
     _request_agent_key_impl,  # pyright: ignore[reportPrivateUsage]
-    _request_mcp_token_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.adapters.teams.credential_requests import SUBMIT
@@ -516,7 +515,6 @@ class TeamsDriver:
         kind: CardKind,
         target: str,
         agent_name: str,
-        mcp_server_url: str | None = None,
         branch: str | None = None,
         pending_task: str | None = None,
     ) -> str:
@@ -574,12 +572,6 @@ class TeamsDriver:
             key = target if kind == "env" else None
             await _request_agent_key_impl(
                 runtime, auth, key=key, purpose="a parity scenario", **common
-            )
-        elif kind == "mcp":
-            if mcp_server_url is None:
-                raise ValueError("kind='mcp' needs its server url")
-            await _request_mcp_token_impl(
-                runtime, auth, server_name=target, url=mcp_server_url, **common
             )
         else:
             raise NotImplementedError(f"kind={kind!r} is not wired into the parity drivers")

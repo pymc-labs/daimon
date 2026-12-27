@@ -53,14 +53,23 @@ and keep their own copy and I/O.
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, cast, get_args
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+if TYPE_CHECKING:
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.authz import AgentRef, Place, Subject
+    from daimon.core.turn_hold import TurnHold
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
     "APPROVAL_SKIPPABLE_TOOLS",
@@ -209,6 +218,36 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "set_agent_owners": "agent_id",
     "restore_library_skill_version": "skill_id",
     "approve_server_skill_update": "skill_id",
+    "use_my_connections": "origin_context_id",
+    "make_change": "tool",
+    "change_connection": "connection",
+    "remove_connection": "connection",
+    "share_connection": "connection",
+    "review_connection": "connection",
+    "decide_connection_request": "requests",
+    "pick_message_admins": "people",
+    "share_agent": "agent",
+}
+
+#: The carded tools that widen who reaches a connection or what it may do, delete one, or choose
+#: which admins are messaged about them and other requests.
+CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "change_connection",
+        "remove_connection",
+        "share_connection",
+        "review_connection",
+        "decide_connection_request",
+        "pick_message_admins",
+        "share_agent",
+    }
+)
+
+#: The carded tools about connections. Their cards name what the database says, so each needs
+#: `daimon.core.connections.agent_safety.connection_card`.
+CONNECTION_CARD_TOOLS: Final[frozenset[str]] = CONNECTION_MANAGE_TOOLS | {
+    "use_my_connections",
+    "make_change",
 }
 
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
@@ -229,6 +268,10 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "rotate_watch_key": "watch_id",
     "update_watch": "expected_revision",
     "add_skill": "content_hash",
+    "sync_skills": "content_hash",
+    "save_agent_skill_files": "content_hash",
+    "resync_agent_skills": "content_hash",
+    "save_library_skill_files": "content_hash",
     # Listing names no skill and changes nothing; adding one reaches the whole library.
     "add_server_skill": "skill",
     "lead_intake_resolve": "resolution",
@@ -397,17 +440,314 @@ PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
     {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url", "publish"}
 )
 
+
+_PAGE_MENTION: Final = re.compile(r"<@[!&]?(\w+)>")
+
+
+def page_ref_id(ref: str) -> str:
+    """The id a page call names a person by: a chat mention's, else what was typed."""
+    ref = ref.strip()
+    mention = _PAGE_MENTION.fullmatch(ref)
+    return ref if mention is None else mention.group(1)
+
+
+def page_ref_is_email(ref: str) -> bool:
+    """An invitation address, excluding a chat mention such as ``<@member>``."""
+    return "@" in page_ref_id(ref)
+
+
+@dataclass(frozen=True)
+class PagePublishDecision:
+    """The stored page and audience that one publish approval would cover. `readers` says who
+    it opens to exactly, as `page_opens_wider` compares it: `public`, `team`, a member's
+    account, or a guest's account or address after `guest `."""
+
+    needs_card: bool
+    title: str
+    audience: str
+    beyond_team: bool
+    refusal: str | None = None
+    readers: tuple[str, ...] = ("public",)
+
+
+#: A page opened further between the card and the press.
+PAGE_OPENS_WIDER: Final = (
+    "The page would now open to more people than the card said. Nothing was published. Ask again."
+)
+
+
+def page_opens_wider(now: Sequence[str], said: Collection[str]) -> bool:
+    """Whether a page opens to anyone the card did not name. The team names every member; a
+    guest is named only as a guest, who may be a member by now."""
+
+    def named(who: str) -> bool:
+        if who in said or who in ("public", "team") or who.startswith("guest "):
+            return who in said
+        return "team" in said or f"guest {who}" in said
+
+    return "public" not in said and not all(map(named, now))
+
+
+#: The names a page card lists before it says how many more there are.
+MAX_AUDIENCE_NAMES: Final = 20
+#: The characters it keeps of each name, so a long one cannot stop the card from posting.
+MAX_AUDIENCE_NAME_CHARS: Final = 60
+
+
+#: A publish's arguments that are page settings of the same name.
+_PAGE_FIELDS: Final = ("editors_can_share", "data", "events", "ask", "data_scale")
+
+
+def _typed_refs(refs: object) -> list[str] | None:
+    """The people a call lists, as typed; None where it lists none."""
+    if not isinstance(refs, list):
+        return None
+    return [ref for ref in cast(list[object], refs) if isinstance(ref, str)]
+
+
+def _name_list(names: Sequence[str]) -> str:
+    more = len(names) - MAX_AUDIENCE_NAMES
+    shown = ", ".join(
+        name if len(name) <= MAX_AUDIENCE_NAME_CHARS else f"{name[: MAX_AUDIENCE_NAME_CHARS - 1]}…"
+        for name in names[:MAX_AUDIENCE_NAMES]
+    )
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+async def page_publish_decision(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    policy: TenantAccessPolicy,
+    subject: Subject,
+    agent: AgentRef,
+    origin: Place,
+    hold: TurnHold | None,
+    account_id: uuid.UUID | None,
+    chat_admin: bool,
+    own_dm: bool,
+    slug: str,
+    args: Mapping[str, object],
+) -> PagePublishDecision:
+    """One rule for a chat turn publishing a page, with its stored audience.
+
+    A guest who can already open the page, as reader, editor or owner, counts: they get
+    the new version. An unreadable page is treated as public. An unresolved agent must ask.
+    `account_id` is the requester's, as the turn knows it, and `chat_admin` their admin
+    standing in chat. Where the page tools would not answer them, the card keeps the stored
+    title and names off, and shows whom they name as they typed it. What the page tools would
+    refuse them is refused here, in the same words (`artifact_pages.tool_refusal`); `own_dm`
+    is whether the turn is in their own DM. `args` are the call's, as the model sent them.
+    A tool or room rule can still add a card independently of this decision.
+    """
+    from daimon.core.artifact_pages import access as page_access
+    from daimon.core.artifact_pages.standing import visitor_accounts
+    from daimon.core.authz import Action, authorize
+    from daimon.core.mcp_hold import held_tool_refusal
+    from daimon.core.stores import artifact_pages, identity, tenants, web_people
+
+    try:
+        # A savepoint: the reads below still work after this one failed.
+        async with db.begin_nested():
+            existing = await artifact_pages.get_by_slug(db, tenant_id=tenant_id, slug=slug)
+        current_access = existing.access if existing is not None else None
+    except Exception:
+        existing = None
+        current_access = "unknown"
+    typed_title, typed_access = args.get("title"), args.get("access")
+    title = (typed_title or None) if isinstance(typed_title, str) else None
+    access = typed_access if isinstance(typed_access, str) else None
+    final_access = access or current_access or "workspace"
+    listed, listed_editors = (_typed_refs(args.get(key)) for key in ("people", "editors"))
+    # Everyone named on the page after this call; None where no account is known.
+    named: list[tuple[uuid.UUID | None, str]] = []
+    # The page tools' own rule; a client's or a held turn reaches none of them.
+    if account_id is None or subject.client or hold is not None:
+        closed_to_requester = True
+    elif existing is not None:
+        closed_to_requester = (
+            await artifact_pages.tool_role(
+                db, existing, account_id, chat_admin=chat_admin, own_dm=own_dm
+            )
+            == "none"
+        )
+    else:
+        closed_to_requester = (
+            await artifact_pages.tool_standing(
+                db, tenant_id=tenant_id, account_id=account_id, chat_admin=chat_admin
+            )
+            is None
+        )
+    if existing is not None:
+        stored = (
+            existing.owner_account_id,
+            *(existing.editors if listed_editors is None else ()),
+            *(existing.people if listed is None else ()),
+        )
+        known = await web_people.get_people_for_accounts(
+            db, tenant_id=tenant_id, account_ids=stored
+        )
+        named.extend(
+            (account, known[account].display_name if account in known else "Named reader")
+            for account in dict.fromkeys(stored)
+        )
+    on_page = len(named)
+    # A chat id names a member on the workspace's own platform, from the web app too.
+    tenant = await tenants.get_tenant(db, tenant_id)
+    platform = tenant.platform if tenant is not None else None
+    invited: dict[str, uuid.UUID] = {}
+    for ref in (*(listed or ()), *(listed_editors or ())):
+        bare = page_ref_id(ref)
+        if page_ref_is_email(ref):
+            named.append((None, bare))
+            known_email = await web_people.get_person_by_email(db, tenant_id=tenant_id, email=bare)
+            if known_email is not None:
+                invited[bare] = known_email.account_id
+            continue
+        person = None
+        with suppress(ValueError):
+            person = await web_people.get_person(db, tenant_id=tenant_id, person_id=uuid.UUID(bare))
+        if person is None and platform is not None:
+            person = await web_people.get_person_for_platform_user(
+                db, tenant_id=tenant_id, platform=platform, platform_user_id=bare
+            )
+        if person is not None:
+            named.append((person.account_id, bare if closed_to_requester else person.display_name))
+            continue
+        principal = (
+            await identity.find_platform_principal(
+                db, tenant_id=tenant_id, platform=platform, external_id=bare
+            )
+            if platform is not None
+            else None
+        )
+        named.append((principal.account_id if principal is not None else None, bare))
+    account_ids = {account for account, _ in named if account is not None}
+    try:
+        async with db.begin_nested():
+            visitors = await visitor_accounts(db, tenant_id=tenant_id, account_ids=account_ids)
+    except Exception:
+        visitors = account_ids
+
+    def is_guest(account: uuid.UUID | None) -> bool:
+        return account is None or account in visitors
+
+    guests = [name for account, name in named if is_guest(account)]
+    beyond = page_publish_needs_card(
+        access=access, current_access=current_access, people=listed
+    ) or bool(guests)
+    owner = existing.owner_account_id if existing is not None else None
+    # Guests first: they are why the card asks.
+    shown = named[on_page:] if closed_to_requester else named
+    readers = [name for account, name in shown if is_guest(account)]
+    if final_access in {"public", "unknown"}:
+        audience = "Anyone with the link"
+    else:
+        if final_access == "people":
+            readers += [n for account, n in shown if not is_guest(account) and account != owner]
+        else:
+            readers.insert(0, "Everyone on the team")
+        if closed_to_requester and existing is not None:
+            readers.append("People already on the page")
+        audience = _name_list(readers) or "Named readers"
+    if final_access in {"public", "unknown"}:
+        reach = {"public"}
+    else:
+        reach = {
+            f"guest {account or name.lower()}" if is_guest(account) else str(account)
+            for account, name in named
+            if account != owner or is_guest(account)
+        }
+        if final_access != "people":
+            reach.add("team")
+    decision = authorize(
+        policy, subject=subject, action=Action.PUBLISH, agent=agent, origin=origin, hold=hold
+    )
+    refusal = (
+        "The page's publishing permission could not be checked. Nothing was published."
+        if beyond and decision.reason not in (None, "needs_approval") and agent.resolved
+        else None
+    )
+    if hold is not None:
+        refusal = held_tool_refusal("artifact_publish")
+    elif refusal is None and subject.client:
+        refusal = page_access.MEMBERS_ONLY
+    elif refusal is None and current_access != "unknown" and account_id is not None:
+        # Someone the call names whom nobody here is yet: a new reader or editor all the same.
+        typed = [account or invited.get(name) or uuid.uuid4() for account, name in named[on_page:]]
+        readers_typed = len(listed or ())
+        fields = {
+            **{k: args.get(k) for k in _PAGE_FIELDS},
+            "collection_rules": args.get("rules"),
+            "access": access,
+            "people": None if listed is None else typed[:readers_typed],
+            "editors": None if listed_editors is None else typed[readers_typed:],
+        }
+        days = args.get("expires_in_days")
+        # A call the tool's own schema refuses says so there.
+        with suppress(ValidationError):
+            refusal = await artifact_pages.tool_refusal(
+                db,
+                existing,
+                fields,
+                tenant_id=tenant_id,
+                slug=slug,
+                account_id=account_id,
+                chat_admin=chat_admin,
+                own_dm=own_dm,
+                days=days if isinstance(days, int) else None,
+                title=title,
+                upload=args.get("upload") is not None,
+                new_link=args.get("new_link") is True,
+                by_email=any(map(page_ref_is_email, listed or ())),
+                now=datetime.now(UTC),
+            )
+    return PagePublishDecision(
+        needs_card=beyond and (not agent.resolved or decision.reason == "needs_approval"),
+        title=title
+        or (existing.title if existing is not None and not closed_to_requester else slug),
+        audience=audience,
+        beyond_team=beyond,
+        refusal=refusal,
+        readers=tuple(sorted(reach)),
+    )
+
+
+def page_publish_needs_card(
+    *, access: str | None, current_access: str | None, people: object
+) -> bool:
+    """Whether a page publish opens it beyond the team.
+
+    `current_access="unknown"` means the stored page could not be read. An absent
+    page defaults to team access. A public page stays public on a new version,
+    settings edit or new link unless the call explicitly closes its access.
+    """
+    final_access = access or current_access or "workspace"
+    return final_access in {"public", "unknown"} or any(
+        map(page_ref_is_email, _typed_refs(people) or ())
+    )
+
+
 #: Daimon's tools a session can hold on `always_ask` by their own name.
 APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
-    {*CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS, "set_routine_sandbox_tools"}
+    {*CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS, "artifact_publish", "set_routine_sandbox_tools"}
 )
 
 # Permission changes cannot be delegated by switching off write confirmation.
 # These names are protected even on unrecognised hosts or unrelated servers.
 PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "attach_mcp_server",
-        "detach_mcp_server",
+        "share_connection",
+        "change_connection",
+        "review_connection",
+        "add_connection",
+        "set_connection_key",
+        "decide_connection_request",
+        "pick_message_admins",
+        "share_agent",
+        "unshare_agent",
+        "unshare_connection",
+        "remove_connection",
         "update_agent",
         "request_agent_key",
         "remove_agent_key",
@@ -686,7 +1026,8 @@ class ToolSafetyPolicy(BaseModel):
         description=(
             "Apply workspace-admin tool rules for individual agents and MCP tools: third-party "
             "tools, and Daimon's own daimon-mcp/<tool> (ask and deny). "
-            "Off by default; stored rules remain editable but inactive until enabled."
+            "Off by default; stored rules remain editable but inactive until enabled, "
+            "except for a connection's tools, whose ask and deny rules always count."
         ),
     )
     effects: dict[str, ToolEffect] = Field(
@@ -823,6 +1164,11 @@ class ToolCall(BaseModel):
         """`server/tool`, the form operator keys use."""
         return f"{self.server_name}/{self.tool_name}"
 
+    @property
+    def label(self) -> str:
+        """`key` for a message, or the bare tool name where the tool has no server."""
+        return self.tool_name if self.server_name is None else self.key
+
 
 class ToolVerdict(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -841,6 +1187,13 @@ def _keyed(keys: dict[str, ToolEffect], *, server_name: str, tool_name: str) -> 
 
 def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
+
+
+def unattended_write_listed(policy: ToolSafetyPolicy, *, server_name: str, tool_name: str) -> bool:
+    """Whether the operator lists the tool, its server or `*` among the writes that may run
+    where nobody watches."""
+    keys = policy.unattended_writes
+    return ANY_KEY in keys or _listed(keys, server_name=server_name, tool_name=tool_name)
 
 
 def operator_denied_key(
@@ -872,7 +1225,9 @@ OPERATOR_DENIAL_REASON: Final = "operator_tool_deny"
 
 def operator_refusal(key: str) -> str:
     """What the model is told when the operator's deny list refuses `key`."""
-    return f"Refused: an admin does not allow {key}. Do not retry it."
+    from daimon.core.tool_titles import refusal_tool_name
+
+    return f"Refused: an admin does not allow {refusal_tool_name(key)}. Do not retry it."
 
 
 def _name_says_read(tool_name: str) -> bool:
@@ -1039,13 +1394,15 @@ def proxy_refusal(name: str) -> str | None:
     The tools that wait for a person's Approve are listed under their own name
     so Managed Agents pauses on the name it sees; through the proxy the pause
     would be on `call_tool`, and a card there would approve nothing. The MCP
-    server refuses them with this text, and so does the driver.
+    server refuses them with this text, and so does the driver. The text is true
+    whether the tool is listed or a feature, a hold or the workspace hid it, so it
+    names none of those and says nothing of the workspace's settings.
     """
     if name not in APPROVAL_TOOLS:
         return None
     return (
-        f"Call {name} directly, not through call_tool: it is listed under its own "
-        "name so the person can approve it. Nothing was done."
+        f"{name} can't run through call_tool. If it is listed under its own name, call it "
+        "directly; if it is not listed, it is not available here. Nothing was done."
     )
 
 
@@ -1160,11 +1517,12 @@ def decide_tool_call(
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
     inner = unwrap_daimon_call(call, trusted_servers)
-    # A provider move's preview changes nothing: a stored ask on it (a self-hosted
-    # harness asks every confirmed tool) runs; only the confirming call asks.
+    # A preview changes nothing: a stored ask on it (a self-hosted harness asks every
+    # confirmed tool) runs; only the call that names the confirming field asks. This is
+    # the one rule for every tool in `CONFIRMED_DAIMON_TOOLS`, on every provider.
     preview = (
         inner.server_name in trusted_servers
-        and inner.tool_name in PROVIDER_MOVE_TOOLS
+        and inner.tool_name in CONFIRMED_DAIMON_TOOLS
         and inner.input.get(CONFIRMED_DAIMON_TOOLS[inner.tool_name]) is None
     )
     if call.permission == "ask" and verdict.outcome == "allow" and not preview:
@@ -1341,10 +1699,7 @@ def _decide_tool_call(
         return ToolVerdict(outcome="ask", effect=effect, reason="write_needs_confirmation")
     if not _confirmed_daimon_write(
         call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-    ) and (
-        ANY_KEY in policy.unattended_writes
-        or _listed(policy.unattended_writes, server_name=call.server_name, tool_name=call.tool_name)
-    ):
+    ) and unattended_write_listed(policy, server_name=call.server_name, tool_name=call.tool_name):
         return ToolVerdict(outcome="allow", effect=effect, reason="unattended_write_allowed")
     return ToolVerdict(outcome="deny", effect=effect, reason="unattended_write")
 
@@ -1435,6 +1790,8 @@ def session_tools_for_policy(
         *sorted(confirmed_tools),
         *(sorted(PUBLISH_TOOLS) if asks_before_publishing else ()),
         *sorted(rule_asked),
+        # Last: a session bound before pages asked is this list without it (`_session_gate`).
+        *(("artifact_publish",) if asks_before_publishing else ()),
     )
     changed = False
     out: list[dict[str, Any]] = []

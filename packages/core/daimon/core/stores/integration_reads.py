@@ -13,7 +13,6 @@ from typing import Literal, cast
 
 from daimon.core._models import (
     AgentGitHubGrant,
-    AgentMcpCredential,
     GitHubAppInstallation,
     GitHubInstallationReconciliation,
     GitHubPushResync,
@@ -27,11 +26,9 @@ __all__ = [
     "GrantedRepoRow",
     "InstallationUseRow",
     "SyncTroubleRow",
-    "SharedCredentialRow",
     "installations_in_use",
     "get_installation_states",
     "list_granted_repos",
-    "list_shared_credentials",
     "list_sync_trouble",
 ]
 
@@ -74,15 +71,6 @@ class SyncTroubleRow(BaseModel):
     attempts: int
     error: str
     at: datetime
-
-
-class SharedCredentialRow(BaseModel):
-    """An agent holds a shared token for a server. The token itself is never read."""
-
-    model_config = ConfigDict(frozen=True)
-
-    agent_id: uuid.UUID
-    server_url: str
 
 
 async def installations_in_use(
@@ -240,18 +228,3 @@ async def list_sync_trouble(
         for job, login in refreshes
     ]
     return sorted(found, key=lambda r: r.at, reverse=True)[:limit]
-
-
-async def list_shared_credentials(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: Collection[uuid.UUID]
-) -> list[SharedCredentialRow]:
-    """Which agent holds a shared token for which server: ids and URLs only."""
-    if not agent_ids:
-        return []
-    result = await session.execute(
-        select(AgentMcpCredential.agent_id, AgentMcpCredential.mcp_server_url).where(
-            AgentMcpCredential.tenant_id == tenant_id,
-            AgentMcpCredential.agent_id.in_(list(agent_ids)),
-        )
-    )
-    return [SharedCredentialRow(agent_id=a, server_url=u) for a, u in result.all()]

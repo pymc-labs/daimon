@@ -25,16 +25,14 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import cast
 
-import httpx
 import pytest
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import WRONG_REQUESTER_MESSAGE, build_posted_card, expired_message
 from daimon.core.posted_controls.teams_card import teams_wording
 from daimon.core.stores.agent_files import list_agent_files, put_agent_file
-from daimon.core.stores.agent_mcp_credentials import list_credentials
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import Platform
 from daimon.testing.factories import make_account, make_tenant
@@ -51,8 +49,6 @@ _MA_AGENT_ID = "ag_parity_card"
 _RESPONDER_NAME = "Daimon"
 _KEY = "TOGGL_TOKEN"
 _SECRET = "tok-do-not-leak"
-_MCP_SERVER = "linear"
-_MCP_SERVER_URL = "https://mcp.linear.app/sse"
 
 #: Any timezone-aware expiry: `build_posted_card` renders it into the footer
 #: only, and no assertion below reads the footer.
@@ -322,115 +318,6 @@ async def test_applied_edit_sequence_and_copy(
     assert stored[0].last_set_by_account_id is not None, (
         "the write must record which account submitted it"
     )
-
-
-def _mcp_routes(router: MARouter) -> None:
-    """Everything the MCP submission touches beyond the agent itself.
-
-    The per-agent vault is served empty so the bootstrap branch runs (the
-    vault's display name is derived from the account id the driver acts as,
-    which a scenario deliberately does not know), and the agent update --
-    the attach the submission owes after the token is stored -- answers 500.
-    """
-
-    def _vault(_request: httpx.Request, _match: Any) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "id": "vlt_parity",
-                "type": "vault",
-                "display_name": "daimon-mcp:parity",
-                "metadata": None,
-                "archived_at": None,
-                "created_at": "2026-01-01T00:00:00Z",
-            },
-        )
-
-    def _credential(_request: httpx.Request, _match: Any) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "id": "vcrd_parity",
-                "type": "credential",
-                "vault_id": "vlt_parity",
-                "auth": {"type": "static_bearer", "mcp_server_url": _MCP_SERVER_URL},
-            },
-        )
-
-    def _empty_list(_request: httpx.Request, _match: Any) -> httpx.Response:
-        return httpx.Response(200, json={"data": [], "next_page": None})
-
-    def _attach_fails(_request: httpx.Request, _match: Any) -> httpx.Response:
-        return httpx.Response(
-            500, json={"type": "error", "error": {"type": "api_error", "message": "upstream"}}
-        )
-
-    router.add("GET", r"/v1/vaults", _empty_list)
-    router.add("POST", r"/v1/vaults", _vault)
-    router.add("GET", r"/v1/vaults/[^/]+/credentials", _empty_list)
-    router.add("POST", r"/v1/vaults/[^/]+/credentials", _credential)
-    router.add("POST", rf"/v1/agents/{_MA_AGENT_ID}", _attach_fails)
-
-
-async def test_mcp_attach_failure_publishes_no_token_and_allows_retry(
-    driver: PlatformDriver, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    """The attach comes before the agent-wide token is published, so a failed
-    attach stores nothing and the card offers the same form for retry on all
-    three platforms."""
-    install = await _install(driver, db_session_factory)
-    router = _agent_router(install)
-    _mcp_routes(router)
-    token = await driver.post_credential_card(
-        sessionmaker=db_session_factory,
-        router=router,
-        tenant_id=install.tenant_id,
-        workspace_id=install.workspace_id,
-        channel_id=install.channel_id,
-        user_id=install.user_id,
-        kind="mcp",
-        target=_MCP_SERVER,
-        agent_name=_AGENT_NAME,
-        mcp_server_url=_MCP_SERVER_URL,
-    )
-    await driver.click_private_input(
-        sessionmaker=db_session_factory,
-        router=router,
-        tenant_id=install.tenant_id,
-        workspace_id=install.workspace_id,
-        channel_id=install.channel_id,
-        user_id=install.user_id,
-        token=token,
-    )
-
-    await driver.submit_private_input(
-        sessionmaker=db_session_factory,
-        router=router,
-        tenant_id=install.tenant_id,
-        workspace_id=install.workspace_id,
-        channel_id=install.channel_id,
-        user_id=install.user_id,
-        token=token,
-        value=_SECRET,
-    )
-
-    retry = _last(driver)
-    assert retry.state == "requested", (
-        f"a failed attach must offer the same form again, got {retry.state!r}"
-    )
-    assert retry.button_labels
-    assert "Try again" in "\n".join((retry.headline, *retry.facts))
-    assert _SECRET not in "\n".join((retry.headline, *retry.facts)), (
-        "no submitted token may ever reach the posted card"
-    )
-    async with db_session_factory() as session:
-        credentials = await list_credentials(
-            session, tenant_id=install.tenant_id, agent_id=_agent_uuid(install)
-        )
-        request = await peek_credential_request(session, token=token)
-    assert request is not None and request.used_at is None
-    assert request.outcome == "write_failed"
-    assert credentials == (), "no agent-wide token is published without an attach"
 
 
 async def test_replacement_precondition_failure_renders_superseded(

@@ -58,6 +58,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
 from daimon.testing.factories import make_account, make_routine, make_tenant
+from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import FastMCPTransport
 from fastmcp.exceptions import ToolError
@@ -97,6 +98,7 @@ async def _app(
     sessionmaker: async_sessionmaker[AsyncSession], settings: Settings | None = None
 ) -> FastMCP:
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=settings or _set_up(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
@@ -126,6 +128,28 @@ async def _set(
             set_by=None,
             surface="chat",
         )
+
+
+async def _enable(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *names: str,
+) -> None:
+    """The agent's toolset lists only these Daimon tools, by name."""
+    await record_enabled_daimon_tools(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {"enabled": False},
+                "configs": [{"name": name, "enabled": True} for name in names],
+            }
+        ],
+    )
 
 
 def _as(monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, **claims: object) -> None:
@@ -233,6 +257,43 @@ async def test_a_proxied_call_when_the_feature_is_off_is_refused(
         message = await _error(client, "call_tool", {"name": "list_routines", "arguments": {}})
     assert OFF in message, f"the call_tool proxy reached list_routines: {message!r}"
     assert message.endswith("Ask an admin or an owner to turn it on."), "an owner may turn it on"
+
+
+@pytest.mark.parametrize(
+    ("caller", "off", "call", "says_off"),
+    [
+        ("person", "artifacts", ("artifact_publish", {}), True),
+        ("person", None, ("artifact_publish", {}), False),
+        ("new set", "notebooks", ("publish", {"what": "notebook"}), True),
+        ("new set", "notebooks", ("publish", {"what": "report"}), False),
+        ("held", "artifacts", ("artifact_publish", {}), False),
+    ],
+    ids=["off", "on", "merged-tool-off", "merged-tool-other-part", "held-caller"],
+)
+async def test_a_proxied_call_to_a_tool_that_waits_for_approval_says_when_it_is_off(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    off: str | None,
+    call: tuple[str, dict[str, str]],
+    says_off: bool,
+) -> None:
+    """The proxy's own refusal sends the caller to the tool's listed name, which a feature
+    that is Off here does not list. Refused either way; a held caller is not told more."""
+    mcp = await _app(sessionmaker)
+    tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
+    for feature in ("artifacts", "notebooks"):
+        await _set(sessionmaker, tenant_id, feature, "off" if feature == off else "on")
+    claims: dict[str, object] = {"chat_agent_id": str(agent_id)}
+    if caller == "new set":
+        await _enable(sessionmaker, tenant_id, agent_id, "publish", "call_tool")
+    if caller == "held":
+        claims[HOLD_CLAIM] = {"platform": "discord", "channel_id": "C1", "client": False}
+    _as(monkeypatch, tenant_id, platform="discord", **claims)
+    async with Client(mcp) as client:
+        message = await _error(client, "call_tool", {"name": call[0], "arguments": call[1]})
+    assert (OFF in message) is says_off, message
+    assert ("can't run through call_tool" in message) is not says_off, message
 
 
 async def test_an_agent_key_when_its_channel_turns_the_feature_off_is_refused(
@@ -416,9 +477,12 @@ def _assert_pageless(tools: list[mt.Tool]) -> None:
     watch = {t.name: t for t in tools if t.name in ("create_watch", "rotate_watch_key")}
     assert set(watch) == {"create_watch", "rotate_watch_key"}, "the watch tools stay listed"
     for tool in watch.values():
-        text = json.dumps(tool.inputSchema) + (tool.description or "")
+        text = json.dumps(tool.input_schema) + (tool.description or "")
         assert not re.search("page|artifact", text, re.I), f"{tool.name} names pages: {text}"
-    assert watch["create_watch"].inputSchema["properties"]["source"]["enum"] == ["poll", "callback"]
+    assert watch["create_watch"].input_schema["properties"]["source"]["enum"] == [
+        "poll",
+        "callback",
+    ]
 
 
 async def test_watch_tools_name_no_pages_where_artifacts_is_off(
@@ -432,7 +496,7 @@ async def test_watch_tools_name_no_pages_where_artifacts_is_off(
         [before] = [t for t in await client.list_tools() if t.name == "create_watch"]
         await _set(sessionmaker, tenant_id, "artifacts", "off")
         after = await client.list_tools()
-    assert "page_event" in before.inputSchema["properties"]["source"]["enum"], "pages are on"
+    assert "page_event" in before.input_schema["properties"]["source"]["enum"], "pages are on"
     _assert_pageless(after)
 
 
@@ -532,6 +596,22 @@ async def test_a_session_with_two_running_turns_is_refused_when_either_place_has
     assert OFF in refused, f"one turn's channel is Off, yet the call ran: {refused!r}"
     other = await _gate(sessionmaker, auth, "github_connect")
     assert OFF not in other, f"a feature that is On in both places was refused: {other!r}"
+
+
+async def test_connection_tools_need_both_features_in_a_running_session(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claim 10: a session from before the block is refused at its next call, every tool."""
+    tenant_id, auth = await _two_running_origins(sessionmaker, ("chan-a", "chan-a"))
+    await _set(sessionmaker, tenant_id, "connections", "on")
+    tools = sorted(CAPABILITY_TOOLS["connections"])
+    agent = FeatureTarget("agent", agent_id="agent_gate")
+    for value, runs in (("ask", True), ("off", False), ("on", True)):
+        await _set(sessionmaker, tenant_id, "agent_connections", value, agent)
+        said = {tool: await _gate(sessionmaker, auth, tool) for tool in tools}
+        assert all((text == "ran") is runs for text in said.values()), f"{value}: {said}"
+    await _set(sessionmaker, tenant_id, "connections", "off")
+    assert all([OFF in await _gate(sessionmaker, auth, tool) for tool in tools]), "On is no way in"
 
 
 async def test_a_session_with_two_turns_in_one_place_reads_that_place(
@@ -1184,19 +1264,7 @@ async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
     mcp.tool(publish, name="publish")
     tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
     # An agent with the new set, which lists `publish` by name.
-    await record_enabled_daimon_tools(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        tools=[
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": "daimon-mcp",
-                "default_config": {"enabled": False},
-                "configs": [{"name": "publish", "enabled": True}],
-            }
-        ],
-    )
+    await _enable(sessionmaker, tenant_id, agent_id, "publish")
     _as(monkeypatch, tenant_id, platform="discord", chat_agent_id=str(agent_id))
     async with Client(mcp) as client:
         listed = {t.name for t in await client.list_tools()}

@@ -32,9 +32,10 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtime_manifest import (
     capture_preparation_source,
     prepare_source,
+    read_preparation_counterpart,
     source_preservation_pin,
 )
-from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
 from daimon.testing import f2_mcp_binding
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.f2_mcp_binding import AgentMCPAuthority, AgentMCPBinding
@@ -48,7 +49,7 @@ from mux.drivers.openai.skills import bundle_digest
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
-from .test_gemini_full_source import CUSTOM, F2_PARAMS, ROOT, archive
+from .test_gemini_full_source import CUSTOM, F2_PARAMS, ROOT, archive, pinned_turn_labels
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_openai_host import Wire
 from .test_openai_runtime_transport import clients_for
@@ -601,6 +602,21 @@ async def test_full_default_public_switch_real_factory_and_authenticated_session
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_pinned_deployments_own_turn_is_never_labelled_a_templates(full_openai):
+    """Only a template's turn reaches a server Daimon signs for (`TEMPLATE_TURN_LABELS`)."""
+    request, _, canonical, *_ = full_openai
+    connection = canonical.target_spec.mcp_servers[0]
+
+    async def resolve(asked):
+        selected = await read_preparation_counterpart(scope_channel_runtimes(asked)[0])
+        runtime = build_openai_runtime(selected)
+        assert await runtime.read_agent_counterpart(selected) == selected.counterpart
+        return await runtime.mcp_secrets(asked.scope, connection.credential_ref, connection.url)
+
+    assert set((await pinned_turn_labels(request, resolve)).values()) == {"openai-pinned-turn"}
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_a_shared_agent_copy_on_a_pinned_file_deployment_is_refused_at_admission(
     full_openai,
 ):
@@ -882,6 +898,8 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     from daimon.adapters.mcp.server import create_mcp_app
     from daimon.core._models import Account, Tenant
     from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import AccountRow, Role, TenantRow
     from daimon.core.stores.task_continuations import list_pending_continuations
     from daimon.core.stores.turn_origins import get_active_origin
@@ -961,6 +979,13 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             channel_id="channel",
             thread_id=thread_id,
         )
+        if index:
+            place = FeaturePlace(request.tenant_id, request.platform, backend="openai")
+            features = {
+                key: ResolvedFeature(key, "off", "workspace", locked=True)
+                for key in ("memory_shared", "memory_personal", "memory_channel")
+            }
+            admitted = replace(admitted, features=FeatureSnapshot(place, 1, features))
         async with turn_origin(
             sessions,
             tenant_id=request.tenant_id,
@@ -1116,37 +1141,3 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     assert (
         jwt.decode(source_token, options={"verify_signature": False}).get("chat_session_id") is None
     )
-
-
-@pytest.mark.parametrize("switched_request", [NATIVE_DEFAULT_PARAMS], indirect=True)
-@pytest.mark.parametrize("full_openai", ["native-defaults"], indirect=True)
-async def test_live_native_defaults_declare_only_fetch_loss_and_preserve_siblings(full_openai):
-    request, _, canonical, wire, *_ = full_openai
-    target = canonical.target_spec
-    assert {tool.name for tool in target.tools} == {"bash", "web_search"}
-    assert len(target.skills) == 12
-    assert target.declared_drops == (
-        "builtin_tool:web_fetch",
-        "mcp_tool:daimon-mcp:add_skill",
-        "mcp_tool:daimon-mcp:create_attachment_upload_url",
-        "mcp_tool:daimon-mcp:create_notebook_upload_url",
-        "mcp_tool:daimon-mcp:publish_report",
-        "memory",
-    )
-    assert "builtin_tool:web_fetch" in target.system
-    expected = ["call_tool", "search_tools"]
-    assert target.mcp_servers[0].tool_policy["allowed_tools"] == expected
-    prepared = await bind_session_impl(
-        request.deps,
-        request.admission,
-        tenant_id=request.tenant_id,
-        platform=request.platform,
-        external_user_id=request.external_user_id,
-        thread_id=request.thread_id,
-        session_account_id=request.session_account_id,
-        reuse_existing=False,
-    )
-    assert prepared.session_ref.provider == "openai"
-    tools = wire.posts[0]["agent"]["tools"]
-    assert any(tool["type"] == "web_search" for tool in tools)
-    assert next(tool for tool in tools if tool["type"] == "mcp")["allowed_tools"] == expected

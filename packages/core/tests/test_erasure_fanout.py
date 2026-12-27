@@ -678,16 +678,11 @@ async def test_exchange_requires_committed_account_absence(
     assert logs == encoded == wire.requests == []
 
     if purged:
-
-        async def no_provider_calls(session_ids):
-            assert not session_ids
-
         await purge_account(
             doors=(),
             confirmation=None,
             sm=sessions,
             account_id=ACCOUNT,
-            delete_provider=no_provider_calls,
         )
     else:
         async with sessions.begin() as deleting:

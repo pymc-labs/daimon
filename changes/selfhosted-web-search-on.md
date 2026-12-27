@@ -1,0 +1,1 @@
+- **Self-hosted agents search the web by default, as Claude agents do.** An agent created by `daimon selfhosted init`, or on a self-hosted model, had web search off even when its model offers it. It is now on unless the `tool.web_search` switch is turned off, and each search is billed at the model's listed price.

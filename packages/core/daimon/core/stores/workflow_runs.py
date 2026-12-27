@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Final, Literal, TypedDict, Unpack
 
 from daimon.core._models import (
+    Tenant,
     Workflow,
     WorkflowAttempt,
     WorkflowGrant,
@@ -27,9 +28,23 @@ from daimon.core._models import (
     WorkflowWait,
 )
 from daimon.core.stores.file_uploads import delete_run_uploads
+from daimon.core.stores.tenants import live_tenant_ids
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Text, and_, case, cast, delete, func, literal, or_, select, true, update
+from sqlalchemy import (
+    ColumnElement,
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -590,6 +605,7 @@ async def ready_steps(
             WorkflowStep.status == "ready",
             WorkflowStep.ready_at <= now,
             WorkflowRun.status.in_(("running", "waiting")),
+            WorkflowStep.tenant_id.in_(live_tenant_ids()),
             WorkflowStep.lane.is_(None) | room,
         )
         .order_by(WorkflowStep.ready_at)
@@ -637,6 +653,8 @@ async def claim_step(
     run = await get_run(session, run_id, lock=True, skip_locked=True)
     if run is None or run.status not in ("running", "waiting"):
         return None
+    if await session.scalar(select(Tenant.archived_at).where(Tenant.id == run.tenant_id)):
+        return None  # an archived workspace runs nothing; the step waits for it to return
     step = (
         await session.execute(
             select(WorkflowStep)
@@ -781,6 +799,53 @@ async def save_files_before(
         .where(WorkflowStep.id == step_id, WorkflowStep.files_before.is_(None))
         .values(files_before=sorted(keys))
     )
+
+
+def _open_lanes_with_sessions(
+    tenant_id: uuid.UUID, run_states: tuple[str, ...]
+) -> tuple[ColumnElement[bool], ...]:
+    return (
+        WorkflowLane.tenant_id == tenant_id,
+        WorkflowLane.status == "open",
+        WorkflowLane.session_id.is_not(None),
+        WorkflowLane.run_id.in_(
+            select(WorkflowRun.id).where(
+                WorkflowRun.tenant_id == tenant_id, WorkflowRun.status.in_(run_states)
+            )
+        ),
+    )
+
+
+async def count_resumable_lanes(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """Count open lanes with saved sessions in active runs."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(WorkflowLane)
+            .where(*_open_lanes_with_sessions(tenant_id, ACTIVE_RUN_STATES))
+        )
+        or 0
+    )
+
+
+async def archive_retryable_lanes(
+    session: AsyncSession, *, tenant_id: uuid.UUID, dry_run: bool
+) -> int:
+    """Make failed or timed-out runs retry with fresh sessions. Keep usage attribution."""
+    eligible = _open_lanes_with_sessions(tenant_id, ("failed", "timed_out"))
+    if dry_run:
+        return int(
+            await session.scalar(select(func.count()).select_from(WorkflowLane).where(*eligible))
+            or 0
+        )
+    archived = (
+        update(WorkflowLane)
+        .where(*eligible)
+        .values(status="archived")
+        .returning(WorkflowLane.id)
+        .cte("archived")
+    )
+    return int(await session.scalar(select(func.count()).select_from(archived)) or 0)
 
 
 async def get_lane(session: AsyncSession, *, run_id: uuid.UUID, lane: str) -> str | None:
@@ -985,6 +1050,7 @@ async def due_waits(
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == kind,
+            WorkflowWait.tenant_id.in_(live_tenant_ids()),
             (WorkflowWait.remind_at <= now) | (WorkflowWait.expires_at <= now),
         )
         .order_by(WorkflowWait.opened_at)
@@ -1000,6 +1066,7 @@ async def due_poll_waits(session: AsyncSession, *, now: datetime, limit: int) ->
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == "poll",
+            WorkflowWait.tenant_id.in_(live_tenant_ids()),
             WorkflowWait.next_check_at <= now,
             (WorkflowWait.expires_at.is_(None)) | (WorkflowWait.expires_at > now),
         )
@@ -1171,7 +1238,7 @@ async def last_succeeded(session: AsyncSession, *, workflow_id: uuid.UUID) -> Ru
 async def queued_runs(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
     rows = await session.scalars(
         select(WorkflowRun.id)
-        .where(WorkflowRun.status == "queued")
+        .where(WorkflowRun.status == "queued", WorkflowRun.tenant_id.in_(live_tenant_ids()))
         .order_by(WorkflowRun.created_at)
         .limit(limit)
     )
@@ -1181,7 +1248,12 @@ async def queued_runs(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
 async def overdue_runs(session: AsyncSession, *, now: datetime, limit: int) -> list[uuid.UUID]:
     rows = await session.scalars(
         select(WorkflowRun.id)
-        .where(WorkflowRun.status.in_(ACTIVE_RUN_STATES), WorkflowRun.deadline_at < now)
+        .where(
+            WorkflowRun.status.in_(ACTIVE_RUN_STATES),
+            WorkflowRun.deadline_at < now,
+            # A paused run is not timed out while its workspace is archived.
+            WorkflowRun.tenant_id.in_(live_tenant_ids()),
+        )
         .order_by(WorkflowRun.deadline_at)
         .limit(limit)
     )

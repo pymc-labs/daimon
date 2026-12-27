@@ -78,7 +78,9 @@ async def test_leaving_a_workspace_closes_it_and_the_app_moves_on(
         _cookie(client, token)
         before = (await client.get("/api/me")).json()
         async with db_session_factory.begin() as db:
-            await members_store.delete_member(db, tenant_id=gone.tenant_id, platform_user_id=_USER)
+            await members_store.delete_member(
+                db, tenant_id=gone.tenant_id, platform_user_id=_USER, now=_NOW
+            )
         refused = await client.get("/api/agents")
         me = await client.get("/api/me")
         back = await client.post("/api/workspaces/switch", json={"id": str(gone.tenant_id)})

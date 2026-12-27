@@ -24,6 +24,7 @@ _FEATURE_WRITERS = {"set_workspace_feature", "change_feature"}
 _DEFAULT_AGENT_ALLOWED = {"core/daimon/core/dm_settings.py"}
 _ON_OFF_ALLOWED = {
     "core/daimon/core/dm_import.py",  # turning DMs off when an env policy says disabled
+    "testing/daimon/testing/connect_contract.py",  # fixtures
     "testing/daimon/testing/factories.py",  # fixtures
     "testing/daimon/testing/workflows.py",  # fixtures
 }

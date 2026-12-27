@@ -340,9 +340,13 @@ async def test_a_routine_into_a_team_room_signs_the_mark_only_for_an_internal_ow
 )
 async def test_a_room_with_no_fact_or_a_lapsed_one_is_contained(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
     rooms: dict[str, RoomFacts | StoredRoom],
     fresh: dt.timedelta,
 ) -> None:
+    # A lapsed fact is waited on for FACTS_WAIT_S (20 s) before the room reads as contained.
+    monkeypatch.setattr(audience_facts_store, "FACTS_WAIT_S", 0.2)
+    monkeypatch.setattr(audience_facts_store, "FACTS_WAIT_POLL_S", 0.02)
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "chan-1")
     await _facts(db_session_factory, person, rooms, fresh=fresh)

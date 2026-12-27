@@ -186,7 +186,7 @@ class TestToBlocks:
             "running turn must have a cancel button with action_id='cancel_turn'"
         )
 
-    def test_running_state_with_tool_lines_has_escaped_code_block(self) -> None:
+    def test_running_state_with_tool_lines_has_escaped_plain_lines(self) -> None:
         state = _make_state(
             phase=TurnPhase.TOOL_RUNNING,
             tool_lines=("☑️ Read a file", "⏳ Q&A sync"),
@@ -196,18 +196,18 @@ class TestToBlocks:
         sections = _find_blocks_by_type(blocks, "section")
         assert sections[0]["text"]["text"] == "*Working on it…*"
         contexts = _find_blocks_by_type(blocks, "context")
-        assert contexts[0]["elements"][0]["text"] == (
-            "*Details*\n`☑️ Read a file`\n`⏳ Q&amp;A sync`"
-        )
+        assert contexts[0]["elements"][0]["text"] == ("*Details*\n☑️ Read a file\n⏳ Q&amp;A sync")
 
-    def test_tool_line_markdown_stays_in_inline_code(self) -> None:
+    def test_tool_line_markup_is_drawn_as_plain_text(self) -> None:
         state = _make_state(
             phase=TurnPhase.TOOL_RUNNING,
-            tool_lines=("🔍 Search *issue* <#123>",),
+            tool_lines=("🔍 Search *issue* <#123> <!here>",),
         )
         blocks = to_blocks(state, now=None)
         contexts = _find_blocks_by_type(blocks, "context")
-        assert contexts[0]["elements"][0]["text"] == ("*Details*\n`🔍 Search *issue* &lt;#123&gt;`")
+        element = contexts[0]["elements"][0]
+        assert element["text"] == "*Details*\n🔍 Search ∗issue∗ &lt;#123&gt; &lt;!here&gt;"
+        assert element["verbatim"] is True, "Slack must not turn an address or #name into a link"
 
     def test_running_state_with_text_preview_has_quoted_escaped_draft(
         self,
@@ -248,8 +248,8 @@ class TestToBlocks:
         blocks = to_blocks(state, now=None)
         assert blocks[1]["type"] == "context", "the plan is a context block like the details"
         assert blocks[1]["elements"][0]["text"] == (
-            "*Plan*\n`☑️ Load *data*`\n`⏳ Fit &lt;model&gt;`"
-        ), "a Plan header, then one escaped line of code per step"
+            "*Plan*\n☑️ Load ∗data∗\n⏳ Fit &lt;model&gt;"
+        ), "a Plan header, then one escaped line per step"
         assert blocks[2]["elements"][0]["text"].startswith("*Details*"), "details follow"
 
     def test_a_draft_log_over_the_section_limit_loses_its_oldest_lines_first(self) -> None:

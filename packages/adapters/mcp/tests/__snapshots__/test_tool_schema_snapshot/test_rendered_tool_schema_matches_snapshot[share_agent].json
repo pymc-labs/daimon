@@ -1,0 +1,67 @@
+{
+  "description": [
+    "Share an agent so people can use it from their coding tool. The person confirms on a",
+    "card. Then an admin's share applies at once; anyone else's waits for an admin."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "agent": {
+        "type": "string"
+      },
+      "everyone": {
+        "default": false,
+        "description": "Everyone, not one person or one Space.",
+        "type": "boolean"
+      },
+      "expected_ma_agent_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The agent's id from list_agents, so a namesake is never changed."
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This turn's origin_context_id, so its channel counts."
+      },
+      "people": {
+        "default": [],
+        "description": "User ids as the chat platform writes them. Not mentions or names. Where people never see an id: each person's full name or work email address.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "space": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The name of a Space."
+      }
+    },
+    "required": [
+      "agent"
+    ],
+    "type": "object"
+  }
+}

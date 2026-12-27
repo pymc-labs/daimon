@@ -71,26 +71,26 @@ import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import is_platform_admin
+from daimon.adapters.discord.connection_forms import press_connection_card
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
-    McpCredentialModal,
     RepoBindModal,
     SkillRepoModal,
-    WatchCredentialModal,
 )
-from daimon.adapters.discord.credential_oauth import start_mcp_oauth_from_click
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.credential_repo_bind import (
     refuse_if_shared_and_not_admin_for_request,
 )
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.credential_requests import (
     CUSTOM_ID_TEMPLATE,
     CredentialRequestKind,
     build_button_label,
     build_custom_id,
+    is_expired,
     split_skill_repo_target,
 )
 from daimon.core.github_repo_auth import normalize_owner_repo
@@ -173,15 +173,23 @@ class CredentialRequestButton(
     propagate.
     """
 
-    def __init__(self, *, token: str, label: str, request_row: CredentialRequestRow | None) -> None:
+    def __init__(
+        self,
+        *,
+        token: str,
+        label: str,
+        request_row: CredentialRequestRow | None,
+        choice: str | None = None,
+    ) -> None:
         button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             style=discord.ButtonStyle.primary,
             label=label,
-            custom_id=build_custom_id(token),
+            custom_id=build_custom_id(token, choice),
         )
         super().__init__(button)
         self.token = token
         self.request_row = request_row
+        self.choice = choice
 
     @classmethod
     async def from_custom_id(  # type: ignore[override]  # discord.py's ClientT is a free TypeVar; this adapter only ever runs DaimonBot
@@ -198,7 +206,7 @@ class CredentialRequestButton(
         method, so a raised DB error here would leave the user with a
         permanently stuck interaction and nothing in our own logs.
         """
-        token = match["token"]
+        token, choice = match["token"], match["choice"]
         bot = cast(DaimonBot, interaction.client)
         try:
             async with bot.runtime.sessionmaker() as session:
@@ -207,14 +215,14 @@ class CredentialRequestButton(
             _log.exception("credential_button.lookup_failed")
             request_row = None
         if request_row is None:
-            return cls(token=token, label=_FALLBACK_LABEL, request_row=None)
+            return cls(token=token, label=_FALLBACK_LABEL, request_row=None, choice=choice)
         # `CredentialRequestRow.kind` is a bare `str` at the store boundary (ORM ->
         # Pydantic mapping); every row is inserted with a validated
         # `CredentialRequestKind` (daimon.core.credential_requests.create_*), so this
         # narrowing reflects a real invariant rather than papering over one.
         kind = cast(CredentialRequestKind, request_row.kind)
         label = build_button_label(kind, request_row.target)
-        return cls(token=token, label=label, request_row=request_row)
+        return cls(token=token, label=label, request_row=request_row, choice=choice)
 
     async def interaction_check(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot], /
@@ -246,7 +254,7 @@ class CredentialRequestButton(
                     view=notice_card(NO_LONGER_VALID_MESSAGE), ephemeral=True
                 )
                 return False
-            if request_row.expires_at < datetime.now(UTC):
+            if is_expired(request_row, now=datetime.now(UTC)):
                 await interaction.response.send_message(
                     view=notice_card(_expired_message_for_row(request_row)), ephemeral=True
                 )
@@ -301,29 +309,16 @@ class CredentialRequestButton(
                 await interaction.response.send_modal(
                     EnvFileModal(runtime=bot.runtime, request_row=request_row)
                 )
-            elif request_row.kind == "mcp_oauth":
-                # No modal: the value is a browser sign-in. The requester gets
-                # a private link and the mcp process finishes the rest.
-                await start_mcp_oauth_from_click(interaction, runtime=bot.runtime, row=request_row)
             elif request_row.kind == "skill_repo":
-                # Explicit branch, not a fall-through: the `else` below is the
-                # MCP modal, so a kind added without a branch here silently
-                # opens the wrong modal rather than failing.
-                #
                 # No click-time pre-filter, unlike the repo kind: the mint
                 # already refused a member on a shared agent, and the modal's
                 # submit re-checks before anything is spent.
                 await interaction.response.send_modal(
                     SkillRepoModal(runtime=bot.runtime, request_row=request_row)
                 )
-            elif request_row.kind == "watch_credential":
-                # The requester's own read key for their watches; changes no agent.
-                await interaction.response.send_modal(
-                    WatchCredentialModal(runtime=bot.runtime, request_row=request_row)
-                )
-            else:
-                await interaction.response.send_modal(
-                    McpCredentialModal(runtime=bot.runtime, request_row=request_row)
+            elif request_row.kind in CONNECT_KINDS:
+                await press_connection_card(
+                    interaction, runtime=bot.runtime, row=request_row, choice=self.choice
                 )
         except Exception as err:
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own

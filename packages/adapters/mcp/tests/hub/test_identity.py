@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
 from daimon.adapters.mcp.hub.app import build_hub_app
-from daimon.adapters.mcp.hub.claims import decode_hub_claims, encode_hub_claims
+from daimon.adapters.mcp.hub.claims import (
+    INLINE_CLAIMS_MAX_BYTES,
+    compact_hub_claims,
+    decode_hub_claims,
+    encode_hub_claims,
+    expand_hub_claims,
+)
 from daimon.adapters.mcp.hub.identity import HubIdentity, HubIdentityMiddleware, _hub_auth
 from daimon.core.hub_identity import HubTenant
 from daimon.testing.asgi import call_mcp_tool
 from fastmcp import Context, FastMCP
+from fastmcp.server.auth.jwt_issuer import JWTIssuer
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from key_value.aio.stores.memory import MemoryStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_app import _runtime
@@ -35,6 +44,33 @@ def test_decode_returns_none_without_upstream_claims() -> None:
 def test_decode_returns_none_on_malformed_tenant() -> None:
     bad = {"platform": "discord", "platform_user_id": "u1", "tenants": [{"tenant_id": "nope"}]}
     assert decode_hub_claims({"upstream_claims": bad}) is None, "malformed tenant must fail closed"
+
+
+async def test_claims_stay_in_the_token_up_to_the_limit_and_the_token_verifies() -> None:
+    store = MemoryStore()
+    issuer = JWTIssuer(
+        issuer="https://a-long-host-name.example.com/base/discord",
+        audience="https://a-long-host-name.example.com/base/discord/mcp",
+        signing_key=b"0" * 32,
+    )
+    empty = encode_hub_claims(platform="discord", platform_user_id="", tenants=[_TENANT])
+    used = len(json.dumps(empty, separators=(",", ":")))
+    for extra, inline in ((0, True), (1, False)):
+        user = "é" * ((INLINE_CLAIMS_MAX_BYTES - used) // 2)
+        user += "u" * (INLINE_CLAIMS_MAX_BYTES - used - len(user.encode()) + extra)
+        claims = encode_hub_claims(platform="discord", platform_user_id=user, tenants=[_TENANT])
+        carried = await compact_hub_claims(claims, store=store, ttl=60)
+        assert (carried == claims) is inline
+        token = issuer.issue_access_token(
+            "https://client.example.com/oauth/client-metadata.json",
+            ["identify", "guilds"],
+            "j" * 43,
+            upstream_claims=carried,
+        )
+        verified = issuer.verify_token(token)
+        assert (decode_hub_claims(verified) is not None) is inline
+        expanded = await expand_hub_claims(verified, store=store)
+        assert expanded is not None and expanded["upstream_claims"] == claims
 
 
 def _app_with_tokens(tokens: dict[str, dict[str, object]]) -> FastMCP:

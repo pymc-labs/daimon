@@ -53,13 +53,13 @@ from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_text,
-    lost_files_copy,
-    stale_approval_copy,
+    ai_service_copy,
 )
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.prepare import bind_session
@@ -77,6 +77,9 @@ BUNDLE_EXPIRED = "The report bundle expired. Upload it again and start a new con
 RESTARTED = "The service restarted during this reply. Use continue_turn to go on."
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
 FAILED = "Something went wrong. Send your message again."
+CANT_ANSWER_HERE = (
+    "This agent's model can't answer here. Ask the agent in your team's chat instead."
+)
 HEARTBEAT_S = 10.0
 STALE_AFTER = timedelta(seconds=60)
 _SCOPE = conversations.SCOPE_PREFIX
@@ -273,6 +276,26 @@ class DriveRequest:
 type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
 
 
+async def _connections(deps: TurnDeps, request: DriveRequest) -> str:
+    """The line naming the person's connections the agent can use; none in a conversation
+    started with a bundle or held for people from outside."""
+    from daimon.core.connections.turn_line import agent_chat_line  # imports this module
+
+    admission, caller = request.admission, request.caller
+    if deps.settings is None or admission.hold is not None or isolated_chat(admission):
+        return ""
+    channel = caller.channel_id
+    return await agent_chat_line(
+        deps.sessionmaker,
+        deps.settings,
+        tenant_id=caller.tenant_id,
+        person=admission.account_id,
+        agent_id=admission.agent.id,
+        platform=caller.platform,
+        room=None if channel is None or channel.startswith(CHANNEL_SCOPE_PREFIX) else channel,
+    )
+
+
 async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
     """Bind the conversation's session and run the turn on it, unattended and steerable."""
     admission, caller = request.admission, request.caller
@@ -288,11 +311,12 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         reuse_existing=request.reuse_existing,
         deadline=deadline,
     )
+    message = await _connections(deps, request) + request.message
     ref = prepared.session_ref
     await request.on_session(ref.id if ref is not None else prepared.ma_session_id)
 
     async def reseed() -> str:
-        return request.message
+        return message
 
     outcome = await run_prepared_turn(
         deps,
@@ -301,7 +325,7 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         platform=caller.platform,
         thread_id=request.scope,
         external_user_id=caller.external_user_id,
-        user_message=request.message,
+        user_message=message,
         lifecycle=request.lifecycle,
         cancel=request.cancel,
         reseed_user_message=reseed,
@@ -391,13 +415,15 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 
 def _described(error: BaseException) -> str:
-    """What the conversation shows of a failure: plain words for a lost file or a stale
-    approval, a turn's own renderable message or authored guidance, else a fixed line (the
+    """What the conversation shows of a failure: the AI service's own fixed words,
+    a turn's own renderable message or authored guidance, else a fixed line (the
     detail is logged)."""
     if isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable":
         return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
-    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
-        return " ".join(lost)
+    if isinstance(error, AdmissionDenied) and error.detail == SHELL_UNATTENDED:
+        return CANT_ANSWER_HERE
+    if (told := ai_service_copy(error)) is not None:
+        return " ".join(told)
     if isinstance(error, TurnError) and error.message:
         return error.message
     if isinstance(error, UserFacingError) and str(error):
@@ -543,6 +569,7 @@ class AgentChats:
                 error = (
                     _described(denied)
                     if denied.reason == "membership_unavailable"
+                    or denied.detail == SHELL_UNATTENDED
                     else denied.detail or denied.reason
                 )
             except Exception as failure:  # the conversation shows it; it never stays running

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from posixpath import normpath
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -28,21 +29,28 @@ from daimon.core.mux_backend import (
 )
 from daimon.core.pricing import ProviderPrice
 from daimon.core.repo_instructions import repo_instructions
-from daimon.core.session_compat import ChangeReason, ReplaceSession, UpdateInPlace
+from daimon.core.session_compat import (
+    ChangeReason,
+    ReplaceSession,
+    UpdateInPlace,
+    resolve_space_label,
+)
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
+from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
 )
-from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.errors import HARNESS_UNREACHABLE, AdmissionDenied, SessionBusyError
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.hosted_io import SelfHostedTurnIO
+from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.persistence import current_persistence
@@ -59,6 +67,7 @@ from daimon.core.turn.replace_binding import (
     OldSession,
     Replacement,
     WorkspaceCarry,
+    adopt_space_binding,
     binding_decision,
     end_session,
     recorded_facts,
@@ -93,8 +102,9 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
-from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
+from mux.drivers.selfhosted.wire import HISTORY_UNREADABLE, WORKSPACE_TOO_LARGE, Workers
 from mux.errors import (
+    CERTIFICATE_UNVERIFIED,
     BindingConflict,
     ContinuityLost,
     MuxError,
@@ -461,6 +471,10 @@ async def _with_checkout(
 
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
+REFUSED_FOR = timedelta(seconds=30)
+REFUSAL_FORGOTTEN_AFTER = timedelta(minutes=10)
+_refused: dict[str, tuple[datetime, datetime]] = {}
+"""When this process first and last saw the harness refuse each session it still refuses."""
 # What the harness applies to a live session: every turn carries the agent's pins.
 UPDATABLE_FIELDS: frozenset[BindingField] = frozenset({"config_revision", "model", "plan_digest"})
 
@@ -549,11 +563,68 @@ async def _advance_binding(
             raise _busy(now, "binding_changed") from error
 
 
+async def _served(
+    backend: SelfHostedDriver,
+    scope: Scope,
+    ref: ResourceRef,
+    *,
+    another: Callable[[], Awaitable[None]],
+    attended: bool,
+    now: datetime,
+) -> Session | None:
+    """The thread's session, or None when the harness refuses it for good: it cannot read the
+    history or gives a conflict, still does `REFUSED_FOR` after the first refusal, and serves
+    `another`. A person told to try again then gets an answer. An outage, a refusal that clears
+    by itself or a turn nobody waits on never costs a conversation its files."""
+    try:
+        native = await backend.sessions.retrieve(scope, ref)
+    except ProviderError as error:
+        if error.category != "conflict" and error.native_error_code not in HISTORY_UNREADABLE:
+            raise
+        first, last = _refused.get(ref.id, (now, now))
+        if now - last > REFUSAL_FORGOTTEN_AFTER:
+            first = now
+        _refused[ref.id] = first, now
+        again = attended and now - first >= REFUSED_FOR
+        if not again and error.retryable:
+            raise
+        try:
+            await another()
+        except MuxError:
+            raise error from None
+        log.warning(
+            "selfhosted.session_refused",
+            session_id=ref.id,
+            replaced=again,
+            causes=backend_refusal_causes(error),
+        )
+        if not again:
+            raise ProviderError(
+                "upstream", retryable=True, native_code=HARNESS_UNREACHABLE
+            ) from error
+        native = None
+    _refused.pop(ref.id, None)
+    return native
+
+
 async def prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTurn:
     try:
         return await _prepare_selfhosted(request)
     except UnsupportedCapability as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
+    except ProviderError as error:
+        # The harness could not serve the thread's saved session: nothing was sent.
+        if error.native_code == CERTIFICATE_UNVERIFIED:
+            cause = "certificate_unverified"
+        elif error.retryable:
+            cause = "provider_busy" if error.category == "rate_limited" else "harness_unreachable"
+        else:
+            raise
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            cause=cause,
+            provider=SELFHOSTED.provider,
+        ) from error
 
 
 async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTurn:
@@ -653,6 +724,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     )
     binding = await store.get_binding(slot)
     reused = binding is not None
+    space_label = resolve_space_label(
+        binding.native_refs.get("space_binding") if binding is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     environment_id = spec.environment.id
     create_key = "selfhosted:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json() + digest))
@@ -687,11 +763,22 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "model": runtime.model,
                 "plan_digest": digest,
                 ANSWERS_REF: current.agent.id,
+                **(
+                    {"space_binding": request.space_binding}
+                    if request.space_binding is not None
+                    else {}
+                ),
             },
             generation=1,
             config_revision=revision.local,
             legacy_account_id=None if shared is not None else scope.account_id,
         )
+
+    async def serves_another(era: str) -> None:
+        """Read the session a replacement would get: storage that is down fails it too."""
+        other = driver(runtime, revision, scope, store=store)
+        native = await other.sessions.create(scope, spec, key=create_key + era)
+        await other.sessions.retrieve(scope, native.ref)
 
     async def replaced(old: ProviderBinding, reasons: tuple[ChangeReason, ...]) -> Replacement:
         # A session of another provider or account scope is not read with this one's driver.
@@ -762,6 +849,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
+            crossed_space=space_label.changed,
             create=successor,
             now=request.now(),
             model_id=runtime.model,
@@ -792,6 +880,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 account_scope=runtime.account_scope_id,
                 model=runtime.model,
                 plan_digest=digest,
+                space_binding=request.space_binding,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
             updatable=UPDATABLE_FIELDS,
@@ -809,6 +898,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
     elif isinstance(decision, ReplaceSession):
@@ -816,10 +906,21 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         binding, continuity = replacement.binding, replacement.continuity
     else:
         backend = driver(runtime, revision, scope, binding, store=store)
-        native = await backend.sessions.retrieve(scope, session_ref(binding))
-        if native.state == "terminated":
+        native = await _served(
+            backend,
+            scope,
+            session_ref(binding),
+            another=partial(serves_another, f":g{binding.generation}"),
+            attended=admitted is None
+            or not unattended_invocation(admitted.origin, admitted.attended),
+            now=request.now(),
+        )
+        if native is None:
+            replacement = await replaced(binding, ("history_unreadable",))
+            binding, continuity = replacement.binding, replacement.continuity
+        elif native.state == "terminated":
             raise ContinuityLost(binding.id, ("self-hosted session terminated",))
-        if isinstance(decision, UpdateInPlace):
+        elif isinstance(decision, UpdateInPlace):
             advanced = await _advance_binding(
                 request,
                 store,
@@ -837,6 +938,12 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    if current.settles_release is not None:
+        await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
+    if reused and not space_label.changed:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
     runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)
@@ -879,6 +986,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         runtime=runtime,
         continuity=continuity,
         model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
+        space_binding=binding.native_refs.get("space_binding"),
         _scope=scope if shared is not None else None,
     )
 

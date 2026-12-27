@@ -531,36 +531,6 @@ UNBOUND = "none"
 """The channel choice of a token bound to no channel (server admins only)."""
 
 
-def token_channel_form(
-    *, agent_name: str, channel_ids: Sequence[str], allow_unbound: bool
-) -> AdaptiveCard:
-    """Pick the channel a coding-tool token runs in: one the caller administers.
-
-    Panels live in the 1:1 chat, so the channel the token binds to is chosen
-    here rather than read from where the button was pressed.
-    """
-    choices = [Choice(title="Not tied to a channel", value=UNBOUND)] if allow_unbound else []
-    choices += [
-        Choice(title=f"Channel {channel_id}", value=channel_id) for channel_id in channel_ids
-    ]
-    submit = SubmitData(TOKEN_DIALOG, {"agent": agent_name, "op": "mint"})
-    return AdaptiveCard(
-        body=[
-            _text(f"Where should **{agent_name}** run from your coding tools?"),
-            ChoiceSetInput(
-                id="channel",
-                label="Channel",
-                is_required=True,
-                value=choices[0].value,
-                choices=choices,
-            ),
-            _text("A token tied to a channel runs under its rules and budget.", subtle=True),
-        ],
-        actions=[SubmitAction(title="Mint token", data=submit)],
-        fallback_text=f"Use {agent_name} from your coding tools",
-    )
-
-
 def token_card(
     *, agent_name: str, cli: str, mcp_json: str, jti: str, channel_id: str | None = None
 ) -> AdaptiveCard:

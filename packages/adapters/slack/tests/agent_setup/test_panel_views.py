@@ -1283,6 +1283,7 @@ def test_the_model_select_searches_only_past_slacks_limit() -> None:
     """A list at the limit is listed as before; past it Slack asks for matches as typed."""
     assert _model_select(100)["type"] == "static_select"
     assert _model_select(101)["type"] == "external_select"
+    assert "type to narrow" in _model_select(101)["placeholder"]["text"]
 
 
 async def test_a_model_search_answers_with_the_matches_in_provider_groups(

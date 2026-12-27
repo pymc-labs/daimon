@@ -35,7 +35,7 @@ from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.selfhosted_usage import record_selfhosted_usage
 from daimon.core.turn import run
 from daimon.core.turn.outcomes import TurnObservation
-from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.core.usage_totals import ProviderUsageTotals
 from microsoft_teams.api import MessageActivityInput, SentActivity
 from mux.contracts.ids import ResourceRef
@@ -350,7 +350,11 @@ async def test_a_later_turn_in_the_thread_stops_the_late_edit(platform: str) -> 
     assert writes() == ended, f"{platform} edited a released footer"
 
 
-async def test_a_rewritten_slack_status_card_takes_no_late_debit() -> None:
+async def test_a_rewritten_slack_status_card_takes_no_late_debit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A refused edit is retried after 1, 4 and 16 s; the test needs the retries, not the waits.
+    monkeypatch.setattr(LATE_TURN_COSTS, "_retry_s", (0.0, 0.0, 0.0))
     session = "rewritten-slack"
     unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=session)
     client = _Slack()
@@ -358,8 +362,11 @@ async def test_a_rewritten_slack_status_card_takes_no_late_debit() -> None:
         client=client, channel="C", thread_ts="1.0", cancel=asyncio.Event(), author_id="U",
         register=lambda *a: None, deregister=lambda *a: None, **_common(),
     )  # fmt: skip
-    state = TurnState(usage_totals=ProviderUsageTotals().add_observation(unknown))
+    # A turn that only used a tool ends on the status card itself, with the footer on it.
+    tool = ToolUseBlock(kind="tool_use", id="t", type="agent.tool_use", name="bash", input={})
+    state = TurnState(content=[tool], usage_totals=ProviderUsageTotals().add_observation(unknown))
     await slack.on_terminal_success(state)
+    assert slack._summary_posts, "the card carried no footer, so nothing here is tested"
     await slack._repair_terminal_flush("It failed.")
     ended = len(client.writes)
     _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))

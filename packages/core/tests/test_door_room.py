@@ -56,6 +56,7 @@ from .test_signed_evidence import (
     CertifiedRoom,
     _at,
     _channel,
+    _ordinary,
     _policy,
     _set_spaces,
     _set_tool,
@@ -97,14 +98,36 @@ async def _scope(room: CertifiedRoom, *, live: LiveGuild) -> RoomReadScope | Cal
         )
 
 
-@pytest.mark.parametrize(("kind", "channel_type"), [("channel", 0), ("channel", 5), ("thread", 0)])
+def _guest_view(room: CertifiedRoom, user: str = OTHER, *, role: str = "91") -> CertifiedRoom:
+    raw = replace(
+        room.raw,
+        roles={**room.raw.roles, role: VR},
+        members=tuple(
+            replace(member, role_ids=(role,)) if member.id == user else member
+            for member in room.raw.members
+        ),
+    )
+    return replace(room, raw=raw, rows=_ordinary(raw, team_rooms=(GENERAL,)))
+
+
+@pytest.mark.parametrize(
+    ("kind", "channel_type", "guest"),
+    [
+        ("channel", 0, False),
+        ("channel", 5, False),
+        ("thread", 0, False),
+        ("channel", 0, True),
+        ("thread", 0, True),
+    ],
+)
 async def test_active_routine_room_document(
     certified_room: CertifiedRoom,
     monkeypatch: pytest.MonkeyPatch,
     kind: Literal["channel", "thread"],
     channel_type: int,
+    guest: bool,
 ) -> None:
-    room = certified_room
+    room = _guest_view(certified_room) if guest else certified_room
     document_person = AsyncMock(side_effect=AssertionError("routine looked up a person"))
     monkeypatch.setattr(signed_evidence, "document_person", document_person)
     account_id = room.caller.person
@@ -117,10 +140,12 @@ async def test_active_routine_room_document(
         {
             "north": {
                 "member_roles": [TEAM],
-                "rooms": [GENERAL],
+                "rooms": [GENERAL] if guest else [],
+                "guest_roles": ["91"] if guest else [],
                 "mcp_servers": {"tools": {"family": "company"}},
             }
         },
+        team_room_ids=(GENERAL,) if guest else (),
     )
     async with room.sessions.begin() as writer:
         tenant = await get_tenant(writer, room.tenant_id)
@@ -210,7 +235,7 @@ async def test_active_routine_room_document(
     assert document.place.thread == (THREAD if kind == "thread" else None)
     assert document.place.policy_rev == revision
     assert document.place.spaces == (Space("north", "member", {"family": "company"}),)
-    assert document.place.all_readers_internal is True
+    assert document.place.all_readers_internal is not guest
     assert document.place.history.rooms == (f"discord:{GUILD}:{GENERAL}",)
     assert document.place.history.unlisted_threads == "closed"
     document_person.assert_not_called()
@@ -225,7 +250,12 @@ async def test_routine_refuses_noninternal_viewer(certified_room: CertifiedRoom)
 
 @pytest.mark.parametrize(
     ("case", "reason"),
-    [("nonreader", "not_internal"), ("guest", "space_denied"), ("gone", "not_internal")],
+    [
+        ("nonreader", "not_internal"),
+        ("guest", "space_denied"),
+        ("gone", "not_internal"),
+        ("nonstaff member", "space_denied"),
+    ],
 )
 async def test_routine_owner_must_read_and_belong(
     certified_room: CertifiedRoom, case: str, reason: str
@@ -234,6 +264,13 @@ async def test_routine_owner_must_read_and_belong(
     if case == "nonreader":
         room = replace(
             room, raw=_channel(room.raw, GENERAL, overwrites=(Overwrite(MEMBER, ASKER, 0, VR),))
+        )
+    elif case == "nonstaff member":
+        room = _guest_view(room, ASKER)
+        await _set_spaces(
+            room,
+            {"north": {"member_roles": [TEAM, "91"], "rooms": [GENERAL], "mcp_servers": ["tools"]}},
+            team_room_ids=(GENERAL,),
         )
     elif case == "guest":
         member_role = "710000000000000002"
@@ -277,6 +314,7 @@ async def test_routine_owner_must_read_and_belong(
     [
         ("excluded", "policy_denied"),
         ("unpinned", "space_denied"),
+        ("no room pins", None),
         ("unattached", "space_denied"),
         ("missing settings", "space_denied"),
         ("deny", "policy_denied"),
@@ -284,15 +322,17 @@ async def test_routine_owner_must_read_and_belong(
     ],
 )
 async def test_routine_needs_space_settings_and_tool_permission(
-    certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+    certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, case: str, reason: str | None
 ) -> None:
     room = certified_room
-    if case in ("excluded", "unpinned", "unattached"):
+    if case in ("excluded", "unpinned", "unattached", "no room pins"):
         async with room.sessions.begin() as writer:
             if case == "excluded":
                 await _policy(writer, room.tenant_id, (SMALL,), excluded_room_ids=[GENERAL])
             elif case == "unpinned":
                 await _policy(writer, room.tenant_id, (SMALL,))
+            elif case == "no room pins":
+                await _policy(writer, room.tenant_id, ())
             else:
                 await _policy(writer, room.tenant_id, attached=("other",))
     elif case == "missing settings":
@@ -302,7 +342,12 @@ async def test_routine_needs_space_settings_and_tool_permission(
         )
     else:
         await _set_tool(room, "tools/read", case)
-    assert await _read(room, live=_guild(room, 120, "valid")) == EvidenceRefused(reason)
+    result = await _read(room, live=_guild(room, 120, "valid"))
+    if reason is None:
+        assert isinstance(result, RoutineRoomEvidence)
+        assert result.all_readers_internal
+    else:
+        assert result == EvidenceRefused(reason)
 
 
 @pytest.mark.parametrize(
@@ -362,10 +407,24 @@ async def test_routine_room_evidence_requires_a_live_observation(
     assert await _read(certified_room, live=live) == EvidenceRefused("unavailable")
 
 
+@pytest.mark.parametrize("guest", [False, True])
 async def test_room_scope_for_a_person_uses_the_proven_thread(
     certified_room: CertifiedRoom,
+    guest: bool,
 ) -> None:
-    room = certified_room
+    room = _guest_view(certified_room) if guest else certified_room
+    await _set_spaces(
+        room,
+        {
+            "north": {
+                "member_roles": [TEAM],
+                "guest_roles": ["91"] if guest else [],
+                "rooms": [GENERAL] if guest else [],
+                "mcp_servers": ["tools"],
+            }
+        },
+        team_room_ids=(GENERAL,) if guest else (),
+    )
     proof = CallerProof(
         "live", True, room.caller.person, room.caller, "space", GENERAL, THREAD, own=False
     )
@@ -382,3 +441,4 @@ async def test_room_scope_for_a_person_uses_the_proven_thread(
     document = room_read_document(scope)
     assert document.caller == LiveCaller(Person(str(room.caller.person)))
     assert document.place.room == GENERAL and document.place.thread == THREAD
+    assert document.place.all_readers_internal is not guest

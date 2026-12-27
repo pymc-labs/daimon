@@ -421,6 +421,22 @@ async def test_a_routine_transcript_reads_only_for_its_owner_from_the_hub(
     assert hub.sent == []
 
 
+@pytest.mark.parametrize("caller", ["owner", "server-admin", "outsider"])
+async def test_a_private_coding_tool_conversation_reads_only_for_its_person_from_the_hub(
+    hub: _Hub, caller: str
+) -> None:
+    if caller == "server-admin":
+        await _as(hub, Role.ADMIN)
+    account = hub.account_id if caller == "owner" else uuid.uuid4()
+    hub.add_session("ses_private", account=account, daimon_private_dm=f"person:{account}")
+
+    listed = str(await hub.call("list_my_sessions"))
+    events = await hub.call("list_events", handle="ses_private")
+    assert ("ses_private" in listed) is (caller == "owner")
+    assert bool(events.get("isError")) is (caller != "owner")
+    assert (_TOPIC in str(events)) is (caller == "owner")
+
+
 async def test_a_sealed_channels_routine_transcript_stays_inside_it_for_its_owner(
     hub: _Hub,
 ) -> None:

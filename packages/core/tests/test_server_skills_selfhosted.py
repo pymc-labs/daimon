@@ -123,7 +123,7 @@ async def test_a_server_skill_without_an_anthropic_key_reaches_a_self_hosted_age
     client, requests = keyless()
     tenant, actor = await _team(db_session_factory)
     deps = AgentEditDeps(
-        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+        settings=None, client=client, session_factory=db_session_factory, public_url=None
     )
     upstream = Upstream()
 
@@ -259,7 +259,7 @@ async def test_following_moves_a_self_hosted_agent_by_its_own_provider(
     client, requests = keyless()
     tenant, actor = await _team(db_session_factory)
     deps = AgentEditDeps(
-        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+        settings=None, client=client, session_factory=db_session_factory, public_url=None
     )
     mirror = await _mirror(db_session_factory, tenant, "sh_skill_1")
     catalog = PostgresNeutralCatalog(

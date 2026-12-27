@@ -399,7 +399,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         _client: Any,
         spec: AgentSpec,
         *,
-        door_names: frozenset[str],
+        settings: object,
         tenant_id: uuid.UUID,
         dry_run: bool,
         account_id: uuid.UUID | None = None,

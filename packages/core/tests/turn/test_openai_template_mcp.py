@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 from daimon.core.mcp_auth import token_jti
 from daimon.core.stores import mux_state
@@ -29,11 +30,14 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.prepare import admitted_session_scope, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import ConfigRevision
 
 from ..test_agent_backend import owned as owned
+from ..test_signed_evidence import certified_room as certified_room
+from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params, isolated_tools_of
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_bundles
 from .test_openai_agent_template import KEY, template_row
@@ -42,6 +46,21 @@ from .test_openai_runtime_transport import clients_for
 
 #: The switch and hand-off tools a copy needs on any provider (ROOT, J1/J6).
 HANDOFF_TOOLS = ("fork_agent", "hand_off_task")
+
+
+@pytest.fixture
+def sessions(db_committing_engine, db_clean):
+    """The signed room and the provider credential use PostgreSQL's live clock."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    return async_sessionmaker(db_committing_engine, expire_on_commit=False)
+
+
+@pytest.fixture
+def receiver_clock(monkeypatch):
+    from .. import test_signed_evidence
+
+    monkeypatch.setattr(test_signed_evidence, "_NOW", datetime.now(UTC) - timedelta(seconds=3))
 
 
 @asynccontextmanager
@@ -100,8 +119,8 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
 
 
 @pytest.fixture
-async def source_mcp(switched_request):
-    async with handoff_mcp(switched_request[0]) as app:
+async def source_mcp(switched_request, request):
+    async with handoff_mcp(switched_request[0], isolated_tools_of(request)) as app:
         yield app
 
 
@@ -183,10 +202,58 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
         from daimon.core.features import snapshot
 
         monkeypatch.setattr(snapshot, "deployment_on", lambda _s, k, _p: k == "mcp_connector_relay")
+    if isinstance(param, dict) and param.get("receiver"):
+        from daimon.core._models import PlatformPrincipal
+        from daimon.core.config import McpIdentitySettings
+        from daimon.core.stores.accounts import get_account_with_tenant
+
+        async with sessions.begin() as db:
+            identity = await get_account_with_tenant(db, account_id=request.admission.account_id)
+            db.add(
+                PlatformPrincipal(
+                    tenant_id=request.tenant_id,
+                    account_id=request.admission.account_id,
+                    platform="discord",
+                    external_id=request.external_user_id,
+                )
+            )
+        settings = bare_settings().model_copy(
+            update={
+                "mcp": request.deps.mcp,
+                "features": {"mcp_connector_relay": "on"},
+                "mcp_identity": McpIdentitySettings.model_validate(
+                    {
+                        "servers": [
+                            {
+                                "name": "reports",
+                                "audience": "reports",
+                                "issuer": "example",
+                                "url": "https://receiver.example.com/mcp",
+                                "agents": [request.admission.agent.name],
+                                "workspaces": [f"discord:{identity.external_id}"],
+                                "channel_scoped": False,
+                                "door": {"tools": [["read", "read"], ["google_mail_find", "read"]]},
+                            }
+                        ]
+                    }
+                ),
+            }
+        )
+        request = replace(request, deps=replace(request.deps, settings=settings))
     wire = FullWire(scope.tenant_id)
-    clients = clients_for(monkeypatch, wire.handle)
+    wire.receiver_probe = None
+    wire.receiver_http = None
+
+    async def provider_http(call):
+        if wire.receiver_probe is not None:
+            await wire.receiver_probe(call)
+        return wire.handle(call)
+
+    clients = clients_for(monkeypatch, provider_http)
 
     async def catalogue(call):
+        if call.url.host == "receiver.example.com" and wire.receiver_http is not None:
+            return wire.receiver_http(call)
         assert call.url.host == "mcp.invalid"
         body = json.loads(call.content)
         if body["method"] == "notifications/initialized":
@@ -205,7 +272,7 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
 
     class RouteClient(original):
         def __init__(self, **kwargs):
-            if "transport" not in kwargs:
+            if kwargs.get("transport") is None:
                 kwargs["transport"] = httpx.MockTransport(catalogue)
             super().__init__(**kwargs)
 
@@ -286,7 +353,14 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
     assert all(client.is_closed() for client in clients)
 
 
-async def _turn(request, index):
+async def _turn(
+    request,
+    index,
+    *,
+    now: Callable[[], datetime] | None = None,
+    deadline: datetime | None = None,
+):
+    clock = now or (lambda: datetime.now(UTC))
     prepared = await bind_session_impl(
         request.deps,
         request.admission,
@@ -296,6 +370,8 @@ async def _turn(request, index):
         thread_id=request.thread_id,
         session_account_id=request.session_account_id,
         reuse_existing=index != 0,
+        now=clock,
+        deadline=deadline,
     )
     assert prepared.session_ref.provider == "openai"
 
@@ -315,8 +391,363 @@ async def _turn(request, index):
         reseed_user_message=no_recovery,
         recovery_lifecycle=lambda _: RecordingLifecycle(),
         operation_key=f"template-mcp:{index}",
+        now=clock,
+        deadline=deadline,
     )
     assert outcome.state.error is None and not outcome.recovered
+
+
+_OPENAI_AUTHORED_RECEIVER = {
+    "record": True,
+    "record_provider": "openai",
+    "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://mcp.invalid/mcp"}],
+}
+
+
+@pytest.mark.usefixtures("receiver_clock")
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        {**PARAMS, "platform": "discord", "receiver_room": True, **variant}
+        for variant in (
+            {},
+            {"private": True},
+            _OPENAI_AUTHORED_RECEIVER,
+            {**_OPENAI_AUTHORED_RECEIVER, "private": True},
+        )
+    ],
+    indirect=True,
+    ids=["claude-room", "claude-private", "openai-room", "openai-private"],
+)
+@pytest.mark.parametrize("template", [{"receiver": True}], indirect=True)
+async def test_openai_live_receiver_discovery(certified_room, template, monkeypatch):
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
+    from daimon.adapters.mcp.door_relay import build_door_handler
+    from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.core._models import PlatformPrincipal
+    from daimon.core.authz import Surface
+    from daimon.core.discord_admission import DiscordAdmission
+    from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+    from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn_origin import turn_origin
+    from sqlalchemy import update
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from structlog.testing import capture_logs
+
+    from ..test_signed_evidence import NONVIEWER, _policy, _tie_address
+    from .test_run_prepared_turn import with_invocation
+
+    request, _, wire, _ = template
+    admission = request.admission
+    channel = admission.origin_channel_id
+    private = request.thread_id.startswith("dm:")
+    admission = with_invocation(
+        admission,
+        request.tenant_id,
+        human=True,
+        external_user_id=request.external_user_id,
+        channel_id=channel,
+        thread_id=request.thread_id,
+    )
+    if private:
+        admission = replace(
+            admission,
+            grant=replace(admission.grant, surface=Surface.DM, is_dm=True, public_thread=False),
+            config=admission.config.model_copy(
+                update={"responder_ma_agent_id": admission.agent.id}
+            ),
+            origin_thread_id=request.thread_id,
+            private_dm_id=request.thread_id,
+        )
+    settings = request.deps.settings
+    sessions = request.deps.sessionmaker
+    async with sessions.begin() as db:
+        await _policy(
+            db,
+            request.tenant_id,
+            attached=("reports",),
+            enabled_backends=("anthropic", "openai", "gemini"),
+        )
+    await _tie_address(certified_room)
+
+    discord = DiscordAdmission(settings, sessions)
+
+    async def guild_facts(tenant_id, guild_id, ready_by, _rooms):
+        assert tenant_id == request.tenant_id and guild_id == certified_room.raw.guild_id
+        return certified_room.live(ready_by=ready_by)
+
+    monkeypatch.setattr(discord, "_read", guild_facts)
+    verifier = DaimonJWTVerifier(
+        secret=request.deps.mcp.jwt_secret.get_secret_value().encode(), sessionmaker=sessions
+    )
+    signed_calls = []
+    exchanges = []
+    tools = ("read", "google_mail_find")
+    content = [{"type": "text", "text": "company data"}]
+    key = generate_signing_key()
+
+    def receiver_http(http_request):
+        import jwt
+
+        body = json.loads(http_request.content)
+        method = body["method"]
+        exchanges.append(method)
+        jwt.decode(
+            http_request.headers["Authorization"].removeprefix("Bearer "),
+            key.public_key(),
+            algorithms=["EdDSA"],
+            audience="reports",
+            issuer="example",
+        )
+        if method == "tools/call":
+            assert "daimon/audience" in body["params"]["_meta"]
+            signed_calls.append(body["params"]["name"])
+            result = {"content": content}
+        else:
+            assert method == "tools/list"
+            result = {
+                "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in tools],
+            }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    wire.receiver_http = receiver_http
+    signer = IdentitySigner(
+        key,
+        door_names=settings.mcp_identity.door_names,
+        doors=settings.mcp_identity.doors,
+    )
+    relay = build_connector_relay(
+        McpRuntime(sessions, request.deps.anthropic, settings, request.deps.deployment_default),
+        verifier,
+        str(settings.mcp.public_url),
+        signed_door=build_door_handler(
+            settings=settings,
+            discord=discord,
+            signer=signer,
+            client=request.deps.anthropic,
+            sessions=sessions,
+        ),
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://mcp.invalid",
+    ) as receiver:
+
+        async def send(token, method, params=None):
+            data = {"jsonrpc": "2.0", "method": method}
+            if method != "notifications/initialized":
+                data["id"] = 1
+            if method == "initialize":
+                params = {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "OpenAI replay", "version": "1"},
+                }
+            if params is not None:
+                data["params"] = params
+            return await receiver.post(
+                "/mcp/connectors/reports",
+                json=data,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        async def connect(token):
+            initialized = await send(token, "initialize")
+            assert initialized.status_code == 200
+            assert (await send(token, "notifications/initialized")).status_code == 202
+
+        async def new_connection(token):
+            await connect(token)
+            listed = await send(token, "tools/list")
+            assert listed.status_code == 200
+            return [tool["name"] for tool in listed.json()["result"]["tools"]]
+
+        async def no_recovery():
+            pytest.fail("the turn changed its admitted source or session")
+
+        call_params = {"name": "read", "arguments": {}}
+        kept_tools = []
+        for index in range(3):
+            message = str(740000000000000100 + index)
+            denied = not private and index == 1
+            asker = NONVIEWER if denied else request.external_user_id
+            turn_admission = admission
+            if not private and index:
+                # Keep the account-bound session and change its Discord principal
+                # for the second turn. The second asker cannot read this room.
+                async with sessions.begin() as db:
+                    await db.execute(
+                        update(PlatformPrincipal)
+                        .where(PlatformPrincipal.account_id == admission.account_id)
+                        .values(external_id=asker)
+                    )
+                turn_admission = with_invocation(
+                    admission,
+                    request.tenant_id,
+                    human=True,
+                    external_user_id=asker,
+                    channel_id=channel,
+                    thread_id=request.thread_id,
+                )
+            if private:
+                async with sessions.begin() as db:
+                    await start_conversation(
+                        db,
+                        conversation=DirectMessageRow(
+                            platform="discord",
+                            route_key=channel,
+                            external_user_id=request.external_user_id,
+                            tenant_id=request.tenant_id,
+                            account_id=admission.account_id,
+                            workspace_id=certified_room.raw.guild_id,
+                            channel_id=channel,
+                            scope_id=request.thread_id,
+                            source_url="https://discord.example",
+                            source_channel_id=certified_room.caller.room_id,
+                            context="",
+                            memory_read_only=False,
+                            history=[],
+                            recent_message_ids=[message],
+                            claimed_at=datetime.now(UTC),
+                        ),
+                    )
+            prepared = await bind_session_impl(
+                request.deps,
+                turn_admission,
+                tenant_id=request.tenant_id,
+                platform="discord",
+                external_user_id=asker,
+                thread_id=request.thread_id,
+                session_account_id=request.session_account_id,
+                reuse_existing=bool(index),
+            )
+            assert prepared.reused is bool(index)
+            assert prepared.hosted_receiver_names == ("reports",)
+            before = bearer(wire.vault_credential["auth"])
+            if index == 0:
+                with capture_logs() as logs:
+                    for _ in range(2):
+                        assert (await send(before, "initialize")).status_code == 401
+                    refused = await send(before, "tools/call", call_params)
+                assert not exchanges
+                assert refused.json()["result"]["isError"]
+                assert [
+                    entry["reason"]
+                    for entry in logs
+                    if entry["event"] == "door.hosted_request_refused"
+                ] == [
+                    "turn_unbound",
+                    "turn_unbound",
+                    "turn_unbound",
+                ]
+            observed = []
+            probe_errors = []
+
+            async def probe(
+                call,
+                *,
+                index=index,
+                before=before,
+                denied=denied,
+                observed=observed,
+                probe_errors=probe_errors,
+            ):
+                if call.method != "POST" or not call.url.path.endswith("/events"):
+                    return
+                try:
+                    token = bearer(wire.vault_credential["auth"])
+                    assert token != before
+                    if denied:
+                        assert call_params["name"] in kept_tools
+                        upstream_before = len(exchanges)
+                        await connect(token)
+                        with capture_logs() as logs:
+                            refused = await send(token, "tools/call", call_params)
+                        assert refused.status_code == 200
+                        observed.append(refused.json()["result"]["isError"])
+                        assert len(exchanges) == upstream_before
+                        assert [
+                            entry["reason"]
+                            for entry in logs
+                            if entry["event"] == "door.hosted_request_refused"
+                        ] == ["access"]
+                        return
+                    # The first turn retries both refused connections. The
+                    # third turn replays a provider refresh after an idle gap.
+                    for _ in range((2, 0, 1)[index]):
+                        observed.append(await new_connection(token))
+                    observed.append(await new_connection(token))
+                    replied = await send(token, "tools/call", call_params)
+                    observed.append(replied.json()["result"])
+                except Exception as error:
+                    # Complete the fake event stream and surface failures outside
+                    # the SDK transport, where the original assertion is visible.
+                    probe_errors.append(error)
+
+            wire.receiver_probe = probe
+            async with turn_origin(
+                sessions,
+                tenant_id=request.tenant_id,
+                account_id=admission.account_id,
+                platform="discord",
+                parent_channel_id=channel,
+                thread_id=request.thread_id,
+                responder_ma_agent_id=admission.agent.id,
+                responder_name=admission.agent.name,
+                role=Role.USER,
+                sender_foreign=False,
+                shared_channel=False,
+                public_thread=not private,
+                own_dm_reach=private,
+                platform_channel_id=channel if private else request.thread_id,
+                platform_message_id=message,
+                direct_mention_message_id=None if private else message,
+                direct_mention_user_id=None if private else asker,
+                mention_check=lambda: True,
+            ):
+                outcome = await run_prepared_turn(
+                    request.deps,
+                    prepared,
+                    tenant_id=request.tenant_id,
+                    platform="discord",
+                    thread_id=request.thread_id,
+                    external_user_id=asker,
+                    user_message="Use the data server.",
+                    lifecycle=RecordingLifecycle(),
+                    cancel=asyncio.Event(),
+                    reseed_user_message=no_recovery,
+                    recovery_lifecycle=lambda _: RecordingLifecycle(),
+                    operation_key=f"receiver:{index}",
+                    direct_mention_message_id=None if private else message,
+                    mention_check=lambda: True,
+                )
+            assert outcome.state.error is None, outcome.state.error
+            if probe_errors:
+                raise probe_errors[0]
+            offered = list(tools) if private else ["read"]
+            if denied:
+                assert observed == [True]
+            else:
+                assert observed == [offered] * (3, 1, 2)[index] + [{"content": content}]
+            if index == 0:
+                kept_tools.extend(observed[0])
+            assert signed_calls == ["read"] * (index + 1 - int(not private and index >= 1))
+
+            # Inspect the relay's revoked-bearer answers separately from the
+            # scripted provider connections above.
+            ended = bearer(wire.vault_credential["auth"])
+            assert (await send(ended, "initialize")).status_code == 200
+            with capture_logs() as logs:
+                assert (await send(ended, "tools/list")).json()["result"] == {"tools": []}
+            assert [entry for entry in logs if entry["event"] == "mcp.token_rejected"] == [
+                {"event": "mcp.token_rejected", "log_level": "warning", "reason": "revoked"}
+            ]
+            assert (await send(ended, "tools/call", call_params)).status_code == 401
+        assert len(wire.posts) == 1
 
 
 async def _revoked(request, token: str) -> bool:
@@ -337,6 +768,34 @@ async def test_consent_keeps_daimon_tools_and_drops_only_what_the_template_lacks
     # J6b: its execution tools map to bash in the hosted environment; only web tools
     # (none on this source) would be named losses.
     assert "tools" not in quote.declared_drops
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("template", [{"model": "gpt-6-luna", "receiver": True}], indirect=True)
+async def test_a_held_openai_answer_keeps_caller_bound_tools(template):
+    from daimon.core.turn.runtime_manifest import capture_preparation_source, preview_source_drops
+    from daimon.core.turn_hold import TurnHold
+
+    request, *_ = template
+    assert request.admission.origin_channel_id is not None
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    held = replace(
+        request,
+        admission=replace(
+            request.admission,
+            asks_before_publishing=True,
+            hold=TurnHold(request.platform, request.admission.origin_channel_id, client=False),
+        ),
+        deps=replace(request.deps, settings=settings),
+    )
+    source = await capture_preparation_source(held, fresh=True)
+    (represented,) = [item for item in source.representations if item.target.mcp_servers]
+    assert represented.carded_publish_tools
+    target = preview_source_drops(source, represented.target.model)
+    assert "tools" not in target.declared_drops
+    assert {server.name for server in target.mcp_servers} == {"daimon-mcp"}
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -407,6 +866,69 @@ async def test_each_turn_puts_its_own_credential_in_the_session_vault_and_revoke
     )
     assert "confirmation card" in json.dumps(switched)
     assert switched["result"]["isError"] is True
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_openai_prepared_but_never_run_does_not_renew(template, monkeypatch):
+    from daimon.core.turn import template_mcp
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=False,
+    )
+    token = bearer(wire.vault_credential["auth"])
+    try:
+        await asyncio.sleep(0.04)
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        assert row is not None and row.renewed_until is None
+    finally:
+        assert prepared._finalize is not None  # pyright: ignore[reportPrivateUsage]
+        await prepared._finalize()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_openai_running_turn_is_renewed_at_minute_twenty(template, monkeypatch):
+    from daimon.core.mcp_auth import registered_agent_claims_match
+    from daimon.core.turn import template_mcp
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    clock = [datetime.now(UTC)]
+    seen: list[bool] = []
+
+    async def probe(call) -> None:
+        if seen or call.method != "POST" or not call.url.path.endswith("/events"):
+            return
+        clock[0] += timedelta(minutes=20)
+        token = bearer(wire.vault_credential["auth"])
+        claims = jwt.decode(token, options={"verify_signature": False})
+
+        async def renewed() -> bool:
+            async with request.deps.sessionmaker() as db:
+                row = await get_mcp_token(db, jti=token_jti(token))
+            return row is not None and registered_agent_claims_match(
+                row, claims, now=clock[0], chat_execution=True
+            )
+
+        seen.append(await eventually(renewed))
+
+    wire.receiver_probe = probe
+    await _turn(
+        request,
+        0,
+        now=lambda: clock[0],
+        deadline=clock[0] + timedelta(minutes=40),
+    )
+    assert seen == [True]
 
 
 async def offered_and_run(source_mcp, token: str) -> None:
@@ -511,6 +1033,54 @@ async def test_the_relay_mounts_a_user_connector_instead_of_losing_it(template, 
     assert "mcp.linear.app" not in json.dumps([wire.agent, body]), "never the upstream URL"
 
 
+_LONG_NAMES = tuple(f"{letter}-{'x' * 90}" for letter in "abcdef")
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        {
+            **CONNECTOR_PARAMS,
+            "mcp_servers": [
+                {"type": "url", "name": name, "url": f"https://{index}.example.com/mcp"}
+                for index, name in enumerate(_LONG_NAMES)
+            ],
+            "tools": [
+                *PARAMS["tools"],
+                *({**CONNECTOR_PARAMS["tools"][-1], "mcp_server_name": n} for n in _LONG_NAMES),
+            ],
+        }
+    ],
+    indirect=True,
+)
+async def test_connections_whose_names_do_not_fit_are_logged_and_told_once(template, monkeypatch):
+    """OpenAI holds only so many connection names: the rest are left out, and neither the
+    operator nor the person has to guess it."""
+    from daimon.core.features import snapshot
+    from structlog.testing import capture_logs
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(snapshot, "deployment_on", lambda _s, k, _p: k == "mcp_connector_relay")
+    request = replace(request, deps=replace(request.deps, settings=bare_settings()))
+    with capture_logs() as logs:
+        await _turn(request, 0)
+    (body,) = wire.posts
+    mounted = {tool["server_label"] for tool in body["agent"]["tools"] if tool["type"] == "mcp"}
+    left_out = [name for name in _LONG_NAMES if name not in mounted]
+    assert left_out and len(left_out) < len(_LONG_NAMES), "some fit and some do not"
+    logged = [e for e in logs if e["event"] == "connector_relay.names_over_limit"]
+    assert logged and all((e["count"], e["names"]) == (len(left_out), left_out) for e in logged)
+
+    await _turn(request, 1)
+    said = "".join(
+        r.content.decode()
+        for r in wire.requests
+        if r.method == "POST" and r.url.path.endswith("/events")
+    )
+    assert said.count("did not fit in this conversation") == 1, "told once, not every turn"
+    assert all(name[:80] in said for name in left_out)
+
+
 @pytest.mark.parametrize(
     "switched_request",
     [
@@ -600,6 +1170,47 @@ async def test_a_tool_the_owner_turned_off_after_the_switch_keeps_it(template, s
     assert "search_tools" not in mcp["allowed_tools"], "the tool turned off never runs"
 
 
+async def assert_an_isolated_turn_ran(request, app, allowed: set[str]) -> None:
+    """The provider was given `allowed` alone, and the turn's own credential lists what an
+    isolated agent may reach and calls nothing else of Daimon's."""
+    from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
+    from daimon.core.host_memory import HOST_MEMORY_TOOLS
+    from daimon.testing.asgi import mcp_session
+
+    features = request.admission.features.features
+    expected = {*HOST_MEMORY_TOOLS}
+    if features["connections"].on:  # what waits for a card no provider can ask: a named loss
+        expected |= CONNECTION_USE_TOOLS - {"make_change"}
+    assert allowed == expected
+    token = await live_token(request)
+    listing = await mcp_session(app, token=token, method="tools/list")
+    listed = {tool["name"] for tool in listing["result"]["tools"]}
+    assert listed == {*HOST_MEMORY_TOOLS} | ISOLATED_AGENT_TOOLS
+    for name, refused in (("what_can_i_use", False), ("describe_agent", True)):
+        params = {"name": name, "arguments": {}}
+        answer = await mcp_session(app, token=token, method="tools/call", params=params)
+        assert answer["result"].get("isError", False) is refused, name
+
+
+@pytest.mark.parametrize("switched_request", isolated_params(PARAMS), indirect=True)
+async def test_an_isolated_agent_answers_from_the_template(template, source_mcp):
+    """Its consented catalogue is part of what Daimon's server lists for any other agent: the
+    credential is checked against that part, so the turn runs."""
+    request, _, wire, _ = template
+    await _turn(request, 0)
+    (body,) = wire.posts
+    (mcp,) = [tool for tool in body["agent"]["tools"] if tool["type"] == "mcp"]
+    await assert_an_isolated_turn_ran(request, source_mcp, set(mcp["allowed_tools"]))
+
+
+@pytest.mark.parametrize("switched_request", [NOTHING_SERVED | PARAMS], indirect=True)
+async def test_an_isolated_agent_with_nothing_of_daimons_answers(template):
+    request, _, wire, _ = template
+    await _turn(request, 0)
+    (body,) = wire.posts
+    assert not body["agent"].get("tools") and body["environment"]["type"] == "openai_hosted"
+
+
 async def isolated_representations(request, router, monkeypatch, *, memory: bool):
     """The agent's representation as it is, then marked isolated, from one Daimon catalogue
     (its memory tools listed or not), at a place whose features change nothing else."""
@@ -629,16 +1240,17 @@ async def isolated_representations(request, router, monkeypatch, *, memory: bool
     return plain, isolated
 
 
-def assert_isolated_like_claude(plain, isolated) -> None:
+def assert_isolated_like_claude(plain, isolated, *, memory: bool) -> None:
     """Claude hides an isolated agent's Daimon server and mounts its memory: the same here,
     and every other part of the reply (tools, skills, sandbox, named losses) as it was."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
     from daimon.core.turn.runtime_manifest import preview_source_drops, represented_source
 
+    own_named = {"memory"} if memory else set()  # mounted, even where Daimon's tools were Off
     for before, after in zip(plain.representations, isolated.representations, strict=True):
         ran = set(before.target.mcp_servers[0].tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
         assert {"search_tools", "call_tool"} <= ran, "not isolated, its Daimon tools run"
-        own = ran & set(HOST_MEMORY_TOOLS)  # its own memory, where the provider mounts it
+        own = {*HOST_MEMORY_TOOLS} if memory else set()  # its own memory, as Claude mounts it
         servers = {s.name: set(s.tool_policy["allowed_tools"]) for s in after.target.mcp_servers}  # pyright: ignore[reportArgumentType]
         assert servers == ({"daimon-mcp": own} if own else {}), "no Daimon tools"
         kept = ("tools", "skills")
@@ -649,7 +1261,8 @@ def assert_isolated_like_claude(plain, isolated) -> None:
         assert represented_source(isolated, after.target) == after, "the turn verifies it"
         model = after.target.model
         drops = preview_source_drops(isolated, model).declared_drops
-        assert drops == preview_source_drops(plain, model).declared_drops, "nothing else is lost"
+        lost = [d for d in preview_source_drops(plain, model).declared_drops if d not in own_named]
+        assert list(drops) == lost, "nothing else is lost"
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -661,7 +1274,7 @@ async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
     plain, isolated = await isolated_representations(
         request, switched_request[5], monkeypatch, memory=memory
     )
-    assert_isolated_like_claude(plain, isolated)
+    assert_isolated_like_claude(plain, isolated, memory=memory)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -951,6 +1564,7 @@ async def test_a_second_person_replies_in_the_owners_shared_copy_as_themselves(t
             agent_id=agent_id,
             chat_session_id=claim["chat_session_id"],
             platform=tenant.platform,
+            external_id=tenant.external_id,
             requester_account_id=uuid.UUID(claim["requester_account_id"]),
             held=False,
             confirmed_call_id=None,

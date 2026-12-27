@@ -12,6 +12,7 @@ import asyncio
 import re
 import time
 from collections.abc import Callable, Mapping
+from urllib.parse import urlencode
 
 import httpx
 from daimon.core.config import TeamsSettings
@@ -61,8 +62,15 @@ class TeamsMember(BaseModel):
     name: str | None = None
     aad_object_id: str | None = Field(default=None, alias="aadObjectId")
     user_role: str | None = Field(default=None, alias="userRole")
+    email: str | None = None
+    user_principal_name: str | None = Field(default=None, alias="userPrincipalName")
     # The member's home organisation; another one's for a shared channel's external participant.
     tenant_id: str | None = Field(default=None, alias="tenantId")
+
+
+class _MemberPage(BaseModel):
+    members: list[TeamsMember] = Field(default_factory=list[TeamsMember])
+    continuation_token: str | None = Field(default=None, alias="continuationToken")
 
 
 class TeamDetails(BaseModel):
@@ -245,6 +253,18 @@ class TeamsBotClient:
         if (member.aad_object_id or "").lower() != aad_object_id.lower():
             return None
         return member
+
+    async def list_members(self, conversation_id: str) -> list[TeamsMember]:
+        """Everyone on the conversation's roster, 500 a page, which is the most Teams gives."""
+        found: list[TeamsMember] = []
+        query = {"pageSize": "500"}
+        while True:
+            path = f"/{_id(conversation_id)}/pagedMembers?{urlencode(query)}"
+            page = _MemberPage.model_validate_json((await self._request("GET", path)).content)
+            found += page.members
+            if not page.continuation_token:
+                return found
+            query["continuationToken"] = page.continuation_token
 
     async def is_member(self, conversation_id: str, aad_object_id: str) -> bool:
         """Whether this Entra user is on the conversation's roster; 403/404 mean no."""

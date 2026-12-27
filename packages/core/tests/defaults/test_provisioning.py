@@ -285,7 +285,7 @@ async def test_reconcile_tenant_defaults_idempotent_on_rerun(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert [o.action for o in first.skills] == [Action.CREATED], "first run creates the skill"
     assert [o.action for o in first.environments] == [Action.CREATED], "first run creates the env"
@@ -296,7 +296,7 @@ async def test_reconcile_tenant_defaults_idempotent_on_rerun(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert Action.CREATED not in [o.action for o in second.skills], (
         "second run must not re-create the skill"
@@ -344,7 +344,7 @@ async def test_reconcile_tenant_defaults_uses_passed_tenant_not_bootstrap(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert real_agent_payload["metadata"][MA_METADATA_KEY_TENANT] == str(result.tenant_id), (
         "agent must be reconciled under the passed tenant_id, not a bootstrap tenant"
@@ -377,7 +377,7 @@ async def test_reconcile_tenant_defaults_applies_tenant_prefix_to_skill_title(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     expected_prefix = f"{str(result.tenant_id)[:8]}-"
     assert expected_prefix in skill_payload["body"], (
@@ -435,7 +435,7 @@ async def test_reconcile_tenant_defaults_stamps_guild_account_on_agents(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
 
     expected_account = str(_derive_account_uuid(result.tenant_id))
@@ -549,7 +549,7 @@ async def test_reconcile_tenant_defaults_seed_tree_with_skill_ref_pins_tenant_sk
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
 
     expected_prefix = f"{str(result.tenant_id)[:8]}-"
@@ -669,7 +669,7 @@ async def test_reconcile_tenant_defaults_flips_status_failed_when_skills_list_pa
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
 
     # Assertion 2: at least one FAILED skill outcome whose error names the truncation.
@@ -894,7 +894,7 @@ async def test_verify_tenant_defaults_in_sync_report_makes_zero_write_requests(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert not first.is_failure(), "seeding reconcile must succeed before verifying"
 
@@ -904,7 +904,7 @@ async def test_verify_tenant_defaults_in_sync_report_makes_zero_write_requests(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
 
     assert write_count[0] == writes_before_verify, (
@@ -949,7 +949,7 @@ async def test_verify_reuses_one_skill_list_for_multiple_agent_skill_refs(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert not first.is_failure(), "initial reconcile must create the resources"
 
@@ -959,7 +959,7 @@ async def test_verify_reuses_one_skill_list_for_multiple_agent_skill_refs(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
 
     assert skill_list_calls == 1, (
@@ -987,7 +987,7 @@ async def test_verify_tenant_defaults_classifies_missing_agent_as_diverged(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert not first.is_failure()
 
@@ -1019,7 +1019,7 @@ async def test_verify_tenant_defaults_classifies_missing_agent_as_diverged(
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     outcome = classify_verification(report)
     assert outcome.status == "diverged", f"expected diverged, got {outcome.status!r}"
@@ -1044,7 +1044,7 @@ async def test_verify_tenant_defaults_classifies_fingerprint_mismatch_as_diverge
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     assert not first.is_failure()
 
@@ -1057,7 +1057,7 @@ async def test_verify_tenant_defaults_classifies_fingerprint_mismatch_as_diverge
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     outcome = classify_verification(report)
     assert outcome.status == "diverged", f"expected diverged, got {outcome.status!r}"
@@ -1094,7 +1094,7 @@ async def test_verify_tenant_defaults_classifies_provider_read_failure_as_unveri
         db_session_factory,
         tmp_path,
         tenant_id=result.tenant_id,
-        door_names=frozenset(),
+        settings=None,
     )
     outcome = classify_verification(report)
     assert outcome.status == "unverifiable", (

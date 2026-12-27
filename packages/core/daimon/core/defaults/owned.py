@@ -14,6 +14,7 @@ from typing import cast
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
+from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import builtin_lookup_names, resolve_builtin_agent_name
 from daimon.core.defaults.metadata import (
     BUILTIN_AGENT_NAME,
@@ -24,7 +25,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DaimonError, SpecError
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import agent_spec, create_owned_agent, create_owned_environment
@@ -207,7 +208,7 @@ async def reconcile_owned_agent(
     account_id: uuid.UUID | None,
     managed: bool,
     create_only: bool,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> ResourceOutcome:
     """Create the agent as a Daimon record unless one of that name is live.
 
@@ -249,12 +250,8 @@ async def reconcile_owned_agent(
             action=Action.UPDATED if gets_skills else Action.SKIPPED,
             anthropic_id=existing.ref.id,
         )
-    if adds_or_repoints_door(
-        (),
-        ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-        door_names,
-    ):
-        raise SpecError(DOOR_CONNECTION_REFUSAL)
+    if (refusal := definition_refusal((), server_pairs(spec.mcp_servers), settings)) is not None:
+        raise SpecError(refusal)
     if dry_run:
         return ResourceOutcome(kind="agent", name=spec.name, action=Action.CREATED)
     default = await keyless_model(sessions, tenant_id)
@@ -343,6 +340,7 @@ def host_tools_spec(
     *,
     tool_safety: ToolSafetyPolicy,
     asks_before_publishing: bool = False,
+    daimon_mounted: bool = False,
 ) -> RecordAgentSpec:
     """A record as its provider host runs it, as a Claude default agent switched there.
 
@@ -352,6 +350,7 @@ def host_tools_spec(
     allowed). Daimon's server is this deployment's; its connectors stay, so a switch
     names or relays each as for a Managed Agents agent. Built-ins whoever runs Daimon
     forbids are off and tool safety applies, so a record never widens its template.
+    `daimon_mounted`: its host mounts Daimon's server listed or not (a self-hosted record).
     """
     from daimon.core.agent_editing import denied_builtins
     from daimon.core.features.model_input import builtin_enabled, with_builtin
@@ -360,7 +359,7 @@ def host_tools_spec(
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 
     connectors = tuple(s for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME)
-    listed = len(connectors) < len(spec.mcp_servers or ())
+    listed = daimon_mounted or len(connectors) < len(spec.mcp_servers or ())
     daimon = (MCPConnection(name=DAIMON_SERVER_NAME, url=public_url),) if listed else ()
     servers = (*daimon, *connectors)
     own = [
@@ -369,6 +368,8 @@ def host_tools_spec(
         if extension.namespace == AGENT_TOOLS_NAMESPACE
         for tool in cast(list[JsonValue], extension.value.get("tools") or [])
     ]
+    if daimon_mounted and own and all(t.get("mcp_server_name") != DAIMON_SERVER_NAME for t in own):
+        own.append(_template_tools(public_url, listed=True)[-1])
     # A toolset of a server it doesn't list is not callable on Managed Agents either.
     names = {server.name for server in servers}
     tools = [

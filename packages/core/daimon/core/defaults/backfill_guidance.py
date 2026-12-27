@@ -14,7 +14,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
 )
-from daimon.core.features.model_input import guidance_applies
+from daimon.core.features.model_input import MEMORY_KEYS, guidance_applies, memory_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent_ignored
@@ -61,7 +61,7 @@ async def backfill_credential_guidance(
             skipped += 1
             continue
         features = await resolve_agent_features(
-            sessions, None, tenant_id=tenant_id, agent_id=agent.id, keys=("guidance",)
+            sessions, None, tenant_id=tenant_id, agent_id=agent.id, keys=("guidance", *MEMORY_KEYS)
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
         guidance = guidance_applies(isolated=isolated, features=features)
@@ -70,6 +70,7 @@ async def backfill_credential_guidance(
             guidance=guidance,
             isolated=isolated,
             new_tools=has_new_own_tools_in([tool.model_dump(mode="json") for tool in agent.tools]),
+            memory=memory_applies(features),
         )
         if system == agent.system:
             skipped += 1

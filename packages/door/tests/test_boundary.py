@@ -75,10 +75,13 @@ PUBLIC = {
     "write_result", "UNCONFIRMED", "ToolKind", "Refused", "Code", "Stage", "request_method",
     # The one model of audience document version 2, for Daimon's signer and a server's tests.
     "VERSION", "Document", "Caller", "LiveCaller", "PersonalCaller", "UnattendedCaller",
-    "ObserverCaller", "AgentCaller", "Entry", "Person", "Operation", "Read", "CardWrite",
+    "ObserverCaller", "AgentCaller", "Entry", "Person", "Operation", "Read", "OwnerRead", "CardWrite",
     "GateOff", "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence",
     "Space", "History", "Own", "PrivateCoverage", "read_document", "document_text", "JsonValue",
     "__version__", "digest", "strict_json", "validate_tools",
+    # One permission for one file, and what kind of proof each kind of tool takes.
+    "FileGrantWrite", "FileFacts", "FILE_ID", "FILE_KEY", "read_file_facts", "is_write", "needs_exact_card",
+    "may_run_under_sitting", "EFFECT", "Effect",
 }  # fmt: skip
 """Every public name of the package, written out: one added or removed changes the release."""
 

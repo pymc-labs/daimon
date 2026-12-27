@@ -9,7 +9,9 @@ import pytest
 from daimon.core import retention
 from daimon.core._models import (
     AgentChatBundle,
+    ConnectorToken,
     DirectMessageConversation,
+    DoorOffer,
     ErasureWork,
     RetentionRun,
     SecurityAuditEvent,
@@ -23,8 +25,9 @@ from daimon.core.config import McpIdentitySettings, Settings, load_settings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.retention import sweep
-from daimon.core.stores import agent_chat_conversations, erasure_work, security_audit
+from daimon.core.stores import agent_chat_conversations, connections, erasure_work, security_audit
 from daimon.core.stores import retention as retention_store
+from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     make_account,
     make_dm_conversation,
@@ -33,6 +36,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
+from daimon.testing.mcp_sign_ins import record_sign_in, store_token
 from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -151,6 +155,113 @@ async def test_an_expired_report_bundle_is_deleted_and_a_live_one_kept(
 
     kept = list(await db_session.scalars(select(AgentChatBundle.content)))
     assert kept == [b"\x02"], "only the bundle past its expiry goes"
+
+
+async def test_an_expired_door_offer_is_deleted_and_a_fresh_one_kept(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    account = await make_account(db_session)
+    for subject, minutes_old in (("expired", 31), ("fresh", 29)):
+        seen_at = NOW - timedelta(minutes=minutes_old)
+        db_session.add(
+            DoorOffer(
+                tenant_id=account.tenant_id,
+                account_id=account.id,
+                conversation="dm:900",
+                agent_id=uuid.UUID(int=7),
+                server="records",
+                kind="file",
+                subject=subject,
+                facts={"title": subject},
+                asked_at=seen_at - timedelta(seconds=1),
+                seen_at=seen_at,
+            )
+        )
+    await db_session.flush()
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    assert list(await db_session.scalars(select(DoorOffer.subject))) == ["fresh"]
+
+
+async def test_a_token_with_no_finished_sign_in_goes_after_a_day(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    account = await make_account(db_session)
+    fernet = make_fernet()
+    kept: set[uuid.UUID] = set()
+    for hours, finished, owned, stays in (
+        (25, False, True, False),  # disconnected, or a sign-in that failed at its last step
+        (23, False, True, True),  # its callback may still be running
+        (400, True, True, True),  # a finished sign-in, however old
+        (400, None, False, True),  # the agent's own token has no sign-in record
+    ):
+        agent_id = uuid.uuid4()
+        owner = {"tenant_id": account.tenant_id, "agent_id": agent_id}
+        if finished is not None:
+            await record_sign_in(db_session, account_id=account.id, finished=finished, **owner)
+        row = await store_token(
+            db_session,
+            fernet,
+            account_id=account.id if owned else None,
+            now=NOW - timedelta(hours=hours),
+            **owner,
+        )
+        if stays:
+            kept.add(row)
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    assert set(await db_session.scalars(select(ConnectorToken.id))) == kept
+
+
+async def test_a_sign_in_to_a_connection_survives_the_sweep(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    """Nothing marks it finished: it is stored finished or not at all."""
+    account = await make_account(db_session)
+    conn = await connections.create_connection(
+        db_session,
+        tenant_id=account.tenant_id,
+        key="docs",
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="person",
+        signed_server=None,
+        added_by=None,
+    )
+    old = NOW - timedelta(days=400)
+    owner = {"tenant_id": account.tenant_id, "account_id": account.id, "agent_id": conn.id}
+    row = await store_token(db_session, make_fernet(), url=conn.url, now=old, **owner)
+
+    other = {**owner, "agent_id": uuid.uuid4()}
+    await store_token(db_session, make_fernet(), url=conn.url, now=old, **other)
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    assert list(await db_session.scalars(select(ConnectorToken.id))) == [row]
+
+
+async def test_a_signed_in_persons_token_survives_the_request_sweep(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    account = await make_account(db_session)
+    owner = {"tenant_id": account.tenant_id, "account_id": account.id, "agent_id": uuid.uuid4()}
+    await record_sign_in(db_session, **owner)
+    row = await store_token(db_session, make_fernet(), **owner)
+    later = datetime.now(UTC) + timedelta(days=2000)
+
+    await sweep(db_session_factory, settings, now=later)
+
+    assert list(await db_session.scalars(select(ConnectorToken.id))) == [row]
 
 
 async def test_zero_keeps_records_forever(

@@ -47,12 +47,13 @@ class PendingTransport(FakeTransport):
             not self.requests
             and not self.read_requests
             and not self.cancelled
-            and not self.snapshot_reads
+            and not self.listed
+            and not self.opened
             and not self.responses
             and not self.reads
             and not self.saved
             and not self.streams
-            and not self.snapshots,
+            and not self.workspaces,
             "pending Gemini F1 has provider I/O or unconsumed script evidence",
         )
 

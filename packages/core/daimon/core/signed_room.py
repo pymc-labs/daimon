@@ -33,8 +33,16 @@ from typing import Final, Literal
 import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.call_place import CallPlace
 from daimon.core.channel_audience import requester_standing
-from daimon.core.place_decision import Placed, Unplaced, Unreadable
+from daimon.core.place_decision import (
+    Off,
+    Operation,
+    Placed,
+    Unplaced,
+    Unreadable,
+    decide_operation,
+)
 from daimon.core.stores.audience_facts import read_place_facts, settle_facts
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_hold import RequesterOrg
@@ -218,6 +226,34 @@ async def turn_room(
         room=origin.thread_id,
         parent=origin.parent_channel_id,
         public_thread=origin.public_thread,
+        person=person,
+        now=now,
+    )
+
+
+async def call_room(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    place: CallPlace,
+    operation: Operation,
+    *,
+    person: str,
+    now: datetime,
+) -> SignedRoom | None:
+    """The kind of the room a call speaks in, for a call Daimon signs from its `CallPlace`:
+    as `turn_room`, and for a turn somebody attends as the Spaces decision says. None off
+    Discord, and where the place names no room, as a DM's does not."""
+    if place.platform not in ROOM_PLATFORMS or place.speaks_in is None:
+        return None
+    if place.entry == "turn" and place.attended:
+        decision = await decide_operation(sessionmaker, place, operation, clock=lambda: now)
+        if not isinstance(decision, Off):
+            return decided_room(decision)
+    return await _place_room(
+        sessionmaker,
+        tenant_id=place.tenant_id,
+        room=place.speaks_in,
+        parent=place.room_id,
+        public_thread=place.public_thread,
         person=person,
         now=now,
     )

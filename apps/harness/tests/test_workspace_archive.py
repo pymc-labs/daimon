@@ -6,12 +6,13 @@ import asyncio
 import base64
 import hashlib
 import os
+import tarfile
 import threading
 from pathlib import Path
 
 import httpx
 import pytest
-from daimon_harness import service
+from daimon_harness import checkpoint_archive, service
 from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, WorkspaceArchive
 
 from .conftest import FakeModelAdapter, serve_harness, turn
@@ -103,6 +104,70 @@ async def test_over_the_carry_or_disk_limit_is_refused(
         reply = await client.post(path("session-2"), json=body)
         assert (reply.status_code, reply.json()["detail"]) == (413, WORKSPACE_TOO_LARGE)
         assert not (work(home, "session-2") / "data.bin").exists()
+
+
+async def sent_file(client: httpx.AsyncClient, root: Path, name: str, data: bytes) -> None:
+    """Save `outputs/name` and mark it sent, as Daimon does after attaching it."""
+    (root / "outputs").mkdir(exist_ok=True)
+    (root / "outputs" / name).write_bytes(data)
+    base = "/v0/sessions/session-1/outputs"
+    [file] = (await client.get(base)).json()["outputs"]
+    (await client.post(f"{base}/{file['id']}/delete")).raise_for_status()
+
+
+async def test_sent_files_move_without_being_sent_again(tmp_path: Path) -> None:
+    """The new session holds the sent file and lists only the unsent one."""
+    async with serve_harness(tmp_path / "a", FakeModelAdapter()) as (client, _, home):
+        root = await used_session(client, home)
+        await sent_file(client, root, "sent.csv", b"a,b")
+        (root / "outputs" / "new.csv").write_text("c,d")
+        body = (await archive(client)).model_dump(include={"content_b64", "sha256"})
+    async with serve_harness(tmp_path / "b", FakeModelAdapter()) as (client, _, home):
+        (await client.post(path("session-2"), json=body)).raise_for_status()
+        assert (work(home, "session-2") / "outputs" / "sent.csv").read_bytes() == b"a,b"
+        listed = (await client.get("/v0/sessions/session-2/outputs")).json()["outputs"]
+        assert [file["path"] for file in listed] == ["new.csv"], listed
+
+
+async def test_over_the_carry_limit_sent_files_stay_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Large files the person already has never cost the agent its other working files."""
+    async with serve_harness(tmp_path / "a", FakeModelAdapter()) as (client, _, home):
+        root = await used_session(client, home)
+        await sent_file(client, root, "big.bin", os.urandom(2 * 1024 * 1024))
+        (root / "outputs" / "new.csv").write_text("c,d")
+        monkeypatch.setattr("daimon_harness.workspace_archive.WORKSPACE_MAX_BYTES", 1024 * 1024)
+        exported = await archive(client)
+    assert sorted(exported.left_out) == ["link", "outputs/big.bin"], exported.left_out
+    assert exported.left_out_count == 2
+    body = exported.model_dump(include={"content_b64", "sha256"})
+    async with serve_harness(tmp_path / "b", FakeModelAdapter()) as (client, _, home):
+        (await client.post(path("session-2"), json=body)).raise_for_status()
+        moved = work(home, "session-2")
+        assert (moved / "notes" / "plan.txt").read_text() == "step two"
+        assert [file.name for file in (moved / "outputs").iterdir()] == ["new.csv"]
+
+
+def test_past_the_archive_caps_sent_files_go_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record of sent files is stored first and the outputs last, in any folder order."""
+    root = tmp_path / "work"
+    for index in range(10):
+        (root / f"{index}").mkdir(parents=True)
+        (root / f"{index}" / "plan.txt").write_bytes(b"x" * 10)
+    (root / "outputs").mkdir()
+    (root / "outputs" / "sent.bin").write_bytes(b"x" * 60)
+    (root / ".daimon").mkdir()
+    (root / ".daimon" / "sent-outputs.json").write_text("{}")
+    monkeypatch.setattr(checkpoint_archive, "MAX_BYTES", 110)
+    with (tmp_path / "work.tar").open("w+b") as output:
+        report = checkpoint_archive.export_work(root, output)
+    with tarfile.open(tmp_path / "work.tar") as saved:
+        files = [member.name for member in saved if member.isfile()]
+    assert files[0] == ".daimon/sent-outputs.json" and len(files) == 11, files
+    assert report["skipped"] == [{"path": "outputs/sent.bin", "reason": "size_cap"}]
 
 
 async def test_a_changed_archive_is_refused(tmp_path: Path) -> None:

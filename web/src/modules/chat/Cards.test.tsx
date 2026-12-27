@@ -25,3 +25,25 @@ describe("refusal card", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 })
+
+describe("approval card", () => {
+  it("shows a call's values whole, on lines of their own", () => {
+    const values = '{\n  "title": "Late"\n}'
+    view({ id: "hcc:1", kind: "approval", state: "pending", title: "Create issue on Tracker?", always_allowed: false, details: ["Ana's own access.", values] })
+    expect(screen.getByText("Ana's own access.")).toBeInTheDocument()
+    expect(screen.getByText((_, e) => e?.textContent === values)).toHaveClass("whitespace-pre-wrap")
+  })
+
+  it("keeps the inputs behind Details where the card already says what happens", async () => {
+    view({ id: "hcc:2", kind: "approval", state: "pending", title: "Echo on Tracker?", consequence: "Text: hello", always_allowed: false, fold_details: true, details: ['Tool "echo"', 'Values: {"text": "hello"}'] })
+    expect(screen.getByText("Text: hello")).toBeVisible()
+    expect(screen.getByText('Tool "echo"')).not.toBeVisible()
+    await userEvent.click(screen.getByText("Details"))
+    expect(screen.getByText('Tool "echo"')).toBeVisible()
+  })
+
+  it("shows the inputs at once on a card that doesn't say them", () => {
+    view({ id: "hcc:3", kind: "approval", state: "pending", title: "Start a long job?", consequence: "It runs for up to an hour.", always_allowed: false, details: ["Goal: tidy the files"] })
+    expect(screen.getByText("tidy the files")).toBeVisible()
+  })
+})

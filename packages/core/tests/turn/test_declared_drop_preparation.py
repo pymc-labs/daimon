@@ -1,18 +1,23 @@
 """A switched agent's turn prepares its target from the source as it is now."""
 
 import json
+import ssl
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     AgentBackendService,
     resolve_turn_backend,
 )
 from daimon.core.config import McpSettings
+from daimon.core.errors import TurnError
+from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.scope import ResolvedConfig
@@ -56,8 +61,8 @@ def model_losses(switched) -> tuple[str, ...]:
     return ("fast_mode",) if switched[4].backend == "openai" else ("effort_setting", "fast_mode")
 
 
-async def _as_record(native, sessions, tenant_id):
-    """`native` converted to a Daimon record born on Gemini, as `convert_agent_to_daimon` does."""
+async def _as_record(native, sessions, tenant_id, provider="gemini"):
+    """`native` converted to a Daimon record, as `convert_agent_to_daimon` does."""
     from daimon.core.defaults.owned import create_owned_record, owned_scope
     from daimon.core.mux_backend import resource_scope
     from daimon.core.mux_compat import source_agent_record
@@ -66,7 +71,10 @@ async def _as_record(native, sessions, tenant_id):
     spec = source_agent_record(native, resource_scope(tenant_id=str(tenant_id))).spec
     record = spec.model_copy(
         update={
-            "model": ModelRef(provider="gemini", id=selectable_models("gemini")[0]),
+            # A self-hosted model is whatever the team's server lists.
+            "model": ModelRef(
+                provider=provider, id=(*selectable_models(provider), "openrouter/m")[0]
+            ),
             "tools": None,
             "skills": None,
             "extensions": None,
@@ -77,12 +85,61 @@ async def _as_record(native, sessions, tenant_id):
     )
 
 
+#: What Daimon's server lists for an isolated agent where Daimon runs its tools.
+ISOLATED_TOOLS = (*sorted(ISOLATED_AGENT_TOOLS), *HOST_MEMORY_TOOLS)
+
+
+#: An isolated agent where neither connections nor a memory of its own is set up.
+NOTHING_SERVED = {"isolated": True, "connections": "off", "memory": False}
+
+
+def isolated_tools_of(request) -> tuple[str, ...]:
+    """What the test's Daimon server adds for the isolated agent of `isolated_params`."""
+    callspec = getattr(request.node, "callspec", None)
+    params = callspec.params.get("switched_request", {}) if callspec is not None else {}
+    if not params.get("isolated"):
+        return ()
+    return ISOLATED_TOOLS if params.get("memory", True) else tuple(ISOLATED_AGENT_TOOLS)
+
+
+def isolated_params(params):
+    """`params` for an isolated agent: one marked after it had Daimon's server, where the
+    workspace has connections on and where it has not, and one made without that server."""
+    own = [tool for tool in params["tools"] if tool["type"] != "mcp_toolset"]
+    daimon = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "configs": [],
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    }
+    marked = {**params, "isolated": True, "tools": [*own, daimon]}
+    return [
+        pytest.param({**marked, "connections": "off"}, id="connections off"),
+        pytest.param({**marked, "connections": "on"}, id="connections on"),
+        pytest.param({**marked, "connections": "on", "tools": own}, id="made isolated"),
+    ]
+
+
 @pytest.fixture
 async def switched_request(owned, request):
     params = getattr(request, "param", {})
     backend = params.get("backend", "openai")
     platform = params.get("platform", "slack")
     _, identity, actor, sessions = owned
+    channel_id, thread_id, caller = "channel", "thread", "caller"
+    if params.get("receiver_room"):
+        from ..test_signed_evidence import ASKER, GENERAL, THREAD
+
+        room = request.getfixturevalue("certified_room")
+        identity = identity.model_copy(update={"tenant_id": room.tenant_id})
+        actor = replace(actor, tenant_id=room.tenant_id, account_id=room.caller.person)
+        sessions = room.sessions
+        caller = ASKER
+        if params.get("private"):
+            channel_id = "740000000000000021"
+            thread_id = f"dm:{channel_id}"
+        else:
+            channel_id, thread_id = GENERAL, THREAD
     now = datetime(2026, 10, 14, tzinfo=UTC)
     native = ma_agent(
         tenant_id=identity.tenant_id,
@@ -95,7 +152,13 @@ async def switched_request(owned, request):
         skills=params.get("skills", ()),
     )
     if params.get("record"):
-        native = await _as_record(native, sessions, identity.tenant_id)
+        native = await _as_record(
+            native, sessions, identity.tenant_id, provider=params.get("record_provider", "gemini")
+        )
+    if params.get("isolated"):
+        from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+
+        native.metadata[MA_METADATA_KEY_ISOLATED] = "true"
     environment = ma_environment(tenant_id=identity.tenant_id)
     if "execution_identity" in params:
         from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -132,7 +195,7 @@ async def switched_request(owned, request):
         if "backend_model" in params:  # a picked model, e.g. Argon
             selection = selection.model_copy(update={"model": params["backend_model"]})
         revision = ConfigRevision.create(
-            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id="channel"),
+            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id=channel_id),
             1,
             selection,
         )
@@ -152,7 +215,7 @@ async def switched_request(owned, request):
                 mcp=McpSettings.model_validate(
                     {
                         "public_url": "https://mcp.invalid/mcp",
-                        "jwt_secret": "offline-caller-presence",
+                        "jwt_secret": "offline-caller-presence-for-tests",
                     }
                 )
                 if params.get("caller_mcp")
@@ -167,8 +230,8 @@ async def switched_request(owned, request):
             ),
             tenant_id=identity.tenant_id,
             platform=platform,
-            external_user_id="caller",
-            thread_id="thread",
+            external_user_id=caller,
+            thread_id=thread_id,
             session_account_id=actor.account_id,
             reuse_existing=True,
             capabilities=DEFAULT_MA_CAPABILITIES,
@@ -188,6 +251,24 @@ async def switched_request(owned, request):
                     content="s3cret",
                     set_by_account_id=None,
                 )
+        if "connections" in params:  # the workspace's setting, read as a turn reads it
+            from daimon.core.features.snapshot import FeaturePlace
+            from daimon.core.stores.feature_values import FeatureTarget, set_feature_value
+            from daimon.core.turn.admission import place_features
+
+            async with sessions.begin() as db:
+                await set_feature_value(
+                    db,
+                    tenant_id=identity.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="connections",
+                    value=params["connections"],
+                    set_by=None,
+                    surface="cli",
+                )
+            place = FeaturePlace(identity.tenant_id, platform, channel_id, None)
+            features = await place_features(request.deps, place, native)
+            request = replace(request, admission=replace(admitted, features=features))
         source = await capture_preparation_source(request, fresh=True)
         assert source.agent_id == derive_agent_uuid(
             tenant_id=identity.tenant_id, ma_agent_id=native.id
@@ -276,6 +357,20 @@ async def test_local_agent_pool_timeout_reports_preparation_busy(switched_reques
     assert refused.value.cause == "preparation_busy"
     assert refused.value.__cause__ is error
     assert not constructions and not targets
+
+
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_a_certificate_that_does_not_verify_is_not_a_blip(switched_request, monkeypatch):
+    """Daimon's own tools are read over its public address: a retry never fixes its certificate."""
+    from daimon.testing.db import fail_agent_checkout
+
+    error = TurnError(kind="upstream")
+    error.__cause__ = httpx.ConnectError("tls")
+    error.__cause__.__cause__ = ssl.SSLCertVerificationError("bad")
+    fail_agent_checkout(monkeypatch, "retrieve", error)
+    with pytest.raises(AdmissionDenied) as refused:
+        await read_preparation_counterpart(switched_request[0])
+    assert refused.value.cause == "certificate_unverified"
 
 
 @pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
@@ -371,7 +466,7 @@ async def test_an_edit_after_admission_or_an_unmet_rule_refuses_before_target_ru
     assert not constructions and not targets
     assert all(r.method == "GET" for r in reads)
     if change == "publishing":
-        assert refused.value.cause == "preparation_failed", "the provider can't ask first"
+        assert refused.value.cause == "publishing_hold_unavailable", "the provider can't ask first"
     else:
         assert isinstance(refused.value.__cause__, AgentBackendRefused)
         assert refused.value.__cause__.reason == "revision_busy", "the next message reads the edit"

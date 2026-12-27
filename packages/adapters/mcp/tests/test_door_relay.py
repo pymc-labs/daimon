@@ -9,7 +9,7 @@ import json
 import ssl
 import traceback
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -28,7 +28,8 @@ from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
-from daimon.core import door_decision
+from daimon.core import door_decision, door_routine
+from daimon.core.company_data_calls import CallLog, OpenCall
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -42,6 +43,7 @@ from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_execution_origin_id
@@ -51,9 +53,8 @@ from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.isolated_sdk import build_async_anthropic
-from pydantic import SecretStr
-from sqlalchemy import event, exc
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event, exc, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -66,15 +67,26 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
-    _issue_read_credential,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at, _tie_address
+from packages.core.tests.test_signed_evidence import (
+    AGENT,
+    ASKER,
+    GENERAL,
+    OTHER,
+    TEAM,
+    VR,
+    _at,
+    _ordinary,
+    _set_spaces,
+    _tie_address,
+)
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
 PATH = "/mcp/connectors/tools"
+_STORED = "SELECT * FROM company_data_calls ORDER BY at"
 PING = {"jsonrpc": "2.0", "id": 9, "method": "ping"}
 LIST = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 NOTIFICATION = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -185,61 +197,24 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, other_servers=(), 
     )
 
 
-async def test_live_discord_room_factory(read_setup):
-    from daimon.adapters.mcp.server import create_mcp_app
-    from daimon.core.mcp_identity import encode_seed
+@pytest.fixture
+async def call_log(db_nullpool_engine):
+    calls = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
+    try:
+        yield calls
+    finally:
+        await calls.close()
 
-    setup = read_setup
-    settings = setup.request["settings"]
-    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
-    settings.features["mcp_connector_relay"] = "on"
-    shared = []
 
-    async def also_personal(request):
-        """The personal entry point reads through the same reader: it joins this scan."""
-        reader = app.state.decide_personal.keywords["discord"]
-        setup.discord.server.hooks.clear()
-        shared.append(asyncio.create_task(setup.discord.observe(reader=reader)))
-        await asyncio.sleep(0)
-        return httpx.Response(403, json={"code": 50013})
-
-    setup.discord.server.hooks["members"] = also_personal
-    app = create_mcp_app(
-        settings=settings, sessionmaker=setup.sessions, anthropic=setup.request["client"]
-    )
-    async with setup.sessions.begin() as writer:
-        issued = await _issue_read_credential(
-            writer, setup.issued.facts.authority, now=datetime.now(UTC)
-        )
-    headers = {"authorization": f"Bearer {issued.token}"}
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
-    ) as http:
-        refused = await http.post(PATH, json=CALL)
-        assert (refused.status_code, refused.content) == (401, b"")
-        assert setup.discord.bot_reads == 0 and not setup.script.requests
-
-        settings.environment.name = "staging"
-        setup.queue()
-        response = await http.post(PATH, headers=headers, json=CALL)
-        assert (response.status_code, response.content) == (
-            200,
-            _tool_error(json.loads(GENERIC)["error"]["message"]),
-        )
-        assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
-
-        settings.environment.name = ""
-        setup.queue()
-        response = await http.post(PATH, headers=headers, json=CALL)
-    assert (response.status_code, response.content) == (
-        200,
-        _tool_error(json.loads(GENERIC)["error"]["message"]),
-    )
-    assert await asyncio.gather(*shared) == ["bot_refused"]
-    assert setup.discord.bot_reads == 1
-    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
-    assert await setup.stored() == (None, None)
+@contextmanager
+def _recorded(ended):
+    """Run what is inside as one recorded call and keep how it ended. Nothing is stored."""
+    call = OpenCall(uuid4(), None, None, "tools", "read", "chat", "discord")
+    try:
+        with CallLog(None, capacity=0).call(call):
+            yield call
+    finally:
+        ended.append((call.outcome, call.reason))
 
 
 class Entry:
@@ -260,6 +235,7 @@ class Entry:
         self.sessions = sessions
         self.credential = credential
         self.receives = []
+        self.ended = []
 
     async def request(
         self,
@@ -286,7 +262,8 @@ class Entry:
             session_request = door_relay.SessionRequest(
                 credential or self.credential, *served, json.loads(raw), raw
             )
-            return await handler(session_request)
+            with _recorded(self.ended) as self.last:
+                return await handler(session_request)
 
         mounted = Starlette(routes=[Route(path, relayed, methods=["POST"])])
 
@@ -376,6 +353,7 @@ async def wire(tmp_path):
         calls=[],
         signatures=[],
         replies=deque(),
+        answers=None,
         receiver=None,
         failures=[],
         signing_key=signing_key,
@@ -404,7 +382,7 @@ async def wire(tmp_path):
                 assert identity.document_sha is None
                 assert "_meta" not in envelope.get("params", {})
             observed.calls.append((envelope, identity, call))
-            response = observed.replies.popleft()
+            response = observed.answers or observed.replies.popleft()
             if callable(response):
                 return await response(request)
             return response
@@ -487,6 +465,49 @@ async def discovery(sessions, wire):
             tenant=tenant,
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT),
         )
+
+
+@pytest.mark.parametrize("pack_path", ["pack", "../mcp/connectors/tools"])
+async def test_pack_credential_cannot_call_a_receiver(discovery, pack_path):
+    from daimon.core.mcp_identity import RelayBinding, relay_url
+    from daimon.core.mcp_vault import chat_mcp_credential
+
+    endpoint = discovery.entry
+    settings = endpoint.settings
+    async with endpoint.sessions.begin() as db:
+        pack = await chat_mcp_credential(
+            db,
+            account_id=discovery.account_id,
+            agent_id=discovery.agent_id,
+            jwt_secret=DISCOVERY_SECRET.encode(),
+            now=datetime.now(UTC),
+            public_url=relay_url(str(settings.mcp.public_url), pack_path),
+            relay=RelayBinding("reader", session_key=uuid4(), grant=discovery.grant),
+        )
+    token = pack["auth"]["token"]
+
+    async def unexpected(*_args):
+        pytest.fail("the pack credential must not reach the signed handler or load connectors")
+
+    relay = ConnectorRelay(
+        auth=DaimonJWTVerifier(secret=DISCOVERY_SECRET.encode(), sessionmaker=endpoint.sessions),
+        settings=settings,
+        sessionmaker=endpoint.sessions,
+        public_url=str(settings.mcp.public_url),
+        load_connectors=unexpected,
+        token_for=unexpected,
+        post_card=unexpected,
+        signed_door=unexpected,
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://app.example",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        assert (await client.post(PATH, json=CALL)).status_code == 401
+        listing = await client.post(PATH, json=LIST)
+        assert listing.status_code == 200 and listing.json()["result"]["tools"] == []
 
 
 @pytest.fixture
@@ -704,6 +725,7 @@ async def test_a_session_call_returns_decision_refusals_as_tool_errors(
         "id": CALL["id"],
         "result": {"isError": True, "content": [{"type": "text", "text": message}]},
     }
+    assert entry.ended == [("failed" if reason == "unavailable" else "refused", reason)]
 
 
 @pytest.fixture
@@ -746,16 +768,23 @@ async def _running(awaitable):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _arrive(event):
-    # This watchdog only fails a test whose expected step is never reached.
+async def _arrive(event: asyncio.Event, request: asyncio.Task) -> None:
+    """Wait for the step, not for a clock: the request ending first reports its own error.
+
+    A real-time timer on another thread (some tests freeze the loop's clock) ends a run in
+    which neither happens. Its 30 seconds are never reached otherwise.
+    """
     loop = asyncio.get_running_loop()
-    watchdog = asyncio.Event()
-    timer = Timer(3, loop.call_soon_threadsafe, args=(watchdog.set,))
+    wedged = asyncio.Event()
+    timer = Timer(30, loop.call_soon_threadsafe, args=(wedged.set,))
     timer.start()
     try:
-        async with _running(event.wait()) as observation, _running(watchdog.wait()) as failed:
-            await asyncio.wait((observation, failed), return_when=asyncio.FIRST_COMPLETED)
-            assert event.is_set(), "the request did not reach the expected operation"
+        async with _running(event.wait()) as observation, _running(wedged.wait()) as stuck:
+            await asyncio.wait((observation, request, stuck), return_when=asyncio.FIRST_COMPLETED)
+            if not event.is_set():
+                if request.done():
+                    await request
+                pytest.fail("the request did not reach the expected operation")
     finally:
         timer.cancel()
 
@@ -798,34 +827,81 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
         "withdrawn-room",
         "withdrawn-private",
         "parallel",
+        "unscoped-relay",
+        "scoped-relay",
+        # The same turns' calls through the server's connection: the same answers and records.
+        *(
+            f"{case} by connection"
+            for case in (
+                *("room", "private", "stopped", "shared", "held", "sealed", "routine"),
+                *("source-unavailable", "missing-mention", "withdrawn-room", "parallel"),
+            )
+        ),
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
-    signed_call, read_setup, wire, profile, case, monkeypatch
+    signed_call, read_setup, wire, profile, case, monkeypatch, call_log
 ):
     from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
-    from daimon.core.mux_compat import create_owned_agent, retrieve_agent, source_agent_record
+    from daimon.core.mux_compat import create_owned_agent, retrieve_agent
     from daimon.core.stores.direct_messages import (
         DirectMessageRow,
         get_conversation_by_scope,
         start_conversation,
     )
-    from daimon.core.stores.domain import BackendAgent, Role
+    from daimon.core.stores.domain import Role
     from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
     from daimon.core.turn.admission import Admission
-    from daimon.core.turn.runtime_manifest import _hosted_receiver_names
+    from daimon.core.turn.runtime_manifest import hosted_receiver_names
     from mux.contracts.ids import ModelRef, ThreadRef
-    from mux.contracts.resources import AgentSpec, ProviderBinding
+    from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding
     from mux.state.lease import Slot
+    from structlog.testing import capture_logs
 
+    case, _, connection = case.partition(" by ")
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
     settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    if case == "private":
+        # These agents are offered no change, so they are never asked to settle a team.
+        (door,) = settings.mcp_identity.doors
+        entry = door.model_dump(mode="json")
+        entry["door"]["tools"].append(["connected_teams", "read"])
+        settings = Settings.model_validate(
+            settings.model_dump() | {"mcp_identity": {"servers": [entry]}}
+        )
+        signed_call.signer = wire.signer_for(settings.mcp_identity.doors[0])
+    pack = case in {"unscoped-relay", "scoped-relay"}
+    if pack:
+        from daimon.core.mcp_identity import relay_url
+
+        settings = Settings.model_validate(
+            settings.model_dump()
+            | {
+                "mcp_identity": {
+                    "servers": [
+                        *settings.mcp_identity.doors,
+                        {
+                            "name": "pack",
+                            "issuer": "example",
+                            "audience": "pack",
+                            "url": "https://pack.example/mcp",
+                            "channel_scoped": case == "scoped-relay",
+                        },
+                    ]
+                }
+            }
+        )
+        attached = (
+            MCPConnection(name="pack", url=relay_url(str(settings.mcp.public_url), "pack")),
+        )
+    else:
+        attached = None
     agent_id = setup.issued.facts.authority.agent_id
     now = datetime.now(UTC)
     private = case in ("private", "withdrawn-private")
     ma_agent_id = AGENT
-    owned = case in ("room", "private")
+    owned = case in {"room", "private", "sealed"} or pack
     record_scope = resource_scope(
         tenant_id=str(origin.tenant_id), account_id=str(origin.account_id)
     )
@@ -842,32 +918,35 @@ async def test_hosted_company_reads_through_the_connector_relay(
     if owned:
         record = await create_owned_agent(
             signed_call.provider,
-            AgentSpec(name="reader", model=ModelRef(provider=profile.provider, id="example")),
+            AgentSpec(
+                name="reader",
+                model=ModelRef(provider=profile.provider, id="example"),
+                mcp_servers=attached,
+            ),
             scope=record_scope,
             records=setup.sessions,
         )
         ma_agent_id = record.id
         assert ma_agent_id.startswith("dm_agent_")
         agent_id = derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=ma_agent_id)
-        source = BackendAgent(
-            tenant_id=origin.tenant_id,
-            agent_id=agent_id,
-            name=record.name,
-            configuration_digest="test",
-            source=source_agent_record(record, record_scope),
-        )
         preparation = SimpleNamespace(
             platform="discord",
             thread_id="dm:owner" if private else origin.thread_id,
             tenant_id=origin.tenant_id,
-            deps=SimpleNamespace(settings=settings, sessionmaker=setup.sessions),
+            verified_counterpart=None,
+            target_spec=SimpleNamespace(model=ModelRef(provider=profile.provider, id="example")),
             admission=Admission(
-                account_id=origin.account_id, agent=record, environment=None, config=None
+                account_id=origin.account_id,
+                agent=record,
+                environment=None,
+                config=None,
+                origin_seal_ids=frozenset({GENERAL}) if case == "sealed" else frozenset(),
             ),
         )
-        assert await _hosted_receiver_names(
-            preparation, source, provider=profile.provider, on_name_conflict=None
-        ) == ("tools",)
+        # Nothing is mounted, and the turn records who asks where it may read by connection.
+        assert hosted_receiver_names(settings, preparation) == (
+            () if case in {"sealed", "scoped-relay"} else ("tools",)
+        )
         if not private:
             await setup.change_origin(responder_ma_agent_id=ma_agent_id)
 
@@ -985,7 +1064,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
                 seal_ids=(GENERAL,) if case == "sealed" else (),
             )
-        with current_execution_origin_id.set(origin.id):
+        origin_token = current_execution_origin_id.set(origin.id)
+        try:
             return await bind_execution_session(
                 setup.sessions,
                 token=token,
@@ -995,6 +1075,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 now=_at(3),
                 requester_account_id=origin.account_id if case == "shared" else None,
             )
+        finally:
+            current_execution_origin_id.reset(origin_token)
 
     token = await turn_token(origin, lease, routine=case == "routine")
     if case == "missing-mention":
@@ -1066,6 +1148,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
         token_for=unexpected,
         post_card=unexpected,
         clock=lambda: _at(3),
+        calls=call_log,
         signed_door=door_relay.build_door_handler(
             settings=settings,
             discord=signed_call.discord,
@@ -1078,8 +1161,16 @@ async def test_hosted_company_reads_through_the_connector_relay(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://app.example"
     ) as client:
+        tool_calls = 0
 
         async def send(body):
+            nonlocal tool_calls
+            tool_calls += body["method"] == "tools/call"
+            if connection and body["method"] == "tools/call":
+                access = await verifier.verify_token(token)
+                raw = json.dumps(body).encode()
+                answer = await relay.answer("tools", access.claims, body, raw, connection=True)
+                return json.loads(answer.body)["result"]
             response = await client.post(
                 "/mcp" + CONNECTOR_ROUTE.format(server_key="tools"),
                 json=body,
@@ -1088,24 +1179,23 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert response.status_code == 200
             return response.json()["result"]
 
-        eligible = case in ("room", "private", "stopped", "parallel")
+        eligible = case in ("room", "private", "stopped", "parallel", "unscoped-relay")
+        catalogue = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "result": {
+                    "tools": [
+                        {"name": name, "inputSchema": {"type": "object"}}
+                        for name in ("read", "google_mail_draft", "revise", "connected_teams")
+                    ],
+                },
+            }
+        )
         if eligible:
             wire.replies.extend(
                 (
-                    _json_reply(
-                        json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": 9,
-                                "result": {
-                                    "tools": [
-                                        {"name": name, "inputSchema": {"type": "object"}}
-                                        for name in ("read", "google_mail_draft", "revise")
-                                    ]
-                                },
-                            }
-                        )
-                    ),
+                    _json_reply(catalogue),
                     stop_after_send
                     if case == "stopped"
                     else parallel_tool
@@ -1113,8 +1203,28 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     else _json_reply(RESULT),
                 )
             )
-        listed = await send(LIST)
+        with capture_logs() as logs:
+            listed = await send(LIST)
         assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
+        refusals = [
+            entry
+            for entry in logs
+            if entry["event"] in ("door.hosted_request_refused", "door.list_unavailable")
+        ]
+        if case in {"room", "unscoped-relay"}:
+            assert refusals == []
+        elif case == "scoped-relay":
+            assert any(entry.get("reason") == "receiver_not_offered" for entry in refusals)
+        elif case == "missing-mention":
+            assert refusals == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/list",
+                    "reason": "invocation",
+                }
+            ]
         if case == "stopped":
             refusal = "This run was stopped before I could return the answer."
         elif case.startswith("withdrawn"):
@@ -1132,9 +1242,30 @@ async def test_hosted_company_reads_through_the_connector_relay(
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
             assert refused["content"][0]["text"] == write_refusal
+        if case == "private":
+            sent = len(wire.calls)
+            refused = await send(
+                CALL | {"params": {"name": "connected_teams", "arguments": {"tool": "note"}}}
+            )
+            assert refused.get("isError") is True
+            assert len(wire.calls) == sent
         stop_reads.clear()
-        result = await send(CALL)
+        with capture_logs() as logs:
+            result = await send(CALL)
         if case == "missing-mention":
+            assert [
+                entry
+                for entry in logs
+                if entry["event"] in ("door.hosted_request_refused", "mcp_identity.relay_refused")
+            ] == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/call",
+                    "reason": "invocation",
+                }
+            ]
             assert result == {
                 "isError": True,
                 "content": [
@@ -1144,7 +1275,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     }
                 ],
             }
-        elif case in ("room", "private", "parallel"):
+        elif case in ("room", "private", "parallel", "unscoped-relay"):
             assert result == json.loads(RESULT)["result"]
             # Initial pin, pre-dispatch confirmation and buffered reply confirmation.
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
@@ -1206,14 +1337,33 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     ),
                 )
             token = await turn_token(origin, lease)
-            wire.replies.append(_json_reply(RESULT))
+            wire.replies.extend((_json_reply(catalogue), _json_reply(RESULT)))
+            assert [tool["name"] for tool in (await send(LIST))["tools"]] == ["read"]
             stop_reads.clear()
             assert await send(CALL) == json.loads(RESULT)["result"]
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
 
+    await call_log.close()
+    async with setup.sessions() as db:
+        rows = [dict(r) for r in (await db.execute(text(_STORED))).mappings()]
+    assert len(rows) == tool_calls, "each call is one row, the refused ones too"
+    first_by_tool = {}
+    for row in rows:
+        first_by_tool.setdefault(row["tool"], row)
+    refused = "failed" if case == "source-unavailable" else "refused"
+    assert first_by_tool["revise"]["outcome"] == refused
+    ended = (first_by_tool["read"]["outcome"], first_by_tool["read"]["reason"])
+    if eligible and case != "stopped":
+        assert ended == ("answered", None)
+        assert first_by_tool["read"]["place"] == ("private" if case == "private" else "room")
+        assert first_by_tool["read"]["server_ms"] <= first_by_tool["read"]["ms"]
+    else:
+        assert ended[0] == refused and ended[1], ended
+    assert {row["account_id"] for row in rows} == {setup.issued.credential.account_id}
+
     if case == "source-unavailable":
         assert loads == 4, "a failed source read is never cached"
-    assert len(wire.calls) == (2 if eligible else 0) + (1 if case == "private" else 0)
+    assert len(wire.calls) == (2 if eligible else 0) + (2 if case == "private" else 0)
     assert setup.script.requests == claude_requests
 
 
@@ -1254,7 +1404,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as task:
-                await _arrive(committing)
+                await _arrive(committing, task)
                 assert not wire.signatures and not wire.calls
                 assert not task.done()
                 finish_commit.set()
@@ -1270,7 +1420,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                     _refusal(logs, 200, "unavailable")
                     return
 
-                await _arrive(receiving)
+                await _arrive(receiving, task)
                 assert not setup.checkouts
                 assert await setup.stored() == (None, None)
                 assert len(wire.signatures) == len(wire.calls) == 1
@@ -1285,7 +1435,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                 finish_reply.set()
                 response = await task
         assert (response.status_code, response.content) == (200, RESULT)
-        assert commits == 1
+        assert commits == 2, "dispatch and release each confirm under their own lock"
         assert await setup.stored() == (None, None)
         events = [("tools", _digest(identity.token_id))]
         assert (
@@ -1295,6 +1445,81 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
         )
     finally:
         finish_commit.set()
+        finish_reply.set()
+
+
+async def test_room_read_stops_before_release_when_its_turn_is_unbound(
+    signed_call, read_setup, wire
+):
+    setup = read_setup
+    setup.queue()
+    receiving, finish_reply = asyncio.Event(), asyncio.Event()
+
+    async def reply(_request):
+        receiving.set()
+        await finish_reply.wait()
+        return _json_reply(RESULT)
+
+    wire.replies.append(reply)
+    try:
+        with capture_logs() as logs:
+            async with _running(signed_call.request(CALL)) as task:
+                await _arrive(receiving, task)
+                await setup.change_origin(chat_session_id=None)
+                finish_reply.set()
+                response = await task
+        assert response.content == _tool_error("I can’t use this data server here.")
+        assert not _read_events(logs, "door.read_released")
+    finally:
+        finish_reply.set()
+
+
+@pytest.mark.parametrize("change", ["viewer", "space"])
+async def test_room_read_stops_before_release_when_its_space_changes(
+    signed_call, read_setup, wire, change
+):
+    setup = read_setup
+    setup.queue()
+    receiving, finish_reply = asyncio.Event(), asyncio.Event()
+
+    async def reply(_request):
+        receiving.set()
+        await finish_reply.wait()
+        return _json_reply(RESULT)
+
+    wire.replies.append(reply)
+    try:
+        with capture_logs() as logs:
+            async with _running(signed_call.request(CALL)) as task:
+                await _arrive(receiving, task)
+                if change == "viewer":
+                    raw = replace(
+                        setup.room.raw,
+                        roles={**setup.room.raw.roles, "91": VR},
+                        members=tuple(
+                            replace(member, role_ids=("91",)) if member.id == OTHER else member
+                            for member in setup.room.raw.members
+                        ),
+                    )
+                    await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+                    setup.discord.load(raw)
+                    await mark_material_change(setup.sessions, setup.room.tenant_id)
+                else:
+                    await _set_spaces(
+                        setup.room,
+                        {
+                            "south": {
+                                "member_roles": [TEAM],
+                                "rooms": [GENERAL],
+                                "mcp_servers": ["tools"],
+                            }
+                        },
+                    )
+                finish_reply.set()
+                response = await task
+        assert response.json()["result"]["isError"] is True
+        assert not _read_events(logs, "door.read_released")
+    finally:
         finish_reply.set()
 
 
@@ -1346,7 +1571,10 @@ async def test_signed_read_releases_only_the_projected_answer(
     if "error" in json.loads(upstream):
         assert not _read_events(logs, "door.read_released")
         _refusal(logs, 200, "exchange_failed")
+        assert signed_call.ended == [("failed", "exchange_failed")]
     else:
+        wrong = json.loads(upstream)["result"].get("isError") is True
+        assert signed_call.ended == [("tool_error" if wrong else "answered", None)]
         assert _read_events(logs, "door.read_released") == matches
     for private in (
         read_setup.issued.token,
@@ -1524,47 +1752,11 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     assert await read_setup.stored() == (None, None)
     assert len(_read_events(logs, "door.read_signed")) == 1
     assert not _read_events(logs, "door.read_released")
-    _refusal(
-        logs,
-        200,
-        "invalid_response" if case in ("wrong-audience", "missing-digest") else "exchange_failed",
+    reason = (
+        "invalid_response" if case in ("wrong-audience", "missing-digest") else "exchange_failed"
     )
-
-
-async def test_signed_read_revocation_applies_to_the_next_request(signed_call, read_setup, wire):
-    async def revoke(_request):
-        await read_setup.change_token(revoked_at=_at(3))
-        return _json_reply(PRIVATE_RESULT)
-
-    from daimon.adapters.mcp.server import create_mcp_app
-    from daimon.core.mcp_identity import encode_seed
-
-    settings = signed_call.settings
-    settings.features["mcp_connector_relay"] = "on"
-    settings.mcp_identity.signing_key = SecretStr(encode_seed(wire.signing_key))
-    async with read_setup.sessions.begin() as writer:
-        issued = await _issue_read_credential(
-            writer, read_setup.issued.facts.authority, now=datetime.now(UTC)
-        )
-    read_setup.issued = issued
-    app = create_mcp_app(
-        settings=settings, sessionmaker=read_setup.sessions, anthropic=read_setup.request["client"]
-    )
-    read_setup.queue()
-    wire.replies.append(revoke)
-    headers = {"Authorization": f"Bearer {issued.token}"}
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="https://app.example",
-        headers=headers,
-    ) as client:
-        first = await client.post(PATH, json=CALL)
-        second = await client.post(PATH, json=CALL)
-    assert (first.status_code, first.content) == (200, PROJECTED)
-    assert (second.status_code, second.content) == (401, b"")
-    assert len(wire.calls) == 1
-    assert len(read_setup.script.requests) == 2
-    assert await read_setup.stored() == (None, None)
+    _refusal(logs, 200, reason)
+    assert signed_call.ended == [("failed", reason)]
 
 
 def _serve_provider(setup):
@@ -1572,25 +1764,6 @@ def _serve_provider(setup):
     router.add("GET", AGENT_PATH, lambda *_: httpx.Response(200, json=setup.saved))
     router.add("GET", SESSION_PATH, lambda *_: httpx.Response(200, json=setup.effective))
     setup.script.router = router
-
-
-async def test_signed_read_outlives_signing_deadline(signed_call, read_setup, wire, monkeypatch):
-    now = 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-
-    async def respond(_request):
-        nonlocal now
-        now = 120.0
-        return _json_reply(RESULT)
-
-    _serve_provider(read_setup)
-    wire.replies.append(respond)
-    with capture_logs() as logs:
-        response = await signed_call.request(CALL)
-    assert (response.status_code, response.content) == (200, RESULT)
-    assert len(_read_events(logs, "door.read_released")) == 1
-    assert len(read_setup.script.requests) == 2
-    assert await read_setup.stored() == (None, None)
 
 
 async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call, read_setup, wire):
@@ -1620,9 +1793,9 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as first_answer:
-                await _arrive(first_receiving)
+                await _arrive(first_receiving, first_answer)
                 async with _running(signed_call.request(second_call)) as second_answer:
-                    await _arrive(second_receiving)
+                    await _arrive(second_receiving, second_answer)
                     release_second.set()
                     later = await second_answer
                     assert not first_answer.done()
@@ -1714,7 +1887,7 @@ async def test_signed_read_cancellation_discards_private_material(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL, content=content)) as task:
-                await _arrive(reached)
+                await _arrive(reached, task)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -1821,7 +1994,7 @@ async def test_door_handler_bounds_the_entire_request(
         with capture_logs() as logs:
             async with _running(request) as task:
                 if case == "exchange":
-                    await _arrive(blocked)
+                    await _arrive(blocked, task)
                     assert not task.done()
                     now = 119.0
                     for _ in range(3):
@@ -1846,6 +2019,161 @@ async def test_door_handler_bounds_the_entire_request(
     assert len(_read_events(logs, "door.read_signed")) == int(has_exchange)
     assert await setup.stored() == (None, None)
     assert not setup.checkouts
+
+
+@pytest.mark.parametrize(
+    ("read_setup", "expected", "released"),
+    [(None, RESULT, 1), ("private", _tool_error(CALL_FAILED), 0)],
+    indirect=["read_setup"],
+    ids=["room", "private"],
+)
+async def test_signed_read_reply_after_signing_deadline(
+    signed_call, read_setup, wire, monkeypatch, expected, released
+):
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
+
+    async def respond(_request):
+        nonlocal now
+        # Advance after the receiver accepts the signed call, past the 20 s read window.
+        now = 121.0
+        return _json_reply(RESULT)
+
+    _serve_provider(read_setup)
+    wire.replies.append(respond)
+    with capture_logs() as logs:
+        response = await signed_call.request(CALL)
+    assert len(wire.calls) == 1
+    assert _read_events(logs, "door.read_signed") == [("tools", _digest(wire.calls[0][1].token_id))]
+    assert (response.status_code, response.content) == (200, expected)
+    assert len(_read_events(logs, "door.read_released")) == released
+    if released:
+        assert not _events(logs, "mcp_identity.relay_refused")
+    else:
+        _refusal(logs, 200, "unavailable")
+    assert len(read_setup.script.requests) == 2
+    assert await read_setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("change", "released"),
+    [
+        ("none", True),
+        ("fire-ended", False),
+        ("credential-revoked", False),
+        ("readers-changed", False),
+        ("facts-unknown", False),
+        ("owner-lost", False),
+        ("thread-sealed", False),
+    ],
+)
+async def test_room_routine_read_rechecks_after_a_slow_reply(
+    signed_call, read_setup, wire, monkeypatch, change, released
+):
+    from daimon.core.routine_approval import revision_now
+    from daimon.core.stores.lead_intake import retire_routine_execution
+    from daimon.core.stores.routines import create_routine
+    from daimon.testing.builders import new_routine_execution
+
+    setup = read_setup
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    async with setup.sessions.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=setup.room.tenant_id,
+            created_by_user_id=ASKER,
+            agent_id=AGENT,
+            agent_name="reader",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Summarize",
+            destination_kind="channel",
+            destination_id=GENERAL,
+            channel_id=GENERAL,
+        )
+        execution = await new_routine_execution(
+            db,
+            tenant_id=routine.tenant_id,
+            routine_id=routine.id,
+            expires_at=_at(90),
+            revision=await revision_now(db, routine),
+        )
+    signed_call.credential = replace(
+        setup.issued.credential, routine_execution=(routine.id, execution)
+    )
+    setup.queue(agent_only=True)
+
+    async def respond(_request):
+        nonlocal now
+        now = 121.0
+        if change == "fire-ended":
+            async with setup.sessions.begin() as db:
+                await retire_routine_execution(db, routine.tenant_id, routine.id, execution)
+        elif change == "credential-revoked":
+            await setup.change_token(revoked_at=_at(3))
+        elif change == "readers-changed":
+            raw = replace(
+                setup.room.raw,
+                roles={**setup.room.raw.roles, "91": VR},
+                members=tuple(
+                    replace(member, role_ids=("91",)) if member.id == OTHER else member
+                    for member in setup.room.raw.members
+                ),
+            )
+            await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+            setup.discord.load(raw)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+        elif change == "facts-unknown":
+            from daimon.core import discord_admission
+
+            monkeypatch.setattr(discord_admission, "_MAX_SENDS", 1)
+            monkeypatch.setattr(discord_admission, "_POLL_S", 0.001)
+            monkeypatch.setattr(discord_admission, "_SCAN_S", 0.01)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+
+            async def unavailable(_request):
+                return httpx.Response(503, json={"message": "unavailable"})
+
+            setup.discord.before = unavailable
+        elif change == "owner-lost":
+            raw = replace(
+                setup.room.raw,
+                members=tuple(
+                    replace(member, role_ids=()) if member.id == ASKER else member
+                    for member in setup.room.raw.members
+                ),
+            )
+            await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+            setup.discord.load(raw)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+        elif change == "thread-sealed":
+            await _set_spaces(
+                setup.room,
+                {
+                    "north": {
+                        "member_roles": [TEAM],
+                        "rooms": [GENERAL],
+                        "mcp_servers": ["tools"],
+                    }
+                },
+                sealed_channel_ids=(GENERAL,),
+            )
+        return _json_reply(RESULT)
+
+    _serve_provider(setup)
+    wire.replies.append(respond)
+    with capture_logs() as logs:
+        response = await signed_call.request(CALL)
+    assert len(wire.calls) == 1
+    assert len(_read_events(logs, "door.read_released")) == released
+    if released:
+        assert response.content == RESULT
+    else:
+        assert response.json()["result"]["isError"] is True
 
 
 async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire, monkeypatch):
@@ -1879,13 +2207,13 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
         "lost_commit",
         "commit_deadline",
         "receiver_refused",
+        "receiver_unsure",
         "signing_error",
         "classification_error",
         "cancel_after_send",
         "private",
         "held",
         "invalid_number",
-        "removed_agent",
     ],
 )
 async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, case, monkeypatch):
@@ -1965,6 +2293,8 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 reply = RESULT
                 if case == "receiver_refused":
                     reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "receiver_unsure":
+                    reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"_meta":{"daimon/outcome":"unconfirmed"},"content":[{"type":"text","text":"1 saved, 2 not tried"}]}}'
                 if case == "rpc_internal_error":
                     reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
                 writer.write(
@@ -2024,11 +2354,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             read_setup.interleave = advance_wall_clock
         credential = kwargs["credential"]
         registration = kwargs["registration"]
-        if case == "removed_agent":
-            from packages.core.tests.test_door_decision import skewed_declaration
-
-            settings = skewed_declaration(settings, "remove-agent")
-            registration, declaration = door_relay.served_receiver(settings, "tools")
         handler = door_relay.build_door_handler(
             settings=settings,
             discord=kwargs["discord"],
@@ -2037,6 +2362,12 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             sessions=read_setup.sessions,
             utc_now=lambda: now,
         )
+        ended, answered = [], handler
+
+        async def handler(request):
+            with _recorded(ended):
+                return await answered(request)
+
         if case == "private":
             credential = replace(credential, session_kind="private")
         if case == "held":
@@ -2061,11 +2392,10 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             raw,
         )
         async with asyncio.timeout(4):
-            if case in {"private", "held", "invalid_number", "removed_agent"}:
+            if case in {"private", "held", "invalid_number"}:
                 response = await handler(request)
-                if case == "removed_agent":
-                    with pytest.raises(BlockingIOError):
-                        listener.accept()
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
             elif case == "signing_error":
                 read_setup.queue()
                 response = await handler(request)
@@ -2163,6 +2493,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                     await server_task
                     (row,) = await _rows(read_setup)
                     assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                    assert ended == [("unknown", "answer_lost")]
                     return
                 send_reply.set()
                 response = await handler_task
@@ -2170,12 +2501,29 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         assert response.status_code == 200
         result = json.loads(response.body)["result"]
         (row,) = await _rows(read_setup)
+        assert ended[-1] == {
+            "private": ("refused", "changed"),
+            "held": ("refused", "ineligible_session"),
+            "invalid_number": ("refused", "invalid"),
+            "lost_commit": ("failed", "unavailable"),
+            "commit_deadline": ("failed", "claim_not_sent"),
+            "signing_error": ("failed", "not_sent"),
+            "stop_before_send": ("failed", "not_sent"),
+            "stamp_withdrawn": ("failed", "not_sent"),
+            "receiver_refused": ("tool_error", "receiver_refused"),
+            "receiver_unsure": ("unknown", "answer_lost"),
+            "lost_reply": ("unknown", "answer_lost"),
+            "classification_error": ("unknown", "answer_lost"),
+            "rpc_internal_error": ("unknown", "answer_lost"),
+        }.get(case, ("answered", None))
         if case in {"private", "held", "invalid_number"}:
             assert row.status == "approved" and calls == []
-            assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
-        elif case == "removed_agent":
-            assert row.status == "approved" and row.claimed_at is None and calls == []
-            assert result["isError"]
+            # A private credential reaches the claim, where a room's row is not its own.
+            assert result["content"][0]["text"] == (
+                "A person needs to request and confirm this in chat."
+                if case == "private"
+                else REFUSE_WRITE_NEEDS_PERSON
+            )
         elif case == "lost_commit":
             assert row.status == "claimed" and calls == []
             assert result["isError"]
@@ -2190,6 +2538,11 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
                 assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
                 assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
+            elif case == "receiver_unsure":
+                assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                assert result["isError"] and result["content"][0]["text"] == (
+                    "I couldn't confirm whether the change was saved.\n1 saved, 2 not tried"
+                )
             elif case == "receiver_refused":
                 assert row.status == "failed" and row.receipt.reason == "receiver_refused"
                 (summary,) = result["content"]
@@ -2236,7 +2589,6 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
-    from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn import persistence, run
     from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
@@ -2564,7 +2916,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
                     user_message="@Daimon Save this change",
                     direct_mention_message_id=MESSAGE,
                     mention_check=lambda: True,
-                    room_write=RoomWriteHost(setup.discord.reader, KnownName("Garden"), show),
+                    room_write=RoomWriteHost(setup.discord.reader, show),
                     cancel=cancel,
                     now=setup.clock.now,
                     lifecycle=Lifecycle(),
@@ -2619,7 +2971,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     notice = _text(transport.edits[-1])
     if action in {"approve", "repeat"}:
         assert results[0].get("isError") is not True
-        assert "Approved." not in notice and "at" in notice
+        assert "Approved." not in notice and ":F>" in notice
     if action == "repeat":
         assert results[1]["isError"] and results[1]["content"][0]["text"] == WRITE_ALREADY_DONE
         assert decisions[1]["result"] == "deny"

@@ -12,7 +12,7 @@
     "- the turn stopped and cannot go on: ``status`` ``paused``, and ``hint``",
     "  says why and what to do;",
     "- the conversation is over: ``status`` ``terminated``;",
-    "- ``wait_seconds`` passed (at most about four minutes): ``status``",
+    "- ``wait_seconds`` passed (at most about 45 seconds): ``status``",
     "  ``running`` with no new messages. Call it again.",
     "",
     "A turn paused on tool confirmations nobody is answering is resumed by",
@@ -44,7 +44,7 @@
         "type": "string"
       },
       "wait_seconds": {
-        "default": 240.0,
+        "default": 45.0,
         "type": "number"
       }
     },

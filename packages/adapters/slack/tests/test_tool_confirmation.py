@@ -19,6 +19,7 @@ from daimon.core.config import TurnSettings
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationPrompt,
+    ConnectionCard,
     ToolRuleCardReference,
     prompt_for_tool_call,
 )
@@ -126,6 +127,43 @@ async def test_the_requesters_approve_answers_approved_and_edits_the_card() -> N
         other_waiting.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await other_waiting
+
+
+@pytest.mark.parametrize("choice", ["details", "always"])
+async def test_a_details_or_always_press_before_slack_answers_the_post_waits_for_the_card(
+    choice: str,
+) -> None:
+    """Every button of the card is for a card that can already be pressed: it waits for it."""
+    cards = SlackConfirmationCards()
+    client = _client()
+    release = asyncio.Event()
+
+    async def late(**_: object) -> dict[str, str]:
+        await release.wait()
+        return {"ts": "1700.1"}
+
+    client.chat_postMessage = AsyncMock(side_effect=late)
+    hook = cards.hook(cast(AsyncWebClient, client), team_id="T_HOST", channel="C1", thread_ts=None)
+    waiting = asyncio.create_task(hook(_prompt()))
+    while not client.chat_postMessage.await_count:
+        await asyncio.sleep(0)
+    (actions,) = [
+        b
+        for b in client.chat_postMessage.await_args.kwargs["attachments"][0]["blocks"]
+        if b["type"] == "actions"
+    ]
+    token = actions["elements"][0]["action_id"].split(":")[1]
+    press = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:{choice}", "U1")))
+    await asyncio.sleep(0.02)
+    assert not press.done(), "the press waits for the card"
+    client.chat_postEphemeral.assert_not_awaited()
+    release.set()
+    await asyncio.wait_for(press, 1)
+    client.chat_postEphemeral.assert_awaited_once()
+    assert not waiting.done(), "the card is still waiting for its answer"
+    waiting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiting
 
 
 async def test_the_requesters_deny_answers_denied() -> None:
@@ -391,6 +429,54 @@ async def test_tool_words_are_literal_in_card_fallback_and_private_details(
     assert details["thread_ts"] == "1699.9"
     assert details["text"] == f"File: {safe}"
     assert details["mrkdwn"] is False and details["parse"] == "none"
+    waiting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiting
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "card", "values"),
+    [
+        (
+            "use_my_connections",
+            {},
+            ConnectionCard(
+                title="Let Helper use your connections in this conversation?",
+                note="It can use your connections until tomorrow. "
+                "Tools an admin set to ask first ask you each time.",
+                denied="Helper cannot use your connections here",
+            ),
+            False,
+        ),
+        (
+            "make_change",
+            {"connection": "Tracker", "tool": "create_issue", "arguments": {"title": "Late"}},
+            ConnectionCard(
+                title="Create issue on Tracker?",
+                note="It uses your own sign-in.",
+                denied="Create issue on Tracker not completed",
+                values=True,
+            ),
+            True,
+        ),
+    ],
+)
+async def test_a_connection_card_is_drawn_as_the_other_approval_cards_are(
+    tool: str, arguments: dict[str, Any], card: ConnectionCard, values: bool
+) -> None:
+    call = ToolCall(tool_use_id="tu_c", server_name="daimon-mcp", tool_name=tool, input=arguments)
+    prompt = prompt_for_tool_call(
+        call, requester_platform_user_id="U1", now=datetime.now(UTC), connection_card=card
+    )
+    cards = SlackConfirmationCards()
+    client = _client()
+    waiting, approve_id = await _post(cards, client, prompt)
+    blocks = client.chat_postMessage.await_args.kwargs["attachments"][0]["blocks"]
+    assert blocks[0]["text"]["text"] == card.title
+    assert blocks[1]["text"]["text"].startswith(card.note)
+    assert ("Late" in blocks[1]["text"]["text"]) is values, "a change shows its own values"
+    await cards.handle_click(_click(approve_id.replace(":approve", ":details"), "U2"))
+    assert card.note in client.chat_postEphemeral.await_args.kwargs["text"]
     waiting.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await waiting

@@ -148,6 +148,7 @@ from daimon.core.wizard.state import (
     WizardStatus,
     build_custom_id,
 )
+from mux.errors import MuxError
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -559,8 +560,16 @@ async def run_wizard_submit_turn_observed(
                 _log.info("wizard_submit.skipped.over_channel_budget", short_id=row.id)
             elif err.reason == "allowance_exhausted":
                 _log.info("wizard_submit.skipped.allowance_exhausted", short_id=row.id)
-            else:
+            elif err.reason == "cap_exceeded":
                 _log.info("wizard_submit.skipped.over_cap", user_id=str(interaction.user.id))
+            else:
+                _log.info(
+                    f"wizard_submit.skipped.{err.reason}",
+                    short_id=row.id,
+                    cause=err.cause,
+                    provider=err.provider,
+                    site=err.site,
+                )
             if err.reason != "writers_none":
                 await channel.send(
                     view=notice_card(
@@ -916,7 +925,13 @@ async def run_wizard_submit_turn_observed(
                         delivered_answer_chunk_ids=final_lifecycle.delivered_answer_chunk_ids,
                     )
                     await wm_session.commit()
-    except (DaimonError, _anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
+    except (
+        DaimonError,
+        MuxError,
+        _anthropic.APIError,
+        discord.HTTPException,
+        SQLAlchemyError,
+    ) as exc:
         if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
             _log.info("wizard_submit.skipped.membership_unavailable", short_id=row.id)
         else:

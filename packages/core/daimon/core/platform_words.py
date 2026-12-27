@@ -272,6 +272,17 @@ def words_for(platform: ChatPlatform) -> PlatformWords:
     return WORDS[platform]
 
 
+def inside_meaning(platform: str | None = None) -> str:
+    """What `readers: inside` means to an admin, in the one wording every panel, card, tool
+    and help text uses. Only Discord opens it to a person's private chat, so another
+    platform's line says less; None (a web or CLI caller, or a help text) names both."""
+    only = "Daimon repeats this channel only inside it"
+    opened = "in a private chat to a person who can open it"
+    if platform in (None, "web", "cli"):
+        return f"{only}, and on {words_for('discord').label} also {opened}"
+    return f"{only}, and {opened}" if platform == "discord" else only
+
+
 def space_for(platform: str | None) -> str:
     """The platform's word for its space; the neutral one for a caller with no chat platform."""
     return words_for(platform).space if platform in CHAT_PLATFORMS else NEUTRAL_SPACE

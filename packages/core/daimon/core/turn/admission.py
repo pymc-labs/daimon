@@ -41,7 +41,11 @@ from daimon.core.access_policy import (
 )
 from daimon.core.agent_identity import shown_name
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.anthropic_guard import anthropic_configured, independent_wake_provider_context
+from daimon.core.anthropic_guard import (
+    anthropic_configured,
+    independent_wake_provider_context,
+    settle_selfhosted_guard,
+)
 from daimon.core.approval_gate import ApprovalGate, resolve_approval_gate
 from daimon.core.authz import (
     Action,
@@ -69,10 +73,12 @@ from daimon.core.channel_audience import (
 )
 from daimon.core.channel_backend import (
     BackendUnsupported,
+    ThreadFollow,
     backend_is_enabled,
     channel_ref,
     check_backend,
     current_backend_and_sharing,
+    effective_model,
 )
 from daimon.core.channel_backend import log_backend_unsupported as _log_backend_unsupported
 from daimon.core.channel_budget_notice import spawn_budget_notice
@@ -87,6 +93,7 @@ from daimon.core.channel_skills import (
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
+from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
 from daimon.core.errors import TurnError
 from daimon.core.features.model_input import (
     CHAT_KEYS,
@@ -229,13 +236,13 @@ from daimon.core.web_roles_rules import is_admin as is_web_admin
 from daimon.core.web_roles_rules import role_of_account
 from mux.contracts.admission import Admission as BackendAdmission
 from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend, resolve_default
-from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
 from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
+from mux.state.store import StateStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
@@ -338,98 +345,6 @@ class AdmissionGrant:
     # whether the person owns it; `Action.ASK_AGENT` reads both.
     helper_here: bool = False
     helper_owned: bool = False
-
-
-@dataclass(frozen=True)
-class ThreadFollow:
-    """How this conversation followed its agent's model-provider switch (M03)."""
-
-    kind: Literal["moved", "stays"]
-    #: The agent's current selection: what a new conversation runs on.
-    provider: Provider
-    model: str | None
-
-
-def _effective_model(provider: Provider, model: str | None) -> str | None:
-    """A provider default stored as None is that provider's default model."""
-    from mux.profiles import fixed_default_model
-
-    return model or fixed_default_model(provider)
-
-
-async def _thread_follow(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    channel: ChannelRef,
-    agent_ma_id: str,
-    bound_provider: Provider,
-    bound_model: str | None,
-    shared: bool,
-    enabled_backends: tuple[Provider, ...],
-    thread: channel_backend.ThreadBackend | None = None,
-    retained_local: int | None = None,
-) -> ThreadFollow | None:
-    """Whether this conversation must follow its agent's switch (M03).
-
-    The person's own slot of a conversation keeps the provider it started on until
-    something moves it. A confirmed switch from chat moves it (`_move_this_thread`);
-    every other switch (set_agent_backend, a setup panel, the CLI, a hand-over) used
-    to leave it on the old provider while the agent said otherwise. So when the
-    answering agent's current selection differs from the provider (or, off
-    Anthropic, the effective model) this slot runs on, and that selection can run
-    here, the slot moves on this message. `agent_ma_id` is the Anthropic source
-    agent admission resolved, never a provider's own agent id. A shared
-    conversation never moves ("stays"). Nothing is written here.
-
-    `thread`, the conversation's own model choice, stands in for the agent's.
-    A slot bound by an earlier choice (`retained_local`) that no longer holds
-    (cleared, changed, or its consent replaced) moves even to the same model.
-    """
-    from daimon.core.ma_identity import derive_agent_uuid
-    from mux.profiles import backend_selection
-
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_ma_id)
-    preference = (
-        thread.consent
-        if thread is not None
-        else await channel_backend.current_agent_backend(session, tenant_id, agent_id)
-    )
-    provider: Provider = (
-        preference.backend
-        if preference is not None and preference.backend is not None
-        else MANAGED_AGENTS.provider
-    )
-    model = _effective_model(provider, preference.model if preference is not None else None)
-    pin = (
-        await mux_state.config_thread_pin(session, channel, retained_local)
-        if retained_local
-        else None
-    )
-    still_chosen = pin is None or (
-        thread is not None
-        and thread.consent is not None
-        and pin == (thread.thread_id, thread.consent.digest)
-    )
-    if (
-        still_chosen
-        and bound_provider == provider
-        and (
-            provider == MANAGED_AGENTS.provider
-            or _effective_model(bound_provider, bound_model) == model
-        )
-    ):
-        return None
-    # Only toward a provider that can run here: an unavailable preference never
-    # strands a conversation that still works where it is.
-    try:
-        check_backend(
-            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
-            enabled_backends=enabled_backends,
-        )
-    except (BackendUnsupported, InvalidConfig):
-        return None
-    return ThreadFollow("stays" if shared else "moved", provider, model)
 
 
 @dataclass(frozen=True)
@@ -596,6 +511,9 @@ class Admission:
     # message ("moved"), or is shared and stays on its own ("stays", with the
     # agent's selection for new conversations).
     backend_follow: ThreadFollow | None = field(default=None, compare=False, repr=False)
+    # The confirmed switch (its request's generation) this turn applies without releasing
+    # the conversation; its preparation consumes it (`thread_release.settle_release`).
+    settles_release: int | None = field(default=None, compare=False, repr=False)
     backend_counterpart: AgentRevision | None = field(default=None, compare=False, repr=False)
     backend_agent_revision: AgentBackendRevision | None = field(
         default=None, compare=False, repr=False
@@ -1039,6 +957,8 @@ async def admit(
                 ),
             )
         raise
+    revision = result.backend_revision
+    settle_selfhosted_guard(channel_id, revision.backend if revision is not None else None)
     observation.account_id = result.account_id
     observation.agent_id = result.agent.id
     if observer is not None:
@@ -1183,7 +1103,7 @@ async def admit_impl(
     """Run the full pre-turn gate sequence; raise instead of returning bool.
 
     M03: a message may move its conversation to the agent's switched provider
-    (`_thread_follow`). When that move is refused there (e.g. the provider can't
+    (`channel_backend.thread_follow`). When that move is refused there (e.g. the provider can't
     serve this agent yet), the message is admitted where the conversation already
     works instead: the move is written only after a successful admission, so there
     is nothing to withdraw and an unavailable preference never strands it.
@@ -1477,7 +1397,7 @@ async def _admit_gates(
             category_id=category_id,
             category_unresolved=category_unresolved,
         )
-        _require_turn_start(policy, subject, turn_place, hold)
+        require_turn_start(policy, subject, turn_place, hold)
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
@@ -1754,7 +1674,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
             try:
                 agent, environment = await resolve()
@@ -1787,7 +1707,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
 
         # A Managed Agents agent lives on Anthropic: its record is read there even when
@@ -1843,7 +1763,11 @@ async def _admit_gates(
             else:
                 try:
                     agent = await retrieve_agent_cached(
-                        deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                        deps.anthropic,
+                        deps.resolver_cache,
+                        tenant_id,
+                        agent_id,
+                        records=deps.sessionmaker,
                     )
                 except APIStatusError as err:
                     if err.status_code not in (400, 404):
@@ -1896,6 +1820,17 @@ async def _admit_gates(
         raise MAResolverMissError(
             kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
         )
+    from daimon.core.connections.move import before_turn
+
+    agent = await before_turn(
+        agent,
+        tenant_id=tenant_id,
+        settings=deps.settings,
+        sessions=deps.sessionmaker,
+        client=deps.anthropic,
+        fernet=deps.fernet,
+        cache=deps.resolver_cache,
+    )
 
     # --- Agent pin: an operator can tie an agent to named channels because of
     # what its credentials reach. It runs after the cascade because it depends
@@ -2124,6 +2059,7 @@ async def _admit_gates(
         nonlocal retained_binding, retained_shared
         if selfhosted:
             return
+        turn_agent = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
         if selection_enabled and channel is not None and not configured_channel:
             async with deps.sessionmaker() as thread_session:
                 thread_choice = await thread_backend(
@@ -2133,7 +2069,7 @@ async def _admit_gates(
                     conversation_id=conversation_key(
                         channel_id=channel_id, thread_id=thread_id, is_dm=is_dm
                     ),
-                    agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+                    agent_id=turn_agent,
                     daimon_record=daimon_record,
                 )
         if (
@@ -2144,7 +2080,6 @@ async def _admit_gates(
         ):
             # A held revision runs only for the agent it was made for: after the
             # thread's responder changed, this slot selects afresh for the new one.
-            turn_agent = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
             async with deps.sessionmaker() as owner_session:
                 owner = await mux_state.config_agent_id(owner_session, channel, retained_revision)
                 if retained_shared and owner is not None and owner != turn_agent:
@@ -2171,11 +2106,11 @@ async def _admit_gates(
         if follow_eligible and channel is not None and retained_revision is not None:
             # M03: the conversation follows its (Anthropic source) agent's switch.
             async with deps.sessionmaker() as follow_session:
-                backend_follow = await _thread_follow(
+                backend_follow = await channel_backend.thread_follow(
                     follow_session,
                     tenant_id=tenant_id,
                     channel=channel,
-                    agent_ma_id=agent.id,
+                    agent_id=turn_agent,
                     bound_provider=(
                         backend_revision.backend
                         if backend_revision is not None
@@ -2441,6 +2376,8 @@ async def _admit_gates(
         await resolve_preference()
         await take_step_model()
         _name_backend(backend_revision)
+        # A new conversation prepares its agent for the provider here.
+        mark("backend")
     _refuse_managed_fallback(daimon_record=daimon_record, revision=backend_revision)
 
     # The model this conversation's people chose, read fresh for every turn.
@@ -2450,8 +2387,8 @@ async def _admit_gates(
         chosen is not None
         and backend_revision is not None
         and backend_revision.backend == chosen.backend
-        and _effective_model(backend_revision.backend, backend_revision.model)
-        == _effective_model(backend_revision.backend, chosen.model)
+        and effective_model(backend_revision.backend, backend_revision.model)
+        == effective_model(backend_revision.backend, chosen.model)
     )
     async with deps.sessionmaker() as session:
         thread_model = await apply_thread_model(
@@ -2513,6 +2450,13 @@ async def _admit_gates(
     )
     result = await with_skills(replace(result, features=await features_at(result)))
     await require_tool_limits_hold(deps, result)
+    if (follow_generation is not None or released) and (
+        in_place := await _selfhosted_in_place(deps, state_store, own_slot, result)
+    ) is not None:
+        # The preparation moves the binding to the new model, and only then consumes a
+        # confirmed switch's request, so a refused preparation leaves it for the next turn.
+        result = replace(result, settles_release=in_place if released else None)
+        follow_generation, released = None, False
     if follow_generation is not None:
         # Admitted: this conversation follows its agent (M03), only if its slot is
         # still the binding this message read (a concurrent move or card wins).
@@ -2548,6 +2492,25 @@ async def _admit_gates(
         stage_ms=stage_ms,
     )
     return result
+
+
+async def _selfhosted_in_place(
+    deps: TurnDeps, store: StateStore, slot: Slot, admission: Admission
+) -> int | None:
+    """The generation of `slot`'s self-hosted binding when this turn goes on in it: the
+    agent that answers there still does, on a self-hosted model. Changing the model there
+    keeps the session and its workspace, so nothing is released. None otherwise."""
+    from daimon.core.stores.selfhosted_answering import answers
+
+    revision = admission.backend_revision
+    if revision is None or revision.backend != LOOP.provider or revision.thread_mode == "shared":
+        return None
+    binding = await store.get_binding(slot)
+    if binding is None or binding.provider != LOOP.provider:
+        return None
+    async with deps.sessionmaker() as session:
+        same_agent = await answers(session, binding, admission.agent.id)
+    return binding.generation if same_agent else None
 
 
 async def _record_requester(
@@ -2744,7 +2707,7 @@ def _log_shadow_hold(
     )
 
 
-def _require_turn_start(
+def require_turn_start(
     policy: TenantAccessPolicy, subject: Subject, place: Place, hold: TurnHold | None
 ) -> None:
     """Protection, then the invoker allowlist; any denial refuses the turn."""
@@ -2783,11 +2746,6 @@ async def _helper_reach(
         )
     here = target.ma_agent_id == helper.asked_by or channel.agent_name == target.name
     return here, owned
-
-
-def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Subject:
-    """Cold chats and unattended turns check agent access with member privileges."""
-    return replace(subject, is_admin=False) if cold_dm or unattended else subject
 
 
 def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
@@ -2866,7 +2824,7 @@ def require_public_discord_permission(
     agent: AgentRef,
     place: Place,
 ) -> None:
-    _require_turn_start(policy, subject, place, None)
+    require_turn_start(policy, subject, place, None)
     _require_agent_action(
         policy,
         subject=subject,
@@ -2976,19 +2934,9 @@ async def _tightened_hold(
     external_id = grant.subject.platform_user_id
     if grant.platform is None or external_id is None:
         return grant, shared, None
-    principal = await find_platform_principal(
-        session, tenant_id=grant.tenant_id, platform=grant.platform, external_id=external_id
-    )
     if grant.is_dm:
-        # A DM is never held, so what was learned since admission refuses it:
-        # its requester is now known to be from another organisation, or the
-        # channel it was moved from is now known to be shared.
-        if principal is not None and principal.foreign_home_id is not None:
-            raise AdmissionDenied(reason="client_requester")
-        # A DM moved from a channel is budgeted to it, so that is its source
-        # even when the DM path has not attached the source's seal facts.
-        # A DM that has no source by design (a private answer) has none: the budget
-        # channel stands in for a source only when none was recorded.
+        # A DM moved from a channel is budgeted to it. A private answer has
+        # no source by design, even when it bills a room.
         source = (
             grant.dm_source.channel_id
             if grant.dm_source is not None
@@ -2996,16 +2944,21 @@ async def _tightened_hold(
             if grant.dm_no_source
             else admission.budget_channel_id
         )
-        if (
-            source is not None
-            and (
-                await channel_has_outsiders(
-                    session, tenant_id=grant.tenant_id, platform=grant.platform, channel_id=source
-                )
-            ).contained
-        ):
-            raise DmSourceSealedError("dm_source_shared")
+        refusal = await private_turn_hold_refusal(
+            session,
+            tenant_id=grant.tenant_id,
+            platform=grant.platform,
+            user_id=external_id,
+            source_channel_id=source,
+        )
+        if refusal == "client_requester":
+            raise AdmissionDenied(reason=refusal)
+        if refusal is not None:
+            raise DmSourceSealedError(refusal)
         return grant, shared, None
+    principal = await find_platform_principal(
+        session, tenant_id=grant.tenant_id, platform=grant.platform, external_id=external_id
+    )
     client = grant.subject.client or (
         principal is not None and principal.foreign_home_id is not None
     )
@@ -3157,7 +3110,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         )
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
-    _require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
+    require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
     require_run_agent(policy, grant)
     if deps.backend_selection_enabled and admission.backend_revision is not None:
         try:

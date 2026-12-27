@@ -12,6 +12,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsVault
 from daimon.core import mcp_vault_janitor
 from daimon.core._models import ProviderBindingSlot
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.mcp_vault_janitor import (
     archive_idle_relay_vaults,
     archive_orphan_mcp_vaults,
@@ -262,3 +263,18 @@ async def test_idle_relay_and_unbound_shared_vaults_go_after_the_grace(
     idle = await archive_idle_relay_vaults(client, session_factory=db_session_factory, now=NOW)
     assert idle == archived == ["vlt_idle"], "only an old relay vault no live session mounts"
     assert deleted == ["vlt_unbound"], "only an old, unmounted shared vault whose thread is unbound"
+
+
+async def test_a_keyless_install_does_not_call_anthropic_to_archive_relay_vaults(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected call: {req.method} {req.url}")
+
+    client = AsyncAnthropic(
+        api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    assert (
+        await archive_idle_relay_vaults(client, session_factory=db_session_factory, now=NOW) == []
+    )

@@ -94,6 +94,23 @@ async def test_an_ordinary_member_in_an_unshared_channel_is_not_held(
     assert admission.shared_channel is False
 
 
+async def test_a_room_tied_agent_asks_before_publishing_even_without_a_hold(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.core.stores.access_policy import set_access_policy
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(agent_channel_pins={"daimon": (CHANNEL,)}),
+    )
+    await db_session.commit()
+    admission = await _admit(db_session_factory, tmp_path, tenant)
+    assert admission.hold is None
+    assert admission.asks_before_publishing
+
+
 async def test_a_verified_other_organisation_is_stored_as_a_user_and_marked_foreign(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
@@ -111,6 +128,7 @@ async def test_a_verified_other_organisation_is_stored_as_a_user_and_marked_fore
 
     assert await _role_and_marker(db_session, tenant) == (Role.USER, HOME)
     assert admission.hold == TurnHold(PLATFORM, CHANNEL, client=True)
+    assert admission.asks_before_publishing
     assert admission.grant is not None
     assert admission.grant.subject.client is True
     assert admission.grant.subject.is_admin is False
@@ -139,6 +157,7 @@ async def test_an_unknown_requester_is_held_but_changes_nothing_stored(
 
     assert await _role_and_marker(db_session, tenant) == (Role.ADMIN, None)
     assert admission.hold == TurnHold(PLATFORM, CHANNEL, client=True)
+    assert admission.asks_before_publishing
     assert admission.grant is not None and admission.grant.subject.is_admin is False
     assert (
         await is_channel_shared(
@@ -204,6 +223,7 @@ async def test_the_platforms_shared_signal_holds_a_member_and_is_recorded(
     admission = await _admit(db_session_factory, tmp_path, tenant, channel_shared=True)
 
     assert admission.hold == TurnHold(PLATFORM, CHANNEL, client=False)
+    assert admission.asks_before_publishing
     assert admission.shared_channel is True
     assert await is_channel_shared(
         db_session, tenant_id=tenant.id, platform=PLATFORM, channel_id=CHANNEL
@@ -223,6 +243,7 @@ async def test_a_recorded_shared_channel_holds_later_turns_without_a_signal(
 
     admission = await _admit(db_session_factory, tmp_path, tenant, channel_shared=None)
     assert admission.hold == TurnHold(PLATFORM, CHANNEL, client=False)
+    assert admission.asks_before_publishing
     assert admission.shared_channel is True
 
 
@@ -329,6 +350,7 @@ async def test_a_default_agent_still_runs_in_a_shared_channel_under_agent_rules(
         db_session_factory, tmp_path, tenant, org=RequesterOrg.OTHER, home_id=HOME
     )
     assert admission.hold is not None
+    assert admission.asks_before_publishing
 
 
 async def test_a_marked_principal_never_regains_a_stored_admin_role_from_a_host_claim(

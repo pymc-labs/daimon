@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,8 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 async def test_poll_loop_raises_for_misconfigured_executor(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
-    # Bypass settings validation to exercise the runtime origin guard.
-    settings = SidecarSettings.model_construct(
+    settings = SidecarSettings.model_construct(  # bad-input: exercise the runtime origin guard
         os_executor_origin="http://outside.invalid",
         executor_secret=SecretStr("s" * 32),
     )
@@ -48,12 +48,23 @@ async def test_poll_loop_retries_transient_database_errors(
 
     polling = AsyncMock(side_effect=poll)
     monkeypatch.setattr(main, "poll_once", polling)
-    settings = SidecarSettings.model_construct(poll_interval_s=0.01)
+    delays: list[float] = []
+
+    async def skip_poll_delay(delay: float) -> None:
+        delays.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(main, "asyncio", SimpleNamespace(sleep=skip_poll_delay))
+    settings = SidecarSettings(
+        database_url=SecretStr("postgresql+asyncpg://user:pass@localhost/test"),
+        poll_interval_s=1,
+    )
     task = asyncio.create_task(poll_loop(async_sessionmaker(), settings))
     try:
         async with asyncio.timeout(1):
             await succeeded.wait()
         assert polling.await_count == 2
+        assert delays[0] == settings.poll_interval_s, "a failed poll waits the usual interval"
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

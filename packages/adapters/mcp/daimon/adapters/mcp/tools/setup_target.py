@@ -24,6 +24,7 @@ from daimon.core.stores.turn_origins import (
     get_active_origin,
     update_origin_target,
 )
+from daimon.core.turn.invocation import HELPER_REFUSAL
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -82,9 +83,6 @@ async def get_web_turn_origin(
             now=datetime.now(UTC),
         )
     return None if origin is None else _held_by_caller(auth, origin)
-
-
-HELPER_REFUSAL = "You are helping another agent, so you can't do this. Tell it what is needed."
 
 
 def refuse_helper(origin: TurnOriginRow) -> TurnOriginRow:

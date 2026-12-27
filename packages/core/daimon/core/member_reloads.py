@@ -16,13 +16,15 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class MemberState:
-    """A listed member: their admin flag and, where the platform has roles, their role ids.
+    """A listed member: their admin flag and, where the platform has them, role ids (Discord)
+    and whether they are a guest of the workspace (Slack, Teams).
 
-    `role_ids` of None means the platform keeps none (Slack), so a write leaves them alone.
+    None for either means the platform does not say, so a change leaves the stored value alone.
     """
 
     is_admin: bool
     role_ids: tuple[str, ...] | None = None
+    is_guest: bool | None = None
 
 
 #: A listed member as a platform writes it: a bare admin flag, or the full state.

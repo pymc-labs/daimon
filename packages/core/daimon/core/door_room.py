@@ -48,6 +48,7 @@ class RoomReadScope:
     caller: LiveCaller | UnattendedCaller
     deadline: float
     live: LiveGuild
+    all_readers_internal: bool
     candidate: EvidenceCandidate | None = None
 
 
@@ -116,6 +117,7 @@ async def room_read_scope(
         caller,
         deadline,
         live,
+        facts.all_readers_internal,
         candidate,
     )
 
@@ -145,6 +147,6 @@ def room_read_document(scope: RoomReadScope) -> Document:
             scope.policy_rev,
             spaces=(scope.space,),
             history=scope.history,
-            all_readers_internal=True,
+            all_readers_internal=scope.all_readers_internal,
         ),
     )

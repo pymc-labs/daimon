@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import cast
@@ -16,6 +16,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
+from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -31,7 +32,12 @@ from daimon.core.turn.gemini import (
     GeminiTransportRuntime,
     GeminiUsageRuntime,
 )
-from daimon.core.turn.prepare import PreparedTurn, bind_session_impl
+from daimon.core.turn.prepare import (
+    PreparedTurn,
+    ProviderPreparationRequest,
+    admitted_session_scope,
+    bind_session_impl,
+)
 from daimon.core.turn.provider_env import EnvFile
 from daimon.core.turn.run import run_prepared_turn, run_prepared_turn_impl
 from daimon.core.usage_billing import ObservationRecorder
@@ -184,6 +190,62 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
     assert not host.transport.requests and not host.ancillary.requests
 
 
+@pytest.mark.parametrize("final_space", ["south", ""])
+@pytest.mark.parametrize("reuse_existing", [True, False])
+async def test_gemini_adopts_room_space_without_losing_its_session(
+    host: Host, final_space: str, reuse_existing: bool
+) -> None:
+    async def with_space(space: str | None, *, reuse: bool = True) -> PreparedTurn:
+        def now() -> datetime:
+            return datetime.now(UTC)
+
+        request = ProviderPreparationRequest(
+            host.deps,
+            host.admission,
+            admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+            TENANT,
+            "slack",
+            "user",
+            "thread",
+            ACCOUNT,
+            reuse,
+            DEFAULT_MA_CAPABILITIES,
+            None,
+            now() + timedelta(seconds=30),
+            now,
+            space_binding=space,
+        )
+        return await gemini_prepare.prepare_gemini_turn(request)
+
+    before = await with_space(None)
+    after = await with_space("north")
+    assert after.reused and after.session_ref == before.session_ref
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    binding = await host.journal.state_store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    stale = await with_space(None)
+    assert stale.session_ref == before.session_ref
+    stale_binding = await host.journal.state_store.get_binding(slot)
+    assert stale_binding is not None and stale_binding.generation == binding.generation
+    moved = await with_space(final_space, reuse=reuse_existing)
+    changed = await host.journal.state_store.get_binding(slot)
+    assert changed is not None and changed.generation == binding.generation + 1
+    assert changed.native_refs["space_binding"] == final_space
+    assert moved.continuity.user_prefix == ""
+    assert moved.continuity.transfer_kind is None
+    assert moved.continuity.crossed_space
+    from mux.state.store import released_successor
+
+    await host.journal.state_store.put_binding(
+        released_successor(changed, released_at=datetime.now(UTC)),
+        expected_generation=changed.generation,
+    )
+    successor = await with_space(None)
+    inherited = await host.journal.state_store.get_binding(slot)
+    assert inherited is not None and inherited.native_refs["space_binding"] == final_space
+    assert successor.space_binding == final_space
+
+
 async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -217,6 +279,63 @@ async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: 
     assert second.session_ref != first.session_ref
     assert second.continuity.state in {"replaced", "replaced_after_loss"}
     assert "summar" not in second.continuity.user_prefix
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_the_next_slack_dm_message_keeps_the_conversation_unless_the_space_changed(
+    host: Host, moved: bool
+) -> None:
+    """A Slack DM asks for a new session on every message. A new Gemini session takes the
+    words, and says that the earlier files stayed behind."""
+
+    async def next_message(space: str) -> PreparedTurn:
+        now = datetime.now(UTC)
+        return await gemini_prepare.prepare_gemini_turn(
+            ProviderPreparationRequest(
+                host.deps,
+                host.admission,
+                admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+                TENANT,
+                "slack",
+                "user",
+                "thread",
+                ACCOUNT,
+                False,
+                DEFAULT_MA_CAPABILITIES,
+                None,
+                now + timedelta(seconds=30),
+                lambda: datetime.now(UTC),
+                space_binding=space,
+            )
+        )
+
+    async def reseed() -> str:
+        return "draw a chart"
+
+    host.transport.responses.append(interaction("one", text="saved it as chart.png"))
+    first = await next_message("north")
+    outcome = await run_prepared_turn_impl(
+        host.deps,
+        first,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="user",
+        user_message="draw a chart",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        operation_key="offline-host:dm",
+    )
+    assert outcome.state.error is None
+    second = await next_message("south" if moved else "north")
+    assert second.session_ref != first.session_ref
+    assert second.continuity.crossed_space is moved
+    if moved:
+        assert second.continuity.user_prefix == "" and second.continuity.system_blocks == ()
+    else:
+        assert "saved it as chart.png" in second.continuity.user_prefix
 
 
 @pytest.mark.parametrize("failure", ["runtime", "deployment", "tenant", "revision"])

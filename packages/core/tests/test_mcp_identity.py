@@ -157,6 +157,26 @@ def test_every_token_has_its_own_jti_so_a_server_can_refuse_a_replay() -> None:
     assert fixed["jti"] == "given", "a caller may set the jti"
 
 
+@pytest.mark.parametrize(
+    ("address", "public_url", "expected"),
+    [
+        ("https://daimon.example.com/mcp-identity/pack", PUBLIC_URL, ()),
+        ("https://daimon.example.com/mcp-identity/scoped", PUBLIC_URL, ("scoped",)),
+        ("https://daimon.example.com/mcp-identity/missing", PUBLIC_URL, ("missing",)),
+        ("https://daimon.example.com/mcp-identity/receiver", PUBLIC_URL, ("receiver",)),
+        ("https://DAIMON.example.com/mcp-identity/scoped/", PUBLIC_URL, ("scoped",)),
+        ("https://service.example/mcp-identity/scoped", PUBLIC_URL, ()),
+        ("https://daimon.example.com/mcp-identity/scoped", None, ()),
+    ],
+)
+def test_scoped_relay_names(address, public_url, expected):
+    from daimon.core.relay_scope import scoped_relay_names
+
+    assert scoped_relay_names([address], public_url=public_url, unscoped=frozenset({"pack"})) == (
+        expected
+    )
+
+
 def test_relay_urls_are_only_this_deployments_relay() -> None:
     relay = relay_url(PUBLIC_URL, "tools")
     assert relay == "https://daimon.example.com/mcp-identity/tools", "relay hangs off app root"

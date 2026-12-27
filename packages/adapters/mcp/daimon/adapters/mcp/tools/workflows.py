@@ -25,6 +25,7 @@ from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
 from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.connections import standing
 from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
 from daimon.core.routine_service import PlacementUnchecked
@@ -483,6 +484,22 @@ async def _clear_workflow_state_impl(
     return cleared.model_dump(mode="json")
 
 
+async def _stop_connection_impl(
+    runtime: McpRuntime, auth: AuthIdentity, workflow_id: uuid.UUID, name: str
+) -> Json:
+    """A person ends their own yes for one connection of the workflow: no card."""
+    with _errors():
+        flow = await service.get(_env(runtime, auth), workflow_id)
+    async with runtime.session_factory.begin() as db:
+        stopped = await standing.stop_named(
+            db, tenant_id=auth.tenant_id, account_id=auth.account_id, kind="workflow",
+            place_id=str(workflow_id), name=name,
+        )  # fmt: skip
+    if not stopped:
+        raise ToolError(standing.NO_SUCH_USE.format(task=flow.name, name=name))
+    return {"id": str(workflow_id), "name": flow.name, "stopped": name}
+
+
 async def _control_impl(run: run_views.RunSummary) -> Json:
     return _run_line(run)
 
@@ -652,13 +669,24 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def set_workflow_paused(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, workflow_id: uuid.UUID, paused: bool
+        ctx: Context,
+        workflow_id: uuid.UUID,
+        paused: bool | None = None,
+        stop_connection: str | None = None,
     ) -> Json:
-        """Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin."""
+        """Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin.
+
+        `stop_connection` is a connection's name: you end your own yes for the workflow
+        to use it, with no card. Send it alone."""
+        auth = await _auth(ctx)
+        if stop_connection:
+            if paused is not None:
+                raise ToolError("Stopping a connection is a change of its own. Send it alone.")
+            return await _stop_connection_impl(runtime, auth, workflow_id, stop_connection)
+        if paused is None:
+            raise ToolError("Say whether to pause it, or name the connection to stop.")
         with _errors():
-            changed = await service.patch(
-                _env(runtime, await _auth(ctx)), workflow_id, Patch(paused=paused)
-            )
+            changed = await service.patch(_env(runtime, auth), workflow_id, Patch(paused=paused))
         return _listed(changed)
 
     @mcp.tool

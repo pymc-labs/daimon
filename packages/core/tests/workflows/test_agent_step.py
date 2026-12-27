@@ -26,7 +26,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
-from daimon.core._models import Account
+from daimon.core._models import Account, WorkflowLane
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.headless_runner import StepTurn
@@ -41,7 +41,12 @@ from daimon.core.lead_intake_execution import (
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.routine_files import STEP_FILES_FAILED, file_key
+from daimon.core.routine_files import (
+    LANE_UNLISTED,
+    STEP_FILES_FAILED,
+    STEP_FILES_UNREADABLE,
+    file_key,
+)
 from daimon.core.skill_zip import build_skill_zip
 from daimon.core.stores import (
     workflow_deliveries,
@@ -61,6 +66,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon.core.turn.unattended import refuse_ungated_confirmation
 from daimon.core.turn.unattended_capabilities import (
     ServerTool,
     StepTools,
@@ -100,6 +106,7 @@ from daimon.core.workflows.agent_step import (
 )
 from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
+from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import (
@@ -117,6 +124,7 @@ from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_fan_out import spend_caller, spent_caller
@@ -131,6 +139,7 @@ class Listing:
 
     ids: list[str]
     session_id: str = "ses"
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         return tuple(SessionOutput(f"file_{n}", n, "text/plain", 10) for n in self.ids)
@@ -458,6 +467,44 @@ async def test_a_retry_takes_the_files_its_failed_attempt_made(db_session: Async
     assert [f["filename"] for f in collect.files] == ["draft.csv"], "and keeps its own file"
 
 
+async def test_redriving_an_archived_lane_opens_a_fresh_agent_session(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(
+        db_session,
+        {
+            "a": {"kind": "agent", "instructions": "Write the report", "next": "finish"},
+            "finish": {"kind": "finish"},
+        },
+        "a",
+    )
+    run = await world.run()
+
+    async def fails(lane: Lane, work: StepWork, message: str) -> Failed:
+        return Failed("fatal", "Stopped before completing the report.")
+
+    lane = Lane(world, [fails, completes({})])
+    await drive(world, run.id, lane)
+    assert (await world.get(run.id)).status == "failed"
+    async with world.sm.begin() as s:
+        assert (
+            await workflow_runs.archive_retryable_lanes(s, tenant_id=world.tenant_id, dry_run=False)
+            == 1
+        )
+        archived = await s.scalar(select(WorkflowLane).where(WorkflowLane.run_id == run.id))
+        assert archived is not None
+        assert (archived.status, archived.session_id) == ("archived", "ses_1")
+
+    redriven = await runs.redrive(
+        world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW
+    )
+    assert not isinstance(redriven, Refusal), redriven
+    await drive(world, run.id, lane)
+    assert lane.sessions == [None, None], "the retried step receives no old session"
+    done = await world.get(run.id)
+    assert done.status == "succeeded", done
+
+
 async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_steps_hold(
     db_session: AsyncSession,
 ) -> None:
@@ -476,7 +523,8 @@ async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_ste
     assert lane.steps[0].before.take is None, "a later list would hold its own files"
     assert [f["filename"] for f in collect.files] == ["mine.csv"], "it keeps its own"
     async with world.sm() as s:
-        assert await workflow_runs.files_before(s, claimed.step.id) == [], "and every retry"
+        saved = await workflow_runs.files_before(s, claimed.step.id)
+    assert saved == [LANE_UNLISTED], "and every retry, which knows the lane was never listed"
 
 
 async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_once(
@@ -528,8 +576,10 @@ async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_ma
     )
 
 
-async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(
+@pytest.mark.parametrize("failure", [STEP_FILES_FAILED, STEP_FILES_UNREADABLE])
+async def test_a_later_turn_whose_file_collection_failed_keeps_earlier_staged_files(
     db_session: AsyncSession,
+    failure: str,
 ) -> None:
     world = await make_world(db_session, COLLECT, "collect")
     run = await world.run()
@@ -541,12 +591,12 @@ async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn
         lane.reply = LaneReply(files=refs)
 
     async def fails_to_list(lane: Lane, work: StepWork, message: str) -> None:
-        lane.reply = LaneReply(files=(), dropped=(STEP_FILES_FAILED,))
+        lane.reply = LaneReply(files=(), dropped=(failure,))
         await completes({"risky_count": 0, "deals": []})(lane, work, message)
 
     await drive(world, run.id, Lane(world, [stages, fails_to_list]))
     assert (await world.steps(run.id))["collect"].files == list(refs), "the earlier files stay"
-    assert [w["message"] for w in await world.warnings()] == [STEP_FILES_FAILED]
+    assert [w["message"] for w in await world.warnings()] == [failure]
 
 
 async def test_finish_early_ends_the_run_with_nothing_to_do(db_session: AsyncSession) -> None:
@@ -685,6 +735,17 @@ async def test_the_grant_refuses_other_people_and_finished_steps(db_session: Asy
 
 async def _allow(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=True)
+
+
+@pytest.mark.parametrize("only", [DECIDE_TOOL, RESEARCH_SUBJECT_TOOL])
+async def test_a_refused_built_in_tool_is_named_without_a_server(only: str) -> None:
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "tools": [only]})
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=ToolSafetyPolicy(), writes="refuse", propose=None
+    )(PolicyApproval(decide=_allow)).decide
+    bash = ToolCall(tool_use_id="t", server_name=None, tool_name="bash")
+    for refused in (await decide(bash), await refuse_ungated_confirmation(bash)):
+        assert (refused.deny_message or "").startswith("Refused bash: ")
 
 
 async def test_the_decider_holds_the_step_to_its_grant_tools_and_writes() -> None:

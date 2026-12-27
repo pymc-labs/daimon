@@ -16,13 +16,16 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import (
     HOST_BUILTINS_CLAIM,
+    TEMPLATE_TURN_LABELS,
     authorize_coding_token,
     coding_key_ttl_days,
     coding_token_channel,
@@ -31,6 +34,7 @@ from daimon.core.mcp_auth import (
     mint_jwt,
     mint_operator_mcp_token,
     registered_agent_claims_match,
+    token_jti,
 )
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.testing.legacy_mcp_tokens import mint_internal_mcp_token
@@ -528,6 +532,36 @@ async def test_mint_agent_mcp_token_records_what_the_key_is_for(db_session: Asyn
         await purpose_of(chat_execution=True, ttl_days=600 / 86400, purpose="coding")
 
 
+@pytest.mark.parametrize("label", sorted(TEMPLATE_TURN_LABELS))
+async def test_only_a_templates_own_turn_is_labelled_as_one(
+    db_session: AsyncSession, label: str
+) -> None:
+    """The relay opens a signed server on this label, so no operator's credential has it."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+
+    async def mint(name: str, **kwargs: object) -> str:
+        return await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=uuid.uuid4(),
+            label=name,
+            secret=b"e" * 32,
+            now=dt.datetime(2026, 6, 23, 12, 0, 0, tzinfo=dt.UTC),
+            **kwargs,  # pyright: ignore[reportArgumentType]
+        )
+
+    turn: dict[str, object] = {
+        "chat_execution": True, "surface": "provider_turn", "ttl_days": 600 / 86400
+    }  # fmt: skip
+    assert await mint(label, template_turn=True, **turn)
+    for refused in ({}, {"purpose": "report"}, turn):
+        with pytest.raises(ValueError, match="template"):
+            await mint(label, **refused)
+    with pytest.raises(ValueError, match="template"):
+        await mint("operator-file", template_turn=True, **turn)
+
+
 # ---- mint_operator_mcp_token / mint_cli_mcp_token ----
 
 
@@ -585,12 +619,12 @@ async def test_mint_cli_mcp_token_registers_an_expiring_row(db_session: AsyncSes
     assert row.scopes == () and row.max_issued_usd is None, "cli tokens carry no scopes"
 
 
-@pytest.mark.parametrize("ttl_s", [0, -1, 901, 90 * 86400])
+@pytest.mark.parametrize("ttl_s", [0, -1, 2761, 90 * 86400])
 async def test_registered_chat_execution_refuses_unbounded_or_expanded_lifetime(
     db_session: AsyncSession, ttl_s: int
 ) -> None:
     tenant_id, account_id = await _seed_tenant_and_account(db_session)
-    with pytest.raises(ValueError, match="at most 900 seconds"):
+    with pytest.raises(ValueError, match="at most 2760 seconds"):
         await mint_agent_mcp_token(
             db_session,
             account_id=account_id,
@@ -601,7 +635,147 @@ async def test_registered_chat_execution_refuses_unbounded_or_expanded_lifetime(
             now=dt.datetime.now(dt.UTC),
             ttl_days=ttl_s / 86400,
             chat_execution=True,
+            surface="provider_turn",
         )
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1, 901, 90 * 86400])
+async def test_pinned_chat_execution_keeps_fifteen_minute_limit(
+    db_session: AsyncSession, ttl_s: int
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    with pytest.raises(ValueError, match="at most 900 seconds"):
+        await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=uuid.uuid4(),
+            label="pinned",
+            secret=b"s" * 32,
+            now=dt.datetime.now(dt.UTC),
+            ttl_days=ttl_s / 86400,
+            chat_execution=True,
+        )
+
+
+async def test_provider_turn_credential_lasts_past_minute_twenty(db_session: AsyncSession) -> None:
+    from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, PROVIDER_TURN_TOKEN_MAX_TTL_S
+
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 25, tzinfo=dt.UTC)
+    agent_id = uuid.uuid4()
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    assert PROVIDER_TURN_TOKEN_MAX_TTL_S == LONGEST_TURN_CEILING_S + 60
+    assert claims["exp"] == int((now + dt.timedelta(minutes=41)).timestamp())
+    assert registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=14), chat_execution=True
+    )
+    unrenewed = row.model_copy(update={"renewed_until": None})
+    assert not registered_agent_claims_match(
+        unrenewed, claims, now=now + dt.timedelta(minutes=20), chat_execution=True
+    )
+    renewed = row.model_copy(update={"renewed_until": now + dt.timedelta(minutes=22, seconds=30)})
+    assert registered_agent_claims_match(
+        renewed, claims, now=now + dt.timedelta(minutes=20), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        renewed, claims, now=now + dt.timedelta(minutes=22, seconds=30), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=15), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=41), chat_execution=True
+    )
+    overlong = row.model_copy(update={"expires_at": now + dt.timedelta(seconds=2761)})
+    overlong_claims = {**claims, "exp": int((now + dt.timedelta(seconds=2761)).timestamp())}
+    assert not registered_agent_claims_match(
+        overlong, overlong_claims, now=now, chat_execution=True
+    )
+    pinned = row.model_copy(update={"surface": None})
+    assert not registered_agent_claims_match(pinned, claims, now=now, chat_execution=True)
+    confirmed = {**claims, "chat_session_id": "turn", "confirmed_call": str(uuid.uuid4())}
+    assert not registered_agent_claims_match(
+        row, confirmed, now=now, chat_execution=True, allow_session_grant=True
+    )
+    assert not registered_agent_claims_match(
+        row,
+        confirmed,
+        now=now + dt.timedelta(minutes=39),
+        chat_execution=True,
+        allow_session_grant=True,
+    )
+    one_call = row.model_copy(update={"expires_at": now + dt.timedelta(seconds=120)})
+    one_call_claims = {
+        **confirmed,
+        "exp": int((now + dt.timedelta(seconds=120)).timestamp()),
+    }
+    assert registered_agent_claims_match(
+        one_call, one_call_claims, now=now, chat_execution=True, allow_session_grant=True
+    )
+
+
+async def test_provider_turn_renewal_stops_after_revocation_or_expiry(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.stores.mcp_tokens import renew_provider_turn_token, revoke_mcp_token
+
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 25, tzinfo=dt.UTC)
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    jti = token_jti(token)
+    at_five = now + dt.timedelta(minutes=5)
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=at_five, ttl=dt.timedelta(seconds=150)
+    )
+    row = await get_mcp_token(db_session, jti=jti)
+    assert row is not None and row.renewed_until == at_five + dt.timedelta(seconds=150)
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=15), chat_execution=True
+    )
+    at_twenty = now + dt.timedelta(minutes=20)
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=at_twenty, ttl=dt.timedelta(seconds=150)
+    )
+    row = await get_mcp_token(db_session, jti=jti)
+    assert row is not None and row.renewed_until == at_twenty + dt.timedelta(seconds=150)
+    assert registered_agent_claims_match(row, claims, now=at_twenty, chat_execution=True)
+    assert registered_agent_claims_match(
+        row, claims, now=at_twenty + dt.timedelta(seconds=120), chat_execution=True
+    ), "one through four missed 30-second renewals leave the healthy turn admitted"
+    assert not registered_agent_claims_match(
+        row, claims, now=at_twenty + dt.timedelta(seconds=150), chat_execution=True
+    )
+    await revoke_mcp_token(db_session, jti=jti, now=at_twenty)
+    assert not await renew_provider_turn_token(
+        db_session, jti=jti, now=at_twenty + dt.timedelta(seconds=30), ttl=dt.timedelta(seconds=150)
+    )
 
 
 async def test_registered_chat_execution_claims_and_registry_share_exact_agent(
@@ -667,6 +841,55 @@ async def test_native_chat_credential_grant_keeps_source_expiry_and_revocation(
         "daimon.core.mcp_oauth.discovery.list_mcp_tools",
         AsyncMock(return_value=frozenset({"hand_off_task"})),
     )
+    async with db_session_factory.begin() as db:
+        overlong = await mint_agent_mcp_token(
+            db,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            label="pinned-provider",
+            secret=b"s" * 32,
+            now=now,
+            ttl_days=901 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    path.write_text(overlong)
+    with pytest.raises(ValueError, match="invalid scoped agent token"):
+        await resolve_agent_mcp_credential(
+            db_session_factory,
+            path=path,
+            secret=b"s" * 32,
+            scope=resource_scope(
+                tenant_id=str(tenant.id),
+                account_id=str(account.id),
+                authorization_id="native-test",
+            ),
+            agent_id=agent_id,
+            destination="https://daimon.example/mcp",
+            tools=("hand_off_task",),
+            now=now,
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    with pytest.raises(ValueError, match="invalid scoped agent token"):
+        await resolve_agent_mcp_credential(
+            db_session_factory,
+            path=path,
+            secret=b"s" * 32,
+            scope=resource_scope(
+                tenant_id=str(tenant.id),
+                account_id=str(account.id),
+                authorization_id="native-test",
+            ),
+            agent_id=agent_id,
+            destination="https://daimon.example/mcp",
+            tools=("hand_off_task",),
+            now=now + dt.timedelta(seconds=2),
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    path.write_text(source)
     async with turn_origin(
         db_session_factory,
         tenant_id=tenant.id,
@@ -794,6 +1017,51 @@ async def test_a_provider_turn_surface_is_registry_only_and_needs_chat_execution
             now=now,
             surface="provider_turn",
         )
+
+
+async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
+    db_session: AsyncSession,
+) -> None:
+    """Its routine and its execution come together, alone, and never beside a workflow step."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"a" * 32
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    fire = (uuid.uuid4(), uuid.uuid4())
+
+    async def mint(**flags: Any) -> dict[str, Any]:
+        token = await mint_agent_mcp_token(
+            db_session, account_id=account_id, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), label="gemini-agent-turn", secret=secret, now=now,
+            ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True, template_turn=True, **flags,
+        )  # fmt: skip
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    for refused in (
+        {"routine_fire": fire},
+        {
+            "surface": "provider_turn",
+            "routine_fire": fire,
+            "workflow_execution": WorkflowExecution(*fire),
+        },
+    ):
+        with pytest.raises(ValueError):
+            await mint(**refused)
+    claims = await mint(surface="provider_turn", routine_fire=fire)
+    assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire))
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+
+    def admitted(changed: dict[str, Any], *, surface: str = "provider_turn") -> bool:
+        return registered_agent_claims_match(
+            row.model_copy(update={"surface": surface}), changed, now=now, chat_execution=True
+        )
+
+    assert admitted(claims)
+    assert not admitted({k: v for k, v in claims.items() if k != "execution_id"})
+    assert not admitted({k: v for k, v in claims.items() if k != "routine_id"})
+    assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
+    assert not admitted(claims, surface="")
 
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:
@@ -1433,429 +1701,3 @@ async def test_confirm_door_token_in_requires_the_original_registry_facts(
                 await confirm(reader, settings=settings, facts=facts)
         else:
             assert await confirm(reader, settings=settings, facts=facts) is None
-
-
-@pytest.fixture
-async def issued_personal_key(db_session, monkeypatch):
-    from daimon.core import mcp_auth
-    from daimon.core.config import Settings
-    from daimon.core.stores import workspace_members
-    from daimon.core.stores.domain import PersonalKeyOwner
-    from daimon.testing.factories import (
-        make_account,
-        make_platform_principal,
-        make_tenant,
-        make_web_person,
-    )
-
-    tenant = await make_tenant(db_session, workspace_id="123")
-    account = await make_account(db_session, tenant=tenant)
-    person = await make_web_person(db_session, tenant=tenant, account=account)
-    principal = await make_platform_principal(
-        db_session,
-        tenant=tenant,
-        account=account,
-        platform="discord",
-        external_id="1001",
-    )
-    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
-    await workspace_members.replace_members(
-        db_session,
-        tenant_id=tenant.id,
-        members={"1001": False},
-        workspace_name="Example",
-        now=now,
-    )
-    owner = PersonalKeyOwner(
-        account_id=account.id,
-        tenant_id=tenant.id,
-        person_id=person.id,
-        principal_id=principal.id,
-        platform="discord",
-        workspace_id="123",
-        platform_user_id="1001",
-    )
-    settings = Settings(
-        _env_file=None,
-        database={"url": "postgresql+asyncpg://u:p@h/db"},
-        mcp={
-            "jwt_secret": "example-signing-material-at-least-32-bytes",
-            "public_url": "https://app.example/prefix/mcp",
-        },
-    )
-    issued = await mcp_auth.mint_personal_read_key(db_session, settings=settings, owner=owner)
-    return issued, settings
-
-
-async def test_personal_key_fails_both_previous_cli_admission_checks(
-    db_session, issued_personal_key, subtests
-):
-    from daimon.core.mcp_auth import personal_key_configuration, verify_personal_read_key
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-
-    issued, settings = issued_personal_key
-    owner = issued.facts.owner
-    with subtests.test("dedicated verification"):
-        verified = await verify_personal_read_key(db_session, settings=settings, token=issued.token)
-        assert verified == issued.facts
-
-    secret, _ = personal_key_configuration(settings)
-    claims = pyjwt.decode(issued.token, secret, algorithms=["HS256"], options={"verify_aud": False})
-    row = await get_mcp_token(db_session, jti=issued.facts.jti)
-    assert row is not None
-    assert row.jti == uuid.UUID(claims["jti"])
-    assert (row.account_id, row.tenant_id) == (owner.account_id, owner.tenant_id)
-    assert (row.kind, row.purpose) == ("cli", "internal")
-    assert (row.label, row.agent_id, row.scopes) == ("company-data-read", None, ())
-    assert row.revoked_at is None
-
-    # Either claim can regress on its own, so require each previous CLI check to fail.
-    with pytest.raises(ValueError):
-        uuid.UUID(claims["sub"])
-    assert (claims["kind"] == row.kind) is False
-
-    assert claims["sub"] == (
-        f"urn:daimon:personal:{owner.account_id}:{owner.person_id}:{owner.principal_id}:1001"
-    )
-    assert claims["kind"] == "personal_read"
-
-
-@pytest.mark.parametrize(
-    ("claim", "value"),
-    [
-        ("extra", True),
-        ("sub", None),
-        ("sub", 1),
-        ("kind", 1),
-        ("kind", "cli"),
-        ("jti", 1),
-        ("jti", "bad"),
-        ("jti", "00000000-0000-4000-8000-000000000001"),
-        ("aud", ["https://app.example/prefix/personal/discord/mcp-identity/123"]),
-        ("aud", "https://other.example/prefix/personal/discord/mcp-identity/123"),
-        ("aud", "https://app.example/personal/discord/mcp-identity/123"),
-        ("aud", "https://app.example/prefix/personal/teams/mcp-identity/123"),
-        ("aud", "https://app.example/prefix/personal/discord/mcp-identity/456"),
-        ("iat", True),
-        ("iat", 1.0),
-        ("exp", False),
-        ("exp", 1.0),
-    ],
-)
-async def test_personal_key_rejects_changed_signed_fields(
-    db_session, issued_personal_key, claim, value
-):
-    from daimon.core.mcp_auth import personal_key_configuration, verify_personal_read_key
-
-    issued, settings = issued_personal_key
-    secret, _ = personal_key_configuration(settings)
-    claims = pyjwt.decode(issued.token, options={"verify_signature": False})
-    claims[claim] = value
-    updated = pyjwt.encode(claims, secret, algorithm="HS256")
-    assert (
-        await verify_personal_read_key(db_session, settings=settings, token=issued.token)
-        == issued.facts
-    )
-    assert await verify_personal_read_key(db_session, settings=settings, token=updated) is None
-
-
-async def test_personal_key_confirmation_carries_the_database_deadline(
-    db_session, issued_personal_key, monkeypatch
-):
-    from daimon.core import mcp_auth
-    from daimon.core.stores import mcp_tokens
-    from sqlalchemy import text
-
-    issued, settings = issued_personal_key
-    # Return the real locked row and independently control the time when the query returns.
-    checked_at = dt.datetime(2026, 1, 30, 23, 59, 58, 500000, tzinfo=dt.UTC)
-    created = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-    expires = dt.datetime(2026, 1, 31, tzinfo=dt.UTC)
-    await db_session.execute(
-        text("DELETE FROM mcp_tokens WHERE jti = :id"), {"id": issued.facts.jti}
-    )
-
-    async def fixed_time(session):
-        return created
-
-    monkeypatch.setattr(mcp_tokens, "personal_key_time", fixed_time)
-    issued = await mcp_auth.mint_personal_read_key(
-        db_session, settings=settings, owner=issued.facts.owner
-    )
-    row = await get_mcp_token(db_session, jti=issued.facts.jti)
-    assert row is not None
-    clock = 100.0
-
-    class TestClock:
-        def time(self):
-            return clock
-
-    async def locked_query(session, *, jti):
-        nonlocal clock
-        assert jti == issued.facts.jti
-        clock = 100.4
-        return row, checked_at
-
-    monkeypatch.setattr(mcp_auth, "asyncio", type("Clock", (), {"get_running_loop": TestClock}))
-    monkeypatch.setattr(mcp_tokens, "lock_personal_key", locked_query)
-    confirmed = await mcp_auth.confirm_personal_read_key(
-        db_session,
-        settings=settings,
-        token=issued.token,
-        expected=issued.facts,
-    )
-    assert confirmed is not None
-    assert confirmed.facts == issued.facts
-    assert confirmed.facts.expires_at == expires
-    assert confirmed.checked_at == checked_at
-    assert confirmed.expires_monotonic == 101.5
-    assert confirmed.sampled_at == 100.0
-    assert confirmed.expires_monotonic > 101.499999
-    assert not confirmed.expires_monotonic > 101.5
-
-    checked_at = dt.datetime(2026, 1, 30, 23, 59, 59, tzinfo=dt.UTC)
-    second = await mcp_auth.confirm_personal_read_key(
-        db_session,
-        settings=settings,
-        token=issued.token,
-        expected=issued.facts,
-    )
-    assert second is not None
-    assert second.facts == confirmed.facts and second.checked_at != confirmed.checked_at
-
-    assert (
-        await mcp_auth.confirm_personal_read_key(
-            db_session,
-            settings=settings,
-            token=issued.token,
-            expected=replace(issued.facts, jti=uuid.uuid4()),
-        )
-        is None
-    )
-
-
-async def test_personal_key_authenticates_bindings_before_reporting_eligibility(
-    db_session,
-    issued_personal_key,
-):
-    from daimon.core._models import PlatformPrincipal
-    from daimon.core.mcp_auth import (
-        inspect_personal_read_key,
-        personal_key_configuration,
-        verify_personal_read_key,
-    )
-    from sqlalchemy import delete, insert, text
-
-    issued, settings = issued_personal_key
-    secret, _ = personal_key_configuration(settings)
-    claims = pyjwt.decode(issued.token, options={"verify_signature": False})
-    owner = issued.facts.owner
-    await db_session.execute(text("DELETE FROM workspace_member_syncs"))
-    assert (
-        await inspect_personal_read_key(db_session, settings=settings, token=issued.token)
-        == "membership"
-    )
-    wrong_subjects = [
-        f"urn:daimon:personal:{uuid.uuid4()}:{owner.person_id}:{owner.principal_id}:1001",
-        f"urn:daimon:personal:{owner.account_id}:{uuid.uuid4()}:{owner.principal_id}:1001",
-        f"urn:daimon:personal:{owner.account_id}:{owner.person_id}:{uuid.uuid4()}:1001",
-        f"urn:daimon:personal:{owner.account_id}:{owner.person_id}:{owner.principal_id}:1002",
-    ]
-    for subject in wrong_subjects:
-        token = pyjwt.encode({**claims, "sub": subject}, secret, algorithm="HS256")
-        assert await inspect_personal_read_key(db_session, settings=settings, token=token) is None
-    for changed in (
-        {**claims, "iat": claims["iat"] - 1},
-        {**claims, "exp": claims["exp"] - 1},
-        {**claims, "exp": claims["exp"] + 1},
-        {**claims, "iat": claims["iat"] + 1, "exp": claims["exp"] + 1},
-        {**claims, "jti": claims["jti"].upper()},
-        {name: value for name, value in claims.items() if name != "aud"},
-    ):
-        token = pyjwt.encode(changed, secret, algorithm="HS256")
-        assert await inspect_personal_read_key(db_session, settings=settings, token=token) is None
-
-    # These IDs sort before the generated version-4 UUID of the original principal.
-    await db_session.execute(
-        insert(PlatformPrincipal).values(
-            [
-                dict(
-                    id=uuid.UUID(int=index),
-                    tenant_id=owner.tenant_id,
-                    account_id=owner.account_id,
-                    platform="discord",
-                    external_id=external_id,
-                )
-                for index, external_id in enumerate(("1002", "1003"))
-            ]
-        )
-    )
-    assert (
-        await inspect_personal_read_key(db_session, settings=settings, token=issued.token) == "link"
-    )
-    assert await verify_personal_read_key(db_session, settings=settings, token=issued.token) is None
-
-    await db_session.execute(
-        delete(PlatformPrincipal).where(PlatformPrincipal.id == owner.principal_id)
-    )
-    assert (
-        await inspect_personal_read_key(db_session, settings=settings, token=issued.token) is None
-    )
-
-
-async def test_personal_key_checks_original_signed_json_and_algorithm(
-    db_session, issued_personal_key
-):
-    import json
-
-    from daimon.core.mcp_auth import personal_key_configuration, verify_personal_read_key
-
-    issued, settings = issued_personal_key
-    secret, _ = personal_key_configuration(settings)
-    claims = pyjwt.decode(issued.token, options={"verify_signature": False})
-    encoded = json.dumps(claims).encode()
-    assert (
-        await verify_personal_read_key(db_session, token=issued.token, settings=settings)
-        == issued.facts
-    )
-    for token in (
-        pyjwt.PyJWS().encode(b'{"kind":"personal_read",' + encoded[1:], secret, algorithm="HS256"),
-        pyjwt.PyJWS().encode(encoded[:-1], secret, algorithm="HS256"),
-        pyjwt.PyJWS().encode(encoded, secret * 2, algorithm="HS512"),
-        pyjwt.PyJWS().encode(encoded, b"x" * 32, algorithm="HS256"),
-    ):
-        assert await verify_personal_read_key(db_session, token=token, settings=settings) is None
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"revoked_at": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)},
-        {"kind": "operator"},
-        {"purpose": None},
-        {"purpose": "report"},
-        {"label": "example"},
-        {"issued_usd": 1},
-        {"skill_bytes_read": 1},
-        {"skill_calls": 1},
-        {"renewal_root": uuid.UUID("00000000-0000-4000-8000-000000000001")},
-    ],
-)
-async def test_personal_key_requires_the_exact_persisted_representation(
-    db_session,
-    issued_personal_key,
-    change,
-):
-    from daimon.core._models import McpToken
-    from daimon.core.mcp_auth import verify_personal_read_key
-    from sqlalchemy import update
-
-    issued, settings = issued_personal_key
-    assert (
-        await verify_personal_read_key(db_session, token=issued.token, settings=settings)
-        == issued.facts
-    )
-    await db_session.execute(
-        update(McpToken).where(McpToken.jti == issued.facts.jti).values(**change)
-    )
-    assert await verify_personal_read_key(db_session, token=issued.token, settings=settings) is None
-
-
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        {},
-        {"jwt_secret": "short", "public_url": "https://app.example/mcp"},
-        {"jwt_secret": "x" * 32},
-        {"public_url": "https://app.example/mcp"},
-        {"jwt_secret": "x" * 32, "public_url": "https://test:pass@app.example/mcp"},
-        {"jwt_secret": "x" * 32, "public_url": "https://app.example/mcp?"},
-        {"jwt_secret": "x" * 32, "public_url": "https://app.example/mcp#"},
-    ],
-)
-async def test_personal_key_reports_signing_setup_separately(
-    db_session, issued_personal_key, invalid
-):
-    from daimon.core.config import McpSettings
-    from daimon.core.mcp_auth import (
-        PersonalKeyUnavailable,
-        confirm_personal_read_key,
-        inspect_personal_read_key,
-        mint_personal_read_key,
-        verify_personal_read_key,
-    )
-
-    issued, settings = issued_personal_key
-    settings.mcp = McpSettings.model_validate(invalid)
-    with pytest.raises(PersonalKeyUnavailable):
-        await mint_personal_read_key(db_session, settings=settings, owner=issued.facts.owner)
-    with pytest.raises(PersonalKeyUnavailable):
-        await inspect_personal_read_key(db_session, settings=settings, token=issued.token)
-    with pytest.raises(PersonalKeyUnavailable):
-        await verify_personal_read_key(db_session, settings=settings, token=issued.token)
-    with pytest.raises(PersonalKeyUnavailable):
-        await confirm_personal_read_key(
-            db_session,
-            settings=settings,
-            token=issued.token,
-            expected=issued.facts,
-        )
-
-
-async def test_personal_credential_cannot_be_used_for_an_agent_or_execution(
-    issued_personal_key,
-    db_session_factory,
-    monkeypatch,
-):
-    from daimon.core.mcp_auth import (
-        bind_execution_session,
-        personal_key_configuration,
-        validate_agent_mcp_token,
-    )
-    from daimon.core.turn_origin import current_execution_origin_id
-    from mux.contracts.ids import Scope
-
-    issued, settings = issued_personal_key
-    secret, _ = personal_key_configuration(settings)
-    owner = issued.facts.owner
-    scope = Scope(
-        tenant_id=str(owner.tenant_id),
-        account_id=str(owner.account_id),
-        principal_id=str(owner.principal_id),
-        authorization_id="example",
-    )
-    agent_id = uuid.uuid4()
-
-    def unexpected_transaction():
-        pytest.fail("the personal key reached execution lookup")
-
-    monkeypatch.setattr(db_session_factory, "begin", unexpected_transaction)
-    for chat_execution in (False, True):
-        with pytest.raises(ValueError, match="^invalid scoped agent token$"):
-            await validate_agent_mcp_token(
-                db_session_factory,
-                token=issued.token,
-                secret=secret,
-                scope=scope,
-                agent_id=agent_id,
-                now=issued.facts.created_at,
-                chat_execution=chat_execution,
-            )
-
-    async def bind():
-        return await bind_execution_session(
-            db_session_factory,
-            token=issued.token,
-            secret=secret,
-            scope=scope,
-            agent_id=agent_id,
-            now=issued.facts.created_at,
-        )
-
-    assert await bind() == issued.token
-    execution = current_execution_origin_id.set(uuid.uuid4())
-    try:
-        with pytest.raises(pyjwt.InvalidAudienceError):
-            await bind()
-    finally:
-        current_execution_origin_id.reset(execution)

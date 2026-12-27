@@ -30,6 +30,7 @@ from daimon.core.server_skills.gate import (
 )
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_files
 from daimon.core.stores import server_skills as store
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import ServerSkillRow, ServerSkillStatus
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -207,6 +208,11 @@ async def _deploy(deps: SyncDeps, mirror: ServerSkillRow, bundle: SkillBundle | 
                 )
             attached = await target.attached(mirror)
             for repin in plan_repins(attached, version=version, pinned=pinned):
+                async with deps.sessionmaker.begin() as session:
+                    # Nobody can say who changed the skill on its server.
+                    await end_for_change(
+                        session, tenant_id=mirror.tenant_id, agent_id=repin.agent_id, by=None
+                    )
                 complete = await _repin(deps, target, mirror, repin) and complete
             # A hold whose agent already runs the deployed version is released here.
             async with deps.sessionmaker.begin() as session:

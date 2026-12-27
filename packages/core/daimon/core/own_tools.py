@@ -9,12 +9,11 @@ what they say.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
 __all__ = [
-    "ACTION_STEP_ONLY_TOOLS",
     "ACTION_STEP_TOOLS",
     "RETRY_HINT",
     "NEW_OWN_TOOLS",
@@ -22,11 +21,14 @@ __all__ = [
     "candidate_old_names",
     "REPLACED_BY",
     "REPLACED_OWN_TOOLS",
+    "ROOM_WINDOW_TOOLS",
     "ROUTINE_RUN_TOOLS",
     "has_new_own_tools",
     "LEAD_INTAKE_STEP_TOOLS",
     "hidden_for_set",
     "hidden_own_tools",
+    "list_reads_rooms",
+    "reads_room_windows",
     "replacement_of",
 ]
 
@@ -76,8 +78,11 @@ RETRY_HINT: Final = "Try again."
 ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyType(
     {"read_window": "read", "artifact_db_query": "read", "artifact_db_write": "write"}
 )
-#: Of those, the ones only an Action step's credential sees; chats keep the others.
-ACTION_STEP_ONLY_TOOLS: Final[frozenset[str]] = frozenset({"read_window"})
+#: Tools that read a whole time range of a room at once, for `reads_room_windows` callers
+#: alone on either set. Not in `ROUTINE_RUN_TOOLS`: the older set's chats see those.
+ROOM_WINDOW_TOOLS: Final[frozenset[str]] = frozenset({"read_window"})
+#: A tool list that names one of these already lets its agent read a room.
+_ROOM_READERS: Final = ROOM_WINDOW_TOOLS | {"read_channel", "call_tool"}
 
 _REPLACEMENT: Final[Mapping[str, str]] = MappingProxyType(
     {old: new for new, olds in REPLACED_BY.items() for old in olds}
@@ -91,6 +96,22 @@ def has_new_own_tools(daimon_tools: frozenset[str] | None) -> bool:
     whatever that toolset also names.
     """
     return daimon_tools is not None and not daimon_tools.isdisjoint(NEW_OWN_TOOLS)
+
+
+def reads_room_windows(
+    *, in_routine_run: bool, in_workflow_step: bool, action_step: bool, held: bool
+) -> bool:
+    """The one rule for who is shown and may call `ROOM_WINDOW_TOOLS`: a workflow's Action
+    step, or a routine's run that is not `held` to the room it posts in. A chat and any
+    other workflow step may not."""
+    return action_step or (in_routine_run and not in_workflow_step and not held)
+
+
+def list_reads_rooms(names: Collection[str]) -> bool:
+    """Whether an agent with only `names` of Daimon's tools can read a room, so that its
+    routine's run is offered `ROOM_WINDOW_TOOLS` beside them. An agent whose list leaves
+    out every reader is given none."""
+    return not _ROOM_READERS.isdisjoint(names)
 
 
 def hidden_own_tools(
@@ -115,9 +136,10 @@ def hidden_for_set(
     in_routine_run: bool,
     in_workflow_step: bool = False,
     action_step: bool = False,
+    held: bool = False,
 ) -> frozenset[str]:
-    """`hidden_own_tools` for a caller whose set is already known. Only an Action step's
-    credential sees `ACTION_STEP_ONLY_TOOLS`."""
+    """`hidden_own_tools` for a caller whose set is already known. `ROOM_WINDOW_TOOLS` are
+    hidden on both sets from everyone but a `reads_room_windows` caller."""
     if not new_set:
         hidden = NEW_OWN_TOOLS
     elif in_routine_run:
@@ -126,7 +148,14 @@ def hidden_for_set(
         hidden = REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
     if not in_workflow_step:
         hidden |= LEAD_INTAKE_STEP_TOOLS
-    return hidden if action_step else hidden | ACTION_STEP_ONLY_TOOLS
+    if reads_room_windows(
+        in_routine_run=in_routine_run,
+        in_workflow_step=in_workflow_step,
+        action_step=action_step,
+        held=held,
+    ):
+        return hidden
+    return hidden | ROOM_WINDOW_TOOLS
 
 
 def replacement_of(tool_name: str) -> str | None:

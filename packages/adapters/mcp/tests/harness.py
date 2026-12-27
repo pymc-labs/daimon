@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
+import mcp.shared.exceptions as mcp_exceptions
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
@@ -32,7 +33,13 @@ from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+#: The MCP SDK's error class: `MCPError` in SDK 2 (FastMCP 4), `McpError` in SDK 1 (FastMCP 3).
+McpError: type[Exception] = (
+    getattr(mcp_exceptions, "MCPError", None) or getattr(mcp_exceptions, "McpError")  # noqa: B009
+)
+
 __all__ = [
+    "McpError",
     "stop_confirmation_workers",
     "QuietFeed",
     "auth_identity",

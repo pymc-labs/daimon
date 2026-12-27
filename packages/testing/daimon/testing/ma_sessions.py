@@ -117,7 +117,6 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
     json_body,
-    list_response,
     ma_id,
     not_found_response,
     sse_response,
@@ -244,20 +243,25 @@ def _error_response(
     )
 
 
-def _paginate(items: list[dict[str, Any]], params: httpx.QueryParams) -> httpx.Response:
+def _paginate(
+    items: list[dict[str, Any]], params: httpx.QueryParams, *, prev_page: bool = False
+) -> httpx.Response:
     """`{data, next_page}` cursor-page envelope shared by sessions.list,
     sessions.resources.list, and sessions.events.list. `page` is an opaque
-    string offset into `items`; `limit` truncates."""
+    string offset into `items`; `limit` truncates.
+
+    Live fact (observed 2026-12-26): each list leaves `next_page` out of its last page, a
+    full one too, and never sends it null. Only sessions.list sends `prev_page`, on every
+    page but its first."""
     start = int(params.get("page", "0"))
     limit_s = params.get("limit")
     end = start + int(limit_s) if limit_s is not None else len(items)
-    page_items = items[start:end]
-    next_page = str(end) if end < len(items) else None
-    return (
-        list_response(page_items)
-        if next_page is None
-        else httpx.Response(200, json={"data": page_items, "next_page": next_page})
-    )
+    body: dict[str, Any] = {"data": items[start:end]}
+    if end < len(items):
+        body["next_page"] = str(end)
+    if prev_page and start > 0:
+        body["prev_page"] = str(max(0, start - int(limit_s or start)))
+    return httpx.Response(200, json=body)
 
 
 def _page_response(items: list[FileMetadata], params: httpx.QueryParams) -> httpx.Response:
@@ -677,8 +681,12 @@ def _handle_session_list(state: FakeSessionsState, request: httpx.Request) -> ht
     unknown = sorted(set(params.keys()) - _SESSION_LIST_PARAMS)
     if unknown:
         return _error_response(400, f"Unknown query parameter(s): {unknown}")
+    if int(params.get("limit", "1")) > 100:  # status observed 2026-12-25; synthetic message
+        return _error_response(400, "limit: must be at most 100")
 
     agent_id = params.get("agent_id")
+    # observed 2026-12-25: an archived session is listed only when asked for, and deleting
+    # it answers `session_deleted`; a read afterwards answers 404
     include_archived = params.get("include_archived") == "true"
     statuses = set(params.get_list("statuses[]")) or None
 
@@ -691,7 +699,7 @@ def _handle_session_list(state: FakeSessionsState, request: httpx.Request) -> ht
         and (statuses is None or s.status in statuses)
     ]
     sessions.sort(key=lambda s: s.created_at, reverse=params.get("order", "desc") != "asc")
-    return _paginate([s.model_dump(mode="json") for s in sessions], params)
+    return _paginate([s.model_dump(mode="json") for s in sessions], params, prev_page=True)
 
 
 # ---------------------------------------------------------------------------

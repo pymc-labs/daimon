@@ -166,6 +166,18 @@ def _endpoint(
     )
 
 
+def is_under_mcp_endpoint(candidate: str, base: str) -> bool:
+    """Whether ``candidate`` is a path below ``base``, by the comparison `same_mcp_endpoint`
+    makes. An exclusion check too, never a reason to trust a credential."""
+    try:
+        left, right = urlsplit(candidate.strip()), urlsplit(base.strip())
+        *place, path = _endpoint(left, left.hostname or "", left.port or None)
+        *base_place, base_path = _endpoint(right, right.hostname or "", right.port or None)
+    except ValueError:
+        return False
+    return place == base_place and path.startswith(base_path.rstrip("/") + "/")
+
+
 def same_receiver_endpoint(left: str, right: str) -> bool | None:
     """Compare receiver destinations using the HTTP client's hostname. None means unproved."""
     endpoints: list[tuple[str, str, int | None, str]] = []

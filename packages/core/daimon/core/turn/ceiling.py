@@ -15,6 +15,8 @@ from daimon.core.errors import TurnError
 __all__ = [
     "TURN_CEILING_S",
     "LONGEST_TURN_CEILING_S",
+    "PROVIDER_TURN_TOKEN_MAX_TTL_S",
+    "PINNED_CHAT_TOKEN_MAX_TTL_S",
     "current_turn_deadline",
     "turn_deadline",
     "remaining_s",
@@ -47,6 +49,11 @@ TURN_CEILING_S: float = 45.0 * 60.0
 #: verifier cap, Slack's turn context TTL, Gemini's storage credential check and GitHub's
 #: fixed 46 minute windows must all grow with it.
 LONGEST_TURN_CEILING_S: float = TURN_CEILING_S
+
+# A provider turn can use its tools until the deadline, with a minute for clock skew.
+PROVIDER_TURN_TOKEN_MAX_TTL_S: int = int(LONGEST_TURN_CEILING_S) + 60
+# Operator-pinned credential files are independent of the turn's lifetime.
+PINNED_CHAT_TOKEN_MAX_TTL_S: int = 15 * 60
 
 
 def limit_ceiling_s(minutes: int | None) -> float:

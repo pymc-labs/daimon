@@ -315,6 +315,7 @@ async def test_end_to_end_tick_populates_last_result_tail(
     assert refreshed.last_fired_at is not None, "claim sets last_fired_at"
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_failure_records_last_error(
     schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
     monkeypatch: pytest.MonkeyPatch,

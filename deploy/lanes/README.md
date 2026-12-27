@@ -41,7 +41,7 @@ Three more profiles are off by default:
 
 The sidecar needs its own database login granted only `daimon_sidecar`, set in `DAIMON_SIDECAR__DATABASE_URL`, and signing keys in `DAIMON_SIDECAR__SIGNING_KEYS`. Set `DAIMON_SIDECAR_PUBLIC_HOST` to a separate hostname; only the proxy publishes TLS. Watches stay off until both `DAIMON_WATCHES__ENABLED` and the database `global` gate are on. See [watches](../../docs/routines.md) for owner tools and limits.
 
-The notebook host needs `DAIMON_NOTEBOOK_IMAGE`, an admin secret of at least 32 characters and a non-empty allowed-origins list.
+The notebook host needs `DAIMON_NOTEBOOK_IMAGE`, an admin secret of at least 32 characters and a non-empty allowed-origins list. Set the image to one built from this lane file's commit or later; earlier images lack the Python environment this start command expects.
 
 ## Migrations
 

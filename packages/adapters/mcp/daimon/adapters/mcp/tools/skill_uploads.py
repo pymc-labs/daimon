@@ -52,6 +52,7 @@ from daimon.adapters.mcp.tools._words import admin_noun, setup_instruction
 from daimon.adapters.mcp.tools.agents import (
     _system_agent_rejection,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.connection_use import copy_connection_skill
 from daimon.adapters.mcp.tools.github_connect import (
     _github_connect_impl,  # pyright: ignore[reportPrivateUsage]
 )
@@ -69,6 +70,7 @@ from daimon.adapters.mcp.tools.slack._leak_policy import get_destination, is_dm_
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names
+from daimon.core.agent_servers import reached_by
 from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
@@ -179,7 +181,7 @@ _NO_CARD: dict[NoCardReason, tuple[str, str | None]] = {
         None,
     ),
     "session_not_gated": (
-        "this thread's conversation does not ask before add_skill yet (it started before "
+        "this thread's conversation does not ask before this tool yet (it started before "
         "approval cards were turned on, or its tools have not been updated)",
         "The person's next message in this thread updates the conversation; preview again "
         "after it.",
@@ -197,11 +199,12 @@ async def _no_card_reason(
     origin: TurnOriginRow | None,
     *,
     origin_context_id: str | None,
+    tool_name: str = _TOOL_NAME,
 ) -> NoCardReason | None:
     """None when the person approves the upload on a card, else why no card can show."""
     if not runtime.settings.tool_safety.enabled:
         return "cards_off"
-    gap = await session_card_gap(runtime, auth, origin, tool_name=_TOOL_NAME)
+    gap = await session_card_gap(runtime, auth, origin, tool_name=tool_name)
     # This call never opts into `require_public_context`, so the gate never
     # returns that reason; narrow it away rather than widening this tool's
     # own, unrelated `NoCardReason` vocabulary.
@@ -266,6 +269,27 @@ def _no_card_preview(
     then = f"{fix} Otherwise they" if fix else "To add it they"
     panel = _panel(platform, agent_name, foreign=foreign)
     return f"Adding it from chat needs a confirmation card, and {why}. {then} {panel}."
+
+
+async def no_card_step(
+    runtime: McpRuntime, auth: AuthIdentity, *, tool_name: str, origin_context_id: str | None
+) -> str | None:
+    """For a preview of a skill change: None when the person can approve it on a card here,
+    else why not (in `add_skill`'s words) and where they can."""
+    origin = await get_chat_origin(runtime, auth, origin_context_id)
+    reason = await _no_card_reason(
+        runtime, auth, origin, origin_context_id=origin_context_id, tool_name=tool_name
+    )
+    # The plan itself already asks for the origin on the confirming call.
+    if reason is None or reason in ("no_origin_context", "unverified_origin"):
+        return None
+    why, fix = _no_card_text(reason)
+    who = f"{fix} Otherwise they" if fix else "They"
+    return (
+        f"This change needs a confirmation card, and {why}. {who} "
+        "can ask Daimon for it in a chat, where the card shows, or make it in Daimon's web app "
+        "if this install has one."
+    )
 
 
 def _no_card_refusal(
@@ -485,14 +509,23 @@ async def _load_mcp_skill(
     server: str,
     skill: str,
 ) -> tuple[SkillBundle, str]:
-    """The skill `server` (one of the agent's MCP servers) serves, checked, and its origin.
+    """The skill `server` serves, checked, and its origin. `server` is one of the agent's own, or
+    a connection of the asker.
 
     A relay server gets the relay's signed identity for the person asking: the
     agent, the workspace, the person and, from a chat turn, the channel.
     """
     url = next((s.url for s in agent.mcp_servers if s.name == server), None)
     if url is None:
-        raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
+        )
+        if all(held.name_for(str(agent.id)) != server for held in reached):
+            raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
+        copied = await copy_connection_skill(
+            runtime, auth, agent_id=agent.id, connection=server, skill=skill
+        )
+        return await asyncio.to_thread(bundle_from_files, copied.files), copied.origin(server)
     ledger_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id)
     credentials = (
         await resolve_agent_mcp_credentials(

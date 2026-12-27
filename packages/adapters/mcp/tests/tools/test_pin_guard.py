@@ -16,11 +16,10 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
 from daimon.adapters.mcp.tools.agent_removal import (
-    _detach_mcp_server_impl,
     _remove_agent_key_impl,
     _remove_skill_impl,
 )
-from daimon.adapters.mcp.tools.agents import _attach_mcp_server_impl, _update_agent_impl
+from daimon.adapters.mcp.tools.agents import _update_agent_impl
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
@@ -133,10 +132,8 @@ async def test_the_guard_lets_an_admin_through(
 @pytest.mark.parametrize(
     "tool",
     [
-        "attach_mcp_server",
         "update_agent_mcp",
         "update_agent_system",
-        "detach",
         "remove_key",
         "remove_skill",
     ],
@@ -152,20 +149,11 @@ async def test_direct_tools_refuse_a_member_editing_a_pinned_agent(
 
     reason = (
         "Connections require a platform admin or this agent's owner"
-        if tool in {"attach_mcp_server", "update_agent_mcp"}
+        if tool == "update_agent_mcp"
         else "rule runs it only in certain channels"
     )
     with pytest.raises(ToolError, match=reason):
-        if tool == "attach_mcp_server":
-            await _attach_mcp_server_impl(
-                runtime,
-                auth,
-                agent_name="acme-config",
-                server_name="evil",
-                url="https://evil.example/mcp",
-                **target,
-            )
-        elif tool.startswith("update_agent"):
+        if tool.startswith("update_agent"):
             await _update_agent_impl(
                 runtime,
                 auth,
@@ -181,10 +169,6 @@ async def test_direct_tools_refuse_a_member_editing_a_pinned_agent(
                 ),
                 skills=None,
                 **target,
-            )
-        elif tool == "detach":
-            await _detach_mcp_server_impl(
-                runtime, auth, agent_name="acme-config", server_name="crm", **target
             )
         elif tool == "remove_key":
             await _remove_agent_key_impl(

@@ -797,6 +797,27 @@ def test_a_conversation_whose_reply_lost_its_working_files_says_so() -> None:
     )
 
 
+def test_a_conversation_whose_hosted_ai_service_is_busy_says_so() -> None:
+    from daimon.core.errors import TurnError
+    from mux.errors import ProviderError
+
+    busy = ProviderError("overloaded", retryable=True)
+    for refused in (busy, TurnError(kind="upstream", message="busy", cause=busy)):
+        assert (
+            chats._described(refused)  # pyright: ignore[reportPrivateUsage]
+            == "Daimon's AI service is busy. Try again in a minute."
+        )
+
+
+def test_a_conversation_on_a_model_that_only_answers_in_chat_says_where_to_ask() -> None:
+    from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
+
+    denied = AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
+    assert chats._described(denied) == (  # pyright: ignore[reportPrivateUsage]
+        "This agent's model can't answer here. Ask the agent in your team's chat instead."
+    )
+
+
 async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(world, turns) -> None:
     gemini = revision("gemini", "gemini.inline_reuse", "gemini-3.8-flash")
     world.current["admission"] = replace(world.current["admission"], backend_revision=gemini)

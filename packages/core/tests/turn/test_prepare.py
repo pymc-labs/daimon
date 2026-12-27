@@ -28,7 +28,6 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
 )
 from anthropic.types.beta.vaults import BetaManagedAgentsCredential
 from cryptography.fernet import Fernet
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import McpSettings
 from daimon.core.errors import TurnError
 from daimon.core.github_credentials import build_multifernet
@@ -58,6 +57,7 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn, bind_session
 from daimon.testing.builders import new_thread_session, plain_turn_deps
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -563,6 +563,7 @@ def test_prepared_turn_public_fields_exclude_recorder() -> None:
         "snapshot",
         "env_sha256",
         "model_input",
+        "space_binding",
         "observe_unbilled",
     }, "PreparedTurn must expose exactly the documented public fields"
     assert next(f for f in dataclasses.fields(PreparedTurn) if f.name == "runtime").default is None

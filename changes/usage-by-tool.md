@@ -1,0 +1,1 @@
+- **Admins can see which data tools are used.** `daimon usage tools` and the `get_tool_usage` tool count calls, people, outcomes and times per tool.

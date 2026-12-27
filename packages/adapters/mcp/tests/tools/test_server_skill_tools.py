@@ -484,7 +484,7 @@ async def test_every_server_skill_tool_answers_an_unserved_workspace_as_unconfig
         for name, tool in registered.items():
             if name in NODE_FREE_TOOLS:
                 continue
-            required = tool.inputSchema.get("required", [])
+            required = tool.input_schema.get("required", [])
             args = {field: "x" for field in required}
             with pytest.raises(ToolError) as refused:
                 await client.call_tool(name, args)

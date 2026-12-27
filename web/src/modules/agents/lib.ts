@@ -2,6 +2,9 @@
 import { channelLabel } from "@/lib/format"
 import type { Effect, Place, ToolRule } from "./types"
 
+/** The feature that says how an agent uses connections. */
+export const CONNECTIONS_KEY = "agent_connections"
+
 /** `label` is the chip; `count` follows a number in the draft bar; `fact` is the tooltip. */
 export const EFFECT: Record<Effect, { label: string; count: string; fact: string; cls: string }> = {
   live: { label: "Applies now", count: "apply now", fact: "From the next message", cls: "bg-success/10 text-success" },

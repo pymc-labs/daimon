@@ -150,8 +150,7 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
   and the answer lands in the card. A restart leaves the card at its last
   update.
 - **Approvals.** A write that needs approval posts its card in the DM, and
-  only the sender can answer. Slack and Teams DMs have no card, so such a write
-  is refused there. See [Approvals](approvals.md#approvals-in-direct-messages).
+  only the sender can answer. Slack and Teams DMs do the same. See [Approvals](approvals.md#approvals-in-direct-messages).
 - **Files.** Files the agent saves are attached to the answer, under Discord's
   10 MB DM limit. A larger file stays in the session with a notice.
 - **Cost line.** The answer ends with the usual summary line unless an admin

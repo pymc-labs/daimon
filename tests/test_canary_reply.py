@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import sys
+import urllib.error
+from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -115,6 +120,9 @@ class _Clock:
         self.now = 1000.0
 
     def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
         return self.now
 
     def sleep(self, seconds: float) -> None:
@@ -337,3 +345,266 @@ def test_the_staging_canary_checks_the_thread_again_after_the_outcome(
         assert expected in check.problem
     assert check.seconds == 5, "reading the settled thread does not add to answer latency"
     assert sleeps == ([5, settle_s] if read_outcomes else [5])
+
+
+def test_deploy_lookup_uses_observed_github_run_and_job_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_run = {
+        "id": 51392455098,
+        "status": "completed",
+        "updated_at": "2026-12-23T17:31:43Z",
+    }
+    observed_job = {
+        "name": "Deploy to GCP (staging) / Deploy to GCP (staging)",
+        "status": "completed",
+        "conclusion": "success",
+        "completed_at": "2026-12-23T17:31:42Z",
+    }
+    observed_dispatch = {
+        "id": 50101468024,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "updated_at": "2026-12-17T16:39:49Z",
+    }
+    clock = _Clock()
+    monkeypatch.setattr(
+        clock, "time", lambda: datetime.fromisoformat("2026-12-23T18:00:00Z").timestamp()
+    )
+    monkeypatch.setattr(canary, "time", clock)
+    ci = "workflows/ci.yml/runs?branch=main&event=push"
+    manual = "workflows/deploy.yml/runs?event=workflow_dispatch"
+    jobs = "runs/51392455098/jobs?filter=latest"
+    dispatch_jobs = "runs/50101468024/jobs?filter=latest"
+    pages: dict[str, dict[str, object]] = {}
+
+    class Response(io.BytesIO):
+        def __init__(self, path: str) -> None:
+            super().__init__(json.dumps(pages[path]).encode())
+            # Synthetic pagination on both endpoints. Only jobs may fetch page two.
+            self.headers = (
+                {"Link": '<page2>; rel="next"'}
+                if path == jobs or path.startswith("workflows/")
+                else {}
+            )
+
+    def urlopen(request: Any, *, timeout: float) -> Response:
+        assert request.get_header("Authorization") == "Bearer offline"
+        assert timeout == 10
+        path = request.full_url.removeprefix("https://api.github.com/repos/owner/repo/actions/")
+        if path.startswith("workflows/"):
+            assert path.endswith("&created=%3E%3D2026-12-22T18:00:00Z&per_page=100&page=1")
+            path = path.replace("&created=%3E%3D2026-12-22T18:00:00Z", "")
+        return Response(path.removesuffix("&per_page=100&page=1"))
+
+    monkeypatch.setattr(canary.urllib.request, "urlopen", urlopen)
+    deploys = canary.Deploys("owner/repo", "offline")
+    since = datetime.fromisoformat("2026-12-23T17:31:41Z").timestamp()
+    pages.update(
+        {
+            ci: {"workflow_runs": [observed_run]},
+            jobs: {"total_count": 101, "jobs": [{"name": "Tests"}] * 100},
+            jobs + "&per_page=100&page=2": {"total_count": 101, "jobs": [observed_job]},
+            manual: {"workflow_runs": [observed_dispatch]},
+            dispatch_jobs: {
+                "jobs": [{"name": "Deploy to GCP (production)", "status": "in_progress"}]
+            },
+        }
+    )
+    assert list(deploys.activity(since, 2000)) == [False]
+    assert list(deploys.activity(since + 1.5, 2000)) == []
+    pages[jobs + "&per_page=100&page=2"] = {
+        "jobs": [{**observed_job, "conclusion": "skipped"}],
+    }
+    assert list(deploys.activity(since, 2000)) == []
+
+    pages.update(
+        {
+            ci + "&status=in_progress": {
+                "workflow_runs": [{**observed_run, "status": "in_progress"}]
+            },
+            jobs + "&per_page=100&page=2": {"jobs": [{**observed_job, "status": "queued"}]},
+            manual + "&status=in_progress": {
+                "workflow_runs": [{**observed_dispatch, "status": "in_progress"}],
+            },
+        }
+    )
+    assert list(deploys.activity(None, 2000)) == []
+    pages[dispatch_jobs] = {"jobs": []}
+    assert list(deploys.activity(None, 2000)) == [True]
+    pages[dispatch_jobs] = {"jobs": [{"name": "Deploy to GCP (staging)", "status": "in_progress"}]}
+    assert list(deploys.activity(None, 2000)) == [True]
+
+
+@pytest.mark.parametrize("pre_wait", [40, 1800])
+def test_deploy_wait_shares_30_minutes_across_both_waits(
+    pre_wait: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    polls: list[float] = []
+
+    def activity(_since: float | None, _deadline: float) -> Iterator[bool]:
+        polls.append(clock.now)
+        if clock.now != 1000 + pre_wait:
+            yield True
+
+    monkeypatch.setattr(canary, "time", clock)
+    deploys = canary.Deploys("owner/repo", "offline")
+    monkeypatch.setattr(deploys, "activity", activity)
+    assert not deploys.wait()
+    assert polls == list(range(1000, min(1020 + pre_wait, 2800), 20))
+    clock.sleep(45)  # The check itself does not spend the deploy wait budget.
+    polls.clear()
+    assert deploys.wait(clock.now - 45)
+    assert polls == (list(range(1045 + pre_wait, 2845, 20)) or [2845])
+    assert clock.now == 2845
+
+
+@pytest.mark.parametrize("left", [0, 0.3, 9])
+def test_the_lookup_after_a_failed_check_has_ten_seconds(
+    left: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    given: list[float] = []
+
+    def activity(_since: float | None, deadline: float) -> Iterator[bool]:
+        given.append(deadline - clock.now)
+        yield False
+
+    monkeypatch.setattr(canary, "time", clock)
+    deploys = canary.Deploys("owner/repo", "offline")
+    deploys.remaining = left
+    monkeypatch.setattr(deploys, "activity", activity)
+    assert deploys.wait(clock.now)
+    assert given == [pytest.approx(10)]
+
+
+@pytest.mark.parametrize("finished", [False, True], ids=["running", "finished"])
+def test_deploy_lookup_timeout_at_the_budget_preserves_an_observed_overlap(
+    finished: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(canary, "time", clock)
+    monkeypatch.setattr(canary, "DEPLOY_WAIT_S", 25)
+
+    class Response(io.BytesIO):
+        headers: dict[str, str] = {}
+
+    def urlopen(request: Any, *, timeout: float) -> Response:
+        # Synthetic timing: the next request uses up the remaining budget.
+        if clock.now > 1000:
+            clock.sleep(timeout)
+            raise urllib.error.URLError(TimeoutError())
+        if "/workflows/" in request.full_url:
+            payload = {"workflow_runs": [{"id": 1, "status": "in_progress"}]}
+        else:
+            job = {"name": canary.STAGING_DEPLOY, "status": "in_progress"}
+            if finished:
+                job.update(
+                    status="completed", conclusion="success", completed_at="1970-01-01T00:16:40Z"
+                )
+                clock.sleep(25)
+            payload = {"jobs": [job]}
+        return Response(json.dumps(payload).encode())
+
+    monkeypatch.setattr(canary.urllib.request, "urlopen", urlopen)
+    deploys = canary.Deploys("owner/repo", "offline")
+    assert deploys.wait(999)
+    assert clock.now == 1025
+    assert deploys.available
+    assert "Warning:" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "attempts", "lookups", "warnings"),
+    [
+        ("healthy", 0, 1, 1, 0),
+        ("no-deploy", 1, 1, 2, 0),
+        ("recovered", 0, 2, 4, 0),
+        ("still-broken", 1, 2, 2, 0),
+        ("pre-rate-limit", 1, 1, 1, 1),
+        ("post-timeout", 1, 1, 2, 1),
+        ("wait-error", 1, 1, 3, 1),
+        ("force-fail", 1, 1, 0, 0),
+    ],
+)
+def test_deploys_only_supersede_the_first_failed_canary_after_a_successful_lookup(
+    scenario: str,
+    exit_code: int,
+    attempts: int,
+    lookups: int,
+    warnings: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock = _Clock()
+    questions: list[float] = []
+    queries: list[float | None] = []
+    logs: list[tuple[dict[str, Any], str]] = []
+
+    def activity(_self: Any, since: float | None, _deadline: float) -> Iterator[bool]:
+        queries.append(since)
+        if scenario == "pre-rate-limit":
+            raise urllib.error.HTTPError("", 429, "rate limited", {}, None)
+        if (scenario == "post-timeout" and since is not None) or (
+            scenario == "wait-error" and len(queries) == 3
+        ):
+            raise TimeoutError
+        if (scenario == "recovered" and len(queries) in (1, 3)) or (
+            scenario == "wait-error" and since is not None
+        ):
+            yield True
+        if scenario == "still-broken" and since is not None:
+            yield False
+
+    def run(checks: list[Any], limit: float, _wait_s: float, _read_outcomes: bool) -> None:
+        assert limit == (0 if scenario == "force-fail" else 180)
+        assert [check.backend for check in checks] == ["gemini", "openai"]
+        assert all(check.started is None for check in checks)
+        questions.append(clock.now)
+        for check in checks:
+            check.started = clock.now
+            check.ok = (
+                check.backend == "openai"
+                or scenario == "healthy"
+                or (scenario == "recovered" and len(questions) == 2)
+            )
+        clock.sleep(1)
+
+    def gcloud(*args: str) -> str:
+        logs.append((json.loads(args[3]), args[-1]))
+        return ""
+
+    argv = ["canary.py", "--no-outcomes", "--wait-for-deploys", "owner/repo"]
+    if scenario == "force-fail":
+        argv.append("--force-fail")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(canary, "time", clock)
+    monkeypatch.setattr(canary, "PROJECT", "offline")
+    monkeypatch.setattr(canary, "DAIMON_BOT", "bot")
+    monkeypatch.setattr(canary, "CHANNELS", {"gemini": "1", "openai": "2"})
+    monkeypatch.setenv("GITHUB_TOKEN", "offline")
+    monkeypatch.setattr(canary.Deploys, "activity", activity)
+    monkeypatch.setattr(canary, "run", run)
+    monkeypatch.setattr(canary, "gcloud", gcloud)
+
+    assert canary.main() == exit_code
+    assert len(questions) == attempts
+    assert len(queries) == lookups
+    if scenario == "recovered":
+        assert questions == [1020, 1041]
+        assert queries == [None, None, 1020, None]
+    shown = capsys.readouterr()
+    assert shown.err.count("Warning:") == warnings
+    assert [json.loads(line) for line in shown.out.splitlines()] == [payload for payload, _ in logs]
+    assert len(logs) == 2 * attempts
+    if attempts == 2:
+        assert all(
+            payload["superseded_by_deploy"] and level == "--severity=INFO"
+            for payload, level in logs[:2]
+        )
+    assert all("superseded_by_deploy" not in payload for payload, _ in logs[-2:])
+    assert logs[-2][1] == ("--severity=ERROR" if exit_code else "--severity=INFO")

@@ -55,6 +55,7 @@ from mux.contracts.resources import (
 )
 from mux.contracts.usage import UsageObservation
 from mux.drivers.anthropic import AnthropicManagedAgents
+from mux.drivers.gemini.transport import EnvironmentListing
 from mux.errors import ExtensionVersionError, ProviderError, UnsupportedCapability
 from mux.profiles import PROFILES
 
@@ -515,8 +516,11 @@ class GeminiWire:
     async def cancel(self, interaction_id: str) -> dict[str, Any]:
         return self.saved[interaction_id]
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        raise Reached(f"snapshot {environment_id}")
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        raise Reached(f"files of {environment_id}")
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        raise Reached(f"files of {environment_id}")
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None

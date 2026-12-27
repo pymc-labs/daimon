@@ -59,4 +59,5 @@ def proof_values(
         "finished_at": None,
         "unconfirmed_at": None,
         "receipt": None,
+        "allowed_by": None,
     }

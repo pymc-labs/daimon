@@ -47,7 +47,7 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import get_source_channel
 from daimon.core.stores.domain import ChannelBudgetRow
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.turn_origins import get_active_origin
+from daimon.core.stores.turn_origins import get_active_origin, get_session_origin
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -196,7 +196,8 @@ async def origin_spend(
     The channel is the turn's parent channel. A DM counts toward the channel it was
     started from, and an agent key minted in a channel toward that channel. Both are
     None without a live origin of this caller and responder, or in an older DM, so the
-    call is simply not attributed; tools that need a channel use `require_turn_origin`
+    call is simply not attributed; one that names no origin counts as its session's running
+    turn, which a model often leaves out; tools that need a channel use `require_turn_origin`
     instead, which explains the refusal. The agent is the origin's responder, unknown
     for a key bound to a channel since a key names its agent by a derived id only.
 
@@ -207,26 +208,36 @@ async def origin_spend(
     if bound is not None:
         return OriginSpend(channel_id=bound)
     if (
-        not origin_context_id
-        or auth.platform not in (*_PLATFORMS, _WEB)
+        auth.platform not in (*_PLATFORMS, _WEB)
         or auth.chat_session_id is None
+        or not (origin_context_id or auth.chat_agent_id)
     ):
         return OriginSpend()
     try:
-        origin_id = uuid.UUID(origin_context_id)
+        origin_id = uuid.UUID(origin_context_id) if origin_context_id else None
     except ValueError:
         return OriginSpend()
     async with sessionmaker() as session:
         origin = None
         for platform in dict.fromkeys((cast(str, auth.platform), _WEB)):
-            origin = await get_active_origin(
-                session,
-                origin_id=origin_id,
-                tenant_id=auth.tenant_id,
-                account_id=auth.account_id,
-                platform=platform,
-                now=datetime.now(UTC),
-            )
+            if origin_id is None:
+                origin = await get_session_origin(
+                    session,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.requester_account_id or auth.account_id,
+                    platform=platform,
+                    chat_session_id=auth.chat_session_id,
+                    now=datetime.now(UTC),
+                )
+            else:
+                origin = await get_active_origin(
+                    session,
+                    origin_id=origin_id,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.account_id,
+                    platform=platform,
+                    now=datetime.now(UTC),
+                )
             if origin is not None:
                 break
         # A chat turn's credential names its agent as chat_agent_id (`require_turn_origin`).

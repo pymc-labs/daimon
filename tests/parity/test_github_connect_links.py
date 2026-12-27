@@ -1,7 +1,7 @@
 """Rule contract: every Connect GitHub link opens on the root `connect_root` picks.
 
 With the web app on, the links in the web panel, the chat tool, `/github connect`,
-the CLI, request delivery and the pending resume all open its pages; without it,
+the CLI and request delivery all open its pages; without it,
 the MCP host's. A builder that reads its own root drifts, so this walks every
 production module for a `/oauth/github/connect/` link and fails unless an
 enclosing function calls `connect_root` or the builder is listed below with why.

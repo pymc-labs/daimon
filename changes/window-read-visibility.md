@@ -1,0 +1,1 @@
+- **Chat windows respect room visibility.** A workflow reading a Discord window leaves out sealed thread names and forwarded text, and fails if a requested room cannot be read.

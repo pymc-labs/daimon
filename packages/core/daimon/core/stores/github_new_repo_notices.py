@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, time, timedelta
 from typing import cast
 
-from daimon.core._models import GitHubNewRepoNotice, Tenant, TenantGitHubRepo
+from daimon.core._models import GitHubNewRepoNotice, TenantGitHubRepo
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -34,24 +34,6 @@ class NewRepoNoticeGroup(BaseModel):
     @property
     def repo_names(self) -> tuple[str, ...]:
         return tuple(notice.repo_full_name for notice in self.notices)
-
-
-async def pending_notice_tenants(session: AsyncSession, *, platform: str) -> tuple[uuid.UUID, ...]:
-    today = datetime.combine(datetime.now(UTC).date(), time.min, tzinfo=UTC)
-    rows = await session.scalars(
-        select(GitHubNewRepoNotice.tenant_id)
-        .join(Tenant, Tenant.id == GitHubNewRepoNotice.tenant_id)
-        .where(
-            Tenant.platform == platform,
-            Tenant.archived_at.is_(None),
-            GitHubNewRepoNotice.delivered_at.is_(None),
-            GitHubNewRepoNotice.dismissed_at.is_(None),
-            GitHubNewRepoNotice.queued_at < today,
-        )
-        .distinct()
-        .limit(50)
-    )
-    return tuple(rows)
 
 
 async def notices_for_day(

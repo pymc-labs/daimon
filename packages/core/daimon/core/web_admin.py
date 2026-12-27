@@ -236,15 +236,11 @@ async def person_for_email(
     if not _EMAIL.fullmatch(address):
         raise WebAdminError("Enter an email address.", status=422)
     await web_invites.lock_visitor_invites_by(db, tenant_id=tenant_id, account_id=sharer)
-    found = [
-        p
-        for p in await web_people.list_people(db, tenant_id=tenant_id, search=address)
-        if (p.email or "").lower() == address
-    ]
-    if found:
-        if found[0].status != "active":
+    found = await web_people.get_person_by_email(db, tenant_id=tenant_id, email=address)
+    if found is not None:
+        if found.status != "active":
             raise WebAdminError("This person can't be added.", status=422)
-        return found[0], False
+        return found, False
     if per_day is not None:
         made = await web_invites.count_visitor_invites_by(
             db, tenant_id=tenant_id, account_id=sharer, since=now - timedelta(days=1)

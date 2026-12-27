@@ -280,6 +280,7 @@ _KEPT_NAME_COLUMNS = {
     ("agent_tool_rule_history", "after_agent_name"): "history keeps the name it recorded",
     ("security_audit_events", "agent_name"): "audit keeps the name it recorded",
     ("web_audit", "target"): "audit keeps the name it recorded",
+    ("connection_moves", "agent_name"): "its agent is found by its id, the name is for its notices",
     ("neutral_skill_versions", "agent_name"): "the neutral catalog is immutable",
     ("credential_requests", "target"): "a credential's target, not an agent",
     ("session_preparations", "target_fingerprint"): "a hash, not a name",

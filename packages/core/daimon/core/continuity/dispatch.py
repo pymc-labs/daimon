@@ -44,7 +44,7 @@ from daimon.core.continuity.wakes import (
     start_wake,
 )
 from daimon.core.errors import DaimonError, WatchFeatureUnreadable
-from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
+from daimon.core.stores.domain import ChatPlatform, ContinuationReason, TaskContinuationRow
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.errors import (
     AdmissionDenied,
@@ -54,6 +54,7 @@ from daimon.core.turn.errors import (
 )
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.protection import protection_state
+from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -124,6 +125,7 @@ async def dispatch_pending_continuations(
     settle_before_notice: bool = True,
     run_decision: RunDecision | None = None,
     notify_missing_seed: bool = True,
+    only: ContinuationReason | None = None,
 ) -> None:
     """Claim and settle every continuation or due wake this thread may run now, oldest first.
 
@@ -133,8 +135,8 @@ async def dispatch_pending_continuations(
     and settles `skip_target_changed`; an admission denial settles
     `admission_denied:<reason>`; a busy thread releases the row (claim
     refunded) for the next turn tail or, for a wake, a later poll; a
-    `DaimonError`, `anthropic.APIError` or one of `dispatch_errors` settles
-    `dispatch_failed`. Provider guard denials release the claim for retry;
+    `DaimonError`, `MuxError`, `anthropic.APIError` or one of `dispatch_errors`
+    settles `dispatch_failed`. Provider guard denials release the claim for retry;
     they never mean that a target is missing. Each wake resolves its own guard
     outside the originating turn's provider context, under the same thread lock.
 
@@ -142,6 +144,7 @@ async def dispatch_pending_continuations(
     checks. Discord runs the full decision; Slack and Teams run its seed.
     Teams settles before notices; Discord and Slack settle after them.
     The clock is read afresh at each queue transition.
+    With `only`, the thread's other rows are left as they are.
     Worker completion uses the injected host decision, never the legacy agent
     lookup or human-message supersession rule. An absent/unready decision defers
     the existing row; it cannot authorize a turn by falling back to that lookup.
@@ -196,6 +199,8 @@ async def dispatch_pending_continuations(
         now=now(),
     )
     for row in rows:
+        if only is not None and row.reason != only:
+            continue
         async with (
             independent_wake_provider_context(),
             guard_selfhosted_channel(
@@ -340,7 +345,7 @@ async def dispatch_pending_continuations(
                 # Nothing ran: the same row goes back to pending with its claim refunded.
                 retry_at = busy_retry_at(row, now=now(), not_before=busy.retry_after)
                 await release_wake(sessionmaker, claim, retry_at=retry_at)
-            except (DaimonError, anthropic_pkg.APIError, *dispatch_errors) as exc:
+            except (DaimonError, MuxError, anthropic_pkg.APIError, *dispatch_errors) as exc:
                 log.warning(
                     "continuation.dispatch_failed",
                     row_id=str(row.id),

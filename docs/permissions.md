@@ -11,7 +11,7 @@ Who owns what is on
 | Field | Value | Meaning |
 | --- | --- | --- |
 | `readers` | `any` | any turn, from anywhere (platform permissions still apply) |
-| | `inside` | only turns inside the channel |
+| | `inside` | Daimon repeats it only inside the channel, and in a Discord private chat to a person who can open it |
 | | `own` | only the channel's own agents, inside it |
 | `writers` | `any` | any agent answers and posts |
 | | `own` | only the channel's own agents answer and post |
@@ -24,8 +24,9 @@ readers rule keeps that input inside.
 
 A rule sits on a channel or a Discord category, and a thread follows both. A
 category only takes `writers: none`. Chat and the Permissions screens set
-channel rules only. The operator can keep one Slack or Discord thread to turns
-inside it with `daimon channels rule set --thread <id> --readers inside`. A
+channel rules only. The operator can set
+`readers: inside` on one Slack or Discord thread with
+`daimon channels rule set --thread <id> --readers inside`. A
 thread takes the strictest of its own, its channel's and its category's rule.
 
 On Discord, a direct @mention in a `writers: none` channel gets a lock
@@ -39,7 +40,7 @@ reaction and a DM naming the rule, so "not allowed here" does not look like
 | --- | --- | --- | --- |
 | Turns start | yes | own agents only | no |
 | Agents that answer and post | any | own | none |
-| Read from outside (channel, sessions, history) | no | no | yes |
+| Read from outside (channel, copied history) | your own Discord DM chat only, if you can open it | no | yes |
 | Sessions read and continued by | turns inside | own agents inside | anyone allowed |
 | Memory writable | no | own agents only | yes |
 | Content kept inside | no | yes | no |
@@ -93,26 +94,22 @@ MCP tool on one agent:
 daimon agents tool-rules --help
 ```
 
-The MCP tool `set_agent_tool_rule` does the same. The key is exactly
-`server/tool`, bound to the agent and the server URL attached under that name.
-A server name never contains `/`, and attaching one is refused.
-Changing either makes the rule stop matching. Only a person can edit rules: an
-agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Use [Tool safety](https://pymc-labs.github.io/daimon/features/) and enable
-[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules).
-Tool safety defaults on. Agent rules default off.
+Only human admins can edit rules, and each edit is audited. The
+`set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
+agent and server URL. Renaming the server or changing its URL breaks the match. Enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
+to use agent rules. Tool safety defaults on. Agent rules default off; a connection's
+`ask` and `deny` always count.
 
-- **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all.
+- **Scope.** Channel rules cover the channel and its threads. `deny` beats
+  `ask`, which beats `allow`. The operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
   [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
-  shows **Always allow**. A current admin, who may be someone other than the
-  requester, can press it to save an agent-wide `allow` for chat. A non-admin's
-  click leaves the card pending.
+  shows **Always allow**. Any current admin can press it to save an agent-wide
+  `allow` for chat. A non-admin's click leaves the card pending.
 
 Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
 newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
@@ -139,6 +136,16 @@ even where the rule does not name the channel.
 > `deny` rules always apply. With the `host_call_gate` feature off, an OpenAI or
 > Gemini turn whose agent has an `ask` rule is refused, and the operator log
 > records `turn.backend_unsupported`.
+
+### Rooms pinned to a Space
+
+The room's agent pin chooses who answers in a fresh thread. The Space
+controls access. `deny` and `ask` rules follow the agent until a Space holds
+them. The agent's room set, a Space for its pinned rooms, keeps its keys and rules.
+
+When moving a room out of that set, unpin the agent, apply, and pin it again
+even if apply is refused. The default agent can answer while the pin is unset.
+[Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
 
 ## Approval overrides
 
@@ -212,8 +219,9 @@ MCP checks admin or owner status on every request. Demotion or removal stops
 the key on the next request. Leaving the server alone doesn't revoke access.
 An admin must remove ownership. Running sessions keep their one-hour credential.
 
-**Details → Coding keys** lists live keys. Owners can view and revoke their own.
-Admins can manage all of them. Copy the token at creation. It's shown once.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own;
+admins manage all. Copy each token when shown; it appears once.
+Archiving an agent or channel copy revokes its keys.
 
 After a [workspace move](operations.md#move-to-another-anthropic-workspace),
 MCP uses `workspace_move_map` to recognize keys issued before the agent was

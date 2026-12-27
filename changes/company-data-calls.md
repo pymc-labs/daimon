@@ -1,0 +1,1 @@
+- **Calls to company data are counted.** Daimon keeps one row for each call to a signed company-data server for 90 days: who called which tool, from where, how it ended and how long it took. Arguments and answers are never stored. Set `DAIMON_RETENTION__COMPANY_DATA_CALLS_DAYS` to keep rows for a different time.

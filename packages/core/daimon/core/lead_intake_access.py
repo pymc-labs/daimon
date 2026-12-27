@@ -23,10 +23,9 @@ from typing import TYPE_CHECKING, Final, Protocol
 from uuid import UUID
 
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
+from daimon.core.authz import Action, AgentRef, Place, Subject, authorize, unresolved_reader
 from daimon.core.lead_intake import IntakeConfig, IntakeRecord, authorize_intake_actor
 from daimon.core.membership import Membership
-from daimon.core.permissions import any_own_readers
 
 if TYPE_CHECKING:
     from daimon.core.lead_intake_service import IntakeAccess
@@ -193,7 +192,7 @@ async def authorize_lead_read(
         )
     except PermissionError as exc:
         raise LeadReadDenied(str(exc)) from None
-    if any_own_readers(reader.policy) and reader.agent.present and not reader.agent.resolved:
+    if unresolved_reader(reader.policy, reader.agent):
         raise LeadReadDenied("lead_read_agent_unresolved")
     parent = await native.channel(target.channel_id)
     if parent is None or not parent.is_text or parent.guild_id != target.guild_id:

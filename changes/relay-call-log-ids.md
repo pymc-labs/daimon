@@ -1,0 +1,1 @@
+- **Relayed calls name their tool and agent in the log.** `mcp_identity.request_relayed`, and `mcp_identity.relay_failed` for an upstream server error, carry `tool` and `agent_id`. Unattended calls also carry `routine_id`, `workflow_run_id` or `watch_id`. Listings record no tool name, and arguments are never logged.

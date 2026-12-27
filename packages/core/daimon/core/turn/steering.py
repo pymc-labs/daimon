@@ -258,4 +258,9 @@ async def took(key: str) -> bool:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
         _unsettled.pop(key, None)
+    return take_processed(key)
+
+
+def take_processed(key: str) -> bool:
+    """Consume an already confirmed receipt without another backend call."""
     return _taken.pop(key, False) is None

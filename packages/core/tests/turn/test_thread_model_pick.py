@@ -237,5 +237,5 @@ async def test_a_claude_pick_is_kept_at_once_too(switching):
 
 def test_a_typed_word_names_its_catalog_value():
     """A typed family name maps to its catalog value; a catalog value is kept."""
-    assert pick_value(" Sonnet ") == "anthropic:claude-sonnet-5-5", "the family's value"
+    assert pick_value(" Sonnet ") == "anthropic:claude-sonnet-5-6", "the family's value"
     assert pick_value(LUNA) == LUNA, "a value stays"

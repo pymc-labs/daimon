@@ -12,11 +12,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 from daimon.core._models import Tenant, ThreadSession
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import github_issued_tokens
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-INDEX = "ix_github_issued_tokens_live_session"
+INDEXES = (
+    "ix_github_issued_tokens_live_session",
+    "ix_github_issued_tokens_live_expiry",
+    "ix_github_issued_tokens_due",
+)
 SESSIONS = 200
 REVOKED = 20_000
 
@@ -69,6 +74,24 @@ async def _seed(db_session: AsyncSession) -> None:
             thread_id="thread-1",
             ma_session_id="sesn_1",
             status="live",
+            effective_config=SessionSnapshot(
+                # Exercise the token-backed agent fallback in the ID query.
+                ma_agent_id="",
+                model_id="test-model",
+                system_sha256=None,
+                skills_sha256="skills",
+                environment_id="env-test",
+                github_mode="app",
+                repo_url=None,
+                repo_branch=None,
+                memory_store_id=None,
+                vault_id=None,
+                tools_sha256="tools",
+                mcp_servers_sha256="servers",
+                env_sha256=None,
+                agent_version=1,
+                agent_name="Test agent",
+            ).model_dump(mode="json"),
         )
     )
     await db_session.flush()
@@ -97,6 +120,12 @@ async def _explain_store_reads(db_session: AsyncSession) -> dict[str, list[str]]
             github_issued_tokens.select_abandoned_pending_tokens(db_session, now=now)
         ),
         "list_live_app_sessions": lambda: github_issued_tokens.list_live_app_sessions(db_session),
+        "list_live_app_sessions_refresh": lambda: github_issued_tokens.list_live_app_sessions(
+            db_session, refresh_at=now
+        ),
+        "list_live_app_session_ids": lambda: github_issued_tokens.list_live_app_session_ids(
+            db_session
+        ),
         "select_stale_tokens": lambda: github_issued_tokens.select_stale_tokens(
             db_session, now=now, include_live_version_bumps=True
         ),
@@ -126,10 +155,11 @@ async def test_live_token_reads_use_the_partial_index(db_session: AsyncSession) 
     with_index = await _explain_store_reads(db_session)
     for name, scans in with_index.items():
         assert "Seq Scan" not in scans, (name, scans)
-        assert any(scan.endswith(f" on {INDEX}") for scan in scans), (name, scans)
+        assert any(scan.split(" on ")[-1] in INDEXES for scan in scans), (name, scans)
 
-    # Control: without the index the same reads scan the whole table.
-    await db_session.execute(text(f"DROP INDEX {INDEX}"))
+    # Control: without the indexes the same reads scan the whole table.
+    for index in INDEXES:
+        await db_session.execute(text(f"DROP INDEX {index}"))
     without_index = await _explain_store_reads(db_session)
     for name, scans in without_index.items():
         assert "Seq Scan" in scans, (name, scans)

@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
+FIRE_ERROR_WRITE_TIMEOUT_S = 1.0
+
 # Fires that did not run on purpose, or that a shutdown stopped before their agent received
 # anything (their slot goes back): logged as `routine.fire_skipped` (info), never as a failure.
 BENIGN_FIRE_REASONS = frozenset(
@@ -47,7 +49,7 @@ async def record_fire_error(
         )
 
     try:
-        async with asyncio.timeout(1), sm() as s, s.begin():
+        async with asyncio.timeout(FIRE_ERROR_WRITE_TIMEOUT_S), sm() as s, s.begin():
             told = await store.fail(s, error=msg, reason=reason)
     except asyncio.CancelledError:
         report()

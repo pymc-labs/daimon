@@ -158,6 +158,27 @@ async def test_an_approval_outlives_a_restart_and_its_call_runs_once(
     assert resume != json.loads(str(starts[0]["bridge"]))["resume"], "under a name nobody types"
 
 
+async def test_an_approval_outlives_its_container_before_the_first_checkpoint(
+    tmp_path, monkeypatch
+):
+    """The pool makes room by removing a conversation's container and keeps its volume."""
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "single")
+    monkeypatch.setenv("HARNESS_CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    action_id = await park(tmp_path, monkeypatch)
+    saved = [path.suffix for path in (tmp_path / "checkpoints").rglob("*") if path.is_file()]
+    assert ".json" in saved and ".zst" not in saved, "only the turn's claim is saved"
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("Done"), SETTLED])
+        body = {"action_id": action_id, "decision": "allow"}
+        response = await client.post(
+            "/v0/turns/turn-1/actions", params={"session_id": "session-1"}, json=body
+        )
+        assert response.json() == {"accepted": True}
+        events = await ended(client)
+    assert of(events, "turn_ended") == [{"outcome": "completed"}] and written(tmp_path)
+
+
 async def test_a_resumed_call_runs_the_arguments_the_bridge_sent(tmp_path, monkeypatch):
     raw = {**CALL, "arguments": {"path": "a.txt", "content": "raw"}}
     action_id = await park(tmp_path, monkeypatch, call=raw, sent=CALL["arguments"])

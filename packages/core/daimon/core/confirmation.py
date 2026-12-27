@@ -48,6 +48,7 @@ from daimon.core.server_skills.gate import may_run
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
     PUBLISH_TOOLS,
@@ -55,6 +56,7 @@ from daimon.core.tool_safety import (
     ROUTINE_APPROVABLE_TOOLS,
     WATCH_APPROVAL_TOOLS,
     WATCH_CONFIRMED_TOOLS,
+    PagePublishDecision,
     ToolCall,
     microsoft_send_tools,
 )
@@ -78,6 +80,9 @@ __all__ = [
     "ConfirmationPrompt",
     "ToolRuleCardReference",
     "ServerSkillUpdateCard",
+    "ConnectionCard",
+    "exact_json",
+    "card_words",
     "PendingConfirmations",
     "no_confirmation_surface",
     "prompt_for_tool_call",
@@ -152,6 +157,8 @@ class ConfirmationPrompt(BaseModel):
     requester_platform_user_id: str
     requester_display_name: str | None = None
     expires_at: datetime
+    # The lines above Details already say what a decision needs, so the web app folds Details.
+    fold_details: bool = Field(default=False, exclude_if=lambda value: not value)
     # Opt-in only: legacy prompts and their rendered cards stay unchanged.
     admin: bool = Field(default=False, exclude_if=lambda value: not value)
     configuration: ConfigurationReference | None = Field(
@@ -164,7 +171,8 @@ class ConfirmationPrompt(BaseModel):
     visible_lines: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     lead_intake_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # A publish that may leave a lasting public link (a report, any notebook
-    # upload, a file in a notebook): never answered for a test bot.
+    # upload, a file in a notebook) or opens a page beyond the team: never
+    # answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
@@ -246,26 +254,189 @@ def _update_lines(update: ServerSkillUpdateCard) -> tuple[str, ...]:
     return tuple(lines)
 
 
+@dataclass(frozen=True)
+class ConnectionCard:
+    """What a card about connections says of Daimon's own facts, read from the database and
+    never from the call: `title` asks, `note` says all that the press sets off or whose access
+    is used, `denied` is the answered card's line. `values` is for a call whose own values
+    matter too: they are added when the card is made."""
+
+    title: str
+    note: str
+    denied: str
+    values: bool = False
+
+
+#: The most a change's values may take on its card, as `exact_json` writes them. They fit both
+#: one Discord message and Details even where every character is escaped.
+CHANGE_VALUES_LIMIT: Final[int] = 3300
+_CHANGE_LINES: Final[int] = 4
+_CHANGE_LINE_WIDTH: Final[int] = 200
+_SENSITIVE_WORDS: Final[tuple[str, ...]] = ("token", "secret", "password")
+
+
+def card_words(value: object, *, limit: int) -> str:
+    """A value a person or a model wrote, as one short plain line where nothing in it works and
+    a character nobody would see is written out."""
+    line = _BREAKS.sub(" ", str(value)).strip(" ")
+    shown = (_code(ch) if _hidden(line, at) else ch for at, ch in enumerate(line))
+    text = _inert(_short("".join(shown), limit=limit))
+    # A leading mark (`#`, `>`, `-`) would start a heading, a quote or a list.
+    return text if not text or text[0].isalnum() else f"\u200b{text}"
+
+
+def _inert(text: str) -> str:
+    """`text` with no link, mention or Discord tag that works: an invisible space breaks each."""
+    return re.sub(r"(?<=:)(?=//)|(?<=[<@])", "\u200b", text)
+
+
+def exact_json(value: object, *, indent: int | None = 2) -> str:
+    """`value` as JSON a person can check: a character they could not see is written out."""
+    text = json.dumps(value, indent=indent, ensure_ascii=False, default=str)
+    return "".join(ch if ch == "\n" or is_plain(ch) else _code(ch) for ch in text)
+
+
+def _code(char: str) -> str:
+    return json.dumps(char)[1:-1]
+
+
+def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
+    """A change's first plain values, one line each. What is left out is said, and Details
+    holds all of it."""
+    lines: list[str] = []
+    cut = False
+    for key, value in arguments.items():
+        hidden = any(word in key.lower() for word in _SENSITIVE_WORDS)
+        if hidden or not isinstance(value, str | int | float) or len(lines) == _CHANGE_LINES:
+            cut = True
+            continue
+        label = key.replace("_", " ")
+        shown = card_words(value, limit=_CHANGE_LINE_WIDTH)
+        cut = cut or shown != card_words(value, limit=CHANGE_VALUES_LIMIT)
+        lines.append(f"{card_words(label[:1].upper() + label[1:], limit=40)}: {shown}")
+    return (*lines, *(("See Details for the rest.",) if cut else ()))
+
+
 def _short(value: object, *, limit: int = 80) -> str:
     text = str(value)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_PLAN_ON_CARD = 700
+
+#: Title, refusal and consequence of the cards whose detail is a plan the tool made.
+_SKILL_PLAN_CARDS = {
+    "sync_skills": ("Import skills from GitHub", "Skills not imported", ""),
+    "resync_agent_skills": (
+        "Refresh an agent's skills from GitHub",
+        "Skills not refreshed",
+        "The agent's skills are replaced by what its repos hold now.",
+    ),
+    "save_agent_skill_files": (
+        "Save a change to an agent's skill",
+        "Skill not changed",
+        "The agent follows the new text from its next reply.",
+    ),
+    "save_library_skill_files": (
+        "Save a change to a shared skill",
+        "Skill not changed",
+        "Every agent that has this skill follows the new text.",
+    ),
+}
+
+
+def _plan_on_card(plan: object) -> str:
+    """The plan as the card shows it. It opens with its own totals, so a cut loses only names."""
+    text = _one_line(plan or "")
+    if not text:
+        return "No plan came with this call, so approving it changes nothing."
+    if len(text) <= _PLAN_ON_CARD:
+        return text
+    shown = text[:_PLAN_ON_CARD].rsplit(" ", 1)[0]
+    return f"{shown} ... The full list is in the agent's message above."
+
+
+def _skill_plan_parts(
+    tool_name: str, data: Mapping[str, object]
+) -> tuple[str, str, str, tuple[str, ...]]:
+    """What the card of a skill change says: its question, its refusal, what follows, and the
+    lines of detail. The one place the Claude card and the OpenAI and Gemini card both read."""
+    action, denied_action, consequence = _SKILL_PLAN_CARDS[tool_name]
+    agent = _one_line(data.get("agent_name") or "", limit=64)
+    source: tuple[str, ...] = ()
+    if tool_name == "sync_skills":
+        consequence = (
+            f"These skills become text {agent} follows."
+            if agent
+            else "These skills join the shared skill library."
+        )
+        source = (
+            f"Repo: {_one_line(data.get('url') or '', limit=200)}",
+            f"Branch: {_one_line(data.get('branch') or 'main', limit=100)}",
+            f"Folder: {_one_line(data.get('path') or '', limit=200) or 'top of the repo'}",
+            f"Agent: {agent or 'none, library only'}",
+        )
+    return (
+        action,
+        denied_action,
+        consequence,
+        (
+            *source,
+            f"What it does: {_plan_on_card(data.get('preview'))}",
+        ),
+    )
+
+
+def skill_plan_card(tool_name: str, data: Mapping[str, object]) -> ConnectionCard:
+    """The same card for a host that posts it (OpenAI, Gemini): a title and plain words, never
+    the call's values, which for a skill's files can be far longer than a card holds."""
+    action, denied, consequence, lines = _skill_plan_parts(tool_name, data)
+    return ConnectionCard(
+        title=f"{action}?",
+        note="\n".join((*lines, *((consequence,) if consequence else ()))),
+        denied=denied,
+    )
+
+
+#: The tools whose card is a plan the tool wrote.
+SKILL_PLAN_TOOLS: Final = frozenset(_SKILL_PLAN_CARDS)
 
 
 def is_control_or_format(char: str) -> bool:
     return unicodedata.category(char) in {"Cc", "Cf"}
 
 
-def _plain(text: str) -> str:
-    """`text` without control, invisible (such as direction override) or line-break characters."""
-    return "".join(
-        ch
-        for ch in text
-        if not is_control_or_format(ch) and unicodedata.category(ch) not in {"Zl", "Zp"}
+#: What draws nothing and is no control, format or space character: the rest of Unicode's
+#: default-ignorable ones, and letters that are blank.
+_BLANK: Final[re.Pattern[str]] = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+#: A run of these is one space on a card's line.
+_BREAKS: Final[re.Pattern[str]] = re.compile("[ \t\n\r\v\f\x85\u2028\u2029]+")
+#: Asks for the emoji form of the symbol before it.
+_EMOJI_FORM: Final = "\ufe0f"
+
+
+def _hidden(text: str, at: int) -> bool:
+    """Whether nobody would see the character at `at`, or would take it for a plain space."""
+    char = text[at]
+    if char == _EMOJI_FORM and at and unicodedata.category(text[at - 1])[0] == "S":
+        return _hidden(text, at - 1)
+    return (
+        is_control_or_format(char)
+        or (char != " " and unicodedata.category(char)[0] == "Z")
+        or _BLANK.match(char) is not None
     )
 
 
+def _plain(text: str) -> str:
+    """`text` without the characters nobody would see (such as a direction override)."""
+    return "".join(ch for at, ch in enumerate(text) if not _hidden(text, at))
+
+
 def is_plain(text: str) -> bool:
-    """Whether `text` holds no control, invisible or line-break characters."""
+    """Whether every character of `text` can be seen, or is a plain space."""
     return _plain(text) == text
 
 
@@ -549,11 +720,14 @@ def prompt_for_tool_call(
     timeout: timedelta = CONFIRMATION_TIMEOUT,
     trusted_servers: frozenset[str] = frozenset({DAIMON_SERVER_NAME}),
     server_skill_update: ServerSkillUpdateCard | None = None,
+    connection_card: ConnectionCard | None = None,
+    page_publish: PagePublishDecision | None = None,
 ) -> ConfirmationPrompt:
     """The card for one gated write, with short product-facing details.
 
     `server_skill_update` is what `approve_server_skill_update` shows, read from the
-    mirror; without it that call gets the generic card."""
+    mirror; without it that call gets the generic card. `connection_card` is the same for
+    `CONNECTION_CARD_TOOLS`, which get no card at all without it."""
     own_server = call.server_name in trusted_servers
     publishing = call.tool_name in PUBLISH_TOOLS and own_server
     data = call.input
@@ -569,6 +743,21 @@ def prompt_for_tool_call(
     denied_action: str
     consequence: str | None = None
     detail_lines: tuple[str, ...]
+    if call.tool_name == "artifact_publish" and own_server and page_publish is not None:
+        from daimon.core.tool_titles import DAIMON_TOOL_TITLES
+
+        page_name = _one_line(page_publish.title, limit=80)
+        audience = _one_line(page_publish.audience)
+        return ConfirmationPrompt(
+            title=f"{DAIMON_TOOL_TITLES['artifact_publish']}?",
+            action="Publish page",
+            denied_action="Page not published",
+            consequence=f"Page: {page_name}\nWho can open it: {audience}",
+            detail_lines=(f"Page: {page_name}", f"Who can open it: {audience}"),
+            requester_platform_user_id=requester_platform_user_id,
+            expires_at=now + timeout,
+            lasting_public_link=page_publish.beyond_team,
+        )
     if call.tool_name in {"request_provider_allowlist"} and own_server:
         reference = ConfigurationReference.model_validate(
             {
@@ -783,6 +972,11 @@ def prompt_for_tool_call(
             f"Agent: {_short(agent)}",
             f"Source: {source_label}",
         )
+    elif call.tool_name in _SKILL_PLAN_CARDS and own_server:
+        skill_card = skill_plan_card(call.tool_name, data)
+        title, denied_action = skill_card.title, skill_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = skill_card.note, (skill_card.note,)
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server
@@ -797,6 +991,20 @@ def prompt_for_tool_call(
             ("Its files and allowed tools change for every agent that uses it.", *lines)
         )
         detail_lines = (f"Skill: {skill}", *lines)
+    elif call.tool_name in CONNECTION_CARD_TOOLS and own_server:
+        if connection_card is None:
+            raise ValueError("a card about connections needs what Daimon knows of them")
+        title, denied_action = connection_card.title, connection_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = connection_card.note, (connection_card.note,)
+        if connection_card.values:
+            sent = cast("Mapping[str, object]", data.get("arguments") or {})
+            consequence = "\n".join((connection_card.note, *_change_lines(sent)))
+            detail_lines = (
+                connection_card.note,
+                f"Tool: {_inert(exact_json(data.get('tool')))}",
+                f"Values: {_inert(exact_json(sent))}",
+            )
     elif call.tool_name == "create_watch" and own_server:
         action = "Create watch"
         title = "Create this watch?"
@@ -847,6 +1055,7 @@ def prompt_for_tool_call(
         detail_lines=detail_lines,
         requester_platform_user_id=requester_platform_user_id,
         expires_at=now + timeout,
+        fold_details=call.tool_name in CONNECTION_CARD_TOOLS and own_server,
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,

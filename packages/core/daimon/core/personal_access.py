@@ -87,7 +87,9 @@ from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from daimon.core.stores.spaces import named_space_id, room_set_id, workspace_space_id
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon_door import (
+    CardWrite,
     Document,
+    FileGrantWrite,
     History,
     JsonValue,
     Person,
@@ -120,6 +122,9 @@ class PersonalEvidenceRequest:
     tool: str | None
     arguments: dict[str, object] | None
     live: LiveGuild
+    callers: frozenset[str] | None = None
+    """The agent that calls through a connection; none where the person's own app does. None is a
+    call of the old tools, which the declaration's agents limit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +186,7 @@ class PreparedPersonalEvidence:
     tool: str | None
     arguments: dict[str, object] | None
     live: LiveGuild
+    callers: frozenset[str] | None
 
     @property
     def registration(self) -> PersonalRegistration:
@@ -200,6 +206,7 @@ class PreparedPersonalEvidence:
 
 
 _SERVER_NAME: TypeAdapter[SignedServerName] = TypeAdapter(SignedServerName)
+_READ = Read()
 _DATA_ERRORS = (
     TypeError,
     ValueError,
@@ -266,8 +273,6 @@ def _settings_inputs(
         if (
             type(declaration) is not DoorServer
             or type(door) is not DoorSettings
-            or type(cast(object, declaration.agents)) is not tuple
-            or not all(_name(name) for name in declaration.agents)
             or type(cast(object, declaration.workspaces)) is not frozenset
             or type(cast(object, declaration.channel_scoped)) is not bool
             or type(cast(object, door.personal_claims)) is not bool
@@ -510,6 +515,7 @@ def prepare_personal_evidence(
         request.tool,
         arguments,
         request.live,
+        request.callers,
     )
 
 
@@ -538,11 +544,21 @@ def personal_read_document(
     return _checked_document(evidence.scope)
 
 
+def personal_write_document(
+    evidence: ConfirmedPersonalScope, approved: CardWrite | FileGrantWrite
+) -> Document | PersonalEvidenceRefusal:
+    """The same person, place and Spaces as a read, for one approved write."""
+    if type(cast(object, evidence)) is not ConfirmedPersonalScope:
+        raise TypeError("confirmed personal evidence required")
+    return _checked_document(evidence.scope, approved)
+
+
 def _checked_document(
     scope: PersonalScope,
+    operation: Read | CardWrite | FileGrantWrite = _READ,
 ) -> Document | PersonalEvidenceRefusal:
     try:
-        document = _build_document(scope)
+        document = _build_document(scope, operation)
         encoded = document_text(document).encode("utf-8")
         decoded = read_document(encoded.decode("utf-8"))
         if document_text(decoded).encode("utf-8") != encoded:
@@ -560,7 +576,9 @@ def _checked_document(
         return "invalid"
 
 
-def _build_document(scope: PersonalScope) -> Document:
+def _build_document(
+    scope: PersonalScope, operation: Read | CardWrite | FileGrantWrite = _READ
+) -> Document:
     if not scope.spaces:
         raise ValueError("personal member attachment required")
     if type(scope.policy_rev) is not int or scope.policy_rev < 0:
@@ -569,7 +587,7 @@ def _build_document(scope: PersonalScope) -> Document:
     return Document(
         scope.registration.registration.name,
         PersonalCaller(scope.person),
-        Read(),
+        operation,
         Placed(
             kind="private",
             room=None,
@@ -580,7 +598,7 @@ def _build_document(scope: PersonalScope) -> Document:
             all_readers_internal=False,
             reader_emails=None,
             own=None,
-            private_coverage="checked",
+            private_coverage="checked" if isinstance(operation, Read) else None,
         ),
     )
 
@@ -1042,13 +1060,34 @@ def private_history(
     raw_parents = {
         prefix + c.id: prefix + c.parent_id for c in raw.channels if c.parent_id is not None
     }
+
+    # The facts must hold for the bot at all; a room it cannot read is left out with its
+    # threads, and the rest of the history stays.
+    def bot_reads(*rooms: str) -> bool:
+        return certified_bot_can_read(
+            bot,
+            raw=raw,
+            checked_at=checked_at,
+            history=PlacementHistory(rooms, (), ()),
+            parent_id=None,
+        )
+
+    if not bot_reads():
+        return "unavailable"
+    unread: set[str] = (
+        set()
+        if bot_reads(*history.rooms)
+        else {room for room in history.rooms if not bot_reads(room)}
+    )
+    shut = tuple(t for t in history.open_threads if raw_parents.get(t) in unread)
+    history = PlacementHistory(
+        tuple(room for room in history.rooms if room not in unread),
+        tuple(sorted(history.closed_threads + shut)),
+        tuple(t for t in history.open_threads if t not in shut),
+    )
     parents = tuple(sorted((thread, raw_parents[thread]) for thread in history.open_threads))
     if any(parent not in history.rooms for _, parent in parents):
         return "invalid"
-    if not certified_bot_can_read(
-        bot, raw=raw, checked_at=checked_at, history=history, parent_id=None
-    ):
-        return "unavailable"
     return History(history.rooms, history.closed_threads, history.open_threads, "closed"), parents
 
 
@@ -1203,6 +1242,7 @@ async def calculate_personal_evidence(
             safety=prepared.safety,
             tool=prepared.tool,
             arguments=prepared.arguments,
+            callers=prepared.callers,
         )
         if tools is None:
             return "membership"
@@ -1211,7 +1251,7 @@ async def calculate_personal_evidence(
             known.add(prepared.tool)
         if (
             type(tools) is not PersonalTools
-            or not tools.agents
+            or not (tools.agents or prepared.callers == frozenset())
             or type(cast(object, tools.agents)) is not tuple
             or any(not _name(agent) for agent in tools.agents)
             or tuple(sorted(set(tools.agents))) != tools.agents

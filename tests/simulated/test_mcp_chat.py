@@ -51,9 +51,7 @@ async def test_ask_answers_through_the_agent_and_meters_it(
             subject=Subject(is_admin=True, platform_user_id=str(person.account_id)),
             surface=Surface.WEB,
         )
-        edit = AgentEditDeps(
-            w.anthropic, w.sessions, public_url=str(mcp.public_url), door_names=frozenset()
-        )
+        edit = AgentEditDeps(w.anthropic, w.sessions, public_url=str(mcp.public_url), settings=None)
         key = await mint_coding_key(  # the web app's "Create coding key"
             edit,
             actor=actor,

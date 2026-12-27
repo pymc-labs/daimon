@@ -1,0 +1,60 @@
+{
+  "description": [
+    "Change how a connection's skills are handled or where it works, or pause or resume",
+    "it. What its tools may do is set with review_connection. The person confirms on a",
+    "card."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "outside": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Admin only, and only when they ask for it: whether it also works in rooms that people from outside read. Everyone here must have it."
+      },
+      "paused": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "True stops all use; false resumes."
+      },
+      "skills": {
+        "anyOf": [
+          {
+            "enum": [
+              "review",
+              "free"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "review (new skills wait) or free. Admin only."
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

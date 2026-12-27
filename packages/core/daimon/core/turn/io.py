@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 from uuid import uuid4
 
 import anthropic
@@ -77,6 +77,14 @@ class TurnIO(Protocol):
     ) -> list[BetaManagedAgentsSessionEvent]: ...
     async def interrupt(self, *, timeout_s: float) -> StopObservation | None: ...
     async def archive(self) -> None: ...
+
+
+@runtime_checkable
+class WaitsForRoom(Protocol):
+    """An IO whose session may have given its place to others while the reply waited on an
+    approval: awaited before a decision is sent, so a full pool delays it, never loses it."""
+
+    async def wait_for_room(self) -> None: ...
 
 
 class TurnConnectionLost(Exception):

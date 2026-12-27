@@ -60,6 +60,7 @@ from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine, statements
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.stored_rows import mark_flow_completed
 from daimon_door import read_document
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -109,6 +110,7 @@ SESSION = "session-example"
 SECRET = "example key used only in offline tests"
 ROOM_KEY = "discord:700000000000000001:720000000000000001"
 THREAD_KEY = "discord:700000000000000001:720000000000000004"
+SMALL_KEY = "discord:700000000000000001:720000000000000002"
 AGENT_PATH = "/v1/agents/agent_example"
 SESSION_PATH = "/v1/sessions/session-example"
 
@@ -356,6 +358,9 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 account=account,
             )
             if private:
+                from daimon.core.stores.direct_messages import set_dm_enabled
+
+                await set_dm_enabled(db, tenant_id=tenant.id, enabled=True)
                 db.add(
                     DirectMessageConversation(
                         platform="discord",
@@ -1080,7 +1085,7 @@ async def test_read_compares_the_original_mapping_after_provider_retrieval(
 async def test_read_rechecks_ordinary_connections_and_operator_permission(api, read_setup, case):
     from daimon.core._models import AgentMcpCredential, ConnectorToken
     from daimon.core.stores.credential_requests import create_credential_request
-    from daimon.core.stores.mcp_oauth_flows import consume_flow, create_flow, mark_flow_completed
+    from daimon.core.stores.mcp_oauth_flows import consume_flow, create_flow
 
     setup = read_setup
     dispatch = await _dispatch(setup, api)
@@ -1645,60 +1650,163 @@ async def test_live_discord_denial_requires_status_and_code(api, read_setup, sta
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("agents", [["reader", "another"], ["another"]], ids=["added", "removed"])
-async def test_an_open_session_follows_the_live_agent_list(api, read_setup, agents):
-    """Another agent changes nothing for this one; its own removal ends its reads at once."""
-    setup = read_setup
-    settings = setup.request["settings"]
-    (server,) = settings.mcp_identity.doors
-    settings = Settings.model_validate(
-        settings.model_dump()
-        | {"mcp_identity": {"servers": [server.model_dump() | {"agents": agents}]}}
-    )
-    (registration,) = eligible_door_registrations(settings)
-    if "reader" in agents:
-        dispatch = await _dispatch(setup, api, settings=settings, registration=registration)
-        assert dispatch.phase == "dispatch"
-    else:
-        await _refused(setup, api, "access", settings=settings, registration=registration)
-
-
 DECLARATION_SKEW = {
     "add-agent": "agents",
-    "remove-agent": "agents",
+    "remove-agent": "agents",  # ignored: this agent keeps its access
     "add-tool": "door.tools",
+    "remove-tool": "door.tools",
     "card-words": "door.cards",
     "undo-mark": "door.cannot_undo",
     "upstream-url": "url",
     "issuer": "issuer",
 }
 
-# Fields outside the skew matrix either define the binding, are forbidden by
-# DoorServer validation, or control a separate capability rather than this call.
 REFUSED_SKEW_FIELDS = {
-    "name",
-    "auth",
-    "audience",
-    "workspaces",
-    "channel_scoped",
-    "requester_meta",
-    "wake_tools",
-    "agent_chat_requester",
+    "name": {"name": "other", "audience": "other"},
+    "workspaces": {"workspaces": ["slack:other"]},
+    "channel_scoped": {"channel_scoped": True},
+}
+INVALID_SKEW_FIELDS = {
+    "auth": {"auth": "bearer", "issuer": "", "audience": ""},
+    "audience": {"audience": "other"},
+    "requester_meta": {"requester_meta": True},
+    "wake_tools": {"wake_tools": ["read"], "requester_meta": True},
+    "agent_chat_requester": {"agent_chat_requester": True, "requester_meta": True},
+    "connection": {"connection": True},
+    "answers_per_person": {"answers_per_person": False},
+}
+READ_COMPATIBLE_FIELDS = {
     "ca_certificate",
     "door.erasure",
+    "door.from_apps",
     "door.personal_claims",
     "door.private_answers",
+    "door.titles",
 }
 
 
 def test_declaration_skew_accounts_for_every_field():
-    tested = set(DECLARATION_SKEW.values())
-    assert tested.isdisjoint(REFUSED_SKEW_FIELDS)
-    fields = tested | REFUSED_SKEW_FIELDS
+    groups = [
+        set(DECLARATION_SKEW.values()),
+        set(REFUSED_SKEW_FIELDS),
+        set(INVALID_SKEW_FIELDS),
+        READ_COMPATIBLE_FIELDS,
+    ]
+    fields = set.union(*groups)
+    assert len(fields) == sum(map(len, groups))
     assert {field.partition(".")[0] for field in fields} == DoorServer.model_fields.keys()
     assert {
         field.removeprefix("door.") for field in fields if field.startswith("door.")
     } == DoorSettings.model_fields.keys()
+
+
+@pytest.mark.parametrize("field", INVALID_SKEW_FIELDS)
+def test_invalid_skew_is_rejected_by_declaration_validation(field):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="invalid door"):
+        McpIdentitySettings(
+            servers=[
+                {
+                    "name": "tools",
+                    "audience": "tools",
+                    "issuer": "example",
+                    "url": "https://receiver.example/mcp",
+                    "agents": ["reader"],
+                    "workspaces": [f"discord:{GUILD}"],
+                    "channel_scoped": False,
+                    "door": {"tools": [["read", "read"]]},
+                }
+                | INVALID_SKEW_FIELDS[field]
+            ]
+        )
+
+
+def changed_declaration(settings, **updates):
+    (server,) = settings.mcp_identity.doors
+    return settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(
+                servers=[server.model_dump(mode="json") | updates],
+                signing_key=settings.mcp_identity.signing_key,
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("field", REFUSED_SKEW_FIELDS)
+async def test_room_read_refuses_binding_skew(api, read_setup, field):
+    settings = changed_declaration(read_setup.request["settings"], **REFUSED_SKEW_FIELDS[field])
+    candidates = eligible_door_registrations(settings)
+    registration = next(
+        (item for item in candidates if item.name == "tools"), read_setup.request["registration"]
+    )
+    await _refused(read_setup, api, "access", settings=settings, registration=registration)
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("field", sorted(READ_COMPATIBLE_FIELDS))
+async def test_room_read_survives_other_declaration_changes(api, read_setup, field):
+    settings = read_setup.request["settings"]
+    (server,) = settings.mcp_identity.doors
+    if field == "ca_certificate":
+        from .test_erasure_fanout import _public_ca
+
+        ca, _ = _public_ca()
+        settings = changed_declaration(settings, ca_certificate=ca)
+    else:
+        value = {
+            "door.from_apps": {"revise": "everyday"},
+            "door.titles": {"read": "Read a record"},
+        }.get(field, True)
+        door = server.door.model_dump(mode="json") | {field.removeprefix("door."): value}
+        settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    assert (
+        await _dispatch(read_setup, api, settings=settings, registration=registration)
+    ).tool == "read"
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("case", ["first", "middle", "reordered", "write-becomes-read"])
+async def test_room_read_uses_the_installed_tools_still_declared(api, read_setup, case):
+    settings = read_setup.request["settings"]
+    (server,) = settings.mcp_identity.doors
+    door = server.door.model_dump(mode="json")
+    removed = None
+    if case == "reordered":
+        door["tools"].reverse()
+    elif case == "write-becomes-read":
+        door["tools"][-1] = ["revise", "read"]
+        door["cards"].pop("revise")
+    else:
+        removed, _ = door["tools"].pop(0 if case == "first" else 1)
+    settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    options = {"settings": settings, "registration": registration}
+    if removed is not None:
+        await _refused(read_setup, api, "access", tool_name=removed, **options)
+    survivor = {"first": "summary", "write-becomes-read": "revise"}.get(case, "read")
+    assert (await _dispatch(read_setup, api, tool_name=survivor, **options)).tool == survivor
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+async def test_rolling_back_an_added_tool_keeps_the_same_thread_working(api, read_setup):
+    original = read_setup.request["settings"]
+    expanded = skewed_declaration(original, "add-tool")
+    (registration,) = eligible_door_registrations(expanded)
+    options = {"settings": expanded, "registration": registration}
+    first = await _dispatch(read_setup, api)
+    assert (await _dispatch(read_setup, api, **options)).tool == "read"
+    # The relay can roll back while the provider still advertises the expanded toolset.
+    configs = read_setup.effective["agent"]["tools"][0]["configs"]
+    configs.append(configs[0] | {"name": "extra"})
+    assert (await _dispatch(read_setup, api, tool_name="extra", **options)).tool == "extra"
+    await _refused(read_setup, api, "access", tool_name="extra")
+    last = await _dispatch(read_setup, api)
+    assert last.tool == first.tool == "read"
+    assert last.pin.execution.slot == first.pin.execution.slot
 
 
 def skewed_declaration(settings, case):
@@ -1710,6 +1818,8 @@ def skewed_declaration(settings, case):
         data["agents"] = ["another"]
     elif case == "add-tool":
         data["door"]["tools"].append(["extra", "read"])
+    elif case == "remove-tool":
+        data["door"]["tools"].remove(["summary", "read"])
     elif case == "card-words":
         data["door"]["cards"]["revise"]["question"] = "Save this edit?"
     elif case == "undo-mark":
@@ -1740,10 +1850,7 @@ def skewed_read(setup, case):
 @pytest.mark.parametrize("case", DECLARATION_SKEW)
 async def test_room_read_follows_the_live_declaration(api, read_setup, case):
     options = skewed_read(read_setup, case)
-    if case == "remove-agent":
-        await _refused(read_setup, api, "access", **options)
-    else:
-        assert (await _dispatch(read_setup, api, **options)).phase == "dispatch"
+    assert (await _dispatch(read_setup, api, **options)).phase == "dispatch"
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
@@ -1753,11 +1860,8 @@ async def test_private_read_follows_the_live_declaration(api, read_setup, case, 
 
     monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
     options = skewed_read(read_setup, case)
-    if case == "remove-agent":
-        await _refused(read_setup, api, "access", **options)
-    else:
-        dispatch = await _dispatch(read_setup, api, **options)
-        assert dispatch.tool == "read" and dispatch.document.place.kind == "private"
+    dispatch = await _dispatch(read_setup, api, **options)
+    assert dispatch.tool == "read" and dispatch.document.place.kind == "private"
 
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
@@ -1794,11 +1898,8 @@ async def test_room_routine_read_follows_the_live_declaration(api, read_setup, c
     credential = replace(setup.issued.credential, routine_execution=(routine.id, execution))
     options = skewed_read(setup, case) | {"token": credential}
     setup.queue(agent_only=True)
-    if case == "remove-agent":
-        await _refused(setup, api, "access", **options)
-    else:
-        dispatch = await setup.read(api, **options)
-        assert dispatch.tool == "read" and dispatch.document.place.room == GENERAL
+    dispatch = await setup.read(api, **options)
+    assert dispatch.tool == "read" and dispatch.document.place.room == GENERAL
 
 
 @pytest.mark.parametrize("denied", [False, True], ids=["readiness-budget", "already-denied"])
@@ -2552,3 +2653,29 @@ async def test_live_discord_rate_limit_is_kept_for_its_server_only(read_setup, m
     assert result.raw.guild_id == str(other.guild_id)
     now += 30
     assert isinstance(await discord.observe(ready_by=now + 10), LiveGuild)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("stored", "read"),
+    [
+        ({"channel_rules": {"720000000000000002": {"readers": "inside"}}}, True),
+        ({"channel_rules": {"720000000000000002": {"readers": "own", "writers": "own"}}}, False),
+        ({}, True),
+    ],
+    ids=["limited-by-hand", "own", "pinned"],
+)
+async def test_a_private_chats_copied_history_reads_a_pinned_room_and_one_limited_by_hand_but_not_an_own_room(
+    api, read_setup, stored, read, monkeypatch
+):
+    """The person can open both rooms now, and both are pinned to a Space: the room limited by
+    hand and the one pinned alone come into the copy, the room kept to its own agents not."""
+    from daimon.core import door_routine
+
+    from .test_signed_evidence import _stored_change
+
+    monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
+    await _stored_change(read_setup.room, **stored)
+    dispatch = await _dispatch(read_setup, api)
+    assert dispatch.document.place.kind == "private"
+    assert (SMALL_KEY in dispatch.document.place.history.rooms) is read

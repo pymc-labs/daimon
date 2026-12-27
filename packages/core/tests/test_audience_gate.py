@@ -222,6 +222,59 @@ async def test_mode_off_reads_no_fact_and_posts(world: _World) -> None:
     assert (world.mode_reads, world.fact_reads) == (1, 0)
 
 
+@pytest.mark.parametrize("final_space", ["south", ""])
+async def test_a_changed_space_stops_the_answer_before_a_post(
+    world: _World, final_space: str
+) -> None:
+    current = "north"
+    checks = 0
+
+    async def space() -> str:
+        nonlocal checks
+        checks += 1
+        return current
+
+    check = audience_output_check(
+        _Sessions(),  # type: ignore[arg-type]
+        tenant_id=TENANT, platform="discord", channel_id="room-1", thread_id=None,
+        hold=None, agent="helper", space_binding="north", space_check=space,
+    )  # fmt: skip
+    assert check is not None
+    gate = OutputGate()
+    gate.set_output_authorization(OutputAuthorization(check))
+    send = AsyncMock(return_value="sent")
+    world.facts["room-1"] = OPEN
+    await gate.guarded_output(send)()
+    current = None  # The room's Space facts are temporarily stale.
+    await gate.guarded_output(send)()
+    current = "north"
+    await gate.guarded_output(send)()
+    current = final_space
+    with pytest.raises(AdmissionDenied) as denied:
+        await gate.guarded_output(send)()
+    assert denied.value.detail == "room_access_changed"
+    assert send.await_count == 3
+    assert checks == 4, "one Space lookup per write, including the stale fact"
+
+
+async def test_an_outside_reader_keeps_the_outside_reader_stop_when_space_also_changes(
+    world: _World,
+) -> None:
+    async def space() -> str:
+        return ""
+
+    check = audience_output_check(
+        _Sessions(),  # type: ignore[arg-type]
+        tenant_id=TENANT, platform="discord", channel_id="room-1", thread_id=None,
+        hold=None, agent="helper", space_binding="north", space_check=space,
+    )  # fmt: skip
+    assert check is not None
+    world.facts["room-1"] = CONTAINED
+    with pytest.raises(AdmissionDenied) as denied:
+        await check()
+    assert denied.value.detail == "audience_contained"
+
+
 async def test_an_outsider_added_between_the_internal_read_and_the_post_blocks_the_post(
     world: _World,
 ) -> None:
@@ -911,8 +964,13 @@ RAW_AUDIENCE_READS: dict[str, tuple[int, str]] = {
         "Admission waits first, in the same function (`wait_for_usable_facts` with the turn's "
         "shared budget, its typing callback and its timing marks).",
     ),
+    "packages/core/daimon/core/dm_access.py::private_turn_hold_refusal": (
+        1,
+        "Reauthorization waits with its turn budget. Approval reads once under its locks "
+        "and refuses when source facts are unknown.",
+    ),
     "packages/core/daimon/core/turn/admission.py::_tightened_hold": (
-        2,
+        1,
         "`reauthorize` waits first with what is left of the turn's shared budget.",
     ),
     "packages/core/daimon/core/signed_room.py::_room_in_one_snapshot": (

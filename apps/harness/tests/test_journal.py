@@ -114,9 +114,11 @@ def test_unsettled_lists_each_estimated_loss_not_billed_since_with_its_model(
         journal.close()
 
 
+@pytest.mark.parametrize("unusable", [False, True])
 def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once(
-    tmp_path: Path,
+    tmp_path: Path, unusable: bool
 ) -> None:
+    """Or, for an unusable record, the estimate naming no generation: nothing asks again."""
     journal = Journal(tmp_path)
     request = TurnRequest.model_validate(turn())
     usage: dict[str, JsonValue] = {
@@ -129,6 +131,8 @@ def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once
         "generation_id": "gen-1",
     }
     estimate, record = {**usage, "estimated": True}, {**usage, "output_tokens": 2}
+    if unusable:
+        record = {**estimate, "generation_id": None}
     try:
         journal.claim(request)
         journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})
@@ -143,6 +147,39 @@ def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once
         for again in (record, estimate):
             with pytest.raises(ConflictError, match="already ended"):
                 journal.append(request, "usage", again)
+    finally:
+        journal.close()
+
+
+def test_a_settled_cost_held_back_by_a_failed_reservation_is_kept(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    record: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+        "generation_id": "gen-1",
+    }
+    estimate = {**record, "estimated": True}
+
+    def unavailable(session_id: str, high_water: int) -> None:
+        raise OSError("sequence store unavailable")
+
+    try:
+        journal.claim(request)
+        journal.append(request, "usage", estimate)
+        journal.append(request, "turn_ended", {"outcome": "completed"})
+        journal.reserve = unavailable
+        with pytest.raises(HarnessError, match="reservation"):
+            journal.append(request, "usage", record)
+        journal.reserve = None
+        with pytest.raises(ConflictError, match="already ended"):  # the held one goes first
+            journal.append(request, "usage", record)
+        found = [e.data for e in journal.events(request.session_id) if e.type == "usage"]
+        assert found == [estimate, record]
     finally:
         journal.close()
 

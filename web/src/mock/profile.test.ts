@@ -69,7 +69,7 @@ it("binds the place, person and ID to the same mock preview", async () => {
     body: JSON.stringify({ confirm: other.display_name, account_id: other.account_id }),
   })
   expect(deleted.status).toBe(200)
-  expect(await deleted.json()).toEqual({ ok: true, receiver_cleanup_queued: false })
+  expect(await deleted.json()).toEqual({ ok: true, receiver_cleanup_queued: false, warnings: [] })
 
   session.signOut()
   expect((await fetch(url)).status).toBe(401)

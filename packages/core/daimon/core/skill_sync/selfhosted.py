@@ -15,7 +15,7 @@ from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.mux_backend import resource_scope
-from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
+from daimon.core.skills.ingest import SkillIngestError, bundle_from_stored, bundle_from_upload
 from daimon.core.skills.selfhosted import SelfHostedSkillHost, stored_version
 from daimon.core.stores.domain import UserSkillRow
 from mux.contracts.ids import SkillRef
@@ -75,9 +75,14 @@ class SelfHostedSkillSync:
         self, existing: UserSkillRow | None, *, name: str, zip_bytes: bytes
     ) -> tuple[str, str, bool]:
         """Keep the skill's bytes as its next version: (skill id, version, whether new)."""
-        bundle = bundle_from_upload(zip_bytes, filename="SKILL.zip")
         skill_id = (
             existing.anthropic_id if existing is not None and await self.holds(existing) else None
+        )
+        # A skill held already keeps its name, whatever the rule for a new one.
+        bundle = (
+            bundle_from_upload(zip_bytes, filename="SKILL.zip")
+            if skill_id is None
+            else bundle_from_stored(zip_bytes)
         )
         await self._refuse_mount_clash(bundle.preview.name, skill_id)
         if skill_id is None:

@@ -1,6 +1,6 @@
 """What a bind does to a caller's session when their configuration moved.
 
-Every test drives the real `prepare_session_for_turn` against real Postgres and
+Integration tests drive the real `prepare_session_for_turn` against real Postgres and
 the stateful MA sessions fake, with `turn.prepare`'s own primitives injected —
 the same wiring `bind_session` builds. Nothing is stubbed at a seam daimon owns.
 """
@@ -19,7 +19,7 @@ from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -80,13 +80,14 @@ from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     get_thread_session_by_id,
     mark_turn_active,
+    mark_workspace_fresh_start,
     record_session_seals,
     set_pending_unsaved_work,
     update_mutable_fingerprint,
 )
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy, has_confirmation_gate
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.carry_over import adoption_predecessor
+from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
@@ -94,9 +95,9 @@ from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
     PreparedTurn,
-    ReceiverOffer,
     bind_recorder,
     create_fresh_session,
+    room_space_for_turn,
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_sweep import settle_stamped_session
@@ -482,9 +483,17 @@ async def _prepare(
     thread_id: str = "thread-1",
     transfer: Any = None,
     now: datetime = _NOW,
-    receiver_offer: ReceiverOffer | None = None,
+    space_binding: str | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
-    return await prepare_session_for_turn(
+    if space_binding is not None:
+        from daimon.core.session_preparation import (
+            _prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        prepare = _prepare_session_for_turn_locked
+    else:
+        prepare = prepare_session_for_turn
+    return await prepare(
         deps,
         admission,
         ops=_OPS,
@@ -496,7 +505,7 @@ async def _prepare(
         reuse_existing=True,
         transfer=transfer,
         now=lambda: now,
-        receiver_offer=receiver_offer,
+        **({"space_binding": space_binding} if space_binding is not None else {}),
     )
 
 
@@ -1435,24 +1444,39 @@ async def test_an_in_place_change_is_deferred_while_a_turn_is_running(
         await mark_turn_active(session, id=row.id, active_turn_message_id="msg-in-flight", now=_NOW)
     before = len(transport.calls)
 
-    deferred = await _prepare(deps, admission, tenant=tenant, account=account)
+    from daimon.core.session_preparation import (
+        _prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    deferred = await _prepare_session_for_turn_locked(
+        deps,
+        admission,
+        ops=_OPS,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="user-1",
+        thread_id="thread-1",
+        session_account_id=account.id,
+        reuse_existing=True,
+        now=lambda: _NOW,
+        space_binding="north",
+    )
 
     assert isinstance(deferred, PreparationDeferred), (
         "swapping a running session's .env is a race we have no reason to run"
     )
     assert deferred.pending_reasons == ("env_file",)
     assert deferred.prepared.ma_session_id == first.ma_session_id, "the turn runs as it is"
+    assert deferred.prepared.space_binding == "north", "the output stop uses this turn's known room"
     assert deferred.prepared.continuity.pending == ("env_file",), (
         "the deferral must be visible on the prepared turn, for the adapter to say so"
     )
     assert transport.calls[before:] == [], "a deferred change touches MA not at all"
 
 
-@pytest.mark.parametrize("reason", ["model", "mcp_servers"])
 async def test_a_replacement_is_deferred_while_a_turn_is_running(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
-    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1467,25 +1491,19 @@ async def test_a_replacement_is_deferred_while_a_turn_is_running(
     async with db_session_factory() as session, session.begin():
         await mark_turn_active(session, id=row.id, active_turn_message_id="msg-in-flight", now=_NOW)
 
-    moved = _agent(model_id="claude-opus-5") if reason == "model" else _agent()
+    moved = _agent(model_id="claude-opus-5")
     _register(transport.state, moved)
-    offer = (
-        AsyncMock(return_value=(("tools", "digest", "servers"),))
-        if reason == "mcp_servers"
-        else None
-    )
     deferred = await _prepare(
         deps,
         _admission(account=account, agent=moved),
         tenant=tenant,
         account=account,
-        receiver_offer=offer,
     )
 
     assert isinstance(deferred, PreparationDeferred), (
         "a replacement must never interrupt work already in flight"
     )
-    assert deferred.pending_reasons == (reason,)
+    assert deferred.pending_reasons == ("model",)
     assert deferred.prepared.ma_session_id == first.ma_session_id, (
         "a change that keeps the same responder still runs on the caller's own session"
     )
@@ -1500,10 +1518,9 @@ async def test_a_replacement_is_deferred_while_a_turn_is_running(
         _admission(account=account, agent=moved),
         tenant=tenant,
         account=account,
-        receiver_offer=offer,
     )
     assert isinstance(successor, PreparedTurn)
-    assert not successor.reused and successor.continuity.applied == (reason,)
+    assert not successor.reused and successor.continuity.applied == ("model",)
 
 
 async def test_a_model_change_replaces_the_session_and_bills_the_new_model(
@@ -1648,7 +1665,19 @@ async def test_identity_features_keep_a_live_session_and_apply_on_new(
     assert again.ma_session_id == fresh.ma_session_id, "the frozen values read as current"
 
 
+@pytest.mark.parametrize("space_change", [False, True])
+@pytest.mark.parametrize(
+    ("workspace", "hold"),
+    [
+        pytest.param(False, None, id="new"),
+        pytest.param(True, None, id="workspace"),
+        pytest.param(True, TurnHold("discord", "room", client=False), id="held-workspace"),
+    ],
+)
 async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
+    workspace: bool,
+    hold: TurnHold | None,
+    space_change: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1657,14 +1686,29 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     await db_session.commit()
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
+    admission = replace(_admission(account=account), hold=hold)
 
-    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    first = await _prepare(
+        deps,
+        admission,
+        tenant=tenant,
+        account=account,
+        space_binding="north" if space_change else None,
+    )
     assert isinstance(first, PreparedTurn)
+    assert _mounted_stores(transport, first)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
     async with db_session_factory() as session, session.begin():
-        await request_fresh_start(session, id=old_row.id, at=_NOW)
+        if workspace:
+            assert (
+                await mark_workspace_fresh_start(
+                    session, tenant_id=tenant.id, at=_NOW, dry_run=False
+                )
+                == 1
+            )
+        else:
+            await request_fresh_start(session, id=old_row.id, at=_NOW)
 
     transfers: list[str] = []
 
@@ -1672,25 +1716,46 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
         transfers.append(old_session_id)
         raise AssertionError("a fresh start must carry nothing")
 
-    second = await _prepare(deps, admission, tenant=tenant, account=account, transfer=_transfer)
+    current = _with_features(admission, **_NO_MEMORY) if workspace else admission
+    second = await _prepare(
+        deps,
+        current,
+        tenant=tenant,
+        account=account,
+        transfer=_transfer,
+        space_binding="south" if space_change else None,
+    )
 
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "starting over means a new session"
+    if workspace:
+        assert not _mounted_stores(transport, second), "no store or its instructions"
+    again = await _prepare(deps, current, tenant=tenant, account=account, transfer=_transfer)
+    assert isinstance(again, PreparedTurn)
+    assert again.reused and again.ma_session_id == second.ma_session_id
+    assert transport.creates == 2
     assert transfers == [], "nothing is carried into a session the caller asked to be empty"
     retired = await get_thread_session_by_id(db_session, id=old_row.id)
     assert retired is not None
     assert retired.status == "retired", "a fresh start retires the old row, it is not superseded"
     assert retired.fresh_start_requested_at is None, "the request is cleared once honoured"
     assert second.continuity.applied == (), "a fresh start is not a configuration change"
+    assert second.continuity.crossed_space is space_change
 
 
-async def _released_openai(store: MemoryStateStore, slot: Slot, *, at: datetime) -> None:
+async def _released_openai(
+    store: MemoryStateStore, slot: Slot, *, at: datetime, space_binding: str | None = None
+) -> None:
     old = ProviderBinding(
         id=f"binding-{slot.thread.thread_id}",
         thread=slot.thread,
         provider="openai",
         profile="openai.persistent_workspace",
-        native_refs={"session": f"openai-{slot.thread.thread_id}", "account_scope": "scope-1"},
+        native_refs={
+            "session": f"openai-{slot.thread.thread_id}",
+            "account_scope": "scope-1",
+            **({"space_binding": space_binding} if space_binding is not None else {}),
+        },
         generation=1,
         config_revision=1,
         legacy_account_id=slot.account_id,
@@ -1711,11 +1776,13 @@ def _carry_finder(
         thread_id=slot.thread.thread_id,
         session_account_id=account.id,
         reuse_existing=True,
+        space_binding=None,
         now=lambda: datetime.now(UTC) + timedelta(hours=1),
     )
 
-    async def find() -> Any:
-        found = await adoption_predecessor(cast(Any, request), store, slot)
+    async def find(space_binding: str | None) -> Any:
+        request.space_binding = space_binding
+        found = await thread_predecessor(cast(Any, request), store, slot)
         if found is None:
             return None
 
@@ -1724,7 +1791,7 @@ def _carry_finder(
                 state="replaced", user_prefix=f"carried {found.native_refs['session']}"
             )
 
-        return seed
+        return seed, found.native_refs.get("space_binding")
 
     return find
 
@@ -1789,6 +1856,62 @@ async def test_a_move_back_to_claude_carries_the_earlier_provider_on_both_create
     assert isinstance(back, PreparedTurn), back
     assert back.ma_session_id != earlier.ma_session_id, "the fresh start makes a new session"
     assert back.continuity.user_prefix == "carried openai-t-2", "fresh start carried nothing"
+
+
+@pytest.mark.parametrize("older_claude", [False, True])
+async def test_claude_successor_keeps_the_predecessors_space_when_room_facts_are_unknown(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    older_claude: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    deps = _deps(db_session_factory, _Transport())
+    admission = _admission(account=account)
+    store = MemoryStateStore()
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="c")
+    slot = Slot(thread=ThreadRef(channel=channel, thread_id="t-stale"), account_id="a")
+    if older_claude:
+        from daimon.core.stores.thread_sessions import record_snapshot
+
+        earlier = await _prepare(
+            deps, admission, tenant=tenant, account=account, thread_id="t-stale"
+        )
+        assert isinstance(earlier, PreparedTurn) and earlier.snapshot is not None
+        async with db_session_factory.begin() as session:
+            await record_snapshot(
+                session,
+                id=earlier.mapping_id,
+                snapshot=earlier.snapshot.model_copy(update={"space_binding": "south"}),
+                identity_fingerprint="earlier",
+                mutable_fingerprint="earlier",
+            )
+            await request_fresh_start(session, id=earlier.mapping_id, at=_NOW)
+    await _released_openai(
+        store,
+        slot,
+        at=datetime.now(UTC) + timedelta(minutes=1)
+        if older_claude
+        else datetime.now(UTC) - timedelta(minutes=1),
+        space_binding="north",
+    )
+    prepared = await prepare_session_for_turn(
+        deps,
+        admission,
+        ops=_OPS,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="user-1",
+        thread_id="t-stale",
+        session_account_id=account.id,
+        reuse_existing=True,
+        now=lambda: _NOW,
+        find_carry_over=_carry_finder(deps, store, slot, tenant=tenant, account=account),
+    )
+    assert isinstance(prepared, PreparedTurn)
+    assert prepared.continuity.user_prefix == "carried openai-t-stale"
+    assert prepared.snapshot is not None and prepared.snapshot.space_binding == "north"
 
 
 async def test_a_marked_active_session_is_not_returned_for_reuse(
@@ -1980,11 +2103,9 @@ async def test_a_crash_after_the_successor_exists_finishes_the_supersede_on_the_
         await engine.dispose()
 
 
-@pytest.mark.parametrize("reason", ["model", "mcp_servers"])
 async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
-    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1997,25 +2118,19 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
 
-    moved = _agent(model_id="claude-opus-5") if reason == "model" else _agent()
+    moved = _agent(model_id="claude-opus-5")
     _register(transport.state, moved)
     transport.fail_session_create = True
-    offer = (
-        AsyncMock(return_value=(("tools", "digest", "servers"),))
-        if reason == "mcp_servers"
-        else None
-    )
 
     failed = await _prepare(
         deps,
         _admission(account=account, agent=moved),
         tenant=tenant,
         account=account,
-        receiver_offer=offer,
     )
     assert isinstance(failed, PreparationFailure), "a failed create must not run the turn"
     assert failed.stage == "create"
-    assert failed.reasons == (reason,)
+    assert failed.reasons == ("model",)
     assert failed.preserved is True, "nothing was torn down, so nothing was lost"
 
     still_live = await _live_row(db_session_factory, tenant=tenant, account=account)
@@ -2029,7 +2144,6 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
         _admission(account=account, agent=moved),
         tenant=tenant,
         account=account,
-        receiver_offer=offer,
     )
     assert isinstance(again, PreparationFailure), "the retry is refused until the backoff expires"
     assert again.retry_after > _NOW, "and says when it may be tried again"
@@ -2043,7 +2157,6 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
         tenant=tenant,
         account=account,
         now=_NOW + timedelta(hours=2),
-        receiver_offer=offer,
     )
     assert isinstance(later, PreparationFailure)
     assert transport.creates == creates_after_failure + 1, (
@@ -2574,9 +2687,11 @@ async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace
     assert transport.creates == 1
 
 
+@pytest.mark.parametrize("space_change", [False, True])
 async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    space_change: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -2584,7 +2699,13 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
 
-    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    first = await _prepare(
+        deps,
+        _admission(account=account),
+        tenant=tenant,
+        account=account,
+        space_binding="north" if space_change else None,
+    )
     assert isinstance(first, PreparedTurn)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
@@ -2592,6 +2713,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     successor_agent = _agent(agent_id="ag_successor")
     _register(transport.state, successor_agent)
     async with db_session_factory() as session, session.begin():
+        assert first.admission.agent.mcp_servers == successor_agent.mcp_servers
         binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
 
     handed = await _prepare(
@@ -2599,12 +2721,14 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
         _admission(account=account, agent=successor_agent, thread_binding_id=binding.id),
         tenant=tenant,
         account=account,
+        space_binding="south" if space_change else None,
     )
 
     assert isinstance(handed, PreparedTurn), "an authorized handoff continues the task"
     assert handed.ma_session_id != first.ma_session_id, "under the new agent's own session"
     assert handed.continuity.state == "replaced"
     assert handed.continuity.applied == ("agent_identity",)
+    assert handed.continuity.crossed_space is space_change
     superseded = await get_thread_session_by_id(db_session, id=old_row.id)
     assert superseded is not None and superseded.status == "superseded"
     assert await _count_live_rows(db_session_factory, tenant=tenant, account=account) == 1
@@ -5014,7 +5138,7 @@ async def test_a_conversations_model_choice_is_frozen_kept_and_dropped_by_replac
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "the frozen session can't change model"
     assert second.continuity.applied == ("model",), "the work is carried over as for any model edit"
-    assert transport.state.sessions[second.ma_session_id].agent.model.id == "claude-opus-5-5"
+    assert transport.state.sessions[second.ma_session_id].agent.model.id == "claude-opus-5-6"
     assert transport.state.ma.agents[_AGENT_ID]["model"] == {"id": _MODEL}, (
         "the stored agent is never edited"
     )
@@ -5788,15 +5912,17 @@ async def _receiver_creation_world(
     before_request=None,
     account_id=None,
     writes=(),
+    reads=("summary",),
+    packs=0,
+    now=_NOW,
 ):
-    from daimon.core import sessions
     from daimon.core._models import FeatureValue
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import AgentRef, Place, Subject, Surface
     from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
     from daimon.core.config import Settings
     from daimon.core.continuity.continuation import ContinuationRequest
-    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mcp_identity import relay_url
     from daimon.core.spaces import from_yaml_spaces
     from daimon.core.stores import audience_facts, discord_raw_facts, watches
     from daimon.core.stores.access_policy import set_access_policy
@@ -5807,33 +5933,46 @@ async def _receiver_creation_world(
 
     from .test_door_selection import REVISE
 
-    monkeypatch.setattr(sessions, "_door_now", lambda: _NOW, raising=False)
+    pack_names = tuple(f"pack-{index}" for index in range(packs))
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": _PUBLIC_URL, "jwt_secret": "local-test-value" * 3},
             "mcp_identity": {
                 "servers": [
-                    {
-                        "name": label,
-                        "url": f"https://service.example/{label}",
-                        "issuer": "example",
-                        "audience": label,
-                        "agents": ["reader"],
-                        "workspaces": [f"discord:{_RECEIVER_GUILD}"],
-                        "channel_scoped": False,
-                        "door": {
-                            "tools": [["summary", "read"], *[[tool, "write"] for tool in writes]],
-                            "cards": {tool: REVISE for tool in writes},
-                        },
-                    }
-                    for label in ("reports", "totals")
+                    *(
+                        {
+                            "name": name,
+                            "url": f"https://service.example/{name}",
+                            "issuer": "example",
+                            "audience": name,
+                            "channel_scoped": False,
+                        }
+                        for name in pack_names
+                    ),
+                    *(
+                        {
+                            "name": label,
+                            "url": f"https://service.example/{label}",
+                            "issuer": "example",
+                            "audience": label,
+                            "agents": ["reader"],
+                            "workspaces": [f"discord:{_RECEIVER_GUILD}"],
+                            "channel_scoped": False,
+                            "door": {
+                                "tools": [
+                                    *[[tool, "read"] for tool in reads],
+                                    *[[tool, "write"] for tool in writes],
+                                ],
+                                "cards": {tool: REVISE for tool in writes},
+                            },
+                        }
+                        for label in ("reports", "totals")
+                    ),
                 ]
             },
         }
     )
-    candidates = eligible_door_registrations(settings)
-    assert len(candidates) == 2
     transport = _Transport()
     transport.before_request = before_request
     vaults = _ReceiverVaults()
@@ -5864,10 +6003,35 @@ async def _receiver_creation_world(
             id=_AGENT_ID,
             name="reader",
             tenant_id=tenant.id,
-            mcp_servers=(
-                [{"type": "url", "name": "daimon-mcp", "url": _PUBLIC_URL}] if management else []
-            ),
+            mcp_servers=[
+                *(
+                    {"type": "url", "name": name, "url": relay_url(_PUBLIC_URL, name)}
+                    for name in pack_names
+                ),
+                *(
+                    [{"type": "url", "name": "daimon-mcp", "url": _PUBLIC_URL}]
+                    if management
+                    else []
+                ),
+                *(
+                    [{"type": "url", "name": "catalogue", "url": "https://catalogue.example/mcp"}]
+                    if packs > 1
+                    else []
+                ),
+            ],
             tools=[
+                *(
+                    {
+                        "type": "mcp_toolset",
+                        "mcp_server_name": name,
+                        "default_config": {
+                            "enabled": True,
+                            "permission_policy": {"type": "always_ask"},
+                        },
+                        "configs": [],
+                    }
+                    for name in pack_names
+                ),
                 {
                     "type": "custom",
                     "name": "ordinary",
@@ -5925,10 +6089,10 @@ async def _receiver_creation_world(
             (discord_raw_facts.Member(_RECEIVER_USER, (_RECEIVER_GUILD, _RECEIVER_TEAM)),),
         )
         generation = await audience_facts.publish_facts(
-            db, tenant_id=tenant.id, rooms={}, now=_NOW, fresh_until=_NOW + timedelta(minutes=3)
+            db, tenant_id=tenant.id, rooms={}, now=now, fresh_until=now + timedelta(minutes=3)
         )
         await discord_raw_facts.replace_raw_facts(
-            db, tenant_id=tenant.id, facts=facts, generation=generation, now=_NOW
+            db, tenant_id=tenant.id, facts=facts, generation=generation, now=now
         )
         previous = await make_thread_session(
             db,
@@ -5956,7 +6120,7 @@ async def _receiver_creation_world(
             ),
             server="reports",
             lifetime=None,
-            now=_NOW,
+            now=now,
         )
         await mark_dead(db, id=previous.id)
 
@@ -6015,20 +6179,30 @@ async def _receiver_creation_world(
         platform="discord",
         thread_id=_RECEIVER_THREAD,
         session_account_id=principal.account_id,
-        door_candidates=candidates,
+        space_binding=await room_space_for_turn(
+            deps,
+            admission,
+            tenant_id=principal.tenant_id,
+            platform="discord",
+            now=lambda: now,
+        ),
     )
     return deps, create, transport, vaults, watch_id
 
 
-async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
-    committing_sessionmaker, monkeypatch
-):
-    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
-    from daimon.core.stores.thread_sessions import record_snapshot
+@pytest.mark.parametrize("final_room", ["south", "outside"])
+async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_moves_cleanly(
+    committing_sessionmaker, monkeypatch, final_room
+) -> None:
+    from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+    from daimon.core.spaces import from_yaml_spaces
+    from daimon.core.stores import audience_facts, discord_raw_facts
+    from daimon.core.stores.access_policy import load_access_policy
+    from daimon.core.stores.spaces import put_named_spaces
     from daimon.core.turn.prepare import bind_session
 
     deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, writes=("revise",)
+        committing_sessionmaker, monkeypatch
     )
     admission = create.args[1]
     kwargs = {
@@ -6037,1679 +6211,392 @@ async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
     }
     kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
     try:
-        # Seed the durable state left by a read offer that installed no receiver.
-        ordinary = await create_fresh_session(
+        before = await create(space_binding=None)
+        after = await bind_session(deps, admission, **kwargs)
+        assert after.ma_session_id == before.ma_session_id
+        assert after.snapshot is not None and after.snapshot.space_binding == "team"
+        assert after.continuity.user_prefix == ""
+
+        stale = await bind_session(
+            deps, admission, **(kwargs | {"now": lambda: _NOW + timedelta(minutes=4)})
+        )
+        assert stale.ma_session_id == before.ma_session_id
+        assert stale.snapshot is not None and stale.snapshot.space_binding == "team"
+        fresh_again = await bind_session(deps, admission, **kwargs)
+        assert fresh_again.ma_session_id == before.ma_session_id
+
+        tenant_id = kwargs["tenant_id"]
+        async with committing_sessionmaker.begin() as db:
+            if final_room == "south":
+                policy = await load_access_policy(db, tenant_id=tenant_id)
+                changed = from_yaml_spaces(
+                    {"south": {"member_roles": [_RECEIVER_TEAM], "rooms": [_RECEIVER_ROOM]}}
+                )
+                await set_access_policy(
+                    db,
+                    tenant_id=tenant_id,
+                    policy=TenantAccessPolicy.model_validate(
+                        {**changed, "internal_role_ids": policy.internal_role_ids}
+                    ),
+                )
+                await put_named_spaces(db, tenant_id=tenant_id, rooms={"south": (_RECEIVER_ROOM,)})
+            else:
+                outsider = "730000000000000090"
+                raw = discord_raw_facts.RawFacts(
+                    _RECEIVER_GUILD,
+                    "730000000000000009",
+                    {
+                        _RECEIVER_GUILD: 0,
+                        _RECEIVER_TEAM: DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY,
+                        "91": DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY,
+                    },
+                    (
+                        discord_raw_facts.Channel(_RECEIVER_ROOM, 0),
+                        discord_raw_facts.Channel(_RECEIVER_THREAD, 11, _RECEIVER_ROOM),
+                    ),
+                    (
+                        discord_raw_facts.Member(_RECEIVER_USER, (_RECEIVER_GUILD, _RECEIVER_TEAM)),
+                        discord_raw_facts.Member(outsider, ("91",)),
+                    ),
+                )
+                generation = await audience_facts.publish_facts(
+                    db,
+                    tenant_id=tenant_id,
+                    rooms={},
+                    now=_NOW,
+                    fresh_until=_NOW + timedelta(minutes=3),
+                )
+                await discord_raw_facts.replace_raw_facts(
+                    db, tenant_id=tenant_id, facts=raw, generation=generation, now=_NOW
+                )
+        moved = await bind_session(deps, admission, **kwargs)
+        assert moved.ma_session_id != before.ma_session_id
+        assert moved.snapshot is not None
+        assert moved.snapshot.space_binding == ("south" if final_room == "south" else "")
+        assert moved.continuity.user_prefix == ""
+        assert moved.continuity.transfer_kind is None
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("reuse_existing", [True, False])
+async def test_claude_carries_from_another_provider_only_into_a_continued_thread(
+    committing_sessionmaker, monkeypatch, reuse_existing
+) -> None:
+    """The thread left OpenAI. The next Claude session takes its conversation over when
+    the turn may continue the thread's session."""
+    from daimon.core.stores.mux_state import PostgresStateStore
+    from daimon.core.turn.carry_over import carry_over_channel
+    from daimon.core.turn.prepare import bind_session
+    from mux.contracts.ids import ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.state.lease import Slot
+    from mux.state.store import released_successor
+
+    deps, create, _, _, _ = await _receiver_creation_world(committing_sessionmaker, monkeypatch)
+    admission, tenant_id = create.args[1], create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    store = PostgresStateStore(committing_sessionmaker)
+    deps = replace(deps, channel_backends=True, state_store=store)
+    channel = carry_over_channel(admission, tenant_id=tenant_id, platform="discord")
+    assert channel is not None
+    slot = Slot(
+        thread=ThreadRef(channel=channel, thread_id=_RECEIVER_THREAD), account_id=str(account_id)
+    )
+    old = ProviderBinding(
+        id=str(uuid.uuid4()),
+        thread=slot.thread,
+        provider="openai",
+        profile="openai.persistent_workspace",
+        native_refs={"session": "old-session", "account_scope": "scope-1"},
+        generation=1,
+        config_revision=0,
+        legacy_account_id=str(account_id),
+    )
+    await store.put_binding(old, expected_generation=0)
+    await store.put_binding(released_successor(old, released_at=_NOW), expected_generation=1)
+    try:
+        prepared = await bind_session(
             deps,
             admission,
-            **{
-                key: create.keywords[key]
-                for key in ("tenant_id", "platform", "thread_id", "session_account_id")
-            },
+            tenant_id=tenant_id,
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=account_id,
+            reuse_existing=reuse_existing,
+            now=lambda: _NOW,
         )
-        history = tuple(
-            (item.name, item.digest, hash_mcp_servers(admission.agent.mcp_servers))
-            for item in create.keywords["door_candidates"]
-        )
-        snapshot = ordinary.snapshot.model_copy(update={"receiver_offered": history})
-        async with deps.sessionmaker.begin() as db:
-            await record_snapshot(
-                db,
-                id=ordinary.mapping_id,
-                snapshot=snapshot,
-                identity_fingerprint=fingerprint_identity(snapshot),
-                mutable_fingerprint=fingerprint_mutable(snapshot),
-            )
+    finally:
+        await deps.anthropic.close()
+    assert not prepared.reused
+    assert (prepared.continuity == ContinuityOutcome()) is not reuse_existing, prepared.continuity
+    assert ("was lost" in prepared.continuity.user_prefix) is reuse_existing
 
-        reused = await bind_session(deps, admission, **kwargs)
-        assert reused.ma_session_id == ordinary.ma_session_id
-        assert reused.snapshot is not None and not reused.snapshot.receiver_bindings
-        assert transport.creates == 1
+
+async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
+    committing_sessionmaker, monkeypatch
+) -> None:
+    deps, create, _, _, _ = await _receiver_creation_world(committing_sessionmaker, monkeypatch)
+    admission = create.args[1]
+    assert admission.grant is not None
+    try:
+        scoped = replace(
+            admission,
+            grant=replace(admission.grant, thread_id=f"ch:{_RECEIVER_ROOM}"),
+        )
+        assert (
+            await room_space_for_turn(
+                deps,
+                scoped,
+                tenant_id=create.keywords["tenant_id"],
+                platform="discord",
+                now=lambda: _NOW,
+            )
+            == "team"
+        )
     finally:
         await deps.anthropic.close()
 
 
-async def test_a_read_only_receiver_is_replaced_once_to_offer_public_writes(
-    committing_sessionmaker, monkeypatch
+def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
+    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    assert state.lost == (
+        "earlier conversation",
+        "tool results",
+        "files",
+        "pending retry text",
+        "hand-off summary",
+        "carried context",
+    )
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        "first-pack",
+        "already-refreshed",
+        "no-vault",
+    ],
+)
+async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
+    committing_sessionmaker, monkeypatch, way
 ):
+    """The provider fixes a session's vaults when it is created, so a signed server attached
+    later has nowhere to keep its credential: every call would be refused. The open thread
+    moves to a new session that has one, with its work, and stays there."""
+    from daimon.core.config import SignedIdentityServer
+    from daimon.core.mcp_identity import generate_signing_key, relay_url
+    from daimon.core.session_snapshot import fingerprint_mutable
     from daimon.core.turn.prepare import bind_session
 
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, writes=("revise",)
-    )
-    settings = deps.settings
-    assert settings is not None
-    blocked = replace(
-        deps,
-        settings=settings.model_copy(
-            update={
-                "tool_safety": ToolSafetyPolicy(denied=("reports/revise", "totals/revise")),
-            }
-        ),
-    )
-    kwargs = {
-        key: create.keywords[key]
-        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
-    }
-    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
-    try:
-        read_only = await bind_session(blocked, create.args[1], **kwargs)
-        assert read_only.snapshot is not None
-        assert [slot.writes for slot in read_only.snapshot.declared_receivers] == [(), ()]
+    from packages.adapters.mcp.tests.test_identity_relay import _relay, _tool_call, _Upstream
 
-        replaced = await bind_session(deps, create.args[1], **kwargs)
-        assert replaced.ma_session_id != read_only.ma_session_id
-        assert replaced.snapshot is not None
-        assert [slot.writes for slot in replaced.snapshot.declared_receivers] == [
-            ("revise",),
-            ("revise",),
-        ]
-        reused = await bind_session(deps, create.args[1], **kwargs)
-        assert reused.ma_session_id == replaced.ma_session_id
-        assert transport.creates == 2
-    finally:
-        await deps.anthropic.close()
+    tokens: dict[tuple[str, str], str] = {}
 
-
-async def test_fresh_personal_creation_records_verified_receivers(
-    committing_sessionmaker, monkeypatch
-):
-    from daimon.core.session_snapshot import (
-        fingerprint_identity,
-        fingerprint_mutable,
-    )
-    from daimon.core.stores import watches
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-
-    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    try:
-        fresh = await create()
-        assert fresh.snapshot.door_mount is None
-        assert [receiver.name for receiver in fresh.snapshot.declared_receivers] == [
-            "reports",
-            "totals",
-        ]
-        assert fresh.snapshot.receiver_vault_id == "vlt_1" and fresh.snapshot.receiver_only
-        assert fresh.snapshot.vault_id == "vlt_0"
-        assert fresh.snapshot.tools_sha256 == hash_tools(create.args[1].agent.tools)
-        assert fresh.snapshot.mcp_servers_sha256 == hash_mcp_servers(())
-        assert fresh.snapshot.chat_session_id
-        assert transport.creates == 1 and not vaults.archived
-        async with committing_sessionmaker() as db:
-            row = await get_thread_session_by_id(db, id=fresh.mapping_id)
-            assert row is not None and row.effective_config == fresh.snapshot
-            assert row.account_id == create.args[1].account_id
-            assert row.tenant_id == create.keywords["tenant_id"]
-            assert row.ma_session_id == fresh.ma_session_id
-            assert row.identity_fingerprint == fingerprint_identity(fresh.snapshot)
-            assert row.mutable_fingerprint == fingerprint_mutable(fresh.snapshot)
-            watch = await watches.get_watch(db, watch_id)
-            assert watch is not None and watch.session_id == fresh.ma_session_id
-            for slot in vaults.credentials["vlt_1"]:
-                token = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
-                assert token is not None and token.revoked_at is None
-                assert token.account_id == row.account_id
-                assert token.tenant_id == row.tenant_id
-    finally:
-        await deps.anthropic.close()
-
-
-class _MappingExitError(Exception):
-    pass
-
-
-@pytest.mark.parametrize("overrides", [False, True], ids=["bare-agent", "existing-overrides"])
-async def test_receiver_overrides_preserve_all_ordinary_inputs(
-    committing_sessionmaker, monkeypatch, overrides
-):
-    from daimon.core.platform_system import SHIPPED_PASSAGES
-    from daimon.core.session_snapshot import session_mcp_url
-    from daimon.core.turn.prepare import create_ma_session
-
-    requests = []
-
-    def observe(request):
-        if (request.method, request.url.path) == ("POST", "/v1/sessions"):
-            requests.append(json.loads(request.content))
+    def provider(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        if request.method == "POST" and parts[2:3] == ["vaults"] and "credentials" in parts:
+            auth = json.loads(request.content)["auth"]
+            if (address := auth.get("mcp_server_url")) is not None:
+                tokens[parts[3], address] = auth["token"]
         raise NotHandled
 
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, management=overrides, request_observer=observe
-    )
-    admitted = create.args[1]
-    if overrides:
-        agent = admitted.agent.model_copy(update={"system": SHIPPED_PASSAGES[0]})
-        _register(transport.state, agent)
-        admitted = replace(
-            admitted,
-            agent=agent,
-            channel_skills=(
-                BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_example", version="1"),
-            ),
-            model_override=agent.model.id,
-            model_effort="high",
-        )
-    try:
-        ordinary = await create_ma_session(
-            deps, admitted, tenant_id=create.keywords["tenant_id"], platform="discord"
-        )
-        mounted = await create.func(deps, admitted, **create.keywords)
-        assert not ordinary.snapshot.declared_receivers and mounted.snapshot.declared_receivers
-        assert len(requests) == 2
-        plain, combined = requests
-        agent_options = combined["agent"]
-        assert agent_options["id"] == admitted.agent.id
-        assert agent_options["type"] == "agent_with_overrides"
-        assert [server["name"] for server in agent_options["mcp_servers"]][-2:] == [
-            "reports",
-            "totals",
-        ]
-        assert [tool["mcp_server_name"] for tool in agent_options["tools"][-2:]] == [
-            "reports",
-            "totals",
-        ]
-        assert plain["vault_ids"] == (["vlt_1", "vlt_0"] if overrides else ["vlt_0"])
-        assert combined["vault_ids"] == (["vlt_2", "vlt_0"] if overrides else ["vlt_1", "vlt_0"])
-        assert combined["resources"] == plain["resources"]
-        assert combined["environment_id"] == plain["environment_id"]
-        for key in plain["metadata"].keys() - {"daimon_chat_session_id"}:
-            assert combined["metadata"][key] == plain["metadata"][key]
-        assert mounted.snapshot.tools_sha256 == ordinary.snapshot.tools_sha256
-        if overrides:
-            overrides_sent = plain["agent"]
-            for name in ("skills", "system", "model"):
-                assert agent_options[name] == overrides_sent[name]
-            assert agent_options["tools"][:-2] == overrides_sent.get(
-                "tools",
-                [tool.model_dump(mode="json", exclude_none=True) for tool in admitted.agent.tools],
-            )
-            for body, snapshot in (
-                (overrides_sent, ordinary.snapshot),
-                (agent_options, mounted.snapshot),
-            ):
-                assert snapshot.chat_session_id is not None
-                assert body["mcp_servers"][0] == {
-                    "type": "url",
-                    "name": "daimon-mcp",
-                    "url": session_mcp_url(_PUBLIC_URL, snapshot.chat_session_id),
-                }
-            native = transport.state.sessions[mounted.ma_session_id]
-            assert mounted.snapshot.mcp_servers_sha256 == hash_mcp_servers(
-                native.agent.mcp_servers[:1]
-            )
-        else:
-            assert plain["agent"] == admitted.agent.id
-            assert [tool["name"] for tool in agent_options["tools"][:-2]] == ["ordinary"]
-            assert agent_options["mcp_servers"][:-2] == []
-            assert mounted.snapshot.mcp_servers_sha256 == ordinary.snapshot.mcp_servers_sha256
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize(
-    "case", ["unchanged", "changed-registration", "agent-removed", "unregistered", "own-server"]
-)
-async def test_receiver_snapshot_survives_real_preparation_refresh(
-    committing_sessionmaker, monkeypatch, case
-):
-    """An ordinary tool change keeps each installed receiver that is still registered as
-    it was, and never adds one or lets it stand in for a server the agent now has."""
+    now = datetime.now(UTC)
     deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    try:
-        fresh = await create()
-        assert fresh.snapshot.declared_receivers
-        admitted = create.args[1]
-        installed = transport.state.sessions[fresh.ma_session_id].agent
-        kept = {"unchanged": ["reports", "totals"], "unregistered": []}.get(case, ["totals"])
-        servers = []
-        if case in ("changed-registration", "agent-removed"):
-            doors = [door.model_dump() for door in deps.settings.mcp_identity.doors]
-            assert doors[0]["name"] == "reports"
-            doors[0].update(
-                {"agents": ["another"]} if case == "agent-removed" else {"issuer": "other"}
-            )
-            identity = McpIdentitySettings.model_validate({"servers": doors})
-            deps = replace(
-                deps, settings=deps.settings.model_copy(update={"mcp_identity": identity})
-            )
-        elif case == "unregistered":
-            deps = replace(deps, settings=None)
-        elif case == "own-server":
-            servers = [
-                BetaManagedAgentsMCPServerURLDefinition(
-                    type="url", name="reports", url="https://own.example/mcp"
-                )
-            ]
-        extra_tool = BetaManagedAgentsCustomTool(
-            type="custom",
-            name="lookup",
-            description="Look up an item",
-            input_schema=BetaManagedAgentsCustomToolInputSchema(type="object"),
-        )
-        agent = admitted.agent.model_copy(
-            update={"tools": [*admitted.agent.tools, extra_tool], "mcp_servers": servers}
-        )
-        _register(transport.state, agent)
-        result = await prepare_session_for_turn(
-            deps,
-            replace(admitted, agent=agent),
-            ops=_OPS,
-            tenant_id=create.keywords["tenant_id"],
-            platform="discord",
-            external_user_id=_RECEIVER_USER,
-            thread_id=_RECEIVER_THREAD,
-            session_account_id=create.keywords["session_account_id"],
-            reuse_existing=True,
-            now=lambda: _NOW,
-        )
-        assert isinstance(result, PreparedTurn) and result.mapping_id == fresh.mapping_id
-        assert result.continuity.applied == (("tools", "mcp_servers") if servers else ("tools",))
-        assert transport.creates == 1 and not vaults.archived
-        (update,) = transport.updates
-        tools = update["agent"]["tools"]
-        assert [tool["name"] for tool in tools[:2]] == ["ordinary", "lookup"]
-        assert tools[2:] == [
-            tool.model_dump(mode="json")
-            for tool in installed.tools
-            if tool.type == "mcp_toolset" and tool.mcp_server_name in kept
-        ]
-        assert update["agent"]["mcp_servers"] == [
-            server.model_dump(mode="json")
-            for server in (*servers, *(s for s in installed.mcp_servers if s.name in kept))
-        ]
-        assert "vault_ids" not in update
-        async with committing_sessionmaker() as db:
-            row = await get_thread_session_by_id(db, id=fresh.mapping_id)
-        assert row is not None and row.effective_config is not None
-        assert [slot.name for slot in row.effective_config.declared_receivers] == kept
-        assert row.effective_config.chat_session_id == fresh.snapshot.chat_session_id
-        assert row.effective_config.vault_id == "vlt_0"
-        assert row.effective_config.tools_sha256 == hash_tools(agent.tools)
-        assert row.effective_config.mcp_servers_sha256 == hash_mcp_servers(servers)
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("mounted", [True, False], ids=["mounted", "ordinary"])
-@pytest.mark.parametrize(
-    "resolution", ["commit-reply-lost", "rollback-reply-lost", "acknowledged-close-failed"]
-)
-async def test_mounted_commit_failure_preserves_both_outcomes(
-    committing_sessionmaker, monkeypatch, resolution, mounted
-):
-    from daimon.core._models import ThreadSession
-    from daimon.core.session_exit import ReleaseFailed
-    from daimon.core.stores import watches
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.testing.db import sibling_nullpool_engine
-    from sqlalchemy.orm import Session
-
-    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    if not mounted:
-        create.keywords.pop("door_candidates")
-    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
-    fault = _MappingExitError(resolution)
-    mapping_ids = []
-    attempts = []
-    original_commit = AsyncSession.commit
-    original_close = AsyncSession.close
-
-    def before_flush(db, *_):
-        for row in db.new:
-            if isinstance(row, ThreadSession):
-                assert row.id is not None
-                db.info["created_mapping"] = row.id
-                mapping_ids.append(row.id)
-
-    async def commit(db):
-        if not db.info.get("created_mapping"):
-            await original_commit(db)
-            return
-        attempts.append("commit")
-        if resolution == "rollback-reply-lost":
-            await db.rollback()
-        else:
-            await original_commit(db)
-        if resolution != "acknowledged-close-failed":
-            raise fault
-
-    async def close(db):
-        mapping = db.info.get("created_mapping")
-        await original_close(db)
-        if mapping is not None and resolution == "acknowledged-close-failed":
-            attempts.append("close")
-            raise fault
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(AsyncSession, "commit", commit)
-            patch.setattr(AsyncSession, "close", close)
-            event.listen(Session, "before_flush", before_flush)
-            try:
-                with pytest.raises(_MappingExitError) as caught:
-                    await create()
-            finally:
-                event.remove(Session, "before_flush", before_flush)
-        assert caught.value is fault
-        assert isinstance(fault.__cause__, ReleaseFailed) == mounted
-        assert len(mapping_ids) == 1
-        assert attempts == (
-            ["commit", "close"] if resolution == "acknowledged-close-failed" else ["commit"]
-        )
-        assert transport.creates == 1
-        assert not transport.paths("POST", "/archive") and not vaults.archived
-        session_id = next(iter(transport.state.sessions))
-        credential_ids = [
-            slot["metadata"]["daimon_chat_jti"] for slot in vaults.credentials.get("vlt_1", ())
-        ]
-        assert len(credential_ids) == (2 if mounted else 0)
-        async with AsyncSession(observer) as db:
-            row = await get_thread_session_by_id(db, id=mapping_ids[0])
-            watch = await watches.get_watch(db, watch_id)
-            assert watch is not None
-            if resolution == "rollback-reply-lost":
-                assert row is None and watch.session_id == "sess_previous"
-            else:
-                assert row is not None and row.ma_session_id == watch.session_id == session_id
-                assert row.effective_config is not None
-                assert bool(row.effective_config.declared_receivers) == mounted
-            for jti in credential_ids:
-                token = await get_mcp_token(db, jti=uuid.UUID(jti))
-                assert token is not None and token.revoked_at is None
-    finally:
-        await deps.anthropic.close()
-        await observer.dispose()
-
-
-@pytest.mark.parametrize("management", [False, True])
-async def test_receiver_grant_does_not_enable_management(
-    committing_sessionmaker, monkeypatch, management
-):
-    def reverse_vaults(response):
-        response["vault_ids"].reverse()
-
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, management=management, response_edit=reverse_vaults
-    )
-    try:
-        fresh = await create()
-        assert fresh.snapshot.declared_receivers
-        native = transport.state.sessions[fresh.ma_session_id]
-        assert fresh.snapshot.vault_id == "vlt_0"
-        assert (
-            native.metadata["daimon_chat_session_id"] == fresh.snapshot.chat_session_id
-            and fresh.snapshot.chat_session_id
-        )
-        management_servers = [
-            server for server in native.agent.mcp_servers if server.name == "daimon-mcp"
-        ]
-        if management:
-            assert not fresh.snapshot.receiver_only
-            assert fresh.snapshot.receiver_vault_id == "vlt_1"
-            assert native.vault_ids == ["vlt_1", "vlt_0"]
-            assert len(management_servers) == 1
-            assert fresh.snapshot.chat_session_id in management_servers[0].url
-        else:
-            assert fresh.snapshot.receiver_only
-            assert native.vault_ids == ["vlt_1", "vlt_0"]
-            assert not management_servers
-    finally:
-        await deps.anthropic.close()
-
-
-async def test_receiver_uncertain_mapping_commit_preserves_winner(
-    committing_sessionmaker, monkeypatch
-):
-    from daimon.core import session_exit
-    from daimon.core._models import ThreadSession
-    from daimon.core.session_exit import ReleaseFailed
-    from daimon.core.stores import watches
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.core.turn import prepare
-    from daimon.testing.db import sibling_nullpool_engine
-    from sqlalchemy.orm import Session
-
-    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
-    fault = _MappingExitError("mapping acknowledgement lost")
-    mapping_ids = []
-    intervening_actions = []
-    commit_started = asyncio.Event()
-    release_commit = asyncio.Event()
-    original_commit = AsyncSession.commit
-    read_mapping = AsyncMock(wraps=prepare.get_thread_session_by_id)
-    insert_mapping = AsyncMock(wraps=prepare.insert_mapping)
-    original_call = session_exit._Factory.__call__
-
-    def call(factory, **kwargs):
-        if commit_started.is_set():
-            intervening_actions.append("requested session")
-        return original_call(factory, **kwargs)
-
-    def before_flush(db, *_):
-        for row in db.new:
-            if isinstance(row, ThreadSession):
-                db.info["created_mapping"] = row.id
-                mapping_ids.append(row.id)
-
-    async def commit(db):
-        if not db.info.get("created_mapping"):
-            await original_commit(db)
-            return
-        intervening_actions.append("commit")
-        commit_started.set()
-        async with asyncio.timeout(2):
-            await release_commit.wait()
-        await original_commit(db)
-        raise fault
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(AsyncSession, "commit", commit)
-            patch.setattr(session_exit._Factory, "__call__", call)
-            patch.setattr(prepare, "get_thread_session_by_id", read_mapping)
-            patch.setattr(prepare, "insert_mapping", insert_mapping)
-            event.listen(Session, "before_flush", before_flush)
-            try:
-                operation = asyncio.create_task(create())
-                async with asyncio.timeout(2):
-                    try:
-                        await commit_started.wait()
-                        async with AsyncSession(observer) as db:
-                            assert await get_thread_session_by_id(db, id=mapping_ids[0]) is None
-                            watch = await watches.get_watch(db, watch_id)
-                            assert watch is not None and watch.session_id == "sess_previous"
-                        assert not transport.paths("POST", "/archive") and not vaults.archived
-                    finally:
-                        release_commit.set()
-                    with pytest.raises(_MappingExitError) as caught:
-                        await operation
-            finally:
-                event.remove(Session, "before_flush", before_flush)
-        assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
-        read_mapping.assert_not_called()
-        assert insert_mapping.call_count == 1
-        assert intervening_actions == ["commit"] and len(mapping_ids) == 1
-        assert transport.creates == 1
-        assert not transport.paths("POST", "/archive") and not vaults.archived
-        async with AsyncSession(observer) as db:
-            row = await get_thread_session_by_id(db, id=mapping_ids[0])
-            assert row is not None and row.effective_config is not None
-            assert row.effective_config.declared_receivers
-            watch = await watches.get_watch(db, watch_id)
-            assert watch is not None and watch.session_id == row.ma_session_id
-            for slot in vaults.credentials["vlt_1"]:
-                token = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
-                assert token is not None and token.revoked_at is None
-    finally:
-        await deps.anthropic.close()
-        await observer.dispose()
-
-
-@pytest.mark.parametrize("identity", ["missing", "foreign", "padded"])
-async def test_receiver_archive_requires_attempt_ownership(
-    committing_sessionmaker, monkeypatch, identity
-):
-    def edit(response):
-        if identity == "missing":
-            response["metadata"].pop("daimon_account")
-        elif identity == "foreign":
-            response["metadata"]["daimon_tenant"] = "foreign"
-        else:
-            response["id"] = " sess_padded"
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, response_edit=edit
-    )
-    try:
-        with (
-            capture_logs() as logs,
-            pytest.raises(ValueError, match="receiver session ownership uncertain"),
-        ):
-            await create()
-        assert transport.creates == 1
-        assert not transport.paths("POST", "/sessions/") and vaults.archived == ["vlt_1"]
-        assert sum(event["event"] == "session.door_creation_uncertain" for event in logs) == 1
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize(
-    "evidence",
-    [
-        "ordinary-tool",
-        "generated-default",
-        "unsupplied-default",
-        "environment",
-        "projection",
-        "projected-id",
-        "reordered",
-    ],
-)
-async def test_receiver_create_requires_complete_provider_evidence(
-    committing_sessionmaker, monkeypatch, evidence
-):
-    def edit(response):
-        agent = response["agent"]
-        if evidence == "ordinary-tool":
-            agent["tools"] = [tool for tool in agent["tools"] if tool.get("name") != "ordinary"]
-        elif evidence == "generated-default":
-            del agent["tools"][-1]["default_config"]
-        elif evidence == "environment":
-            response["environment_id"] = "env_other"
-        elif evidence == "projection":
-            response["metadata"]["daimon_origin_thread"] = ["invalid"]
-            agent["version"] = -1
-        elif evidence == "reordered":
-            agent["tools"].reverse()
-            agent["mcp_servers"].reverse()
-            response["vault_ids"].reverse()
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, response_edit=edit
-    )
-    if evidence in {"projected-id", "unsupplied-default"}:
-        from daimon.core import session_ports_compat
-
-        reconstruct = session_ports_compat.sdk_session
-
-        def altered_projection(record):
-            projected = reconstruct(record)
-            if transport.creates != 1:
-                return projected
-            if evidence == "projected-id":
-                return projected.model_copy(update={"id": "sess_other"})
-            projected.agent.tools[-1].model_fields_set.remove("default_config")
-            return projected
-
-        monkeypatch.setattr(session_ports_compat, "sdk_session", altered_projection)
-
-    try:
-        with capture_logs() as logs:
-            fresh = await create()
-        if evidence == "reordered":
-            assert fresh.snapshot.declared_receivers and fresh.snapshot.vault_id == "vlt_0"
-            assert transport.creates == 1 and not vaults.archived
-        else:
-            assert fresh.snapshot.door_mount is None and transport.creates == 2
-            original_id = next(iter(transport.state.sessions))
-            assert transport.paths("POST", "/sessions/") == [f"/v1/sessions/{original_id}/archive"]
-            assert vaults.archived == ["vlt_1"]
-            assert [
-                event["stage"] for event in logs if event["event"] == "session.door_fallback"
-            ] == ["verify"]
-    finally:
-        await deps.anthropic.close()
-
-
-async def test_receiver_connection_budget(committing_sessionmaker, monkeypatch):
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    engine = committing_sessionmaker.kw["bind"]
-    observed = []
-
-    async def mounted_create(deps, admission, **kwargs):
-        return await create_fresh_session(
-            deps, admission, **kwargs, door_candidates=create.keywords["door_candidates"]
-        )
-
-    def checkout(*_):
-        active = engine.pool.checkedout()
-        observed.append(active)
-        assert active <= 2, "creation attempted a third checkout"
-
-    event.listen(engine.pool, "checkout", checkout)
-    try:
-        prepared = await prepare_session_for_turn(
-            deps,
-            create.args[1],
-            ops=replace(_OPS, create_fresh=mounted_create),
-            tenant_id=create.keywords["tenant_id"],
-            platform="discord",
-            external_user_id=_RECEIVER_USER,
-            thread_id=_RECEIVER_THREAD,
-            session_account_id=create.keywords["session_account_id"],
-            reuse_existing=True,
-            now=lambda: _NOW,
-        )
-        assert isinstance(prepared, PreparedTurn)
-        assert prepared.snapshot.declared_receivers and transport.creates == 1
-        assert max(observed) == 2 and engine.pool.checkedout() == 0
-    finally:
-        event.remove(engine.pool, "checkout", checkout)
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("change", ["grant", "rule-tools", "budget", "agent-version"])
-async def test_creation_rechecks_restrictions_after_install(
-    committing_sessionmaker, monkeypatch, change
-):
-    from daimon.core.turn import prepare
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    reauthorize = prepare.reauthorize
-
-    async def current(deps, admission):
-        admitted = await reauthorize(deps, admission)
-        if not transport.paths("POST", "/vlt_1/credentials"):
-            return admitted
-        if change == "grant":
-            grant = admitted.grant
-            assert grant is not None
-            return replace(admitted, grant=replace(grant, narrow_room=not grant.narrow_room))
-        if change == "rule-tools":
-            return replace(admitted, daimon_rule_tools=frozenset({"ordinary"}))
-        if change == "budget":
-            return replace(admitted, budget_channel_id="other-room")
-        return replace(admitted, agent=admitted.agent.model_copy(update={"version": 2}))
-
-    monkeypatch.setattr(prepare, "reauthorize", current)
-    try:
-        with pytest.raises(SessionBusyError):
-            await create()
-        assert transport.creates == 0
-        assert vaults.archived == ["vlt_1"]
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("status", [307, 408, 409, 429, 500, 503])
-async def test_receiver_create_unknown_delivery_never_reposts(
-    committing_sessionmaker, monkeypatch, status
-):
-    import anthropic
-    from daimon.core import sessions
-
-    provider_message = "offline fault"
-    provider_request_id = "request-example-private"
-
-    def reject(request):
-        if request.method != "POST" or request.url.path != "/v1/sessions":
-            raise NotHandled
-        if status == 307:
-            return httpx.Response(307, headers={"Location": "https://service.example/follow"})
-        return httpx.Response(
-            status,
-            headers={"request-id": provider_request_id},
-            json={"error": {"type": "api_error", "message": provider_message}},
-        )
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, request_observer=reject
-    )
-    if status == 503:
-        create_record = sessions.create_session_record
-
-        async def create_with_read_cause(*args, **kwargs):
-            try:
-                return await create_record(*args, **kwargs)
-            except anthropic.InternalServerError as error:
-                raise error from httpx.ReadError("response read interrupted", request=error.request)
-
-        monkeypatch.setattr(sessions, "create_session_record", create_with_read_cause)
-    try:
-        with capture_logs() as logs, pytest.raises(anthropic.APIError) as raised:
-            await create()
-        assert transport.creates == 1 and vaults.archived == ["vlt_1"]
-        assert not transport.paths("GET", "/follow") and not transport.paths("POST", "/follow")
-        assert not transport.paths("POST", "/sessions/")
-        warnings = [entry for entry in logs if entry["event"] == "session.door_creation_uncertain"]
-        assert len(warnings) == (0 if status in {409, 429} else 1)
-        if status == 503:
-            assert warnings[0]["causes"] == [
-                {"class": "anthropic.InternalServerError"},
-                {"class": "httpx.ReadError"},
-            ], "the warning carries both exception classes"
-            for detail in (provider_message, str(raised.value.request.url), provider_request_id):
-                assert detail not in repr(warnings[0]), "provider details stay out of the warning"
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("point", ["personal-lookup", "mapping-flush"])
-async def test_receiver_abandonment_after_provider_return(
-    committing_sessionmaker, monkeypatch, point
-):
-    from daimon.core._models import ThreadSession
-    from daimon.core.turn import prepare
-    from sqlalchemy.orm import Session
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    original = prepare.get_personal_memory_store_id
-    fault = _MappingExitError("personal lookup failed")
-
-    async def fail_lookup(db, **kwargs):
-        await original(db, **kwargs)
-        raise fault
-
-    def fail_insert(db, *_):
-        if any(isinstance(row, ThreadSession) for row in db.new):
-            raise fault
-
-    if point == "personal-lookup":
-        monkeypatch.setattr(prepare, "get_personal_memory_store_id", fail_lookup)
-    else:
-        event.listen(Session, "before_flush", fail_insert)
-    try:
-        with pytest.raises(_MappingExitError) as caught:
-            await create()
-        assert caught.value is fault
-        assert transport.creates == 1 and vaults.archived == ["vlt_1"]
-        session_id = next(iter(transport.state.sessions))
-        assert transport.paths("POST", "/sessions/") == [f"/v1/sessions/{session_id}/archive"]
-        async with committing_sessionmaker() as db:
-            assert (
-                await get_live_thread_session(
-                    db,
-                    tenant_id=create.keywords["tenant_id"],
-                    platform="discord",
-                    thread_id=_RECEIVER_THREAD,
-                    account_id=create.keywords["session_account_id"],
-                )
-                is None
-            )
-    finally:
-        if point == "mapping-flush":
-            event.remove(Session, "before_flush", fail_insert)
-        await deps.anthropic.close()
-
-
-async def test_receiver_creation_keeps_ordinary_wire_and_sql(
-    committing_sessionmaker, monkeypatch, record_property
-):
-    from itertools import count
-    from types import SimpleNamespace
-
-    from daimon.core import mcp_auth
-    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
-    from daimon.testing import ma_sessions
-    from mux.testing.drivers.anthropic import ma as provider_testing
-
-    sequence = count(1)
-
-    def fake_id(prefix):
-        return f"{prefix}_{next(sequence):024d}"
-
-    monkeypatch.setattr(provider_testing, "ma_id", fake_id)
-    monkeypatch.setattr(ma_sessions, "ma_id", fake_id)
-    monkeypatch.setattr(
-        mcp_auth, "uuid", SimpleNamespace(**{**vars(uuid), "uuid4": lambda: uuid.UUID(int=1024)})
-    )
-
-    wire = []
-
-    def redact(value):
-        if isinstance(value, dict):
-            return {
-                name: (None if name in {"token", "authorization_token"} else redact(item))
-                for name, item in value.items()
-                if name != "daimon_chat_expires_at"
-            }
-        if isinstance(value, list):
-            return [redact(item) for item in value]
-        return value
-
-    def observe_request(request):
-        wire.append(
-            (
-                request.method,
-                request.url.path,
-                tuple(request.url.params.multi_items()),
-                redact(json.loads(request.content)) if request.content else None,
-            )
-        )
-        raise NotHandled
-
-    deps, create, transport, _, _ = await _receiver_creation_world(
         committing_sessionmaker,
         monkeypatch,
-        request_observer=observe_request,
-        account_id=uuid.UUID(int=42),
+        management=way != "no-vault",
+        request_observer=provider,
+        now=now,
     )
-    create.keywords.pop("door_candidates")
-    engine = committing_sessionmaker.kw["bind"]
-    events = []
-    peak = 0
+    attached = SignedIdentityServer(
+        name="pack-0",
+        url="https://service.example/pack-0",
+        issuer="example",
+        audience="pack-0",
+        channel_scoped=False,
+    )
+    pack = relay_url(_PUBLIC_URL, attached.name)
+    before = create.args[1]
+    agent = before.agent.model_copy(
+        update={
+            "mcp_servers": [
+                *before.agent.mcp_servers,
+                BetaManagedAgentsMCPServerURLDefinition(name=attached.name, type="url", url=pack),
+            ]
+        }
+    )
+    after = replace(before, agent=agent)
+    without_doors = deps.settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings(servers=[attached])}
+    )
+    switched = replace(deps, settings=without_doors)
+    carried: list[str] = []
 
-    def observe_sql(_connection, _cursor, statement, *_):
-        events.append(("sql", statement))
+    async def transfer(**kwargs: Any) -> PreparedReplacement:
+        carried.append(kwargs["old_session_id"])
+        return _prepared_replacement(user_prefix="Earlier work")
 
-    def marker(kind):
-        def observe(*_):
-            nonlocal peak
-            pool = engine.pool.checkedout()
-            peak = max(peak, pool)
-            events.append((kind, pool))
-
-        return observe
-
-    listeners = [
-        (engine.sync_engine, "before_cursor_execute", observe_sql),
-        *((engine.sync_engine, name, marker(name)) for name in ("begin", "commit", "rollback")),
-        *((engine.pool, name, marker(name)) for name in ("checkout", "checkin")),
-    ]
-    try:
-        for host, name, callback in listeners:
-            event.listen(host, name, callback)
-        try:
-            fresh = await create()
-        finally:
-            for host, name, callback in reversed(listeners):
-                event.remove(host, name, callback)
-        assert fresh.snapshot.door_mount is None and transport.creates == 1
-        assert peak == 1 and engine.pool.checkedout() == 0
-        record_property(
-            "ordinary_creation",
-            json.dumps(
-                {
-                    "wire": wire,
-                    "database": events,
-                    "snapshot": fresh.snapshot.model_dump(mode="json"),
-                    "identity": fingerprint_identity(fresh.snapshot),
-                    "mutable": fingerprint_mutable(fresh.snapshot),
-                    "peak": peak,
-                    "outstanding": engine.pool.checkedout(),
-                },
-                sort_keys=True,
-            ),
+    async def bind(admission: Admission) -> PreparedTurn:
+        prepared = await bind_session(
+            switched,
+            admission,
+            tenant_id=create.keywords["tenant_id"],
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=create.keywords["session_account_id"],
+            reuse_existing=True,
+            transfer=transfer,
+            now=lambda: now,
         )
-    finally:
-        await deps.anthropic.close()
+        assert isinstance(prepared, PreparedTurn)
+        return prepared
 
-
-@pytest.mark.parametrize("competing", [False, True])
-async def test_receiver_selection_checks_competing_vault_connections(
-    committing_sessionmaker, monkeypatch, competing
-):
-    touched = []
-
-    def add_connection(request):
-        if (
-            request.method == "GET"
-            and request.url.path == "/v1/vaults/vlt_0/credentials"
-            and not touched
-        ):
-            slot = vaults._slot(
-                "vlt_0",
-                "new",
-                {
-                    "auth": {
-                        "mcp_server_url": (
-                            "https://service.example/reports"
-                            if competing
-                            else "https://service.example/other"
-                        )
-                    }
+    async def call_pack(turn: PreparedTurn) -> int:
+        """What the provider does: send the mounted credential kept for this exact URL."""
+        # The provider applies an update when the next turn starts.
+        await deps.anthropic.beta.sessions.events.send(
+            turn.ma_session_id,
+            events=[{"type": "user.message", "content": [{"type": "text", "text": "Try it"}]}],
+        )
+        native = transport.state.sessions[turn.ma_session_id]
+        assert pack in {server.url for server in native.agent.mcp_servers}
+        held = [tokens[v, pack] for v in native.vault_ids if (v, pack) in tokens]
+        async with _relay(
+            committing_sessionmaker,
+            _Upstream(),
+            generate_signing_key(),
+            attached,
+            jwt_secret=deps.mcp.jwt_secret.get_secret_value().encode(),
+        ) as client:
+            response = await client.post(
+                f"/mcp-identity/{attached.name}",
+                content=_tool_call(),
+                headers={
+                    "content-type": "application/json",
+                    **({"authorization": f"Bearer {held[0]}"} if held else {}),
                 },
             )
-            vaults.credentials["vlt_0"].append(slot)
-            touched.append(slot["id"])
-        raise NotHandled
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, request_observer=add_connection
-    )
-    try:
-        fresh = await create()
-        assert touched == ["vlt_0_new"] and transport.creates == 1
-        assert [slot.name for slot in fresh.snapshot.declared_receivers] == (
-            ["totals"] if competing else ["reports", "totals"]
-        )
-        assert not vaults.archived
-    finally:
-        await deps.anthropic.close()
-
-
-async def test_receiver_repeated_cancellation_finishes_recovery(
-    committing_sessionmaker, monkeypatch
-):
-    from daimon.core.turn import prepare
-
-    from .creation_exit_checks.evidence import wait_for_event_or_caller
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    read, cleanup, proceed, deferred = (asyncio.Event() for _ in range(4))
-    calls = []
-    held_cancelled = asyncio.Event()
-    original_read = prepare.get_personal_memory_store_id
-    original_close = prepare.close_for_ma_session
-    original_shield = asyncio.shield
-    task = None
-
-    async def lookup(db, **kwargs):
-        await original_read(db, **kwargs)
-        read.set()
-        async with asyncio.timeout(2):
-            await asyncio.Event().wait()
-
-    async def close_router(db, **kwargs):
-        await original_close(db, **kwargs)
-        calls.append("router")
-        cleanup.set()
-        try:
-            async with asyncio.timeout(2):
-                await proceed.wait()
-        except asyncio.CancelledError:
-            held_cancelled.set()
-            raise
-
-    async def shield(awaitable):
-        try:
-            return await original_shield(awaitable)
-        except asyncio.CancelledError as error:
-            if asyncio.current_task() is task:
-                calls.append(error)
-                deferred.set()
-            raise
-
-    monkeypatch.setattr(prepare, "get_personal_memory_store_id", lookup)
-    monkeypatch.setattr(prepare, "close_for_ma_session", close_router)
-    monkeypatch.setattr(asyncio, "shield", shield)
-    try:
-        task = asyncio.create_task(create())
-        async with asyncio.timeout(3):
-            try:
-                await read.wait()
-                assert task.cancel("first")
-                await cleanup.wait()
-                assert task.cancel("second")
-                assert await wait_for_event_or_caller(deferred, task), (
-                    "the caller interrupted router-close SQL"
-                )
-                assert not held_cancelled.is_set()
-                assert not task.done()
-                assert not transport.paths("POST", "/archive") and not vaults.archived
-            finally:
-                proceed.set()
-            with pytest.raises(asyncio.CancelledError) as caught:
-                await task
-        assert caught.value.args == ("first",) and calls[0] == "router"
-        assert isinstance(calls[1], asyncio.CancelledError) and calls[1].args == ("second",)
-        assert transport.creates == 1 and vaults.archived == ["vlt_1"]
-        session_id = next(iter(transport.state.sessions))
-        assert transport.paths("POST", "/sessions/") == [f"/v1/sessions/{session_id}/archive"]
-        async with committing_sessionmaker() as db:
-            assert (
-                await get_live_thread_session(
-                    db,
-                    tenant_id=create.keywords["tenant_id"],
-                    platform="discord",
-                    thread_id=_RECEIVER_THREAD,
-                    account_id=create.keywords["session_account_id"],
-                )
-                is None
-            )
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("point", ["client_exit", "stale_delivery"])
-async def test_protected_app_mint_cancellation_finishes_known_tokens(
-    committing_sessionmaker, monkeypatch, point
-):
-    from daimon.core import github_app_session, sessions
-    from daimon.core._models import GitHubAppSessionVault, GitHubIssuedToken, TenantGitHubRepo
-    from daimon.core.config import GithubAppSettings
-    from daimon.core.stores import github_access, github_app_installations
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.testing.crypto import make_fernet
-    from daimon.testing.db import sibling_nullpool_engine
-    from pydantic import SecretStr
-    from sqlalchemy import update
-
-    from .creation_exit_checks.evidence import HeldOperation, join, wait_for_event_or_caller
-
-    primary, delete, archive = HeldOperation(), HeldOperation(), HeldOperation()
-    started, completed = [], []
-    deferred = asyncio.Event()
-    shield = asyncio.shield
-    caller = None
-
-    async def hold_archive(request):
-        if (
-            request.method == "POST"
-            and request.url.path == "/v1/vaults/vlt_0/archive"
-            and point == "client_exit"
-            and delete.entered.is_set()
-        ):
-            await archive.hold()
-
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, before_request=hold_archive
-    )
-    tenant = create.keywords["tenant_id"]
-    agent = derive_agent_uuid(tenant_id=tenant, ma_agent_id=_AGENT_ID)
-    config = GithubAppSettings(app_id="123", private_key=SecretStr("fixture"))
-    deps = replace(deps, fernet=make_fernet(), agent_github_app=config)
-    async with committing_sessionmaker.begin() as db:
-        db.add(
-            TenantGitHubRepo(
-                tenant_id=tenant,
-                repo_id=101,
-                owner_id=1,
-                installation_id=771,
-                repo_full_name="example/repo",
-                max_access="write",
-                authorized_by_github_user_id=2,
-                status="active",
-                version=1,
-            )
-        )
-        await db.flush()
-        await github_app_installations.upsert_github_app(
-            db,
-            installation_id=771,
-            account_id=1,
-            account_login="example",
-            account_type="Organization",
-            repository_selection="selected",
-            suspended_at=None,
-        )
-        await github_access.stage_grant(
-            db,
-            tenant_id=tenant,
-            agent_id=agent,
-            repo_id=101,
-            baseline_access="write",
-            ceiling_access="write",
-            granted_by_account_id=None,
-            is_working_repo=False,
-        )
-
-    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
-    sibling = async_sessionmaker(observer)
-    original_delivery = github_app_session.set_session_id
-    original_stale = github_app_session.select_stale_tokens
-    slot_from_request = vaults._slot
-    delivery_started = False
-    grant_changed = False
-
-    def slot(vault_id, credential_id, body):
-        auth = body["auth"]
-        if auth["type"] == "environment_variable":
-            return {
-                "id": f"{vault_id}_{credential_id}",
-                "type": "vault_credential",
-                "vault_id": vault_id,
-                "metadata": {},
-                "auth": {
-                    "type": "environment_variable",
-                    "injection_location": {"body": False, "header": False},
-                    "secret_name": auth["secret_name"],
-                    "networking": auth["networking"],
-                },
-                "created_at": _NOW.isoformat(),
-                "archived_at": None,
-            }
-        return slot_from_request(vault_id, credential_id, body)
-
-    async def deliver(db, **kwargs):
-        nonlocal delivery_started
-        await original_delivery(db, **kwargs)
-        delivery_started = True
-
-    async def stale(db, **kwargs):
-        nonlocal grant_changed
-        if point == "stale_delivery" and delivery_started and not grant_changed:
-            async with sibling.begin() as writer:
-                await writer.execute(
-                    update(TenantGitHubRepo)
-                    .where(TenantGitHubRepo.tenant_id == tenant, TenantGitHubRepo.repo_id == 101)
-                    .values(version=2)
-                )
-            grant_changed = True
-        return await original_stale(db, **kwargs)
-
-    class AppClient(httpx.AsyncClient):
-        def __init__(self):
-            super().__init__(transport=httpx.MockTransport(self.respond))
-            self.minted = False
-
-        async def respond(self, request):
-            if request.method == "POST":
-                assert request.url.path == "/app/installations/771/access_tokens"
-                assert not self.minted
-                self.minted = True
-                started.append("mint")
-                completed.append("mint")
-                return httpx.Response(201, json={"token": "token-1"})
-            assert (request.method, request.url.path) == ("DELETE", "/installation/token")
-            assert request.headers["Authorization"] == "Bearer token-1"
-            started.append("delete")
-            if point == "client_exit":
-                await delete.hold()
-            completed.append("delete")
-            return httpx.Response(204)
-
-        async def __aexit__(self, *triple):
-            await super().__aexit__(*triple)
-            if point == "client_exit" and self.minted:
-                await primary.hold()
-
-    async def intercept(awaitable):
-        try:
-            return await shield(awaitable)
-        except asyncio.CancelledError:
-            if asyncio.current_task() is caller:
-                deferred.set()
-            raise
-
-    monkeypatch.setattr(sessions, "httpx", SimpleNamespace(AsyncClient=AppClient))
-    monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *args, **kwargs: "fixture")
-    monkeypatch.setattr(github_app_session, "set_session_id", deliver)
-    monkeypatch.setattr(github_app_session, "select_stale_tokens", stale)
-    monkeypatch.setattr(vaults, "_slot", slot)
-    monkeypatch.setattr(asyncio, "shield", intercept)
-
-    async def invoke():
-        try:
-            await create.func(deps, *create.args[1:], **create.keywords)
-        except (ValueError, asyncio.CancelledError) as error:
-            return error
-        pytest.fail("creation returned")
-
-    async def interrupt_cleanup(held, message):
-        assert await wait_for_event_or_caller(held.entered, caller), "App cleanup never started"
-        deferred.clear()
-        assert caller.cancel(message)
-        assert await wait_for_event_or_caller(deferred, caller)
-        assert not held.cancelled.is_set() and not caller.done()
-        held.release.set()
+        return response.status_code
 
     try:
-        caller = asyncio.create_task(invoke())
-        try:
-            if point == "client_exit":
-                assert await wait_for_event_or_caller(primary.entered, caller)
-                assert caller.cancel("client exit")
-                if await wait_for_event_or_caller(delete.entered, caller):
-                    await interrupt_cleanup(delete, "deleting token")
-                    await interrupt_cleanup(archive, "archiving vault")
-        finally:
-            primary.release.set()
-            delete.release.set()
-            archive.release.set()
-            error = await join(caller)
-        if point == "client_exit":
-            assert error is primary.interruption
-            assert transport.creates == 0
-            assert vaults.archived == ["vlt_0"]
+        if way == "no-vault":
+            before_mcp = replace(deps, mcp=McpSettings(), public_url=None)
+            opened = await create.func(before_mcp, before, **create.keywords)
+            assert opened.snapshot.vault_id is None
+            assert not transport.state.sessions[opened.ma_session_id].vault_ids
         else:
-            assert (
-                isinstance(error, ValueError)
-                and str(error) == "GitHub access changed during session delivery"
+            opened = await create()
+        _register(transport.state, agent)
+        if way == "already-refreshed":
+            # A session an earlier release refreshed: the server is on it, the credential is not.
+            state = transport.state.sessions[opened.ma_session_id]
+            state.agent.mcp_servers = [
+                *state.agent.mcp_servers,
+                agent.mcp_servers[-1],
+            ]
+            snapshot = opened.snapshot.model_copy(
+                update={"mcp_servers_sha256": hash_mcp_servers(state.agent.mcp_servers)}
             )
-            assert grant_changed and transport.creates == 1
-            assert vaults.archived == ["vlt_0", "vlt_2"]
-        assert started == completed == ["mint", "delete"], "the minted token must be deleted once"
-        (slot,) = [
-            slot for slot in vaults.credentials["vlt_0"] if "daimon_chat_jti" in slot["metadata"]
-        ]
-        async with sibling() as db:
-            (issued,) = await db.scalars(select(GitHubIssuedToken))
-            assert issued.status == "revoked"
-            if point == "stale_delivery":
-                registered = await db.get(GitHubAppSessionVault, issued.session_id)
-                assert registered is not None and registered.closed_at is None
-            else:
-                assert issued.session_id.startswith("pending:")
-            chat = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
-            assert chat is not None and chat.revoked_at is not None
-    finally:
-        await deps.anthropic.close()
-        await observer.dispose()
-
-
-@pytest.mark.parametrize("phase", ["registration", "delivery"])
-@pytest.mark.parametrize("healthy", [False, True], ids=["raised", "interrupted"])
-async def test_mounted_app_exit_failure_preserves_received_session(
-    committing_sessionmaker, monkeypatch, phase, healthy
-):
-    from daimon.core import github_app_session, sessions
-    from daimon.core._models import GitHubAppSessionVault
-    from daimon.core.github_app_session import AppSessionAccess
-    from daimon.core.session_exit import ReleaseFailed
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.testing.db import sibling_nullpool_engine
-    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
-    from sqlalchemy.orm import Session
-
-    async def grants(*_args, **_kwargs):
-        return (("grant",), None, None, ())
-
-    async def empty_access(*_args, **_kwargs):
-        return AppSessionAccess((), (), None)
-
-    original_set = github_app_session.set_session_id
-    original_exit = AsyncSessionTransaction.__aexit__
-    reached = []
-    held, proceed = asyncio.Event(), asyncio.Event()
-    fault = _MappingExitError(f"{phase} lost its exit acknowledgement")
-
-    def record_registration(db, *_):
-        if any(isinstance(row, GitHubAppSessionVault) for row in db.new):
-            db.info["app_phase"] = "registration"
-
-    async def record_delivery(db, **kwargs):
-        await original_set(db, **kwargs)
-        db.info["app_phase"] = "delivery"
-
-    async def fail_exit(transaction, *triple):
-        await original_exit(transaction, *triple)
-        if transaction.session.info.get("app_phase") == phase:
-            reached.append(phase)
-            if healthy:
-                held.set()
-                await proceed.wait()
-            else:
-                raise fault
-
-    monkeypatch.setattr(sessions, "effective_app_grant_view", grants)
-    monkeypatch.setattr(sessions, "prepare_app_access", empty_access)
-    monkeypatch.setattr(github_app_session, "set_session_id", record_delivery)
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(AsyncSessionTransaction, "__aexit__", fail_exit)
-            event.listen(Session, "before_flush", record_registration)
-            try:
-                if healthy:
-                    caller = asyncio.create_task(create())
-                    try:
-                        async with asyncio.timeout(2):
-                            await held.wait()
-                        assert caller.cancel(phase)
-                    finally:
-                        proceed.set()
-                    with pytest.raises(asyncio.CancelledError, match=phase):
-                        await caller
-                else:
-                    with pytest.raises(_MappingExitError) as caught:
-                        await create()
-                    assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
-            finally:
-                event.remove(Session, "before_flush", record_registration)
-        assert reached == [phase] and transport.creates == 1
-        assert vaults.archived == (["vlt_0", "vlt_2"] if healthy else [])
-        assert len(transport.paths("POST", "/sessions/")) == int(healthy)
-        (created,) = transport.state.sessions.values()
-        assert created.vault_ids == ["vlt_2", "vlt_1", "vlt_0"]
-        async with AsyncSession(observer) as db:
-            registered = await db.get(GitHubAppSessionVault, created.id)
-            assert registered is not None and registered.vault_id == "vlt_0"
-            assert (
-                await get_live_thread_session(
+            async with committing_sessionmaker.begin() as db:
+                await update_mutable_fingerprint(
                     db,
-                    tenant_id=create.keywords["tenant_id"],
-                    platform="discord",
-                    thread_id=_RECEIVER_THREAD,
-                    account_id=create.keywords["session_account_id"],
+                    id=opened.mapping_id,
+                    snapshot=snapshot,
+                    mutable_fingerprint=fingerprint_mutable(snapshot),
                 )
-                is None
-            )
-            for slot in vaults.credentials["vlt_2"]:
-                row = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
-                assert row is not None and row.revoked_at is None
+
+        moved = await bind(after)
+        status = await call_pack(moved)
+        assert status == 200, f"the open thread's call to the new server answered {status}"
+        assert moved.ma_session_id != opened.ma_session_id
+        assert carried == [opened.ma_session_id], "the open thread's work moves with it"
+        assert moved.continuity.state == "replaced"
+        assert moved.continuity.user_prefix == "Earlier work"
+
+        kept = await bind(after)
+        assert kept.reused and kept.ma_session_id == moved.ma_session_id, "replaced once only"
+        assert await call_pack(kept) == 200
     finally:
         await deps.anthropic.close()
-        await observer.dispose()
 
 
 @pytest.mark.parametrize(
-    "point",
+    ("sessions", "retries", "succeeds"),
     [
-        "before_registration",
-        "registration",
-        "delivery",
-        "memory",
-        "mapping",
-        "lost_commit",
-        "lost_rollback",
-        "failed_close",
-        "failed_exit",
-        "mapped",
+        pytest.param(("old", "new"), (None, "old", "new"), True, id="session-changed"),
+        pytest.param(("old", "old"), (None, "old"), False, id="same-session"),
+        pytest.param(("old", "new", "newer"), (None, "old", "new"), False, id="retry-limit"),
     ],
 )
-async def test_disposable_app_chat_follows_creation_ownership(
-    committing_sessionmaker, monkeypatch, point
+async def test_missing_relay_vault_retries_are_bounded_by_session(
+    db_session, db_session_factory, monkeypatch, sessions, retries, succeeds
 ):
-    from daimon.core import github_app_session, sessions
-    from daimon.core._models import GitHubAppSessionVault, ThreadSession
-    from daimon.core.github_app_session import AppSessionAccess
-    from daimon.core.stores import watches
-    from daimon.core.stores.github_issued_tokens import closed_app_session_for_id
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.core.turn import prepare
-    from daimon.testing.db import sibling_nullpool_engine
-    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
-    from sqlalchemy.orm import Session
+    from daimon.core import session_preparation
+    from daimon.core.session_update_ops import RelayVaultMissing
 
-    async def grants(*_args, **_kwargs):
-        return (("grant",), None, None, ())
-
-    async def empty_access(*_args, **_kwargs):
-        return AppSessionAccess((), (), None)
-
-    fault = _MappingExitError(point)
-    entered, finish = asyncio.Event(), asyncio.Event()
-    mapping_id = None
-    original_register = sessions.register_app_session_vault
-    original_delivery = github_app_session.set_session_id
-    original_exit = AsyncSessionTransaction.__aexit__
-    original_commit = AsyncSession.commit
-    original_close = AsyncSession.close
-
-    async def register(db, **kwargs):
-        if point == "before_registration":
-            raise fault
-        await original_register(db, **kwargs)
-        db.info["app_phase"] = "registration"
-
-    async def deliver(db, **kwargs):
-        await original_delivery(db, **kwargs)
-        db.info["app_phase"] = "delivery"
-
-    async def exit_transaction(transaction, *triple):
-        await original_exit(transaction, *triple)
-        phase = transaction.session.info.get("app_phase")
-        if point == "failed_exit" and phase == "registration":
-            raise fault
-        if phase in {"registration", "delivery"} and point == phase:
-            entered.set()
-            await finish.wait()
-
-    def before_flush(db, *_):
-        nonlocal mapping_id
-        for row in db.new:
-            if isinstance(row, ThreadSession):
-                mapping_id = row.id
-                db.info["mapping_in_progress"] = True
-
-    async def commit(db):
-        if db.info.get("mapping_in_progress") and point in {"lost_commit", "lost_rollback"}:
-            if point == "lost_rollback":
-                await db.rollback()
-            else:
-                await original_commit(db)
-            raise fault
-        await original_commit(db)
-
-    async def close(db):
-        await original_close(db)
-        if db.info.get("mapping_in_progress") and point == "failed_close":
-            raise fault
-
-    async def fail(*args, **kwargs):
-        raise fault
-
-    monkeypatch.setattr(sessions, "effective_app_grant_view", grants)
-    monkeypatch.setattr(sessions, "prepare_app_access", empty_access)
-    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, management=True
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    deps = _deps(db_session_factory, _Transport())
+    busy = PreparationBusy(pending_reasons=("mcp_servers",), retry_after=_NOW)
+    locked_prepare = AsyncMock(
+        side_effect=[*(RelayVaultMissing(session_id=session_id) for session_id in sessions), busy]
     )
-    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
-
-    async def invoke():
-        try:
-            return await create()
-        except asyncio.CancelledError as error:
-            return error
+    monkeypatch.setattr(session_preparation, "_prepare_session_for_turn_locked", locked_prepare)
 
     try:
-        with monkeypatch.context() as patch:
-            patch.setattr(sessions, "register_app_session_vault", register)
-            patch.setattr(github_app_session, "set_session_id", deliver)
-            patch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
-            patch.setattr(AsyncSession, "commit", commit)
-            patch.setattr(AsyncSession, "close", close)
-            if point == "memory":
-                patch.setattr(prepare, "get_personal_memory_store_id", fail)
-            if point == "mapping":
-                patch.setattr(prepare, "insert_mapping", fail)
-            event.listen(Session, "before_flush", before_flush)
-            try:
-                if point in {"registration", "delivery"}:
-                    caller = asyncio.create_task(invoke())
-                    try:
-                        async with asyncio.timeout(2):
-                            await entered.wait()
-                        assert caller.cancel(point)
-                    finally:
-                        finish.set()
-                        async with asyncio.timeout(2):
-                            error = await caller
-                    assert isinstance(error, asyncio.CancelledError) and error.args == (point,)
-                elif point == "mapped":
-                    fresh = await create()
-                else:
-                    with pytest.raises(_MappingExitError) as caught:
-                        await create()
-                    assert caught.value is fault
-            finally:
-                event.remove(Session, "before_flush", before_flush)
-        assert transport.creates == 1
-        (provider_id,) = transport.state.sessions
-        app_vault = next(
-            vault for vault, name in vaults.names.items() if name.startswith("github-session:")
-        )
-        chat_vault = next(
-            vault for vault, name in vaults.names.items() if name.startswith("daimon-mcp:")
-        )
-        (app_slot,) = vaults.credentials[app_vault]
-        app_jti = uuid.UUID(app_slot["metadata"]["daimon_chat_jti"])
-        creator_recovery = point in {"before_registration", "registration", "delivery"}
-        mapping_recovery = point in {"memory", "mapping"}
-        recovered = creator_recovery or mapping_recovery
-        mapping_committed = point in {"lost_commit", "failed_close", "mapped"}
-        assert vaults.archived == ([app_vault] if creator_recovery else [])
-        assert transport.paths("POST", "/sessions/") == (
-            [f"/v1/sessions/{provider_id}/archive"] if recovered else []
-        )
-        async with AsyncSession(observer) as db:
-            registered = await db.get(GitHubAppSessionVault, provider_id)
-            if point == "before_registration":
-                assert registered is None
-            else:
-                assert registered is not None and registered.closed_at is None
-                threshold = registered.created_at + timedelta(minutes=1)
-                assert (
-                    await closed_app_session_for_id(
-                        db, session_id=provider_id, now=threshold - timedelta(microseconds=1)
-                    )
-                    is None
-                )
-                eligible = await closed_app_session_for_id(
-                    db, session_id=provider_id, now=threshold
-                )
-                assert (eligible is None) is mapping_committed
-            token = await get_mcp_token(db, jti=app_jti)
-            assert token is not None and (token.revoked_at is not None) is recovered
-            other_jtis = {
-                jti: vault
-                for vault, slots in vaults.credentials.items()
-                if vault != app_vault
-                for slot in slots
-                if (jti := slot["metadata"].get("daimon_chat_jti")) is not None
-            }
-            assert other_jtis.keys().isdisjoint({str(app_jti)})
-            assert chat_vault in other_jtis.values() and len(other_jtis) == 2
-            for jti in other_jtis:
-                token = await get_mcp_token(db, jti=uuid.UUID(jti))
-                assert token is not None and token.revoked_at is None
-            watch = await watches.get_watch(db, watch_id)
-            assert watch is not None
-            assert watch.session_id == (provider_id if mapping_committed else "sess_previous")
-            mapped = (
-                await get_thread_session_by_id(db, id=mapping_id)
-                if mapping_id is not None
-                else None
-            )
-            assert (mapped is not None) is mapping_committed
-            if point == "mapped":
-                assert mapped is not None and mapped.effective_config == fresh.snapshot
-                assert str(app_jti) not in fresh.snapshot.model_dump_json()
-    finally:
-        await deps.anthropic.close()
-        await observer.dispose()
-
-
-@pytest.mark.parametrize(
-    ("enabled", "expected_mount"),
-    [(False, True), ("false", True), (0, True), (True, False), ("true", False), (1, False)],
-)
-async def test_receiver_unchecked_response_is_validated_before_hashing(
-    committing_sessionmaker, monkeypatch, enabled, expected_mount
-):
-    from daimon.core import door_creation, session_ports_compat
-
-    validated = []
-    provider_tools = []
-    actual_hash = door_creation.hash_tools
-    reconstruct = session_ports_compat.sdk_session
-
-    def remember_tools(record):
-        session = reconstruct(record)
-        if transport.creates == 1:
-            provider_tools.extend(session.agent.tools)
-        return session
-
-    def hash_checked(tools):
-        for tool in tools:
-            if getattr(tool, "mcp_server_name", None) in {"totals", "reports"}:
-                assert all(tool is not original for original in provider_tools)
-                validated.append(tool.default_config.enabled)
-                assert type(tool.default_config.enabled) is bool
-        return actual_hash(tools)
-
-    def wire_value(response):
-        response["agent"]["tools"][-1]["default_config"]["enabled"] = enabled
-
-    monkeypatch.setattr(door_creation, "hash_tools", hash_checked)
-    monkeypatch.setattr(session_ports_compat, "sdk_session", remember_tools)
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, response_edit=wire_value
-    )
-    try:
-        fresh = await create()
-        assert bool(fresh.snapshot.declared_receivers) == expected_mount
-        assert transport.creates == (1 if expected_mount else 2)
-        assert not vaults.archived if expected_mount else vaults.archived == ["vlt_1"]
-        assert bool(validated)
-    finally:
-        await deps.anthropic.close()
-
-
-@pytest.mark.parametrize("kind", ["numeric-enable", "boolean-version", "valid-mapping"])
-async def test_receiver_typed_evidence_is_rebuilt_from_supplied_fields(
-    committing_sessionmaker, monkeypatch, kind
-):
-    from daimon.core import door_creation, session_ports_compat
-
-    reconstruct = session_ports_compat.sdk_session
-    real_hash = door_creation.hash_tools
-    consumed = []
-
-    def hash_tools(tools):
-        consumed.extend(tools)
-        return real_hash(tools)
-
-    def typed_value(record):
-        session = reconstruct(record)
-        if transport.creates != 1:
-            return session
-        if kind == "boolean-version":
-            agent = session.agent.model_copy(update={"version": True})
+        admission = _admission(account=account)
+        if succeeds:
+            assert await _prepare(deps, admission, tenant=tenant, account=account) is busy
         else:
-            tools = list(session.agent.tools)
-            receiver = tools[-1].model_dump(mode="python", exclude_unset=True)
-            if kind == "numeric-enable":
-                receiver["default_config"]["enabled"] = 0
-            tools[-1] = receiver
-            agent = session.agent.model_copy(update={"tools": tools})
-        return session.model_copy(update={"agent": agent})
-
-    monkeypatch.setattr(door_creation, "hash_tools", hash_tools)
-    monkeypatch.setattr(session_ports_compat, "sdk_session", typed_value)
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    try:
-        fresh = await create()
-        if kind == "valid-mapping":
-            assert fresh.snapshot.declared_receivers and transport.creates == 1
-            assert consumed and all(not isinstance(tool, dict) for tool in consumed)
-        else:
-            assert fresh.snapshot.door_mount is None and transport.creates == 2
-            assert not consumed
+            with pytest.raises(RelayVaultMissing) as error:
+                await _prepare(deps, admission, tenant=tenant, account=account)
+            assert error.value.session_id == sessions[-1]
+        assert (
+            tuple(call.kwargs.get("without_relay_vault") for call in locked_prepare.await_args_list)
+            == retries
+        )
     finally:
         await deps.anthropic.close()
 
 
-@pytest.mark.parametrize("status", [400, 422])
-async def test_receiver_failure_uses_one_clean_ordinary_attempt(
-    committing_sessionmaker, monkeypatch, status, first_attempt_app_access
-):
-    from daimon.core import sessions
-    from daimon.core.turn import prepare
+async def test_a_new_session_never_names_the_data_server(committing_sessionmaker, monkeypatch):
+    """Two data servers are open to this member in this room. Company data comes through the
+    Daimon tools, so nothing the provider is sent names either server or its address."""
+    from daimon.core.turn.prepare import bind_session
 
-    requests = []
-    router_id = uuid.UUID(int=42)
-    close_router = AsyncMock()
-    archive_app = AsyncMock(wraps=sessions.archive_app_vault)
-    delivered = Mock(wraps=prepare._delivered_app_snapshot_state)
-    monkeypatch.setattr(sessions, "_needs_github_router", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sessions, "_open_github_router", AsyncMock(return_value=router_id))
-    monkeypatch.setattr(sessions, "_close_github_router_session", close_router)
-    monkeypatch.setattr(sessions, "archive_app_vault", archive_app)
-    monkeypatch.setattr(prepare, "_delivered_app_snapshot_state", delivered)
+    sent: list[str] = []
 
-    def reject_first(request):
-        if request.method == "POST" and request.url.path == "/v1/sessions":
-            body = json.loads(request.content)
-            requests.append(body)
-            if len(requests) == 1:
-                return httpx.Response(
-                    status, json={"error": {"type": "invalid_request_error", "message": "refused"}}
-                )
+    def observe(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.url.path} {request.content.decode(errors='replace')}")
         raise NotHandled
 
     deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, request_observer=reject_first
+        committing_sessionmaker, monkeypatch, management=True, packs=1, request_observer=observe
     )
     try:
-        with capture_logs() as logs:
-            fresh = await create()
-        assert transport.creates == 2 and fresh.snapshot.door_mount is None
-        assert len(first_attempt_app_access) == 1
-        assert fresh.snapshot.unavailable_notice_pending == ()
-        assert fresh.snapshot.unavailable_repos == ()
-        delivered.assert_called_once_with(None)
-        assert close_router.await_count == 1 and close_router.await_args.args[1] == router_id
-        assert archive_app.await_count == 1 and archive_app.await_args.kwargs["vault_id"] == "vlt_0"
-        assert vaults.archived == ["vlt_0", "vlt_2"]
-        assert requests[0]["vault_ids"] == ["vlt_2", "vlt_1", "vlt_0"]
-        assert requests[1]["vault_ids"] == ["vlt_1"]
-        assert "daimon_chat_session_id" not in requests[1]["metadata"]
-        assert [event["stage"] for event in logs if event["event"] == "session.door_fallback"] == [
-            "create"
-        ]
+        fresh = await bind_session(
+            deps,
+            create.args[1],
+            tenant_id=create.keywords["tenant_id"],
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=create.keywords["session_account_id"],
+            reuse_existing=True,
+            now=lambda: _NOW,
+        )
+        assert fresh.snapshot is not None and transport.creates == 1
+        kept = {c["auth"]["mcp_server_url"] for held in vaults.credentials.values() for c in held}
+        assert any(url.endswith("/pack-0") for url in kept), "the pack keeps its credential"
+        assert any(line.startswith("/v1/sessions ") for line in sent)
+        for server in deps.settings.mcp_identity.doors:
+            assert not [line for line in sent if server.name in line]
+        assert fresh.snapshot.door_mount is None
+        assert fresh.snapshot.declared_receivers == fresh.snapshot.receiver_bindings == ()
     finally:
         await deps.anthropic.close()
 
@@ -7771,7 +6658,6 @@ async def test_ordinary_skill_retry_preserves_unavailable_repo_notice(
         ),
         platform_skill_ids=frozenset({skill_id}),
     )
-    create.keywords.pop("door_candidates")
     try:
         fresh = await create.func(deps, admitted, **create.keywords)
         assert transport.creates == 2
@@ -7785,79 +6671,5 @@ async def test_ordinary_skill_retry_preserves_unavailable_repo_notice(
         assert row is not None and row.effective_config == fresh.snapshot
         assert row.effective_config.unavailable_repos == ((_UNAVAILABLE_REPO_URL, _NOW),)
         record_property("persisted_snapshot", row.effective_config.model_dump_json())
-    finally:
-        await deps.anthropic.close()
-
-
-async def test_receiver_skill_retry_has_fresh_evidence(
-    committing_sessionmaker, monkeypatch, first_attempt_app_access
-):
-    from daimon.core.stores.mcp_tokens import get_mcp_token
-    from daimon.core.turn import prepare
-
-    delivered = []
-    snapshot_state = prepare._delivered_app_snapshot_state
-
-    def observe_delivered(access):
-        delivered.append(access)
-        return snapshot_state(access)
-
-    monkeypatch.setattr(prepare, "_delivered_app_snapshot_state", observe_delivered)
-    deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
-    )
-    skill_id = "skill_unavailable"
-    skill = BetaManagedAgentsCustomSkill(type="custom", skill_id=skill_id, version="1")
-    transport.refuse_skill = skill_id
-    admitted = replace(
-        create.args[1], channel_skills=(skill,), platform_skill_ids=frozenset({skill_id})
-    )
-    try:
-        fresh = await create.func(deps, admitted, **create.keywords)
-        assert transport.creates == 2 and vaults.archived == ["vlt_0", "vlt_2"]
-        assert len(first_attempt_app_access) == 1
-        assert fresh.snapshot.unavailable_notice_pending == ()
-        assert fresh.snapshot.unavailable_repos == ()
-        assert delivered == [None]
-        assert fresh.snapshot.declared_receivers
-        assert fresh.snapshot.receiver_vault_id == "vlt_3"
-        first, second = (vaults.credentials[vault_id] for vault_id in ("vlt_2", "vlt_3"))
-        assert first[0]["metadata"]["daimon_chat_session"] != fresh.snapshot.chat_session_id
-        for slot in second:
-            assert slot["metadata"]["daimon_chat_session"] == fresh.snapshot.chat_session_id
-        first_jtis = {slot["metadata"]["daimon_chat_jti"] for slot in first}
-        second_jtis = {slot["metadata"]["daimon_chat_jti"] for slot in second}
-        assert first_jtis and second_jtis and first_jtis.isdisjoint(second_jtis)
-        async with committing_sessionmaker() as db:
-            for jti in second_jtis:
-                token = await get_mcp_token(db, jti=uuid.UUID(jti))
-                assert token is not None and token.revoked_at is None
-    finally:
-        await deps.anthropic.close()
-
-
-async def test_receiver_sdk_reconstructs_boolean_agent_version(
-    committing_sessionmaker, monkeypatch
-):
-    from daimon.core import sessions
-
-    observed = []
-    verify = sessions.verify_session_mount
-
-    def remember_version(session, **kwargs):
-        observed.append((type(session.agent.version), session.agent.version))
-        return verify(session, **kwargs)
-
-    def wire_version(response):
-        response["agent"]["version"] = True
-
-    monkeypatch.setattr(sessions, "verify_session_mount", remember_version)
-    deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, response_edit=wire_version
-    )
-    try:
-        fresh = await create()
-        assert observed == [(int, 1)]
-        assert fresh.snapshot.declared_receivers and transport.creates == 1
     finally:
         await deps.anthropic.close()

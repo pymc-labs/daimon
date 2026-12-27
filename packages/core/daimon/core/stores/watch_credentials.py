@@ -15,35 +15,7 @@ from datetime import datetime
 from daimon.core._models import WatchCredential
 from daimon.core.mcp_server_url import ascii_mcp_url
 from sqlalchemy import delete, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-
-
-async def save_watch_credential(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    owner_account_id: uuid.UUID,
-    server_url: str,
-    token_encrypted: bytes,
-    now: datetime,
-) -> None:
-    """Store or replace the owner's key for this server; a replacement is a rotation."""
-    await session.execute(
-        pg_insert(WatchCredential)
-        .values(
-            tenant_id=tenant_id,
-            owner_account_id=owner_account_id,
-            server_url=ascii_mcp_url(server_url),
-            token_encrypted=token_encrypted,
-            created_at=now,
-            rotated_at=now,
-        )
-        .on_conflict_do_update(
-            constraint="uq_watch_credentials_owner_url",
-            set_={"token_encrypted": token_encrypted, "rotated_at": now},
-        )
-    )
 
 
 async def load_watch_credential(

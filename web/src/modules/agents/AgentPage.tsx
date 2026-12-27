@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query"
 import { ReactFlowProvider } from "@xyflow/react"
-import { Eye, History as HistoryIcon, MessagesSquare, Plug, Plus, Blocks, SlidersHorizontal, Sparkles } from "lucide-react"
+import { Eye, History as HistoryIcon, MessagesSquare, Plus, Blocks, SlidersHorizontal, Sparkles } from "lucide-react"
 import { useMemo } from "react"
 import { Link, useParams } from "react-router"
 
@@ -78,7 +78,6 @@ export function AgentPage() {
               <DropdownMenuTrigger asChild><Button variant="outline" size="sm" className={ICON_ON_PHONE}><Plus /><span className="max-sm:sr-only">Add</span></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
                 <DropdownMenuItem onSelect={() => setNode("skills")}><Sparkles />Skill</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setNode("mcp:new")}><Plug />MCP server</DropdownMenuItem>
                 {agent.nodes.filter((x) => x.server == null).map((x) => {
                   const Icon = nodeUi(x.kind).icon
                   return (

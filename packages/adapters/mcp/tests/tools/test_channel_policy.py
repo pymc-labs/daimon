@@ -37,12 +37,14 @@ from daimon.core.config import (
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
+from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -85,6 +87,7 @@ _POST_KEY = ("POST", URL("https://slack.com/api/chat.postMessage"))
 
 def _app(sessionmaker: async_sessionmaker[AsyncSession]) -> ASGIApp:
     return create_mcp_app(
+        anthropic=no_agents(),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
@@ -245,6 +248,9 @@ async def test_discord_read_of_a_sealed_channel_from_outside_is_refused(
         payload = await _call(app, token, "read_channel", arguments)
         assert payload.get("isError") and "limited to conversations inside it" in _text(payload), (
             f"a sealed channel read from outside must be refused; got {payload!r}"
+        )
+        assert inside_meaning("discord") in _text(payload), (
+            "the refusal says where it can be read, also when the call names no origin"
         )
     assert history_hits == [], "a refused read must never fetch the sealed channel's history"
 

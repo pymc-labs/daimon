@@ -127,6 +127,25 @@ def test_a_listed_model_is_stored_only_when_it_can_be_priced_and_use_tools(
         catalog_row(model, tenant_id=tenant, environment_id="sh_env_a", now=NOW)
 
 
+def test_skipped_catalog_entries_are_logged_once_with_a_count() -> None:
+    """A long list with many unusable entries is one line, not one line each."""
+    from daimon.core.selfhosted_models import catalog_rows
+    from mux.drivers.selfhosted.wire import ModelsResponse
+    from structlog.testing import capture_logs
+
+    unusable = [{**FLASH, "id": f"openrouter/x/m{n}", "supports": []} for n in range(5)]
+    listed = ModelsResponse.model_validate(
+        {"models": [FLASH, *unusable], "fetched_at": "2026-12-17T12:00:00Z", "stale": False}
+    )
+    with capture_logs() as logged:
+        rows = catalog_rows(listed, tenant_id=uuid.uuid4(), environment_id="e", now=NOW)
+    assert list(rows) == [FLASH["id"]]
+    said = [e for e in logged if e["log_level"] == "info"]
+    assert [(e["event"], e["reasons"]) for e in said] == [
+        ("selfhosted.catalog_items_skipped", {"tools_unsupported": 5})
+    ]
+
+
 def test_an_unpriced_cache_read_is_stored_at_the_input_rate() -> None:
     """A model with no cache-read rate is never billed below what a read can cost."""
     row = catalog_row(
@@ -356,6 +375,21 @@ async def test_the_offer_follows_the_allowlist_and_the_provider_list(
     assert default_model(off, "selfhosted") is None, "and no self-hosted default"
 
 
+async def test_the_teams_default_model_leads_the_offer_whatever_its_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    setup = await selfhosted_setup(db_session)
+    async with FakeHarness([ASTRA, FLASH, LOCAL]).client() as http:
+        await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
+    await selfhosted_catalog.upsert_setup(
+        db_session, setup.model_copy(update={"default_model": LOCAL["id"]})
+    )
+
+    offer = await load_model_offer(db_session, setup.tenant_id, settings=None, now=NOW)
+
+    assert pickable_models(offer, "selfhosted") == (LOCAL["id"], FLASH["id"], ASTRA["id"])
+
+
 async def test_a_turn_refuses_a_stale_or_missing_price(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -391,6 +425,7 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
         with pytest.raises(AdmissionDenied) as refused:
             await load_turn_setup(db_session, tenant_id, ASTRA["id"], settings=settings, now=NOW)
         assert refused.value.cause == "provider_not_configured", "no harness, no turn"
+        assert refused.value.provider == "selfhosted", "the refusal says which provider"
 
 
 async def test_a_reader_without_settings_obeys_the_harness_switch(

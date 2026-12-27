@@ -45,7 +45,8 @@ async def open_host_memory(
     personal: bool,
 ) -> HostMemory:
     """The turn's memory store, refused where a Claude session would mount none."""
-    if auth.routine_id is not None or auth.is_external_agent:
+    # A provider turn's routine reads memory under the rules below, by its own thread.
+    if (auth.routine_id is not None and not auth.no_confirmation_surface) or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
     selfhosted = auth.anthropic_disabled
     if not selfhosted and not auth.no_confirmation_surface:
@@ -64,7 +65,9 @@ async def open_host_memory(
         if chat is None or chat.account_id != auth.account_id:
             raise ToolError("Memory is not available for this agent.")
     step = None
-    if auth.execution_id is not None or auth.workflow_run_id is not None:
+    if auth.workflow_run_id is not None or (
+        auth.execution_id is not None and auth.routine_id is None
+    ):
         # A workflow step reads memory as a Claude step mounts it (`agent_step.tools_of`): with
         # its granted built-ins or `memory: personal`, read-only.
         if auth.workflow_run_id is not None:

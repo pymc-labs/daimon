@@ -209,3 +209,42 @@ async def test_rewrite_and_check_remind_to_re_point_servers_without_failing(
     assert check_reminder in checked.getvalue(), (
         "the passing check names the servers too, and still exits cleanly"
     )
+
+
+async def test_the_reminder_names_the_agents_entries_that_hold_a_moved_id(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    served = SignedIdentityServer(
+        name="example",
+        url="https://example.com/mcp",
+        issuer="daimon",
+        audience="example",
+        workspaces=frozenset({"discord:1"}),
+    )
+    rt = _runtime(db_nullpool_engine, [served])
+    moved = await _moved_agent_in_two_workspaces(rt)
+    served = served.model_copy(update={"agents": ("by-name", moved["old"].upper())})
+    rt = _runtime(db_nullpool_engine, [served])
+
+    rewrite = StringIO()
+    await workspace_move._rewrite(  # pyright: ignore[reportPrivateUsage]
+        rt, Console(file=rewrite, width=400), dry_run=False, undo=False
+    )
+    check = StringIO()
+    await workspace_move._check(rt, Console(file=check, width=400))  # pyright: ignore[reportPrivateUsage]
+    undone = _runtime(db_nullpool_engine, [served.model_copy(update={"agents": (moved["new"],)})])
+    corrected = StringIO()
+    await workspace_move._check(undone, Console(file=corrected, width=400))  # pyright: ignore[reportPrivateUsage]
+    undo = StringIO()
+    await workspace_move._rewrite(  # pyright: ignore[reportPrivateUsage]
+        undone, Console(file=undo, width=400), dry_run=False, undo=True
+    )
+
+    line = f"Server example lists an agent by id in its agents: replace {moved['old']} with {moved['new']}."
+    assert line in rewrite.getvalue(), "after a rewrite the old id becomes the new one"
+    assert "by-name" not in rewrite.getvalue(), "a name entry survives a move"
+    wanted = f"After `rewrite` the list must hold {moved['new']}; after `rewrite --undo`, {moved['old']}."
+    assert f"in its agents: {moved['old'].lower()}. {wanted}" in check.getvalue()
+    assert f"in its agents: {moved['new']}. {wanted}" in corrected.getvalue()
+    assert "replace" not in check.getvalue() + corrected.getvalue(), "a check never says to undo"
+    assert f"replace {moved['new']} with {moved['old']}" in undo.getvalue(), "undo swaps them"

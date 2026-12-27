@@ -57,12 +57,11 @@ from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores import long_jobs, mux_state
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.connector_tokens import upsert_connector_token
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
+from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.spaces import (
@@ -82,6 +81,7 @@ from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mux.contracts.ids import ChannelRef, ModelRef, Provider, ResourceRef, Revision, ThreadRef
@@ -125,7 +125,11 @@ NAMES = parse_table(
             "move_note": "save_note",
             "compute_list_files": "show_files",
         },
-        "gone": {"erase_note": "Remove notes by hand."},
+        "gone": {
+            "erase_note": "Remove notes by hand.",
+            "total_note": "Ask for the new total in person.",
+        },
+        "off_to": {"total_note": "look_note"},
         "after_server": [],
     }
 )
@@ -421,7 +425,6 @@ def _receiver(tenant: TenantRow, *, external_id: str | None = None) -> DoorServe
         audience="destination",
         workspaces=frozenset({f"{tenant.platform}:{external_id or tenant.external_id}"}),
         door=DECLARATIONS,
-        agents=("agent-one", "agent-two"),
         channel_scoped=False,
     )
 
@@ -1177,8 +1180,12 @@ TOTAL_LEFT = "Would move 0 + already saved 0 + left 1 = 1 source rows"
 TOTAL_SHARED = "Would move 0 + already saved 0 + left 2 = 2 source rows"
 FAILED = "Could not complete the swap report."
 MISSING_OWNER = "The saved rule owner is not an active workspace agent."
-EXCLUDED_OWNER = "The receiver does not list the saved rule owner."
+AMBIGUOUS_OWNER = "The saved rule owner has an ambiguous registered name."
 ROOM = "1300000000000000031"
+ROOM_WITHOUT_AGENT = "1300000000000000032"
+UNSERVED_PINS = {
+    str(1300000000000000100 + i): ("missing", "duplicate-agent")[i % 2] for i in range(20)
+}
 ROLE = "1300000000000000021"
 CANARY = "sk-live-4eC39HqLyjWDarjtT1zdp7dc"
 
@@ -1189,6 +1196,19 @@ def _dropped(rule: str, where: str) -> str:
         f"destination/post_note would be unrestricted in {where}"
     )
 
+
+UNSERVED_REACH_CASES = {
+    "deny-elsewhere-unserved-room",
+    "ask-elsewhere-unserved-room",
+    "off-elsewhere-unserved-room",
+    "allow-elsewhere-unserved-room",
+}
+
+GONE_OFF_NOTE = (
+    "agent agent-one room all source/erase_note=deny/chat. "
+    "The switched-off setting does not carry over. Remove notes by hand. "
+    "Switch off by name any tool on the new server that does the same job."
+)
 
 PREVIEWS = {
     "clean": (0, TOTAL_ONE),
@@ -1201,10 +1221,18 @@ PREVIEWS = {
     "gone": (1, "Remove notes by hand."),
     "allow": (0, "destination/post_note would save allow/chat"),
     "gone-off": (0, "toolset source/erase_note False always_ask"),
+    "gone-off-carried": (0, "destination/look_note would save deny/chat"),
+    "gone-off-default-off": (1, "It could use none of the reads of destination"),
+    "gone-off-all-off-by-name": (1, "It could use none of the reads of destination"),
+    "gone-on-other-server": (0, "toolset archive/erase_note True always_allow"),
     "off-elsewhere": (1, _dropped("deny", "other rooms in Space north")),
     "off-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "deny-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "ask-elsewhere-room": (1, _dropped("ask", f"room {ROOM} in Space north")),
+    "deny-elsewhere-unserved-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "ask-elsewhere-unserved-room": (1, _dropped("ask", f"room {ROOM} in Space north")),
+    "off-elsewhere-unserved-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "allow-elsewhere-unserved-room": (0, TOTAL_ONE),
     # Someone else answers there, but a hand-off or a routine can still run this agent there.
     "deny-elsewhere-asked": (1, _dropped("deny", "other rooms in Space north")),
     "deny-elsewhere-operator": (0, "operator deny destination/post_note"),
@@ -1216,7 +1244,15 @@ PREVIEWS = {
     ),
     "one-read": (0, "destination/look_note would save ask/chat"),
     "unserved": (1, "destination serves no one until its entry sets channel_scoped to false"),
-    "other-relay": (1, "blocked. Another saved relay address keeps destination off this agent"),
+    "unregistered-relay": (
+        1,
+        "blocked. Relay elsewhere keeps destination off this agent. Its entry is channel-scoped or missing",
+    ),
+    "scoped-relay": (
+        1,
+        "blocked. Relay elsewhere keeps destination off this agent. Its entry is channel-scoped or missing",
+    ),
+    "other-relay": (0, "keeps 1 signed relays beside destination"),
     "own-relay": (0, TOTAL_ONE),
     "unattached": (0, TOTAL_ONE),
     "unregistered": (1, "Keep archive in DAIMON_MCP_IDENTITY__SERVERS until every agent has"),
@@ -1232,14 +1268,13 @@ PREVIEWS = {
     "sign-in": (1, "Agent agent-two (agent-two) saved sign-in conflicts"),
     "pending": (0, TOTAL_ONE),
     "connector": (1, "Agent agent-two (agent-two) saved connector conflicts"),
-    "registered-missing": (1, "Registered agent local has 0 active matches"),
-    "registered-twice": (1, "Registered agent agent-one has 2 active matches"),
+    "registered-twice": (1, AMBIGUOUS_OWNER),
     "qualified": (0, "prompt alias/send_note would become post_note"),
     "web": (0, TOTAL_ONE),
     "web-policy": (1, "connection source required False"),
     "web-required": (1, "connection source required True"),
     "host-policy": (1, "connection source/send_note ask"),
-    "foreign-alias": (0, TOTAL_ONE),
+    "foreign-alias": (1, "Space north old servers alias"),
     "unbound-alias": (0, TOTAL_ONE),
     "unknown-qualified": (1, "prompt alias/missing_note needs review"),
     "unclaimed": (1, f"effective saved deny/chat in room {ROOM}"),
@@ -1247,7 +1282,7 @@ PREVIEWS = {
     "unclaimed-other": (1, "effective saved ask/chat in room side"),
     "unclaimed-empty": (1, "effective saved deny/chat in Space north for agent-one"),
     "standin-deny": (1, "effective saved deny/chat in workspace for agent-one"),
-    "standin-north": (0, "effective saved deny/chat in Space north for agent-two"),
+    "standin-north": (0, "effective saved ask/chat in Space north for agent-one"),
     "standin-unknown": (1, "calling agent needs review in workspace"),
     "unknown-slash": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
     "unknown-mcp": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
@@ -1256,9 +1291,15 @@ PREVIEWS = {
     "cleanup": (1, FAILED),
     "missing-workspace": (1, "The workspace Space row is missing."),
     "retained": (1, "Space south retained outside the stored policy"),
-    "room-set": (1, "Space rooms pinned agent needs review"),
-    "claim": (1, "Space workspace agent claim needs review"),
-    "different": (1, "Space north agent differs from the stored claim"),
+    "room-set": (0, "Space rooms pinned agent needs review"),
+    "claim": (0, "Space rooms agent claim needs review"),
+    "claim-old-rule": (1, "Space rooms agent claim needs review"),
+    "stale-claim-old-rule": (1, "Space workspace agent claim needs review"),
+    "claim-other-rule": (0, "Space rooms agent claim needs review"),
+    "unserved-pins": (0, TOTAL_ONE),
+    "unserved-pin-rule": (1, "destination placement needs review"),
+    "unserved-pin-workspace-rule": (0, "effective saved ask/chat in workspace for agent-one"),
+    "different": (0, "Space north claimed by agent-two"),
     "unknown-space": (1, f"Room {ROOM} has an unknown Space"),
     "outside": (1, f"Room {ROOM} is outside the stored Space policy"),
     "dangling": (1, "Rule source/send_note refers to an unknown Space"),
@@ -1283,7 +1324,7 @@ PREVIEWS = {
     "converted": (0, "Space north receiver settings already present"),
     "default-pin": (0, f"Room {ROOM} agent agent-one"),
     "prepared-pin": (0, f"Room {ROOM} agent agent-two"),
-    "changed-default": (1, f"Room {ROOM} has conflicting pins"),
+    "changed-default": (0, f"Room {ROOM} agent agent-one"),
     "wrong": (1, "The receiver belongs to another workspace."),
     "unknown": (1, "Choose a configured signed receiver."),
     "ineligible": (1, "Choose an eligible signed receiver."),
@@ -1299,7 +1340,6 @@ PREVIEWS = {
     "undeclared": (1, "prompt move_note needs review. Undeclared tool."),
     "output": (0, "Agent safe name [redacted] (agent-two)"),
     "collision": (1, "destination is at another address"),
-    "both": (1, "destination is at another address"),
     "reserved": (1, "destination is at another address"),
     "overlap": (1, "receiver endpoint already saved as alias"),
     "direct": (1, "receiver endpoint already saved as alias"),
@@ -1309,7 +1349,6 @@ PREVIEWS = {
     "absent": (0, "left (ownerless) Its agent is gone, so this rule holds for no one."),
     "absent-claimed": (1, MISSING_OWNER),
     "absent-space": (1, MISSING_OWNER),
-    "detached": (1, EXCLUDED_OWNER),
     "admitted": (0, TOTAL_ONE),
     "standin": (0, TOTAL_ONE),
     "local": (1, "connection source/send_note deny"),
@@ -1319,12 +1358,13 @@ PREVIEWS = {
     "space": (1, "Space north old servers archive, source"),
     "ready": (0, "Space north receiver destination present"),
     "settings": (1, "Space north settings retained for source"),
-    "pin": (1, "Space north agent missing is missing or ambiguous"),
-    "unlisted": (1, "Space north agent agent-two is excluded"),
+    "pin": (0, "Space north receiver destination present"),
+    "unlisted": (0, "Space north receiver destination present"),
     "stale": (1, "Space north has no stored row"),
-    "room": (1, "Room 1300000000000000031 has conflicting pins"),
+    "room": (0, f"Room {ROOM} agent agent-two"),
     "alias": (1, "Space north old servers alias"),
-    "excluded": (1, "destination does not list this agent"),
+    "pinned-alias": (1, "Space north settings retained for room-alias"),
+    "role-space-alias": (1, "Space north settings retained for room-alias"),
     "local-clean": (1, "destination cannot serve an agent Daimon holds itself"),
     "unknown-shape": (1, FAILED),
     "archived-owner": (0, "left (ownerless) Its agent is gone, so this rule holds for no one."),
@@ -1359,7 +1399,10 @@ LOCAL = {
     "host-policy",
     "keyless",
 }
+PINNED_ALIAS_CASES = {"pinned-alias", "role-space-alias"}
 SPACE_CASES = {
+    *PINNED_ALIAS_CASES,
+    *UNSERVED_REACH_CASES,
     "foreign-alias",
     "unclaimed",
     "unclaimed-wide",
@@ -1370,6 +1413,12 @@ SPACE_CASES = {
     "retained",
     "room-set",
     "claim",
+    "claim-old-rule",
+    "stale-claim-old-rule",
+    "claim-other-rule",
+    "unserved-pins",
+    "unserved-pin-rule",
+    "unserved-pin-workspace-rule",
     "different",
     "unknown-space",
     "outside",
@@ -1411,13 +1460,17 @@ def _preview_tool(name: str, case: str) -> dict[str, object]:
     }
     if case == "gone-off":
         override["name"] = "erase_note"
+    if case == "gone-off-carried":
+        override["name"] = "total_note"
     off = {
         "override",
         "extension",
         "duplicate-config",
         "gone-off",
+        "gone-off-carried",
         "off-elsewhere",
         "off-elsewhere-room",
+        "off-elsewhere-unserved-room",
     }
     overrides = [override] if case in off else []
     if case == "duplicate-config":
@@ -1443,7 +1496,7 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["archive"] = DESTINATION + "/"
     if case == "upstream":
         bindings["archive"] = RECEIVER
-    if case in {"collision", "both"}:
+    if case == "collision":
         bindings["destination"] = "https://private-marker.example/mcp"
     if case in {
         "alias",
@@ -1458,7 +1511,7 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["alias"] = SOURCE + "/"
     if case == "invalid":
         bindings["bad"] = "without-a-host"
-    if case == "other-relay":
+    if case in {"other-relay", "scoped-relay", "unregistered-relay"}:
         bindings["elsewhere"] = "https://deployment.example/mcp-identity/elsewhere"
     if case in LOCAL - {"archived-owner"}:
         del bindings["source"]
@@ -1467,6 +1520,16 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         for name in bindings
         if case != "pair" or name != "archive"
     ]
+    if case == "gone-off-default-off":
+        tools = [
+            _toolset("source", default=False, erase_note=False),
+            _toolset("archive", default=False),
+        ]
+    if case == "gone-on-other-server":
+        tools = [_toolset("source", erase_note=False), _toolset("archive", erase_note=True)]
+    if case == "gone-off-all-off-by-name":
+        every = {tool: False for tool, _ in DECLARATIONS.tools}
+        tools = [_toolset("source", erase_note=False, **every)]
     if case == "duplicate":
         tools.append(_preview_tool("source", ""))
     prompt = {"prompt": "erase_note", "undeclared": "move_note"}.get(case, "send_note")
@@ -1505,6 +1568,9 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     if case == "path":
         other["alias"] = "https://deployment.example:443/MCP-IDENTITY/%64estination?x=1"
     extra = [_preview_tool(name, "") for name in other]
+    if case in PINNED_ALIAS_CASES:
+        other["room-alias"] = SOURCE
+        extra.append(_preview_tool("room-alias", ""))
     if case == "foreign-alias":
         other["alias"] = "https://unrelated.example/mcp"
         extra.append(_preview_tool("alias", "ask"))
@@ -1521,6 +1587,19 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
         tools=extra,
     )
+    if case == "unserved-pins":
+        return [
+            first,
+            second,
+            *(
+                ma_agent(
+                    id=agent_id,
+                    name="duplicate-agent",
+                    metadata=tenant_metadata(tenant.id, "duplicate-agent"),
+                )
+                for agent_id in ("duplicate-one", "duplicate-two")
+            ),
+        ]
     if case == "registered-twice":
         duplicate = ma_agent(
             id="agent-three",
@@ -1637,16 +1716,21 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         servers = {}
     if case == "alias":
         servers["alias"] = {}
+    if case in PINNED_ALIAS_CASES:
+        servers["room-alias"] = {"scope": "test"}
     pin = {
         "pin": "missing",
         "unlisted": "agent-two",
         "foreign-alias": "agent-two",
         "standin-north": "agent-two",
+        "room": "agent-two",
         "deny-elsewhere-asked": "agent-two",
     }.get(case, "agent-one")
     if case == "foreign-alias":
         servers["alias"] = {}
     pinned = {
+        *UNSERVED_REACH_CASES,
+        "pinned-alias",
         "room",
         "default-pin",
         "prepared-pin",
@@ -1660,6 +1744,8 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         "deny-elsewhere-operator",
     }
     rooms = [ROOM] if case in pinned else []
+    if case == "room":
+        rooms.append(ROOM_WITHOUT_AGENT)
     carried: dict[str, object] = {}
     if case in {"meetings", "integrations"}:
         carried[case] = [{"private-marker": CANARY}]
@@ -1696,12 +1782,18 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
             default_agent_name="agent-two",
             now=datetime.now(UTC),
         )
-    if rooms:
+    if rooms or case == "role-space-alias":
         await set_fields(
             session,
             tenant_id=tenant.id,
             scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=ROOM),
-            agent_name="agent-two" if case in {"room", "prepared-pin"} else "agent-one",
+            agent_name=(
+                "agent-two"
+                if case in {"room", "prepared-pin"} | PINNED_ALIAS_CASES
+                else "missing"
+                if case in UNSERVED_REACH_CASES
+                else "agent-one"
+            ),
         )
     if case == "bad-policy":
         await session.execute(
@@ -1746,28 +1838,53 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         )
     if case == "retained":
         await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [], "south": []})
-    if case == "room-set":
+    if case in {"unserved-pin-rule", "unserved-pin-workspace-rule", "unserved-pins"}:
+        pins = UNSERVED_PINS if case == "unserved-pins" else {ROOM: "missing"}
+        for room, agent in pins.items():
+            await set_fields(
+                session,
+                tenant_id=tenant.id,
+                scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=room),
+                agent_name=agent,
+            )
+    if case in {"room-set", "claim", "claim-old-rule", "claim-other-rule"}:
+        held = uuid.uuid4()
         await session.execute(
             text(
                 "INSERT INTO spaces (id, tenant_id, kind, label, pinned_agent_name) "
-                "VALUES (:id, :tenant, 'room_set', 'rooms', 'missing')"
+                "VALUES (:id, :tenant, 'room_set', 'rooms', 'removed')"
             ),
-            {"id": uuid.uuid4(), "tenant": tenant.id},
+            {"id": held, "tenant": tenant.id},
         )
-    if case in {"claim", "different"}:
-        owner = "removed" if case == "claim" else "agent-two"
+        if case != "room-set":
+            await session.execute(
+                text(
+                    "INSERT INTO space_agents "
+                    "(tenant_id, agent_uuid, ma_agent_id, agent_name, space_id) "
+                    "VALUES (:tenant, :uuid, 'removed', 'removed', :space)"
+                ),
+                {"tenant": tenant.id, "uuid": uuid.uuid4(), "space": held},
+            )
+            await session.execute(
+                text(
+                    "UPDATE agent_tool_rules SET space_id = :space "
+                    "WHERE tenant_id = :tenant AND agent_id = 'removed'"
+                ),
+                {"tenant": tenant.id, "space": held},
+            )
+    if case == "stale-claim-old-rule":
+        await session.execute(
+            text("UPDATE space_agents SET agent_name = 'old-name' WHERE tenant_id = :tenant"),
+            {"tenant": tenant.id},
+        )
+    if case == "different":
         await session.execute(
             text(
                 "INSERT INTO space_agents "
                 "(tenant_id, agent_uuid, ma_agent_id, agent_name, space_id) "
-                "VALUES (:tenant, :uuid, :owner, :owner, :space)"
+                "VALUES (:tenant, :uuid, 'agent-two', 'agent-two', :space)"
             ),
-            {
-                "tenant": tenant.id,
-                "uuid": uuid.uuid4(),
-                "owner": owner,
-                "space": workspace if case == "claim" else north,
-            },
+            {"tenant": tenant.id, "uuid": uuid.uuid4(), "space": north},
         )
     if case == "outside":
         await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [ROOM]})
@@ -1807,6 +1924,18 @@ async def _attach(session: AsyncSession, tenant: TenantRow) -> None:
 
 
 def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case == "unserved-pin-rule":
+        return (replace(SEND_ASK, room=ROOM),)
+    if case == "unserved-pin-workspace-rule":
+        return (replace(SEND_ASK, agent="space"),)
+    if case == "claim-old-rule":
+        return (replace(SEND_ASK, agent="removed"),)
+    if case == "claim-other-rule":
+        return (Saved("unrelated/read", "ask", "https://unrelated.example/mcp", agent="removed"),)
+    if case in {"allow-elsewhere-unserved-room", "stale-claim-old-rule"}:
+        return (replace(SEND_ASK, rule="allow"),)
+    if case == "off-elsewhere-unserved-room":
+        return ()
     if case.startswith("deny-elsewhere"):
         return (SEND_DENY,)
     if case in {"no-reads", "one-read"}:
@@ -1865,7 +1994,7 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
     if case == "absent-space":
         # It names a Space this workspace does not have: nobody can tell whom it holds.
         return (Saved("source/send_note", "ask", agent=f"space:{uuid.UUID(int=0)}"),)
-    if case in {"detached", "admitted"}:
+    if case == "admitted":
         return (Saved("source/send_note", "ask", agent="agent-two"),)
     if case in {"sign-in-former", "sign-in-foreign"}:
         owner = "agent-two" if case == "sign-in-former" else "agent-one"
@@ -1982,7 +2111,7 @@ async def test_swap_preview(
         await db_session.execute(
             text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": other.id}
         )
-    if case == "shared" or "-elsewhere" in case:
+    if case in {"shared", "stale-claim-old-rule"} or "-elsewhere" in case:
         await _claim(db_session, tenant)
     if case == "absent-claimed":
         await _claim(db_session, tenant, "removed")
@@ -1993,8 +2122,6 @@ async def test_swap_preview(
     local_id = ""
     if case in LOCAL or case == "web":
         local_id = await _preview_local(sessions, tenant, case)
-    if case == "registered-missing":
-        await _preview_local(sessions, tenant, "archived-owner")
     await _preview_connections(db_session, tenant, case)
     for row in _preview_rows(case, local_id):
         await _save(db_session, tenant, row)
@@ -2013,20 +2140,6 @@ async def test_swap_preview(
     await db_session.commit()
 
     declaration = _receiver(tenant).model_dump(mode="json")
-    allowed = ["agent-one"]
-    if case in LOCAL - {"archived-owner"} or case in {"web", "registered-missing"}:
-        allowed.append("local")
-    if case in {"room", "prepared-pin", "changed-default", "foreign-alias", "different"}:
-        allowed.append("agent-two")
-    if case == "keyless":
-        allowed = ["local"]
-    if case in {"excluded", "both"}:
-        allowed = ["agent-two"]
-    if case in {"admitted", "sign-in-former", "standin-north", "deny-elsewhere-asked"}:
-        allowed.append("agent-two")
-    if case == "ineligible":
-        allowed = []
-    declaration["agents"] = allowed
     if case == "wrong":
         declaration["workspaces"] = ["discord:elsewhere"]
     if case == "unserved":
@@ -2041,6 +2154,20 @@ async def test_swap_preview(
         "deny-elsewhere-operator": ["destination/post_note"],
     }
     registered = [e for e in OLD_SERVERS if case != "unregistered" or e["name"] != "archive"]
+    if case in {"other-relay", "scoped-relay"}:
+        registered.append(
+            {
+                "name": "elsewhere",
+                "url": "https://service.example/elsewhere",
+                "issuer": "example-issuer",
+                "audience": "elsewhere",
+                "channel_scoped": case == "scoped-relay",
+            }
+        )
+    if case == "ineligible":
+        registered.append(
+            {"name": "same", "url": declaration["url"], "issuer": "x", "audience": "same"}
+        )
     safety = {
         "denied": denied.get(case, []),
         "effects": {"source/send_note": "write"} if case == "effect" else {},
@@ -2134,7 +2261,7 @@ async def test_swap_preview(
     assert any("FROM spaces" in sql for sql in sent)
     if case != "missing-workspace":
         assert "Space workspace" in result.stdout
-    if case not in {"output", "keyless"}:
+    if case not in {"output", "keyless"} | PINNED_ALIAS_CASES:
         assert "Agent agent-two (agent-two) v1 no old connection" in result.stdout
     last = result.stdout.splitlines()[-1]
     if case in {"workspace", "other-archived"}:
@@ -2193,6 +2320,8 @@ async def test_swap_preview(
         assert message in line
         if case == "standin-unknown":
             assert "effective saved" not in line
+        elif case == "standin-north":
+            assert "destination/*=deny/chat" not in line
         else:
             assert "destination/*=deny/chat" in line
         if case in {"unclaimed-empty", "standin-north"}:
@@ -2204,7 +2333,7 @@ async def test_swap_preview(
             line for line in result.stdout.splitlines() if line.startswith("Agent agent-two ")
         ]
         assert all("toolset alias" not in line and "prompt alias/" not in line for line in second)
-        assert "Space north old servers alias" not in result.stdout
+        assert ("Space north old servers alias" in result.stdout) is (case == "foreign-alias")
         assert "toolset alias default True always_allow" in result.stdout
         assert last == TOTAL_ONE
     if case in {"unclaimed", "unclaimed-wide", "unclaimed-other"}:
@@ -2272,7 +2401,7 @@ async def test_swap_preview(
         assert last == TOTAL_ONE
     if case in {"empty-carried", "converted"}:
         assert "carried setting" not in result.stdout
-    if case in {"default-pin", "prepared-pin"}:
+    if case in {"default-pin", "prepared-pin", "changed-default", "room"}:
         assert "conflicting pins" not in result.stdout
         assert last == TOTAL_ONE
     if case == "clean":
@@ -2304,23 +2433,44 @@ async def test_swap_preview(
         assert "toolset source default False always_allow" in result.stdout
         assert last == "Would move 1 + already saved 0 + left 5 = 6 source rows"
     if case == "gone-off":
+        assert result.stdout.splitlines().count(GONE_OFF_NOTE) == 1
         assert last == TOTAL_ONE
+    if case == "gone-off-carried":
+        assert "The switched-off setting does not carry over." not in result.stdout
+        assert last == TOTAL_TWO
+    if case == "gone-off-default-off":
+        assert "The switched-off setting does not carry over." not in result.stdout
+        for tool, _ in DECLARATIONS.tools:
+            assert f"destination/{tool} would save deny/chat" in result.stdout
+        assert last == "Would move 11 + already saved 0 + left 0 = 11 source rows"
+    if case == "gone-on-other-server":
+        assert result.stdout.splitlines().count(GONE_OFF_NOTE) == 1, "off by name wins"
+        assert last == TOTAL_ONE
+    if case == "gone-off-all-off-by-name":
+        assert "The switched-off setting does not carry over." not in result.stdout
+        for tool, _ in DECLARATIONS.tools:
+            assert f"destination/{tool} would save deny/chat" in result.stdout
     if case == "override":
         assert "-> destination/post_note would save deny/chat" in result.stdout
         assert last == TOTAL_TWO
     if "-elsewhere" in case:
         assert result.stdout.count(" would be unrestricted in ") == code
+    if case in UNSERVED_REACH_CASES:
+        assert f"Room {ROOM} agent missing is not served by destination" in result.stdout
+    if case == "stale-claim-old-rule":
+        assert "destination/post_note would save allow/chat" in result.stdout
+        assert "blocked." not in result.stdout
+        assert "Clash " not in result.stdout
     if case == "shared":
         assert f"Space {workspace_space_id(tenant.id)} room all" in result.stdout
         assert last == TOTAL_SHARED
     if case in {"absent-claimed", "absent-space"}:
         assert "ownerless" not in result.stdout
-    if case.startswith("absent") or case in {"detached", "archived-owner", "excluded", "both"}:
+    if case.startswith("absent") or case == "archived-owner":
         assert "would save" not in result.stdout
         assert last == TOTAL_LEFT
-    if case == "both":
+    if case == "collision":
         assert "would move archive, source" in result.stdout
-        assert "destination does not list this agent" in result.stdout
     if case == "output":
         assert "safe\nname" not in result.stdout
     if case in LOCAL - {"archived-owner"}:
@@ -2334,11 +2484,18 @@ async def test_swap_preview(
         assert "Stored Space policy revision 1" in result.stdout
     if case == "space":
         assert "Space north receiver destination missing" in result.stdout
-    if case == "ready":
-        assert "Space north agent agent-one" in result.stdout
+    if case in {"ready", "pin", "unlisted", "different", "room"}:
+        assert "Space north agent " not in result.stdout
         assert "Space north row " in result.stdout
-    if case == "room":
-        assert f"Room {ROOM} agent agent-two" in result.stdout
+    if case == "unserved-pins":
+        notices = [line for line in result.stdout.splitlines() if "is not served by" in line]
+        assert notices == [
+            f"Room {room} agent {agent} is not served by destination"
+            for room, agent in UNSERVED_PINS.items()
+        ]
+    if case == "unserved-pin-workspace-rule":
+        rule_line = next(line for line in result.stdout.splitlines() if line.startswith("Rule "))
+        assert f"room {ROOM}" not in rule_line
     if case == "space-only":
         assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
 
@@ -2351,7 +2508,8 @@ async def test_swap_plan_is_the_preview_input(
 ) -> None:
     tenant = await make_tenant(db_session)
     await _save(db_session, tenant, SEND_ASK)
-    await _preview_spaces(db_session, tenant, "ready")
+    await _preview_spaces(db_session, tenant, "room")
+    (tmp_path / "config.yaml").write_text("agent_name: agent-one\n", encoding="utf-8")
     await db_session.commit()
     engine = (await db_session.connection()).engine
     await db_session.rollback()
@@ -2387,6 +2545,10 @@ async def test_swap_plan_is_the_preview_input(
     assert plan.spaces.base.rev == 1
     assert plan.spaces.named[0].spec.name == "north"
     assert plan.spaces.named[0].old_servers == ()
+    callers = {(place.room, place.space): place.agent_id for place in plan.spaces.placements}
+    assert callers[(ROOM, None)] == "agent-two"
+    assert callers[(ROOM_WITHOUT_AGENT, None)] == "agent-one"
+    assert callers[(None, "north")] == "agent-one"
     assert not plan.review
 
     first, second = plan.agents
@@ -2415,6 +2577,7 @@ async def test_swap_plan_is_the_preview_input(
     assert not rendered
     assert requests == ["GET"]
     assert code == 0
+    assert "For new threads" in lines
     assert lines[-1] == TOTAL_ONE
     assert any("prompt alias/same_note would become same_note" in line for line in lines)
     assert all("private-marker" not in line for line in lines)
@@ -2692,6 +2855,7 @@ CARRIED: dict[str, tuple[tuple[dict[str, object], ...], tuple[Saved, ...], tuple
         (Saved("destination/post_note", "deny", DESTINATION, revision=3),),
     ),
     "switched-off": ((_toolset("source", look_note=False),), (), OFF[:1]),
+    "gone-off": ((_toolset("source", erase_note=False),), (), ()),
     "switched-off-over-allow": (
         (_toolset("source", send_note=False),),
         (Saved("source/send_note", "allow"),),
@@ -2744,6 +2908,10 @@ async def test_apply_keeps_each_allowance_and_restriction(swap: Swap, case: str)
     code, output = await swap.apply()
 
     assert code == 0, output
+    if case == "gone-off":
+        assert "The plan:" in output
+        assert output.splitlines().count(GONE_OFF_NOTE) == 1
+        assert "Would move 0 + already saved 0 + left 0 = 0 source rows" in output
     assert sorted(await swap.rules(), key=repr) == sorted(expected, key=repr)
     assert swap.servers("agent-one") == {}
 

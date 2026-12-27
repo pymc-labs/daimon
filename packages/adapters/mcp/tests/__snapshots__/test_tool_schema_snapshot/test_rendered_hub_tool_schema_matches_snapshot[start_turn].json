@@ -2,7 +2,9 @@
   "description": [
     "Start a turn without waiting.",
     "",
-    "Returns ``{\"handle\": ...}``. Wait for the reply with ``await_turn``: it",
+    "Returns ``{\"handle\": ...}``. If starting takes over 50 seconds it returns",
+    "``status`` ``starting``. Find the conversation with ``list_my_sessions``.",
+    "Wait for the reply with ``await_turn``: it",
     "returns when the Daimon says something or the turn ends, so there is",
     "nothing to poll."
   ],

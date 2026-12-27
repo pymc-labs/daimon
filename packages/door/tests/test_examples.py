@@ -24,11 +24,13 @@ from daimon_door import (
     Code,
     Door,
     Erasure,
+    FileGrantWrite,
     GateOff,
     LiveCaller,
     MemorySpentIds,
     ObserverCaller,
     Off,
+    OwnerRead,
     PersonalCaller,
     Placed,
     Read,
@@ -37,6 +39,7 @@ from daimon_door import (
     UnattendedCaller,
     Unplaced,
     Unreadable,
+    document_text,
 )
 
 from . import write_examples
@@ -61,11 +64,13 @@ def _door(example: dict[str, Any]) -> Door:
     restricted = set(example.get("needs_a_person", ()))
     assert reads.isdisjoint(writes), "recorded read and write names are disjoint"
     assert restricted <= writes, "recorded restricted names are writes"
-    tools: tuple[tuple[str, ToolKind], ...] = tuple(
-        (name, "read") for name in example.get("reads", ())
-    ) + tuple(
-        (name, "needs_a_person" if name in restricted else "write")
-        for name in example.get("writes", ())
+    tools: tuple[tuple[str, ToolKind], ...] = (
+        tuple((name, "read") for name in example.get("reads", ()))
+        + tuple(
+            (name, "needs_a_person" if name in restricted else "write")
+            for name in example.get("writes", ())
+        )
+        + tuple((name, "file_edit") for name in example.get("file_edits", ()))
     )
     return Door(
         example["server_name"],
@@ -76,6 +81,7 @@ def _door(example: dict[str, Any]) -> Door:
         spent=MemorySpentIds(clock),
         tools=tools,
         clock=clock,
+        personal_writes=frozenset(example.get("personal_writes", ())),
     )
 
 
@@ -106,8 +112,10 @@ TAGS: dict[type, tuple[str, str]] = {
     ObserverCaller: ("kind", "observer"),
     AgentCaller: ("kind", "agent"),
     Read: ("kind", "read"),
+    OwnerRead: ("kind", "owner_read"),
     CardWrite: ("kind", "card_write"),
     GateOff: ("kind", "gate_off"),
+    FileGrantWrite: ("kind", "file_grant"),
     Off: ("outcome", "off"),
     Unreadable: ("outcome", "unreadable"),
     Unplaced: ("outcome", "unplaced"),
@@ -192,6 +200,7 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
     assert call.signed_arguments == expected["signed_arguments"], "a write's signed string"
     assert reading(call.document) == expected["reading"], "the whole document, as the example"
     assert _same(reading(call.document), expected["reading"]), "and as JSON"
+    assert document_text(call.document) == example["document"], "the operation round-trips"
 
 
 @pytest.mark.parametrize(

@@ -3,10 +3,10 @@
 Every tool that adds to or edits what an agent reaches calls
 `require_pin_write_access` once it has resolved the target: the private-form
 request tools with the turn origin they were called from, and the direct
-configuration tools (`update_agent`, `attach_mcp_server`, `detach_mcp_server`,
-`remove_agent_key`) with none: their `origin_context_id` only finds the agent. With no origin a
-member is outside every rule's channels, so the direct configuration of an
-agent with a rule needs an admin; a member inside its channels uses request tools.
+configuration tools (`update_agent`, `remove_agent_key`) with none: their
+`origin_context_id` only finds the agent. With no origin a member is outside every
+rule's channels, so the direct configuration of an agent with a rule needs an admin; a
+member inside its channels uses request tools.
 """
 
 from __future__ import annotations

@@ -21,7 +21,11 @@ import structlog
 from daimon.core.channel_backend import load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
-from daimon.core.mcp_auth import resolve_agent_mcp_credential
+from daimon.core.mcp_auth import (
+    OPENAI_PINNED_MCP_LABEL,
+    OPENAI_TEMPLATE_MCP_LABEL,
+    resolve_agent_mcp_credential,
+)
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_key_gate import ProviderKey
@@ -234,11 +238,6 @@ class OpenAIDeployment(BaseModel):
             raise AdmissionDenied(reason="backend_unsupported")
 
 
-#: Registry label of a per-turn credential minted for an OpenAI agent-template turn
-#: (readability only; what the server refuses follows the row's `provider_turn` surface).
-OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
-
-
 def template_mcp_matches(request: ProviderPreparationRequest, target: AgentSpec) -> bool:
     """The target's MCP is exactly the captured Daimon MCP representation, nothing more.
 
@@ -334,7 +333,10 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
 
     # A shared thread's copy runs as its owner (`scope`); each asker mints its own.
     template_mcp = TemplateMCPCredential(
-        request, caller_scope(request), label=OPENAI_TEMPLATE_MCP_LABEL, session_scope=scope
+        request,
+        caller_scope(request),
+        label=OPENAI_TEMPLATE_MCP_LABEL if mcp_template else OPENAI_PINNED_MCP_LABEL,
+        session_scope=scope,
     )
 
     def check(config: ConfigRevision, authorized: Scope) -> None:
@@ -428,6 +430,10 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
             return False
         if kind == "skill" and (id_ in copied or (copying and id_ is None)):
             return True
+        if kind == "artifact":
+            # Input files this host uploads (the agent's keys file, files carried from an
+            # earlier agent) and mounts; published artifacts go through the driver's session.
+            return id_ is None or id_.startswith("file:")
         if kind == "session":
             # The host driver obtains existing sessions from its persisted scoped
             # binding; creation publishes the acknowledged native identity there.
@@ -628,6 +634,7 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
         origin_bound_mcp=mcp_template and deployment.source_capabilities is None,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=None if shared else template_mcp.finalize,
+        start_credential_renewal=None if shared else template_mcp.start_turn,
         controls=SessionControls(
             model=revision.model,
             multi_agent_enabled=False,

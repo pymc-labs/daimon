@@ -70,7 +70,8 @@ from daimon.core.delivery import (
     poll_once,
     run_poller,
 )
-from daimon.core.features.snapshot import place_feature_or_none
+from daimon.core.features.snapshot import place_feature_or_none, resolve_features
+from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_told
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
@@ -80,7 +81,7 @@ from daimon.core.permissions import any_writers_none, limiting_ids_at
 from daimon.core.platform_words import turn_words
 from daimon.core.routine_files import decode_payload, payload_for
 from daimon.core.routine_owner_notice import REPORT_PROBLEM_TOOL, ROUTINE_PROBLEMS, RoutineProblem
-from daimon.core.self_knowledge import controls_hint
+from daimon.core.self_knowledge import connections_hint, controls_hint
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.agent_posts import parents_of
@@ -98,6 +99,7 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import RefusalNouns, render_termination_notice
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.state import ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_hold import RequesterOrg
@@ -133,6 +135,7 @@ __all__ = [
     "render_fallback_post",
     "render_routine_controls",
     "routine_agent_name",
+    "routine_connects",
     "routine_knows",
     "run_delivery_poller",
 ]
@@ -254,6 +257,21 @@ async def routine_knows(
     return found is not None and found.on
 
 
+async def routine_connects(
+    sessions: async_sessionmaker[AsyncSession], settings: Settings, row: RoutineFacts, platform: str
+) -> Literal["on", "off"] | None:
+    """What a routine's agent is told of connections; a failed read says nothing of them."""
+    from daimon.core.rule_views import routine_feature_place  # imports this module
+
+    place = routine_feature_place(row, platform=platform)
+    try:
+        found = await resolve_features(sessions, settings, place, keys=CONNECTION_KEYS)
+    except Exception:  # named boundary: the fire goes on without the hint
+        log.warning("routine.connections_read_failed", exc_info=True)
+        return None
+    return connections_told(found.features)
+
+
 #: How a run with nothing to deliver ends, on every destination kind and platform.
 #: A model keeps to a marker far more reliably than to writing nothing at all.
 NO_POST_MARKER: Final[str] = "NO_POST"
@@ -298,6 +316,7 @@ def render_routine_controls(
     direct_post: DirectPost = "allowed",
     web: TenantLinks | None = None,
     knows: bool = False,
+    connects: Literal["on", "off"] | None = None,
     held: bool = False,
     daimon_tools: bool = True,
 ) -> str:
@@ -312,7 +331,8 @@ def render_routine_controls(
     workspace on the web, as a chat turn's controls do; a `held` fire, into a channel shared
     with another organisation, gets none. `knows` (`routine_knows`) adds the Knows Daimon hint,
     left out of a held fire and of an agent without Daimon's tools (`daimon_tools`) as well
-    (`controls_hint`).
+    (`controls_hint`). `connects` (`routine_connects`) adds the one about connections in every
+    fire.
     """
     target = delivery_target(row, platform=platform)
     controls: dict[str, object] = {
@@ -346,6 +366,8 @@ def render_routine_controls(
         controls["web"] = {"url": links.root()}
     if hint := controls_hint(on=knows, held=held, daimon_tools=daimon_tools):
         controls["self_knowledge"] = hint
+    if hint := connections_hint(connects, held=held, daimon_tools=daimon_tools, asked=False):
+        controls["connections"] = hint
     if row.destination_kind == "dm":
         delivery = (
             "Daimon delivers your final reply privately to the routine owner. "
@@ -707,6 +729,10 @@ async def record_routine_failure(
     return await record_failure(session, row.id, error=error, reason=reason, expected_row=row)
 
 
+def _fallback_text(row: DeliveryFacts) -> str:
+    return display_reply_links(decode_payload(payload_for(row)).text).strip()
+
+
 def render_fallback_post(
     row: DeliveryFacts,
     *,
@@ -726,7 +752,7 @@ def render_fallback_post(
     only where `routine_phrase` can say it exactly. A queued failure notice
     says the run failed instead of introducing a result.
     """
-    payload = decode_payload(payload_for(row)).text.strip()
+    payload = _fallback_text(row)
     phrase = routine_phrase(row.cron_expr, row.timezone)
     name = agent_name or row.agent_name
     if row.delivery_note == FAILURE_NOTICE:
@@ -892,7 +918,7 @@ def render_fallback_dm(row: DeliveryFacts, reason: str, agent_name: str | None =
     result is here, then the result.
     """
     schedule = schedule_words(row.cron_expr, row.timezone)
-    payload = decode_payload(payload_for(row)).text.strip()
+    payload = _fallback_text(row)
     if row.delivery_note == FAILURE_NOTICE:
         why: tuple[str, ...] = ("Your routine failed, so there's no result this time.",)
     else:

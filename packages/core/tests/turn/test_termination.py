@@ -53,6 +53,7 @@ from daimon.testing.turn_fakes import (
 )
 from mux.contracts.ids import ResourceRef
 from mux.drivers.anthropic.normalize import EventNormalizer
+from mux.errors import ProviderError
 
 from .conftest import (
     make_agent_message,
@@ -248,6 +249,18 @@ _RETRY_AT = datetime(2026, 4, 21, 12, 5, tzinfo=UTC)
 
 _REFUSALS: dict[str, tuple[Callable[[], BaseException | None], TerminationReason]] = {
     "none": (lambda: None, TerminationReason.COMPLETED),
+    "provider_rate_limited": (
+        lambda: ProviderError("rate_limited", retryable=True),
+        TerminationReason.RATE_LIMITED,
+    ),
+    "provider_overloaded": (
+        lambda: ProviderError("overloaded", retryable=True),
+        TerminationReason.RATE_LIMITED,
+    ),
+    "provider_refused": (
+        lambda: ProviderError("invalid_request", retryable=False),
+        TerminationReason.UNKNOWN,
+    ),
     "balance": (
         lambda: AdmissionDenied(reason="balance_depleted"),
         TerminationReason.ADMISSION_BALANCE_DEPLETED,

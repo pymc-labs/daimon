@@ -35,6 +35,7 @@ from mux.drivers.gemini.deployment import (
 from mux.drivers.gemini.transport import (
     API_REVISION,
     NO_TOOLS_TOOL,
+    EnvironmentListing,
     Object,
     SDKTransport,
     provider_call,
@@ -562,8 +563,11 @@ class RoundWire:
             raise BudgetRefused("round cancel scope refused")
         return await self.sdk.cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        raise BudgetRefused("round cannot download snapshots")
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        raise BudgetRefused("round cannot read workspace files")
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        raise BudgetRefused("round cannot read workspace files")
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None

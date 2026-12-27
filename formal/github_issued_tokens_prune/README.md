@@ -5,9 +5,13 @@ concurrent mint, store, deliver, supersede or revoke still needs, or lose track 
 GitHub token?
 
 The policy under test: a `revoked` row is deleted 7 days after `expires_at`, a never-stored
-`pending` row 1 hour after `expires_at`, and `stored` and `delivered` rows are never
-deleted. `security_audit_events` is never touched. The model covers one token and one minting
-process; `IssuedTokensPrune.tla` is the spec and each `.cfg` is one configuration.
+`pending` row 1 hour after `expires_at`, and the prune itself never deletes a `stored` or
+`delivered` row. Those rows first become `revoked`: when the token is revoked, or one hour
+after `expires_at`, when `close_expired_tokens` closes them without a GitHub call.
+`security_audit_events` is never touched. There are two specs, and each `.cfg` is one
+configuration. `IssuedTokensPrune.tla` covers the prune against one token and one minting
+process. `ExpiredTokenClose.tla` covers the closer; see
+[Closing expired tokens](#closing-expired-tokens).
 
 Short answer: no, within these bounds. A `pending` row holds no token (`encrypted_token` is
 null), so deleting one cannot lose track of a token. The only thing a pending row is for is
@@ -22,8 +26,9 @@ before the mint loop and expires after nine minutes
 refuses a mint with an expired JWT, and installation tokens last one hour.
 
 `MarkRevoked` here only fires for a dead token. The code also marks rows `revoked` without a
-GitHub call when it presumes the token expired, and when it closes an uncertain mint; both
-happen well inside the 7-day retention, so the abstraction does not change the result.
+GitHub call in `close_expired_tokens`, when the sweep presumes the token expired, and when it
+closes an uncertain mint. `ExpiredTokenClose.tla` checks that the first of these waits long
+enough for the token to be dead.
 
 ## Action to code
 
@@ -76,8 +81,8 @@ by whoever changes it and `Prune` skips locked rows.
 
 ## Properties
 
-- `NeverDeleteLiveRow`: no `stored` or `delivered` row is ever deleted. This is the retention
-  policy. It is a rule about status, not a consequence of GitHub's token life: a stored row
+- `NeverDeleteLiveRow`: the prune never deletes a row while it is `stored` or `delivered`.
+  This is the retention policy. It is a rule about status, not a consequence of GitHub's token life: a stored row
   past its expiry holds a dead token, but it is also the record a live session's rotation
   check reads.
 - `NoLiveTokenLost`: once the minter finishes, a live GitHub token sits in a `stored` or
@@ -152,3 +157,72 @@ the prune between the mint and the store and checks the token is deleted at GitH
 `SKIP LOCKED` behaviour by the two-connection tests. Not replayed: `NoGraceRevokeFails` (a
 5xx on the late DELETE), any real GitHub contract test, and trace validation against
 production logs.
+
+## Closing expired tokens
+
+Question: `close_expired_tokens` marks a `stored` or `delivered` row `revoked` one hour after
+`expires_at`, with no GitHub call. Can that lose a live token, close a row twice, make the
+revoke sweep call GitHub for a closed row, or leave a session unable to get a new token?
+
+Short answer: no, within these bounds, given the hour's grace, the single locking statement
+and the rotation check that refreshes every installation when no old token is left.
+
+`ExpiredTokenClose.tla` follows one token from its mint to its deletion, and the one session
+that holds it.
+
+| Model action | Code |
+| --- | --- |
+| `Mint`, `Store`, `RevokeLate`, `Deliver` | `prepare_app_access` and `finish_app_delivery` in [`github_app_session.py`](../../packages/core/daimon/core/github_app_session.py); `store_token` and `mark_delivered` in [`github_issued_tokens.py`](../../packages/core/daimon/core/stores/github_issued_tokens.py) |
+| `KeepRead`, `KeepWrite` | `keep_failed_rotation_tokens`: a select with no lock, then an update by id |
+| `SweepLock`, `SweepCall`, `SweepMark` | `_sweep_github_app_tokens` in [`main.py`](../../packages/adapters/scheduler/daimon/adapters/scheduler/main.py): `recheck_token_revoke_due` holds the row lock across the GitHub DELETE and `mark_revoked` |
+| `Close` | `close_expired_tokens`: one statement, `FOR UPDATE SKIP LOCKED` |
+| `ClosePick`, `CloseById` | The rejected design: select ids, then update by id. Not in the code. |
+| `Prune` | `prune_closed_tokens` |
+| `CloserList`, `CloserCall`, `CloserMark` | `revoke_session_tokens`, which lists rows with no lock |
+| `RotRead`, `RotMint`, `RotSupersede...`, `RotFail` | `_rotate_live_app_tokens_unlocked`, `_current_app_access` and `mark_session_tokens_superseded`, for an idle session that had several installations and now has one |
+
+| Configuration | Distinct states | Verdict | What it shows |
+| --- | ---: | --- | --- |
+| `ExpiredTokenCloseSafe` | 341 | clean | The code: an hour's grace, one locking statement, a bounded store and delivery: no live token lost, a row closed once, GitHub asked once, a session can always rotate. |
+| `ExpiredTokenCloseBacklog` | 389 | clean | Rows already 7 days old when the closer first runs: the same properties hold. |
+| `ExpiredTokenCloseBacklogRowMissing` | 336 | `NoRowMissing` | Witness: a backlog row is closed and pruned while a caller holds its id; revoke_session_tokens raises unknown token once and its retry succeeds. |
+| `ExpiredTokenCloseStallUnbounded` | 579 | clean | A store or delivery stalled for hours: still no live token lost. |
+| `ExpiredTokenCloseStallUnboundedDelivery` | 95 | `DeliveryFindsRow` | Witness: a delivery stalled past the grace finds its row closed and fails; the token is already dead. |
+| `ExpiredTokenCloseStallUnboundedReopens` | 138 | `ClosedStaysClosed` | Witness: keep_failed_rotation_tokens writes delivered over a row closed after its unlocked read; the next tick closes it again. |
+| `ExpiredTokenCloseNoGrace` | 22 | `NoLiveTokenLost` | Unsafe: closed at expires_at, five minutes before GitHub ends the token: a live token without a row. |
+| `ExpiredTokenCloseNoGraceDelivery` | 42 | `DeliveryFindsRow` | Unsafe: closed at expires_at while a session is being created; the delivery fails. |
+| `ExpiredTokenCloseClockFarAhead` | 61 | `NoLiveTokenLost` | Unsafe: the scheduler's clock so far ahead that the hour ends before the token does. |
+| `ExpiredTokenClosePending` | 347 | clean | Closing pending rows as well adds nothing after the grace: the prune already deletes them at that age. |
+| `ExpiredTokenClosePendingNoGrace` | 28 | `MinterFindsRow` | Unsafe: pending rows closed at expires_at; a mint in flight finds its row closed. |
+| `ExpiredTokenCloseNoRecheck` | 191 | `ClosedOnce` | Unsafe: select ids, then update by id: a row the sweep closed in between is closed a second time. |
+| `ExpiredTokenCloseNoRotationFix` | 88 | `SessionCanRotate` | Unsafe: a rotation to one installation with no old token left asks for a partial refresh and is refused every time; reachable through the revoke sweep alone. |
+| `ExpiredTokenCloseNoRotationFixClosed` | 156 | `SessionCanRotateAfterClose` | Unsafe: the same dead end after the closer took the old rows. |
+| `ExpiredTokenCloseWitnessPruned` | 161 | `NeverClosedThenPruned` | Witness: a closed row is pruned. |
+| `ExpiredTokenCloseWitnessArchived` | 209 | `NeverArchivedByClose` | Witness: a rotation that fails after its swap, with the old row closed before or during it, archives the idle session instead of restoring a dead token. |
+
+**Clocks.** `expires_at` is the minter's clock plus 55 minutes and `now` is the scheduler's
+clock; neither the database clock nor GitHub's is compared. GitHub accepts the mint for at most
+9 minutes after the app JWT is built, so the token is dead at most 69 minutes after the row was
+inserted. The row is closed no earlier than 115 minutes after. The scheduler's clock can
+therefore run up to 46 minutes ahead of the minter's before a live token loses its row, and
+about 55 minutes ahead when the mint follows the insert at once, as it normally does. A clock
+that runs behind only closes rows later.
+
+**What is left.** None of these loses a live token or leaves a session stuck.
+
+- A rotation of an idle session that fails after its swap normally puts the old token back. If
+  the old row was closed before or during that rotation, the session is archived and the next
+  turn replaces it. The token it would have put back was dead.
+- `revoke_session_tokens` raises `unknown token` if a row more than 7 days past its expiry is
+  closed and pruned during its GitHub call. Its retry succeeds. Only the first runs over an
+  old backlog, or a scheduler that was down for a week, can meet this.
+
+Replayed against the code on PostgreSQL: `NoGrace`, `NoGraceDelivery`, `PendingNoGrace`,
+`NoRecheck`, `NoRotationFix`, `StallUnboundedDelivery`, `StallUnboundedReopens`,
+`BacklogRowMissing` and `WitnessArchived`; the designs that are not in the code were stood in
+for by a patched constant or plain SQL. The tests kept from that are the `test_close_...`
+cases in `test_github_issued_tokens_prune.py` and
+`test_idle_session_rotates_after_its_expired_tokens_are_closed`. `ClockFarAhead` is arithmetic
+and was not replayed. Not modelled: the sweep taking a row from a minter whose access was just
+removed (it happens with or without the closer), rotation during a running turn, two sessions,
+and GitHub's real token lifetime, which is taken from its documentation.

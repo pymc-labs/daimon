@@ -136,6 +136,106 @@ ROWS: list[tuple[str, TenantAccessPolicy, dict[str, object], Decision]] = [
         {"subject": MEMBER, "action": Action.RUN_AGENT, "surface": Surface.HUB, "agent": ACME},
         _deny("runs_elsewhere"),
     ),
+    # --- an approved share lets a member run an agent kept to channels, on the hub only ---
+    (
+        "shared agent: a member's hub turn passes a pinned agent",
+        PINNED,
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "shared": True,
+        },
+        ALLOW,
+    ),
+    (
+        "shared agent: no other surface reads the share",
+        PINNED,
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "surface": Surface.DM,
+            "agent": ACME,
+            "shared": True,
+        },
+        _deny("runs_elsewhere"),
+    ),
+    (
+        "shared agent: a channel turn is still held to the pin",
+        PINNED,
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "agent": ACME,
+            "place": OUTSIDE,
+            "shared": True,
+        },
+        _deny("runs_elsewhere"),
+    ),
+    (
+        "shared agent: an agent key is never exempt",
+        PINNED,
+        {
+            "subject": Subject(platform_user_id="U_MEM", via_agent_key=True),
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "shared": True,
+        },
+        _deny("runs_elsewhere"),
+    ),
+    (
+        "shared agent: a client is refused before the share is read",
+        PINNED,
+        {
+            "subject": Subject(platform_user_id="U_MEM", client=True),
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "shared": True,
+        },
+        _deny("client_requester"),
+    ),
+    (
+        "shared agent: a held turn gets no exemption",
+        PINNED,
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "hold": TurnHold(platform="discord", channel_id="C_HELD", client=False),
+            "shared": True,
+        },
+        _deny("runs_elsewhere"),
+    ),
+    (
+        "shared agent: a channel's own agent never leaves its channel",
+        ISOLATED,
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "shared": True,
+        },
+        _deny("runs_elsewhere"),
+    ),
+    (
+        "shared agent: the role gate above it still holds",
+        TenantAccessPolicy(
+            agent_rules={"acme": AgentRule(invoker_role_ids=("710000000000000001",))}
+        ),
+        {
+            "subject": MEMBER,
+            "action": Action.RUN_AGENT,
+            "surface": Surface.HUB,
+            "agent": ACME,
+            "shared": True,
+        },
+        _deny("invoker_not_allowed"),
+    ),
     # --- G_operator_bypass_closed: no-platform bearers are never exempt ---
     (
         "G_operator_bypass_closed bearer agent chat",

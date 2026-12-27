@@ -374,7 +374,7 @@ class DataServerNode:
         deps, actor = change_deps(runtime, caller), actor_of(caller)
         agent = await self._editable(runtime, caller, agent_id)
         await self._attached(runtime, caller, agent_id)
-        reserved = deps.edit.door_names
+        reserved = runtime.settings.mcp_identity.door_names
         key = None
         if reserved:
             taken = {s.name for s in agent.mcp_servers}
@@ -534,7 +534,7 @@ def _free_relay_keys(name: str, taken: set[str]) -> Iterator[str]:
 
 def _with_server(config: AgentConfigDoc, key: str, url: str) -> AgentConfigDoc:
     """`config` with an MCP server at `url`, keyed `key`. Pure."""
-    server = McpServer(key=key, name=key, url=url, auth="none", credential=None, tools=[])
+    server = McpServer(key=key, name=key, url=url, tools=[])
     return config.model_copy(update={"mcp_servers": [*config.mcp_servers, server]})
 
 

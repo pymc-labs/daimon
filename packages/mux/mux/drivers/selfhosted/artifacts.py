@@ -130,7 +130,10 @@ class SelfHostedArtifacts:
             listing = wire.OutputsResponse.model_validate(raw)
         except ValidationError:
             raise malformed() from None
-        return Page[Artifact](data=tuple(self._artifact(session, f) for f in listing.outputs))
+        return Page[Artifact](
+            data=tuple(self._artifact(session, f) for f in listing.outputs),
+            stopped_after=len(listing.outputs) if listing.truncated else None,
+        )
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Artifact:
         session, _ = self._route(scope, ref)

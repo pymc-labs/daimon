@@ -7,8 +7,9 @@
 #       passes tests and crashes in production. Use the approved fake
 #       (build_fake_anthropic from _ma_fake) or construct the real Beta-model
 #       inline.
-#   T2  model_construct(...) anywhere in the test tree — banned (skips
-#       Pydantic validation; produces silently-invalid objects).
+#   T2  model_construct(...) in test code skips Pydantic validation. To
+#       exercise deliberately invalid input, put `# bad-input: <reason>`
+#       on the same line as the call.
 #   T3  AsyncMock(...) attached to <any-receiver>.beta.* — banned. Always go
 #       transport-level via httpx.MockTransport. Receiver-agnostic: the old
 #       pattern anchored on a receiver literally named `client`, which let
@@ -54,8 +55,8 @@
 #       make_fernet, make_archive_agent_handler, lifespan,
 #       parse_jsonrpc(_response), call_tool_via_http, agent_response,
 #       environment_response. Sanctioned homes: packages/testing/daimon/testing/
-#       (the shared package), mcp/tests/hub/test_app.py (a Starlette router
-#       lifespan, not a harness copy) and apps/report-host/tests/conftest.py
+#       and packages/mux/mux/testing/ (shared packages), mcp/tests/hub/test_app.py
+#       (a Starlette router lifespan), and apps/report-host/tests/conftest.py
 #       (the report host must not import daimon).
 #
 # Each rule emits a list of file:line matches. Exits non-zero with the number
@@ -66,33 +67,16 @@
 
 set -euo pipefail
 
-# Scope: every test tree plus the shared daimon.testing package (T1-T3, T10).
+shopt -s nullglob
+ADAPTER_TESTS=(packages/adapters/*/tests)
 SEARCH_PATHS=(
-  "packages/adapters/discord/tests"
-  "packages/adapters/cli/tests"
-  "packages/adapters/mcp/tests"
-  "packages/adapters/slack/tests"
-  "packages/adapters/scheduler/tests"
-  "packages/core/tests"
-  "packages/testing"
-  "tests"
-  "apps/notebook-host/tests"
-  "apps/report-host/tests"
+  packages/*/tests "${ADAPTER_TESTS[@]}" apps/*/tests
+  tests qa/live/tests packages/testing packages/mux/mux/testing
 )
 
-# Scope: T9 only — adapter test trees + top-level integration/parity tests.
-# Deliberately separate from SEARCH_PATHS above: SEARCH_PATHS includes
-# packages/core/tests (needed by T1-T3), but packages/core/tests and
-# packages/testing legitimately import daimon.core._models for ORM-backed
-# test setup and factories, so T9 must never scan them.
-T9_SEARCH_PATHS=(
-  "packages/adapters/discord/tests"
-  "packages/adapters/slack/tests"
-  "packages/adapters/mcp/tests"
-  "packages/adapters/cli/tests"
-  "packages/adapters/scheduler/tests"
-  "tests"
-)
+# Core and shared test factories need ORM access. Only adapters and top-level
+# tests are subject to T9.
+T9_SEARCH_PATHS=("${ADAPTER_TESTS[@]}" tests)
 
 # Scope: production source (T4 and future prod-only rules).
 PROD_SEARCH_PATHS=(
@@ -165,15 +149,27 @@ ALLOWLIST_T8=(
   "mcp/tools/skills.py"
   "cli/commands/skills.py"
 )
-# T9: daimon.core._models is banned in adapter/integration/parity test trees
-# (SUITE-02). Schema DDL lives in daimon.testing.db (outside T9_SEARCH_PATHS);
-# rows are seeded through daimon.testing factories/store helpers. No conftest
-# needs the ORM any more, so the allow-list is empty.
-ALLOWLIST_T9=()
+# T9: existing raw model imports to move to test factories or store helpers.
+ALLOWLIST_T9=(
+  "packages/adapters/teams/tests/test_credential_requests.py:"
+  "packages/adapters/teams/tests/test_dispatch.py:"
+  "packages/adapters/teams/tests/test_real_payloads.py:"
+  "packages/adapters/teams/tests/test_setup_panel.py:"
+  "packages/adapters/teams/tests/test_support.py:"
+  "packages/adapters/teams/tests/test_tool_confirmation.py:"
+  "packages/adapters/teams/tests/test_workflow_delivery.py:"
+  "packages/adapters/web/tests/test_admin_dm_routes.py:"
+  "packages/adapters/web/tests/test_admin_routes.py:"
+  "packages/adapters/web/tests/test_agent_people_routes.py:"
+  "packages/adapters/web/tests/test_artifact_hosting.py:"
+  "packages/adapters/web/tests/test_profile_routes.py:"
+  "packages/adapters/web/tests/test_workflows_routes.py:"
+)
 # T10: the only places a builder from the banned list may be defined. Path
 # substrings (run_rule filters full path:line:content strings with grep -vF).
 ALLOWLIST_T10=(
   "packages/testing/daimon/testing/"
+  "packages/mux/mux/testing/"
   "packages/adapters/mcp/tests/hub/test_app.py"
   "apps/report-host/tests/conftest.py"
 )
@@ -186,16 +182,16 @@ run_rule() {
   local name="$1"; shift
   local description="$1"; shift
   local pattern="$1"; shift
+  local -n paths=$1; shift
   local -n allow=$1; shift
+  local allow_pattern="${1:-}"
 
   echo
   echo "[$name] $description"
   echo "$DIVIDER"
 
-  # Build grep --exclude-dir for allowlisted files. grep doesn't accept
-  # file-level allowlists directly; we collect hits then filter.
   local hits
-  hits=$(grep -rnE "$pattern" "${SEARCH_PATHS[@]}" 2>/dev/null || true)
+  hits=$(grep -rnE "$pattern" "${paths[@]}" </dev/null 2>/dev/null || true)
   if [ -z "$hits" ]; then
     echo "  no matches"
     PASS=$((PASS + 1))
@@ -206,6 +202,9 @@ run_rule() {
     [ -z "$allowed" ] && continue
     filtered=$(echo "$filtered" | grep -vF "$allowed" || true)
   done
+  if [ -n "$allow_pattern" ]; then
+    filtered=$(echo "$filtered" | grep -vE "$allow_pattern" || true)
+  fi
   if [ -z "$filtered" ]; then
     echo "  all matches were on the allow-list — clean"
     PASS=$((PASS + 1))
@@ -219,75 +218,6 @@ run_rule() {
   FAIL=$((FAIL + 1))
 }
 
-run_rule_t9() {
-  local name="$1"; shift
-  local description="$1"; shift
-  local pattern="$1"; shift
-  local -n allow=$1; shift
-
-  echo
-  echo "[$name] $description"
-  echo "$DIVIDER"
-
-  local hits
-  hits=$(grep -rnE "$pattern" "${T9_SEARCH_PATHS[@]}" 2>/dev/null || true)
-  if [ -z "$hits" ]; then
-    echo "  no matches"
-    PASS=$((PASS + 1))
-    return
-  fi
-  local filtered="$hits"
-  for allowed in "${allow[@]:-}"; do
-    [ -z "$allowed" ] && continue
-    filtered=$(echo "$filtered" | grep -vF "$allowed" || true)
-  done
-  if [ -z "$filtered" ]; then
-    echo "  all matches were on the allow-list — clean"
-    PASS=$((PASS + 1))
-    return
-  fi
-  echo "$filtered" | sed 's/^/  /'
-  local count
-  count=$(echo "$filtered" | wc -l | tr -d ' ')
-  echo
-  echo "  $count match(es) — FAIL"
-  FAIL=$((FAIL + 1))
-}
-
-run_rule_prod() {
-  local name="$1"; shift
-  local description="$1"; shift
-  local pattern="$1"; shift
-  local -n allow=$1; shift
-
-  echo
-  echo "[$name] $description"
-  echo "$DIVIDER"
-
-  local hits
-  hits=$(grep -rnE "$pattern" "${PROD_SEARCH_PATHS[@]}" 2>/dev/null || true)
-  if [ -z "$hits" ]; then
-    echo "  no matches"
-    PASS=$((PASS + 1))
-    return
-  fi
-  local filtered="$hits"
-  for allowed in "${allow[@]:-}"; do
-    [ -z "$allowed" ] && continue
-    filtered=$(echo "$filtered" | grep -vF "$allowed" || true)
-  done
-  if [ -z "$filtered" ]; then
-    echo "  all matches were on the allow-list — clean"
-    PASS=$((PASS + 1))
-    return
-  fi
-  echo "$filtered" | sed 's/^/  /'
-  local count
-  count=$(echo "$filtered" | wc -l | tr -d ' ')
-  echo
-  echo "  $count match(es) — FAIL"
-  FAIL=$((FAIL + 1))
-}
 
 echo "===================================================================="
 echo " lint-anti-patterns"
@@ -298,67 +228,67 @@ echo "===================================================================="
 run_rule "T1" \
   "Banned: MagicMock(id=...) used as SDK-shape return value" \
   '\bMagicMock\([^)]*\bid\s*=' \
-  ALLOWLIST_T1
+  SEARCH_PATHS ALLOWLIST_T1
 
-# T2: model_construct anywhere in tests.
+# T2: model_construct in tests needs a reason when supplying invalid input.
 run_rule "T2" \
   "Banned: model_construct(...) (skips Pydantic validation)" \
   '\.model_construct\(' \
-  ALLOWLIST_T2
+  SEARCH_PATHS ALLOWLIST_T2 '# bad-input:[[:blank:]]+[^[:space:]]'
 
 # T3: AsyncMock on any receiver's .beta.* methods (receiver-agnostic).
 run_rule "T3" \
   "Banned: AsyncMock attached to <any-receiver>.beta.* methods" \
   '\.beta\.[a-zA-Z_.]+\s*=\s*AsyncMock' \
-  ALLOWLIST_T3
+  SEARCH_PATHS ALLOWLIST_T3
 
 # T4: unfiltered agents/environments .list() in production source (cross-tenant leak).
 # skills.list is banned separately by T6 — the chokepoint (ma_index.py).
-run_rule_prod "T4" \
+run_rule "T4" \
   "Banned: unfiltered client.beta.{agents,environments}.list in production (cross-tenant leak)" \
   'client\.beta\.(agents|environments)\.list' \
-  ALLOWLIST_T4
+  PROD_SEARCH_PATHS ALLOWLIST_T4
 
 # T5: agents.create outside approved chokepoints (base-toolset guarantee).
-run_rule_prod "T5" \
+run_rule "T5" \
   "Banned: .beta.agents.create( outside approved chokepoints (must guarantee base agent_toolset)" \
   '\.beta\.agents\.create\(' \
-  ALLOWLIST_T5
+  PROD_SEARCH_PATHS ALLOWLIST_T5
 
 # T6: get_earliest_tenant anywhere (oldest-tenant path fully retired).
-run_rule_prod "T6" \
+run_rule "T6" \
   "Banned: get_earliest_tenant (oldest-tenant path is retired; resolve via derive_tenant_uuid)" \
   'get_earliest_tenant' \
-  ALLOWLIST_T6
+  PROD_SEARCH_PATHS ALLOWLIST_T6
 
 # T7: direct client.beta.skills.list in production source outside ma_index.py.
 # All skills listing must go through list_skills_strict / list_skills_lenient
 # in ma_index.py which enforce truncation semantics.
-run_rule_prod "T7" \
+run_rule "T7" \
   "Banned: client.beta.skills.list outside ma_index.py (use list_skills_strict / list_skills_lenient)" \
   'client\.beta\.skills\.list' \
-  ALLOWLIST_T7
+  PROD_SEARCH_PATHS ALLOWLIST_T7
 
 # T8: find_skills?_by_display_title( outside sanctioned callers.
 # Each allowlisted module builds its lookup title via tenant_scoped_display_title
 # (mechanical enforcement). New callers must be vetted here.
-run_rule_prod "T8" \
+run_rule "T8" \
   "Banned: find_skills?_by_display_title( outside sanctioned canonical-title callers" \
   'find_skills?_by_display_title\(' \
-  ALLOWLIST_T8
+  PROD_SEARCH_PATHS ALLOWLIST_T8
 
 # T9: daimon.core._models banned under adapter test trees + tests/ (SUITE-02, D-08).
 # Uses its OWN T9_SEARCH_PATHS (excludes packages/core/tests + packages/testing).
-run_rule_t9 "T9" \
+run_rule "T9" \
   "Banned: daimon.core._models import under adapter/integration/parity test trees" \
   '(from daimon\.core(\.| import )_models\b|daimon\.core\._models\b)' \
-  ALLOWLIST_T9
+  T9_SEARCH_PATHS ALLOWLIST_T9
 
 # T10: local re-definitions of shared daimon.testing builders (definitions only).
 run_rule "T10" \
   "Banned: re-defining a shared daimon.testing builder locally (import it from daimon.testing)" \
   'def _?(make_ma_agent|make_fake_agent|make_fake_environment|make_fake_session|make_ma_environment|make_agent_env_handler|build_turn_router|build_anthropic|build_fake_anthropic|build_no_retry_anthropic|make_tarball|make_fernet|make_archive_agent_handler|lifespan|parse_jsonrpc(_response)?|call_tool_via_http|agent_response|environment_response)\s*\(' \
-  ALLOWLIST_T10
+  SEARCH_PATHS ALLOWLIST_T10
 
 
 echo "$DIVIDER"

@@ -11,6 +11,7 @@ listed below with why it needs none.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from pathlib import Path
 from typing import NamedTuple
@@ -100,6 +101,7 @@ def _is_user_message_event(node: ast.Dict) -> bool:
     )
 
 
+@functools.cache
 def _sites() -> list[_Site]:
     """Each user message send, with whether its top-level function decides the rule."""
     found: list[_Site] = []

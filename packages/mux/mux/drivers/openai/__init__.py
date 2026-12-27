@@ -11,7 +11,7 @@ from mux.contracts.ports import Artifacts, Events, ManagedAgents, Models, Skills
 from mux.contracts.profile import Profile
 from mux.drivers.openai._common import Authorization, Context
 from mux.drivers.openai.agents import OpenAIAgents
-from mux.drivers.openai.artifacts import OpenAIArtifacts
+from mux.drivers.openai.artifacts import OpenAIArtifacts, artifact_route
 from mux.drivers.openai.completions import OpenAICompletions
 from mux.drivers.openai.deployment import (
     OpenAIClients,
@@ -154,6 +154,7 @@ __all__ = [
     "SDKTransport",
     "Transport",
     "UsageRevisions",
+    "artifact_route",
     "bundle_digest",
     "configured_completions",
     "configured_transport",

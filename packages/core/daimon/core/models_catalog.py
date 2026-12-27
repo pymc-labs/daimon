@@ -33,6 +33,7 @@ from daimon.core.pricing import AGENT_MODEL_PRICING
 from daimon.core.stores.domain import TenantBackendPolicy
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import PROVIDERS, ChannelRef, ModelRef, Provider
+from mux.profiles.gemini import RETIRED_MODELS
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, ConfigDict
 
@@ -210,6 +211,14 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
     ]
 
 
+def _replaced(value: str) -> str:
+    """Replace a retired hosted id; a self-hosted choice keeps the model it names."""
+    if value.partition(":")[0] == SELFHOSTED:
+        return value
+    provider, sep, model_id = value.rpartition(":")
+    return f"{provider}{sep}{RETIRED_MODELS.get(model_id, model_id)}"
+
+
 def other_provider_value(value: str | None) -> str | None:
     """`provider:id` when `value` names a model of a provider other than Claude's: a catalog
     id or `provider:id`, or any `selfhosted:` id. None for a Claude model or an unknown name.
@@ -219,6 +228,7 @@ def other_provider_value(value: str | None) -> str | None:
     provider, sep, _ = value.partition(":")
     if sep and provider == SELFHOSTED:
         return value
+    value = _replaced(value)
     return next(
         (
             f"{e.model.provider}:{e.model.id}"
@@ -232,6 +242,15 @@ def other_provider_value(value: str | None) -> str | None:
 
 #: The longest value a chat select option carries: Discord's limit (Slack allows 150).
 OPTION_VALUE_LIMIT: Final = 100
+
+
+def priced_label(label: str, price: str, limit: int = OPTION_VALUE_LIMIT) -> str:
+    """`label (price)` within `limit` characters: a long name is shortened, never the price."""
+    whole = f"{label} ({price})"
+    if len(whole) <= limit:
+        return whole
+    room = max(limit - len(price) - 3, 2)
+    return f"{label[: room - 1].rstrip()}… ({price})"
 
 
 def option_value(value: str) -> str:
@@ -255,7 +274,7 @@ def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
         if keyed is None:
             raise AgentBackendRefused("model_not_selectable")
         return keyed
-    provider, sep, model_id = value.strip().partition(":")
+    provider, sep, model_id = _replaced(value.strip()).partition(":")
     if sep and provider in PROVIDERS:
         ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)
         if ref is None:

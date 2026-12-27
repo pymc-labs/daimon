@@ -9,6 +9,7 @@ is `daimon.core.outside_access`; a chat turn reads the same inputs in its admiss
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 from daimon.core.channel_audience import (
     AudienceMode,
@@ -25,6 +26,7 @@ from daimon.core.outside_access import (
     log_github_answer,
     outside_access,
 )
+from daimon.core.stores.access_policy import spaces_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -74,4 +76,50 @@ async def place_github(
     return github
 
 
-__all__ = ["place_github"]
+async def identity_servers_closed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    room: str | None | Callable[[], Awaitable[str | None]],
+) -> bool:
+    """Whether the relay must hide tools at this place."""
+    return (
+        await identity_server_closure(session, tenant_id=tenant_id, platform=platform, room=room)
+        is not None
+    )
+
+
+async def identity_server_closure(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    room: str | None | Callable[[], Awaitable[str | None]],
+) -> str | None:
+    """Return a closure reason; None is unplaced and an empty ID is unresolved."""
+    if platform != "discord" or room is None:
+        return None
+    mode = await audience_mode(session, FeaturePlace(tenant_id, platform))
+    if mode != "on":
+        return None
+    use_spaces = await spaces_on(session, tenant_id)
+    if callable(room):
+        room = await room()
+    if room is None:
+        return None
+    if not room:
+        return "unresolved_room" if use_spaces else None
+    audience = await settled_audience(
+        session, tenant_id=tenant_id, platform=platform, channel_id=room, mode=mode, wait=True
+    )
+    if not audience.known:
+        return "unknown_readers"
+    if audience.contained:
+        return "outside_readers"
+    if use_spaces and audience.team_by_mark:
+        return "marked_team_room"
+    return None
+
+
+__all__ = ["identity_server_closure", "identity_servers_closed", "place_github"]

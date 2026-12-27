@@ -1,9 +1,9 @@
 """Root-gated proof that the per-notebook uid jail actually holds.
 
-These tests do not run in default CI and are not expected to. The
-``pytest-notebook-host`` job runs on an unprivileged GitHub runner, and the
-root ``addopts`` in ``pyproject.toml`` already deselect the ``slow`` marker
-every test in this module carries. Dropping into another uid via
+The root ``addopts`` in ``pyproject.toml`` deselect the ``slow`` marker every
+test in this module carries, and the GitHub runner is unprivileged, so the
+``pytest-notebook-host`` job runs this file in a step of its own, as root in a
+container. Dropping into another uid via
 ``os.setuid`` requires ``CAP_SETUID``, which an unprivileged process never
 has — so unlike the rest of the suite, these cannot be faked with a
 monkeypatched ``preexec_fn``; they exist specifically to prove the property
@@ -15,10 +15,6 @@ Run them explicitly, as root:
 
 or inside a container built from ``apps/notebook-host/Dockerfile``, which
 runs as root by default.
-
-An automated home for these belongs with the already-anticipated
-notebook-host ``slow`` tier on a Linux runner (tracked as a future
-requirement) — this plan does not add that CI job.
 """
 
 from __future__ import annotations
@@ -45,6 +41,19 @@ from notebook_host.pids_store import save_pids
 
 _UID_A = 100001
 _UID_B = 100002
+
+
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    """pytest makes its own folders above ``tmp_path`` 0700, where production's parents are
+    open. Every test here needs them open: a dropped uid that cannot walk to ``tmp_path``
+    is refused by pytest's folder, not by the jail."""
+    for parent in tmp_path.parents:
+        mode = parent.stat().st_mode
+        if mode & 0o001:
+            break
+        parent.chmod(mode | 0o111)
+    return tmp_path
 
 
 def _run_as_uid(
@@ -133,7 +142,7 @@ def test_own_subtree_reachable_via_absolute_path(tmp_path: Path) -> None:
     This is the exact property plan 05's live rehearsal found broken: under
     the old (incorrect) ``data_dir`` mode of 0700, resolving an absolute path
     requires the ``x`` bit on every component, so a dropped uid could not
-    even reach its OWN ``HOME`` — every non-break-glass ``uv run`` spawn
+    even reach its OWN ``HOME`` — every non-break-glass notebook spawn
     failed. Testing only cross-slug denial (as this module did before) let
     that unusable jail look correct; this test defends the other half.
     """
@@ -277,8 +286,8 @@ def test_proc_environ_closed_across_uids(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.geteuid() != 0, reason="uid drop requires root")
-def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
-    """uv run --with marimo actually works under a dropped uid, given a per-slug HOME.
+def test_installed_marimo_runs_under_the_dropped_uid(tmp_path: Path) -> None:
+    """Installed marimo and uv run under a dropped uid, given a per-slug HOME.
 
     This is the single most important test in the phase — it is the thing
     that was predicted to sink the whole mechanism (CONTEXT.md D-02), and the
@@ -288,16 +297,17 @@ def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
     ``lock_data_dir_root`` (the exact function ``migration.py`` calls on every
     boot) before spawning, closing that gap.
     """
+    marimo = Path(sys.executable).parent / "marimo"
+    assert marimo.is_file(), f"expected installed marimo beside {sys.executable}"
     uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv not on PATH")
+    assert uv is not None, "declared-package sandboxes require uv on PATH"
     paths = ensure_slug_jail(tmp_path, "slug-a", uid=_UID_A)
     lock_data_dir_root(tmp_path)
     env = scrub_env(dict(os.environ))
     env["HOME"] = str(paths.home)
 
     result = subprocess.run(
-        [uv, "run", "--with", "marimo", "marimo", "--version"],
+        [str(marimo), "--version"],
         cwd=str(paths.workspace),
         env=env,
         preexec_fn=build_jailed_preexec(_UID_A, rlimit_as_bytes=None, rlimit_cpu_seconds=None),
@@ -307,11 +317,26 @@ def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
     )
     combined = result.stdout + result.stderr
     assert result.returncode == 0, (
-        f"uv run --with marimo should succeed under the dropped uid: {combined}"
+        f"installed marimo should succeed under the dropped uid: {combined}"
     )
     assert "Permission denied" not in combined, (
         f"the dropped-uid run must not hit a permission error: {combined}"
     )
+
+    sandbox_result = subprocess.run(
+        [uv, "run", "--with", "marimo", "marimo", "--version"],
+        cwd=str(paths.workspace),
+        env=env,
+        preexec_fn=build_jailed_preexec(_UID_A, rlimit_as_bytes=None, rlimit_cpu_seconds=None),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    sandbox_output = sandbox_result.stdout + sandbox_result.stderr
+    assert sandbox_result.returncode == 0, (
+        f"uv run --with marimo must work under the dropped uid: {sandbox_output}"
+    )
+    assert "Permission denied" not in sandbox_output
 
 
 @pytest.mark.slow

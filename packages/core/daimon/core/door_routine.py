@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Final
 from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import Action, Surface, authorize, build_agent_ref
 from daimon.core.caller import SessionTurn
@@ -27,10 +29,10 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
-from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_arguments import prepare_arguments
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
+from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
 from daimon.core.door_comparison import (
-    installed_door_registration,
+    called_door_registration,
     installed_read_present,
     installed_write_present,
     ordinary_connections_clear,
@@ -38,7 +40,7 @@ from daimon.core.door_comparison import (
     private_session_matches,
     relay_scope_clear,
 )
-from daimon.core.door_decision import ReadRefused
+from daimon.core.door_decision import ReadRefused, read_readiness
 from daimon.core.door_execution import (
     LEASE_MARGIN,
     ExecutionRefused,
@@ -55,6 +57,7 @@ from daimon.core.door_private import (
     private_document_person,
     private_read_document,
     private_read_scope,
+    require_live_private_reader,
     require_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
@@ -65,15 +68,17 @@ from daimon.core.door_room import (
     routine_thread_parent,
 )
 from daimon.core.door_selection import (
-    PERSONAL_GOOGLE_TOOLS,
     PRIVATE_DRAFT,
     declared_door_choice,
     door_connections,
     door_declaration,
     operator_permits_door_read,
-    private_draft_permitted,
+    private_write_permitted,
+    relays_allow_receivers,
     saved_agent_matches,
 )
+from daimon.core.door_selection import personal_google as is_personal_google
+from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.fire.admit import routine_agent_decision
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -92,15 +97,44 @@ from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
 from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import RoutineRow, TurnOriginRow
+from daimon.core.stores.file_grants import (
+    Attempt,
+    Conversation,
+    begin_attempt,
+    end_conversation,
+    end_for_member,
+)
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.lead_intake import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
-from daimon_door import Document, GateOff, JsonValue, Read, document_text
+from daimon.core.turn.errors import AdmissionDenied
+from daimon_door import (
+    Document,
+    FileGrantWrite,
+    GateOff,
+    JsonValue,
+    Read,
+    document_text,
+    may_run_under_sitting,
+)
 from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession
+
+EDIT_REFUSED: Final = {
+    "none": "Nothing changed. You haven't allowed me to edit this file here yet.",
+    "over": "Nothing changed. My permission to edit this file is over. Ask me again to go on.",
+    "changed": "Nothing changed. This agent was changed, so please allow the file again.",
+    "off": "Nothing changed. Changes from your own app are switched off. Ask in a Daimon chat.",
+}
+
+
+def signed_until(until: datetime, *, now: datetime | None = None) -> int:
+    """When the permission ends, as this process may sign it. The database set that time by its
+    own clock, which may run ahead, and the signer refuses more than 30 minutes from now."""
+    return min(int(until.timestamp()), int((now or datetime.now(UTC)).timestamp()) + 1800)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +146,20 @@ class PrivateReadDecision:
     deadline: float
     confirm_release: Callable[[float], Awaitable[float]] | None = field(default=None, repr=False)
     signed_arguments: str | None = field(default=None, repr=False)
+    edit: Attempt | None = field(default=None, repr=False)
+    asked: tuple[Conversation, datetime] | None = field(default=None, repr=False)
+    """Where and when a person asked about a file or their teams, to keep the answer by."""
+    signing_at: datetime | None = None
+
+
+def _room_routine_release_by(
+    *, sampled_at: float, checked_at: datetime, expires_at: datetime, by: float, current: float
+) -> float:
+    """Keep the authority's original expiry while awaited release checks run."""
+    release_by = min(by, sampled_at + (expires_at - checked_at).total_seconds())
+    if current >= release_by:
+        raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    return release_by
 
 
 async def gather_routine_evidence(
@@ -192,7 +240,7 @@ async def _private_proof(
     return proof, execution.expires_at
 
 
-async def _live_proof(
+async def live_private_proof(
     db: AsyncSession,
     *,
     credential: SessionCredential,
@@ -200,6 +248,7 @@ async def _live_proof(
     guild_id: str,
     tool_name: str,
     now: datetime,
+    personal_file: bool,
 ) -> tuple[CallerProof, DirectMessageRow]:
     conversation = await live_private_conversation(
         db, origin=origin, guild_id=guild_id, asker=credential.asker_user_id
@@ -209,7 +258,7 @@ async def _live_proof(
     evidence = await live_turn_evidence(
         db, credential=credential, turn=SessionTurn(origin, granted=True)
     )
-    proof = classify_caller(evidence, tool_name=tool_name, now=now)
+    proof = classify_caller(evidence, tool_name=tool_name, now=now, personal_file=personal_file)
     if isinstance(proof, CallerRefused):
         raise ReadRefused("access", proof.message)
     if proof.caller_kind != "live" or proof.place != "private" or not proof.own:
@@ -229,12 +278,19 @@ async def decide_private_read(
     arguments: dict[str, JsonValue],
     arguments_json: bytes,
     ready_by: float,
+    utc_now: Callable[[], datetime],
 ) -> PrivateReadDecision:
     """Check a live or routine read with the private session's committed execution."""
     tenant_id = credential.tenant_id
     claim = credential.routine_execution
+    declaration = door_declaration(settings, registration)
+    if declaration is None or declaration.channel_scoped is not False:
+        raise ReadRefused("access")
+    kind = dict(declaration.door.tools).get(tool_name)
     draft = tool_name == PRIVATE_DRAFT
-    personal_google = tool_name in PERSONAL_GOOGLE_TOOLS
+    edits = may_run_under_sitting(kind)
+    file_tool = edits or declaration.door.from_apps.get(tool_name) in ("file", "facts")
+    personal_google = edits or is_personal_google(declaration.door, tool_name)
     unverified = (
         REFUSE_UNVERIFIED_PRIVATE_CHAT if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     )
@@ -254,15 +310,13 @@ async def decide_private_read(
             arguments_json=arguments_json,
             ready_by=ready_by,
         )
-    declaration = door_declaration(settings, registration)
-    if declaration is None or declaration.channel_scoped is not False:
+    if kind is None or declaration.door.from_apps.get(tool_name) == "facts":
         raise ReadRefused("access")
-    kind = dict(declaration.door.tools).get(tool_name)
-    if kind is None:
-        raise ReadRefused("access")
-    if (draft and kind != "write") or (not draft and kind != "read"):
+    if (draft and kind != "write") or (not draft and not edits and kind != "read"):
         raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
-    if draft and not private_draft_permitted(settings.tool_safety, server=registration.name):
+    if (draft or edits) and not private_write_permitted(
+        settings.tool_safety, server=registration.name, tool=tool_name
+    ):
         raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
     assert declaration.workspaces is not None
     (workspace,) = declaration.workspaces
@@ -292,13 +346,14 @@ async def decide_private_read(
             raise ReadRefused(refusal.reason, unverified) from None
         now = await database_clock(db)
         if claim is None:
-            proof, _ = await _live_proof(
+            proof, _ = await live_private_proof(
                 db,
                 credential=credential,
                 origin=origin,
                 guild_id=guild_id,
                 tool_name=tool_name,
                 now=now,
+                personal_file=file_tool,
             )
         else:
             assert routine is not None
@@ -320,8 +375,10 @@ async def decide_private_read(
             or agent_id != origin.responder_ma_agent_id
             or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
             or mapping.seal_ids is None
-            or not snapshot.uses_receiver_session_credentials
-            or (installed := installed_door_registration(settings, snapshot, registration)) is None
+            or not (credential.connection or snapshot.uses_receiver_session_credentials)
+            or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
+            or (installed := called_door_registration(settings, snapshot, registration, credential))
+            is None
         ):
             raise ReadRefused("access")
         facts = await session_door_facts(
@@ -369,24 +426,55 @@ async def decide_private_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    installed_tool_present = installed_write_present if draft else installed_read_present
-    if not private_session_matches(provider_session, pin, mapping) or not installed_tool_present(
-        provider_session,
-        declaration,
-        installed,
-        tool_name,
+    if not private_session_matches(provider_session, pin, mapping):
+        raise ReadRefused("access")
+    installed_tool_present = installed_write_present if draft or edits else installed_read_present
+    if not (
+        credential.connection
+        or installed_tool_present(provider_session, declaration, installed, tool_name)
     ):
         raise ReadRefused("access")
-    choice = replace(declared_door_choice(registration, declaration), registration=installed)
-    if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
-        raise ReadRefused("access")
-
-    if claim is None and not relay_scope_clear(settings, snapshot, saved, provider_session):
-        raise ReadRefused("access")
-
-    draft_operation = (
-        Operation(agent_id, registration.name, registration.local_url, tool_name) if draft else None
+    choice = replace(
+        declared_door_choice(registration, declaration, private=claim is None),
+        registration=installed,
     )
+    if not ordinary_connections_clear(
+        provider_session,
+        saved,
+        choice,
+        tool_name,
+        connections,
+        installed=not credential.connection,
+    ):
+        raise ReadRefused("access")
+
+    if not relay_scope_clear(settings, snapshot, saved, provider_session):
+        raise ReadRefused("access")
+
+    write_operation = (
+        Operation(agent_id, registration.name, registration.local_url, tool_name)
+        if draft or edits
+        else None
+    )
+    here = Conversation(
+        tenant_id,
+        credential.account_id,
+        credential.asker_user_id or "",
+        origin.thread_id,
+        credential.agent_id,
+        registration.name,
+        "chat",
+    )
+
+    async def end_edit_access(*, left_workspace: bool = False) -> None:
+        async with sessions.begin() as db:
+            if left_workspace:
+                await end_for_member(
+                    db, tenant_id=tenant_id, platform_user_id=here.platform_user_id
+                )
+            else:
+                await end_conversation(db, here, "access_lost")
+
     scope = await private_read_scope(
         sessions,
         discord=discord,
@@ -394,24 +482,38 @@ async def decide_private_read(
         guild_id=guild_id,
         server=registration.name,
         ready_by=ready_by,
-        check_draft_rules=draft,
+        check_draft_rules=draft or edits,
     )
     if isinstance(scope, CallerRefused):
+        if edits and scope.code in ("no_eligible_space", "not_a_member"):
+            await end_edit_access(left_workspace=scope.code == "not_a_member")
         raise ReadRefused("access", scope.message)
 
     if personal_google and not has_verified_company_email(scope.person):
+        if edits:
+            await end_edit_access()
         raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
 
     try:
         exact = prepare_arguments(registration.name, tool_name, arguments_json) if draft else None
-    except ValueError:
-        raise ReadRefused("invalid") from None
+        edit = (
+            prepare_edit_arguments(registration.name, tool_name, arguments_json) if edits else None
+        )
+    except ValueError as wrong:
+        raise ReadRefused("invalid", edit_words(wrong) if edits else None) from None
+
+    recorded: list[Attempt] = []
+    asked: list[datetime] = []
 
     async def confirm(by: float) -> float:
         async with sessions.begin() as db:
-            return await confirm_in(db, by)
+            decision = await confirm_in(db, by)
+        if isinstance(decision, ReadRefused):
+            await end_edit_access()
+            raise decision
+        return decision
 
-    async def confirm_in(db: AsyncSession, by: float) -> float:
+    async def confirm_in(db: AsyncSession, by: float) -> float | ReadRefused:
         try:
             lease = await lock_private_read(db, pin=pin, mapping=mapping)
         except ExecutionRefused as refusal:
@@ -437,13 +539,14 @@ async def decide_private_read(
             raise
         expires_at = min(current.expires_at, lease.expires_at - LEASE_MARGIN)
         if claim is None:
-            current_proof, conversation = await _live_proof(
+            current_proof, conversation = await live_private_proof(
                 db,
                 credential=credential,
                 origin=current,
                 guild_id=guild_id,
                 tool_name=tool_name,
                 now=now,
+                personal_file=file_tool,
             )
             person = await private_document_person(
                 db,
@@ -455,9 +558,9 @@ async def decide_private_read(
             if person != scope.person:
                 message = REFUSE_UNVERIFIED_COMPANY_EMAIL if personal_google else unverified
                 raise ReadRefused("changed", message)
-            cold_dm = conversation.is_cold
             agent_name = current.responder_name
         else:
+            conversation = None
             current_routine = await _dm_routine(db, credential, claim)
             current_proof, routine_expires_at = await _private_proof(
                 db,
@@ -469,7 +572,6 @@ async def decide_private_read(
                 now=now,
             )
             expires_at = min(expires_at, routine_expires_at)
-            cold_dm = True
             agent_name = current_routine.agent_name
         if proof != current_proof or (
             claim is None
@@ -480,22 +582,45 @@ async def decide_private_read(
         deadline = min(deadline, sampled_at + (expires_at - now).total_seconds())
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
-        require_private_reader(
-            policy,
-            scope=scope,
-            origin=current,
-            agent=build_agent_ref(saved.name, saved.metadata, agent_name),
-            cold_dm=cold_dm,
-        )
+        agent = build_agent_ref(saved.name, saved.metadata, agent_name)
+        try:
+            if conversation is not None:
+                await require_live_private_reader(
+                    db,
+                    settings,
+                    policy,
+                    scope=scope,
+                    origin=current,
+                    agent=agent,
+                    conversation=conversation,
+                )
+            else:
+                require_private_reader(
+                    policy, scope=scope, origin=current, agent=agent, cold_dm=True
+                )
+        except AdmissionDenied:
+            if edit is not None:
+                return ReadRefused("access")
+            raise
+        except ReadRefused as refusal:
+            if edit is not None:
+                return refusal
+            raise
         if not private_memory_access_permitted(provider_session, pin, mapping, current):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
-        if draft_operation is not None:
+        if write_operation is not None:
             assert scope.calculation is not None
-            restrictions = await scope.calculation.restrictions_in(db, draft_operation)
-            if not private_draft_permitted(
-                settings.tool_safety, server=registration.name, restrictions=restrictions
+            restrictions = await scope.calculation.restrictions_in(db, write_operation)
+            if not private_write_permitted(
+                settings.tool_safety,
+                server=registration.name,
+                tool=tool_name,
+                restrictions=restrictions,
             ):
-                raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+                refusal = ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+                if edit is not None:
+                    return refusal
+                raise refusal
         elif not operator_permits_door_read(
             settings.tool_safety,
             server=registration.name,
@@ -503,22 +628,44 @@ async def decide_private_read(
             arguments=arguments,
         ):
             raise ReadRefused("access")
+        if edit is not None:
+            begun = await begin_attempt(db, here, tool=tool_name, file=edit.file)
+            if isinstance(begun, str):
+                raise ReadRefused("access", EDIT_REFUSED[begun])
+            recorded.append(begun)
+        keep_answer = claim is None if tool_name == CONNECTED_TEAMS else file_tool
+        if keep_answer and not asked:
+            asked.append(now)
         return deadline
 
     deadline = await confirm(ready_by)
 
     async def confirm_release(by: float) -> float:
-        return await confirm(min(deadline, by))
+        release_by = min(deadline, by)
+        async with read_readiness(release_by):
+            return await confirm(release_by)
 
-    document = private_read_document(scope, GateOff("rule", exact.op) if exact else Read())
+    attempt = recorded[0] if recorded else None
+    signing_at = None
+    if attempt is not None and edit is not None:
+        signing_at = utc_now()
+        operation = FileGrantWrite(
+            str(attempt.grant_id), edit.op, edit.file, signed_until(attempt.until, now=signing_at)
+        )
+    else:
+        operation = GateOff("rule", exact.op) if exact else Read()
+    document = private_read_document(scope, operation)
     return PrivateReadDecision(
         tool_name,
         arguments_json,
         document,
         document_text(document).encode("utf-8"),
         deadline,
-        confirm_release=confirm_release if claim is None and not draft else None,
-        signed_arguments=exact.ordered if exact else None,
+        confirm_release=confirm_release if claim is None and not draft and not edits else None,
+        signed_arguments=edit.ordered if edit else exact.ordered if exact else None,
+        edit=attempt,
+        asked=(here, asked[0]) if asked else None,
+        signing_at=signing_at,
     )
 
 
@@ -561,7 +708,7 @@ async def _decide_room_routine_read(
         or declaration.channel_scoped is not False
         or not declaration.workspaces
         or len(declaration.workspaces) != 1
-        or (tool_name, "read") not in declaration.door.tools
+        or tool_name not in declared_door_choice(registration, declaration).reads
     ):
         raise ReadRefused("access")
     (workspace,) = declaration.workspaces
@@ -590,9 +737,11 @@ async def _decide_room_routine_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if agent.name not in declaration.agents or not saved_agent_matches(
+    if not saved_agent_matches(
         agent, tenant_id=tenant_id, ma_agent_id=routine.agent_id, agent_name=agent.name
     ):
+        raise ReadRefused("access")
+    if not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers)):
         raise ReadRefused("access")
     room_id = routine_destination_channel(routine)
     thread_id = routine.destination_id if routine.destination_kind == "thread" else None
@@ -611,8 +760,25 @@ async def _decide_room_routine_read(
         routine.agent_id, registration.name, registration.local_url, tool=tool_name
     )
 
+    def require_owner(policy: TenantAccessPolicy, current: RoutineRow, observed: LiveGuild) -> None:
+        owner = live_member_subject(observed.snapshot.members, current.created_by_user_id)
+        member = next((m for m in observed.raw.members if m.id == current.created_by_user_id), None)
+        if owner is None or member is None:
+            raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+        owner = replace(owner, is_admin=certified_platform_admin(member, raw=observed.raw))
+        if not authorize(
+            policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
+        ) or not routine_agent_decision(
+            policy,
+            owner=owner,
+            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name),
+            routine=current,
+            channel_id=thread_id or room_id,
+        ):
+            raise ReadRefused("access")
+
     async def room_proof(
-        db: AsyncSession, now: datetime
+        db: AsyncSession, now: datetime, observed: LiveGuild
     ) -> tuple[CallerProof, datetime, RoutineRow]:
         current = await _room_routine(db, credential, claim)
         execution = await read_routine_execution(db, tenant_id, *claim)
@@ -623,7 +789,7 @@ async def _decide_room_routine_read(
             routine=current,
             platform=platform,
             origin=None,
-            thread_parent=routine_thread_parent(current, live),
+            thread_parent=routine_thread_parent(current, observed),
             execution=execution,
             now=now,
         )
@@ -636,7 +802,7 @@ async def _decide_room_routine_read(
         return proof, execution.expires_at, current
 
     async with read_only_snapshot(sessions) as db:
-        proof, _, _ = await room_proof(db, await database_clock(db))
+        proof, _, _ = await room_proof(db, await database_clock(db), live)
         scope = await room_read_scope(
             db, proof=proof, room_id=room_id, thread_id=thread_id, operation=operation, live=live
         )
@@ -663,24 +829,10 @@ async def _decide_room_routine_read(
         # As in a private routine, sample the running fire after all locks and observation checks.
         sampled_at = loop.time()
         now = await database_clock(db)
-        current_proof, expires_at, current = await room_proof(db, now)
+        current_proof, expires_at, current = await room_proof(db, now, live)
         if proof != current_proof:
             raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        owner = live_member_subject(live.snapshot.members, current.created_by_user_id)
-        member = next((m for m in live.raw.members if m.id == current.created_by_user_id), None)
-        if owner is None or member is None:
-            raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        owner = replace(owner, is_admin=certified_platform_admin(member, raw=live.raw))
-        if not authorize(
-            policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
-        ) or not routine_agent_decision(
-            policy,
-            owner=owner,
-            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name),
-            routine=current,
-            channel_id=thread_id or room_id,
-        ):
-            raise ReadRefused("access")
+        require_owner(policy, current, live)
         if not operator_permits_door_read(
             settings.tool_safety, server=registration.name, tool=tool_name, arguments=arguments
         ):
@@ -692,6 +844,74 @@ async def _decide_room_routine_read(
         if loop.time() >= deadline:
             raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
         document = room_read_document(scope)
+
+        async def confirm_release(by: float) -> float:
+            release_by = by
+            fresh_live = await discord.read_for_room(
+                tenant_id=tenant_id,
+                guild_id=guild_id,
+                parent_id=room_id,
+                thread_id=thread_id,
+                ready_by=release_by,
+            )
+            if isinstance(fresh_live, str):
+                raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+            # Room evidence requires a read-only snapshot. The locked transaction below
+            # repeats its proof and confirms that this observation is still current.
+            async with read_only_snapshot(sessions) as scope_db:
+                scoped_proof, _, _ = await room_proof(
+                    scope_db, await database_clock(scope_db), fresh_live
+                )
+                if proof != scoped_proof:
+                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                current_scope = await room_read_scope(
+                    scope_db,
+                    proof=scoped_proof,
+                    room_id=room_id,
+                    thread_id=thread_id,
+                    operation=operation,
+                    live=fresh_live,
+                )
+            if isinstance(current_scope, CallerRefused):
+                raise ReadRefused("access", current_scope.message)
+            if room_read_document(current_scope) != document:
+                raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+            async with sessions.begin() as release_db:
+                token = await read_locked_door_token(release_db, jti=credential.jti)
+                if token is None or not live_session_token_row(
+                    token,
+                    authority=credential,
+                    jti=credential.jti,
+                    expires_at=credential.expires_at,
+                ):
+                    raise ReadRefused("access")
+                sampled_at = loop.time()
+                now = await database_clock(release_db)
+                current_proof, expires_at, current = await room_proof(release_db, now, fresh_live)
+                if proof != current_proof:
+                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                policy = await current_read_policy(
+                    release_db, tenant_id=tenant_id, revision=scope.policy_rev
+                )
+                if policy is None or not await fresh_live.confirm_in(
+                    release_db, tenant_id, deadline=release_by
+                ):
+                    raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+                require_owner(policy, current, fresh_live)
+                release_by = _room_routine_release_by(
+                    sampled_at=sampled_at,
+                    checked_at=now,
+                    expires_at=min(expires_at, credential.expires_at),
+                    by=min(release_by, current_scope.deadline),
+                    current=loop.time(),
+                )
+                return release_by
+
         return PrivateReadDecision(
-            tool_name, arguments_json, document, document_text(document).encode("utf-8"), deadline
+            tool_name,
+            arguments_json,
+            document,
+            document_text(document).encode("utf-8"),
+            deadline,
+            confirm_release=confirm_release,
         )

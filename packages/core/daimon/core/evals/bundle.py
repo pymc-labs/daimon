@@ -24,7 +24,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon.core.evals.blobs import blob_path
 from daimon.core.evals.format import (
     BlobEntry,
     BundleContents,
@@ -246,20 +245,6 @@ class BundleHeader:
     title: str | None = None
     created_by: PrincipalRef | None = None
     includes_identities: bool = False
-
-
-def build_files(
-    header: BundleHeader,
-    suites: Iterable[LoadedSuite],
-    runs: Iterable[LoadedRun],
-    blobs: Mapping[BlobEntry, bytes],
-    *,
-    signing_key: Ed25519PrivateKey | None = None,
-) -> dict[str, bytes]:
-    """Every file of a bundle by path, with the manifest hashing all of them."""
-    files = document_files(header, suites, runs, blobs, signing_key=signing_key)
-    files.update({blob_path(b.sha256): blobs[b] for b in blobs})
-    return files
 
 
 def document_files(

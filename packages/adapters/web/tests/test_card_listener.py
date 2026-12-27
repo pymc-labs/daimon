@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,8 @@ from daimon.core.stores.credential_requests import (
 )
 from daimon.core.stores.domain import CredentialRequestRow, WebMessageBlocks
 from daimon.core.stores.web_notices import WebCredentialNotice, send_web_notice
-from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.prepare import PreparedTurn, bind_session
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from sqlalchemy import text
@@ -33,8 +35,10 @@ from .chat_support import (
     build_turns,
     funded_workspace,
     one_session,
+    own_transactions,  # noqa: F401
     signed_in,
     sse_frames,
+    turn_ended,
 )
 from .conftest import PUBLIC_URL, WebClientFactory, web_settings
 
@@ -83,15 +87,19 @@ async def _chat(
     tmp_path: Path,
     script: Any,
     requested_work: str | None = "log my hours",
+    ran: list[tuple[Admission, dict[str, Any]]] | None = None,
 ) -> tuple[Any, list[str], Workspace]:
-    """Run `script(client, sid, turns)`; the first turn raises a credential card."""
+    """Run `script(client, sid, turns)`; the first turn raises a credential card.
+    `ran` gets how each turn was admitted and run."""
     ws = await funded_workspace(factory)
     turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     token = await signed_in(factory, ws.person)
     asked: list[str] = []
 
-    async def turn(*_args: object, **kw: Any) -> SimpleNamespace:
+    async def turn(_deps: object, prepared: PreparedTurn, **kw: Any) -> SimpleNamespace:
         asked.append(kw["user_message"])
+        if ran is not None:
+            ran.append((prepared.admission, kw))
         if len(asked) == 1:
             thread_id = uuid.UUID(kw["thread_id"].removeprefix("web:"))
             row = await _request(factory, ws, thread_id, requested_work)
@@ -105,11 +113,11 @@ async def _chat(
 
     bound: list[Any] = []
 
-    async def bind_once(*args: Any, **kw: Any) -> Any:
+    async def bind_once(deps: Any, admission: Admission, **kw: Any) -> Any:
         # The saved key would refresh the session's mounts; the follow-up reuses the bind.
         if not bound:
-            bound.append(await bind_session(*args, **kw))
-        return bound[0]
+            bound.append(await bind_session(deps, admission, **kw))
+        return replace(bound[0], admission=admission)
 
     with (
         one_session(),
@@ -126,6 +134,7 @@ async def _chat(
                 f"/api/chat/sessions/{sid}/messages",
                 json={"id": str(uuid.uuid4()), "content": "log my hours"},
             )
+            await turn_ended(turns, sid)
             result = await script(client, sid, first)
             await turns.drain(10)
     return result, asked, ws
@@ -170,6 +179,37 @@ async def test_saving_stores_the_value_and_resumes_the_work(
         )
     assert saved is not None and saved.content == VALUE, "the value is in the agent's vault"
     assert leaked == 0, "the value is never in a message"
+
+
+async def test_the_work_a_saved_key_resumes_is_no_persons_message(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The person is there, but the turn is the wake the chat apps start for the same form."""
+    ran: list[tuple[Admission, dict[str, Any]]] = []
+
+    async def script(client: httpx.AsyncClient, sid: str, first: httpx.Response) -> Any:
+        card = [e for _, e in sse_frames(first.text)][-1]["message"]["card"]
+        return await client.post(
+            f"/api/chat/sessions/{sid}/cards/{card['id']}", json={"answer": "save", "value": VALUE}
+        )
+
+    await _chat(web_client, db_session_factory, tmp_path, script, ran=ran)
+
+    asked, resumed = ran
+    for (admission, kw), expected in (
+        (asked, ("chat", None, True, "log my hours")),
+        (resumed, ("private_input_applied", True, False, None)),
+    ):
+        request, grant = admission.request, admission.grant
+        assert request is not None and grant is not None
+        assert (
+            request.origin,
+            request.attended,
+            grant.human_invocation,
+            kw["request_text"],
+        ) == expected
 
 
 async def test_skipping_settles_the_card_and_starts_no_turn(

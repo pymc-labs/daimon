@@ -149,9 +149,15 @@ Agent chat and the hub drive only sessions that agent chat created. They
 cannot continue, cancel or archive a platform conversation, even for the same
 account and agent.
 
+In a [coding-tool conversation that can read company data](plugin.md#what-a-login-gets-you),
+the agent's shared memory is read-only. Once the agent reads company data, it can only
+read more of it and use Daimon's read tools for the rest of that conversation. Its other
+connections stay closed. Start a new conversation for other work, or ask in a Daimon chat.
+
 To wait for a turn, call `await_turn`. It returns when the agent says something,
-when the turn ends, or after about four minutes, so the caller polls nothing.
-One call per return carries a long job to its end.
+when the turn ends, or after a time limit, so the caller polls nothing.
+The limit is about 45 seconds for someone signed in from a coding tool, and
+about four minutes with an agent key. One call per return carries a long job to its end.
 
 Reading a session with `get_session` or `list_events` never answers a tool
 call. If the service restarts while an agent-chat turn waits on one,
@@ -200,8 +206,8 @@ turns apart:
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
 Other turns sign no `routine` or `wake`.
-These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
-or channel. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
+These include a routine with no destination, and a timer in a DM or channel. On OpenAI and
+Gemini they get no call at all, nor does a routine that posts to its owner's DM. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
 signs only the asking person and place, as `sub`, `channel` and `room`.
 [An agent chat](#an-agent-chat) signs its own claims.
 

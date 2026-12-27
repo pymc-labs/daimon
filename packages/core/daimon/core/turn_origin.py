@@ -10,11 +10,12 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.features.tool_gate import connections_told
 from daimon.core.platform_words import Place, turn_words, works_in_sentence
-from daimon.core.self_knowledge import controls_hint
+from daimon.core.self_knowledge import connections_hint, controls_hint
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     ChatPlatform,
@@ -25,7 +26,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_grant_proposals import resolve as resolve_github_grant_proposals
 from daimon.core.stores.pending_skill_adds import resolve_pending_skill_adds
 from daimon.core.stores.turn_origins import create_origin, delete_origin
-from daimon.core.teams_threads import conversation_of, is_group_chat
+from daimon.core.teams_threads import conversation_of, is_group_chat, is_personal_chat
 from daimon.core.web_links import TenantLinks
 from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -56,7 +57,6 @@ def words_sentence(platform: ChatPlatform) -> str:
     )
 
 
-_TEAMS_CHANNEL_SUFFIXES = ("@thread.tacv2", "@thread.skype")
 current_origin_id: ContextVar[uuid.UUID | None] = ContextVar("turn_origin_id", default=None)
 # A prepared driver explicitly grants its own origin, apart from
 # `current_origin_id`, which nested contexts inherit.
@@ -322,20 +322,18 @@ def origin_place(origin: TurnOriginRow) -> Place:
     """Where the turn was sent: a private chat with Daimon, a channel or thread, or a group chat.
 
     Read from the ids the origin stores. A private conversation's scope id
-    (`dm:...`) is a DM on any platform, as is a Slack `D...` channel. On Teams a
-    group chat has a `19:...@thread.v2` id, a channel's ends `@thread.tacv2` (or
-    the older `@thread.skype`), and anything else is the 1:1 chat."""
+    (`dm:...`) is a DM on any platform, as is a Slack `D...` channel. On Teams the
+    conversation's id says it (`teams_threads`)."""
     if origin.thread_id.startswith(DM_SCOPE_PREFIX):
         return "dm"
     if origin.platform == "slack" and origin.parent_channel_id.startswith("D"):
         return "dm"
     if origin.platform == "teams":
-        conversation = conversation_of(origin.thread_id)
-        if is_group_chat(conversation):
+        if is_group_chat(conversation_of(origin.thread_id)):
             return "group"
         # A channel id names its thread kind; equal ids alone don't make a 1:1
         # chat, since a targeted channel root post stores its channel as both.
-        if not conversation.split(";", 1)[0].endswith(_TEAMS_CHANNEL_SUFFIXES):
+        if is_personal_chat(origin.thread_id):
             return "dm"
     return "channel"
 
@@ -430,7 +428,8 @@ def render_turn_origin(
 
     `features` sets `web_awareness`, and `self_knowledge` adds its hint (`controls_hint`) where
     it is On, the turn is not held and the agent has Daimon's tools (`daimon_tools`, from
-    `SessionToolset`); None renders everything but that hint.
+    `SessionToolset`); None renders everything but that hint. `connections` adds its own
+    (`connections_hint`) in every turn, unless this agent is blocked from them.
 
     `page` is the artifact page the message was sent from, for a viewer's ask thread.
     `workflow` is the workflow the person has open in the web app (Ask Daimon), with the
@@ -498,6 +497,13 @@ def render_turn_origin(
         on=knows is not None and knows.on, held=held, daimon_tools=daimon_tools
     ):
         controls["self_knowledge"] = hint
+    if hint := connections_hint(
+        None if features is None else connections_told(features.features),
+        held=held,
+        daimon_tools=daimon_tools,
+        asked=origin.attended and origin.helper_of is None,
+    ):
+        controls["connections"] = hint
     if handoff is not None:
         controls["handoff"] = {
             "from_name": handoff.from_name,
@@ -575,8 +581,9 @@ def render_turn_origin(
         rendered += (
             "\nIf handoff is present, continue requested_work. The person already knows the "
             "work moved: don't announce the hand-over or list what came across. Never claim "
-            "a running process, notebook kernel or shell survived — only files and the "
-            "conversation did. If a file listed in handoff.files is missing, say which. If "
+            "a running process, notebook kernel or shell survived. Use handoff and "
+            "session_state to say which files or conversation came across. If a file listed "
+            "in handoff.files is missing, say which. If "
             "session_state.state is replaced_after_loss, say what is missing before "
             "continuing; do not claim a "
             "complete restore. If it is replaced and session_state.lost is not empty, tell "
@@ -584,7 +591,52 @@ def render_turn_origin(
             "session_state.applied is live for this turn; anything else applies from the "
             "person's next message."
         )
+    if session_state is not None and "pending retry text" in session_state.lost:
+        rendered += (
+            " Earlier messages posted in this room that its readers can open now may be "
+            "included in this session. The old session's conversation, tool results, files, "
+            "pending retry text, hand-off summary and carried context were left behind."
+        )
     return rendered + "\n</turn_controls>"
+
+
+def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str:
+    """Add a late hand-off loss to the controls already rendered for this turn."""
+    controls_start = "<turn_controls>\n"
+    guidance = (
+        "If session_state.lost includes hand-off summary, say the earlier details were "
+        "left out and ask the person for what you need to continue."
+    )
+    current: dict[str, object] = {}
+    tail = message
+    if message.startswith(controls_start):
+        encoded, separator, rest = message[len(controls_start) :].partition("\n")
+        if separator:
+            try:
+                parsed = json.loads(encoded)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                current = cast("dict[str, object]", parsed)
+                tail = rest
+    named = current.get("session_state")
+    earlier = cast("dict[str, object]", named).get("lost") if isinstance(named, dict) else None
+    # A state or a list of another shape is kept out, never a reason to fail the turn.
+    already = (
+        [item for item in cast("list[object]", earlier) if isinstance(item, str)]
+        if isinstance(earlier, list)
+        else []
+    )
+    current["session_state"] = {
+        "state": state.state,
+        "applied": list(state.applied),
+        "lost": list(dict.fromkeys((*already, *state.lost, *lost))),
+    }
+    if current and tail != message:
+        if guidance not in tail:
+            tail = tail.replace("\n</turn_controls>", f"\n{guidance}\n</turn_controls>", 1)
+        return controls_start + json.dumps(current) + "\n" + tail
+    return controls_start + json.dumps(current) + f"\n{guidance}\n</turn_controls>\n" + message
 
 
 REDACTED_ORIGIN_ID = "[redacted]"

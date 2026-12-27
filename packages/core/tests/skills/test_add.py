@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +43,7 @@ from daimon.core.skills.add import (
     repo_origin,
 )
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
+from daimon.core.skills.write_lock import skill_write_lock
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.testing.archives import make_tarball
@@ -50,7 +53,7 @@ from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, SkillRef
 from mux.contracts.resources import Agent, AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _TS = "2026-04-21T00:00:00Z"
 _TOOLSET = {
@@ -331,10 +334,12 @@ async def test_an_agent_at_the_skill_cap_is_refused_before_uploading(
 
 
 async def test_a_recheck_on_the_fresh_agent_refuses_before_the_upload_and_the_attach(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
     """A pin or a share added after the caller's check still stops the write."""
-    tenant = await make_tenant(db_session)
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
     fake = _FakeMA(agent=ma_agent(id="ag_1", name="agent", tenant_id=tenant.id))
     seen: list[str] = []
 
@@ -354,6 +359,32 @@ async def test_a_recheck_on_the_fresh_agent_refuses_before_the_upload_and_the_at
     with pytest.raises(SkillIngestError, match="shared since"):
         await _add(fake, db_session_factory, tenant.id, recheck=refuse_second)
     assert fake.updates == [], "refused at the attach, on the agent as it is then"
+
+
+async def test_an_agent_skill_write_uses_the_agent_id_for_its_lock(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        tenant = await make_tenant(session)
+    fake = _FakeMA(agent=ma_agent(id="ag_1", name="display-name", tenant_id=tenant.id))
+    passed_lock = asyncio.Event()
+
+    async def recheck(_fresh: BetaManagedAgentsAgent) -> None:
+        passed_lock.set()
+
+    async with skill_write_lock(
+        factory, tenant_id=tenant.id, skill_id=f"agent:{fake.agent.id}/notes"
+    ):
+        writer = asyncio.create_task(
+            _add(fake, factory, tenant.id, agent_name="recorded-name", recheck=recheck)
+        )
+        with suppress(TimeoutError):
+            await asyncio.wait_for(passed_lock.wait(), 0.2)
+        passed_before_release = passed_lock.is_set()
+    result = await writer
+    assert not passed_before_release, "another name for the same agent must not bypass its lock"
+    assert passed_lock.is_set() and result.action == "created"
 
 
 async def test_an_agent_that_attaches_the_skill_during_the_add_stops_the_new_version(
@@ -793,9 +824,11 @@ def test_a_reader_stamped_in_another_tenant_is_not_the_agents_reader() -> None:
 
 
 async def test_an_earlier_upload_is_adopted_only_when_no_other_agent_holds_it(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
-    tenant = await make_tenant(db_session)
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
     title = tenant_scoped_display_title(tenant_id=tenant.id, name="notes", agent_name="agent")
     held = [{"type": "custom", "skill_id": "sk_old", "version": "1"}]
     fake = _FakeMA(

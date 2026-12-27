@@ -7,7 +7,8 @@ callers own the transaction boundary.
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Any, Final
 from uuid import UUID
 
 from daimon.core.errors import StoreError
@@ -20,13 +21,16 @@ from daimon.core.stores import (
     thread_sessions,
     turn_card_intents,
 )
-from sqlalchemy import Result, Select, inspect, select
+from sqlalchemy import ColumnElement, Result, Select, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.util import find_tables
 
 __all__ = [
     "domain",
     "identity",
+    "CLAIM_LAPSES",
+    "claimable",
     "locked_batch_ids",
     "check_persisted_read",
     "read_persisted_columns",
@@ -37,6 +41,21 @@ __all__ = [
     "thread_sessions",
     "turn_card_intents",
 ]
+
+
+#: How long a message may stay claimed and unsent before it is claimed again.
+CLAIM_LAPSES: Final = timedelta(minutes=10)
+
+
+def claimable(
+    claimed: InstrumentedAttribute[datetime | None],
+    retry_at: InstrumentedAttribute[datetime | None],
+    now: datetime,
+) -> ColumnElement[bool]:
+    """Whether a message may be claimed: never claimed and not held back, or claimed and
+    unsent for `CLAIM_LAPSES` (a claim sets `retry_at` that far ahead, and sending clears it).
+    A sent message has `claimed` set and no `retry_at`; one held back has a `retry_at` ahead."""
+    return (claimed.is_(None) & retry_at.is_(None)) | (retry_at <= now)
 
 
 def locked_batch_ids(due: Select[tuple[UUID]], limit: int) -> Select[tuple[UUID]]:

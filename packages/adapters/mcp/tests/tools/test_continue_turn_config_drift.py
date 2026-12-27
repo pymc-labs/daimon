@@ -300,17 +300,6 @@ async def test_a_skill_at_latest_matches_the_version_the_session_resolved(
     assert world.message_target() == started["handle"]
 
 
-async def test_a_tool_disabled_on_a_server_the_session_keeps_is_refused(
-    world: _World,
-) -> None:
-    await world.change_agent("mcp_servers")
-    started = await _start_turn_impl(world.runtime, world.auth, "hello")
-    await world.change_agent("tool_disabled")
-
-    with pytest.raises(ToolError, match="This agent changed since this conversation started"):
-        await _continue_turn_impl(world.runtime, world.auth, started["handle"], "and now?")
-
-
 async def test_an_edit_to_a_server_hidden_from_the_caller_still_asks_for_a_new_one(
     world: _World,
 ) -> None:

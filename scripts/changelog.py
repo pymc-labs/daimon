@@ -20,7 +20,7 @@ _LEAD_RE = re.compile(r"^- \*\*[^*\n]+\*\*")
 _HEADING = "## [Unreleased]"
 _HINT = (
     "Fix: one '- **Bold lead.**' paragraph, wrapped lines indented two spaces, "
-    'ending in a newline. Read: CLAUDE.md "Changelog", changes/README.md.'
+    'ending in a newline. Read: AGENTS.md "Changelog", changes/README.md.'
 )
 
 

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.card import notice_card
-from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.adapters.discord.checks import guild_admin_of, is_member_guild_admin
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import Settings
@@ -58,18 +58,13 @@ async def _dm_presser(
     async with sm() as session:
         tenant_id = await publish_requests.tenant_of(session, parsed[0])
         tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
-    guild = None if tenant is None else interaction.client.get_guild(int(tenant.external_id))
-    if tenant is None or guild is None:
+    if tenant is None or interaction.client.get_guild(int(tenant.external_id)) is None:
         return None
     if not chat_cards.decides(custom_id, comment=comment):
         return Presser(tenant.id, "discord", str(interaction.user.id))
-    member = guild.get_member(interaction.user.id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(interaction.user.id)
-        except discord.HTTPException:
-            return None  # Left the server, or Discord would not say.
-    admin = is_member_guild_admin(member, guild_owner_id=guild.owner_id)
+    admin = await guild_admin_of(interaction.client, tenant.external_id, interaction.user.id)
+    if admin is None:
+        return None
     return Presser(tenant.id, "discord", str(interaction.user.id), admin=admin)
 
 

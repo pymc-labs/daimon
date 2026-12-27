@@ -16,7 +16,6 @@ import httpx
 import pytest
 import structlog.testing
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_oauth import connector_tokens as refresh_service
 from daimon.core.mcp_oauth.connector_tokens import (
@@ -40,11 +39,11 @@ from daimon.core.mcp_tool_call import (
     pinned_http_client,
     resolve_public_address,
 )
-from daimon.core.session_exit import check_release, creation_sessions
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthGrantRow
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.server_keys import save_agent_mcp_credential
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _URL = "https://mcp.example.com/mcp"
@@ -223,7 +222,7 @@ async def test_waiter_uses_the_same_refresh_result_as_the_holder(
             assert await wait_for_result() == await holder
 
 
-@pytest.mark.parametrize("point", ["http_close", "persist", "cancel_deadline", "guarded_deadline"])
+@pytest.mark.parametrize("point", ["http_close", "persist", "cancel_deadline"])
 async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
@@ -236,9 +235,8 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
     row = await _seed(db_session, fernet, account_id=None, tenant_id=tenant.id)
     updated = asyncio.Event()
     allow_commit = asyncio.Event()
-    deadline = point in {"cancel_deadline", "guarded_deadline"}
+    deadline = point == "cancel_deadline"
     exchange: asyncio.Task[Any] | None = None
-    protected_sessions = sessions
 
     async def handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -280,16 +278,8 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
             return token
 
     async def refresh() -> ConnectorTokenRow:
-        nonlocal protected_sessions
-        if point != "guarded_deadline":
-            return await do_refresh(sessions)
-        with creation_sessions(sessions) as guarded:
-            protected_sessions = guarded
-            return await do_refresh(guarded)
-
-    async def do_refresh(factory: async_sessionmaker[AsyncSession]) -> ConnectorTokenRow:
         return await refresh_connector_token(
-            factory,
+            sessions,
             tenant_id=tenant.id,
             token_id=row.id,
             fernet=fernet,
@@ -308,7 +298,6 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
             assert before_commit.access_token_encrypted == row.access_token_encrypted
             if deadline:
                 assert holder.done(), "the caller must stop waiting at its cancellation deadline"
-                check_release(protected_sessions)
                 assert exchange in refresh_service._PENDING_EXCHANGES  # pyright: ignore[reportPrivateUsage]
             else:
                 assert not holder.done(), "cancellation must wait for the commit"

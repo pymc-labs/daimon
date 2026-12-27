@@ -24,6 +24,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
+from daimon.core.stores.connection_consents import end_for_change
 from mux.errors import ScopeViolation
 
 log = structlog.get_logger()
@@ -48,6 +49,7 @@ async def attach_imported_skills(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     outcomes: Sequence[ResourceOutcome],
+    by: uuid.UUID,
 ) -> SkillAttach:
     """Attach the just-imported skills to the agent the request named. Never raises:
     the import already succeeded, so a failure here is partial and reported."""
@@ -87,6 +89,8 @@ async def attach_imported_skills(
             records=runtime.sessionmaker,
         )
 
+    async with runtime.sessionmaker.begin() as session:
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=by)
     try:
         await update_agent_with_version_retry(
             runtime.anthropic,

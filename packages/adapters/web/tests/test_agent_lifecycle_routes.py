@@ -18,11 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from .agent_support import OWN, Agents, agent_client, agent_people, make_admin, sign_in_token
 
 
-def _archiving(agents: Agents, agent_id: str = "ag_w") -> list[str]:
+def _archiving(agents: Agents, agent_id: str = "ag_w", *, refuse: bool = False) -> list[str]:
     archived: list[str] = []
 
     def archive(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         archived.append(agent_id)
+        if refuse:
+            return httpx.Response(400, json={"error": {"message": "archive refused"}})
         return httpx.Response(
             200,
             json={
@@ -134,17 +136,19 @@ async def test_an_admin_copies_an_agent_and_owns_the_copy(
     assert owned, "the admin who made the copy owns it"
 
 
+@pytest.mark.parametrize("archive_fails", [False, True], ids=["removed", "copy-remains"])
 async def test_failed_copy_audit_rolls_back_tool_rules_and_owner(
     db_committing_engine: AsyncEngine,
     db_clean: None,
     monkeypatch: pytest.MonkeyPatch,
+    archive_fails: bool,
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sessions() as session:
         agents, owner, admin = await agent_people(session)
     await make_admin(sessions, admin)
     created = _copying(agents)
-    archived = _archiving(agents, "ag_copy")
+    archived = _archiving(agents, "ag_copy", refuse=archive_fails)
     tenant_id = owner.tenant_id
     copy_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_copy")
     async with sessions.begin() as session:
@@ -170,8 +174,17 @@ async def test_failed_copy_audit_rolls_back_tool_rules_and_owner(
     monkeypatch.setattr(web_lifecycle, "recorded", lambda *_args: fail_audit)
     token = await sign_in_token(sessions, admin)
     async with agent_client(agents, tenant_id, sessions, token) as client:
-        with pytest.raises(RuntimeError, match="audit write failed"):
-            await client.post("/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN)
+        if archive_fails:
+            response = await client.post(
+                "/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN
+            )
+            assert response.status_code == 503
+            message = response.json()["detail"]
+            assert "Ask an admin to archive twin." in message
+            assert "Nothing was" not in message
+        else:
+            with pytest.raises(RuntimeError, match="audit write failed"):
+                await client.post("/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN)
 
     assert [body["name"] for body in created] == ["twin"]
     assert archived == ["ag_copy"]

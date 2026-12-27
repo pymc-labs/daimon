@@ -6,7 +6,6 @@ import json
 import tarfile
 from collections.abc import Callable
 from datetime import UTC, datetime
-from hashlib import sha256
 
 import httpx
 import pytest
@@ -17,8 +16,6 @@ from mux.contracts.ids import ModelRef, PageRequest, Scope, SkillRef
 from mux.contracts.resources import AgentSpec, Session, SessionSpec, SkillUpload, SkillUploadFile
 from mux.drivers.gemini import GeminiManagedAgents, Records
 from mux.drivers.gemini.bundles import (
-    file_archive,
-    mounted_files,
     skill_archive,
     upload_manifest,
     validate_bundle,
@@ -168,12 +165,10 @@ async def test_a_large_binary_skill_is_uploaded_before_the_first_turn() -> None:
     assert session.native == {"skills_left_out": [], "created": True}
     request = await send(ma, transport, session, env)
     assert request["environment"] == env
-    # The uploaded files are installed, never the agent's outputs.
-    async with storage.read() as records:
-        saved = records.sessions[session.ref.id].request["environment"]
-        covered = mounted_files(saved, records.skills)
-    assert covered.covers(f".agents/skills/{large.id}/fonts/f.ttf", sha256(FONT).hexdigest())
-    assert not covered.covers(f".agents/skills/{large.id}/report.html", sha256(b"x").hexdigest())
+    # The uploaded files are installed, never the agent's outputs, wherever they are listed.
+    transport.leave(env, {f".agents/skills/{large.id}/fonts/f.ttf": FONT, "report.html": b"x"})
+    listed = await ma.artifacts.list(SCOPE, session.ref, page=PageRequest())
+    assert [a.filename for a in listed.data] == ["report.html"]
 
 
 @pytest.mark.asyncio
@@ -576,7 +571,7 @@ async def test_the_sdk_transport_speaks_the_environment_routes() -> None:
             listed = await sdk.list_files(env, ".agents/skills/x")
             await sdk.delete_environment(env)
     assert env == "env/1"
-    assert listed == {"c.md": 1, "a.bin": 3, "b.md": 2}
+    assert listed.sizes == {"c.md": 1, "a.bin": 3, "b.md": 2} and not listed.stopped
     create, upload, files, more, delete = seen
     assert more.url.params["page_token"] == "p2"
     assert (create.method, create.url.path) == ("POST", "/v1beta/environments")
@@ -608,7 +603,7 @@ async def test_a_private_file_is_placed_once_by_hash_and_never_an_output() -> No
         record = records.sessions[session.ref.id]
         assert b"s3cret" not in json.dumps([config, request], default=str).encode()
         assert "s3cret" not in repr(record), "only the hash is kept"
-    transport.snapshots[env] = file_archive({path: secret, "out.txt": b"work"})
+    transport.leave(env, {path: secret, "out.txt": b"work"})
     listed = await ma.artifacts.list(SCOPE, session.ref, page=PageRequest())
     assert [a.filename for a in listed.data] == ["out.txt"]
     assert not await ma.sessions.place_file(SCOPE, session.ref, path, None)

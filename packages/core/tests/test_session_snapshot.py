@@ -117,7 +117,8 @@ def _agent(
     )
 
 
-def test_receiver_offers_round_trip_without_changing_fingerprints() -> None:
+def test_a_session_recorded_with_offers_of_a_data_server_still_reads() -> None:
+    """The release before connections recorded which reads it had offered a session."""
     snapshot = _desired_snapshot(
         agent=_agent(),
         hidden_mcp_server_names=frozenset(),
@@ -125,16 +126,9 @@ def test_receiver_offers_round_trip_without_changing_fingerprints() -> None:
         memory_store_id=None,
         vault_id=None,
     )
-    old_json = snapshot.model_dump(mode="json")
-    assert "receiver_offered" not in old_json
-    old = SessionSnapshot.model_validate(old_json)
-    assert old.receiver_offered == ()
-
-    offered = (("tools", "declaration-digest", old.mcp_servers_sha256),)
-    new = SessionSnapshot.model_validate(old_json | {"receiver_offered": offered})
-    assert SessionSnapshot.model_validate_json(new.model_dump_json()).receiver_offered == offered
-    assert fingerprint_identity(new) == fingerprint_identity(old)
-    assert fingerprint_mutable(new) == fingerprint_mutable(old)
+    offered = [["tools", "declaration-digest", snapshot.mcp_servers_sha256]]
+    stored = snapshot.model_dump(mode="json") | {"receiver_offered": offered}
+    assert SessionSnapshot.model_validate(stored) == snapshot
 
 
 def test_fingerprints_are_identical_when_the_same_configuration_is_rebuilt() -> None:

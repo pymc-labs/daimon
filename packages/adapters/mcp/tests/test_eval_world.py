@@ -16,6 +16,7 @@ from daimon.core.evals.eval_tenant import eval_tenant
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.stores import eval_world
 from daimon.testing.eval_world import eval_case, make_eval_principal, make_running_item
+from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools.function_tool import FunctionTool
@@ -32,6 +33,7 @@ async def test_every_tool_when_an_eval_item_calls_it_then_the_world_answers_and_
     sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=_fully_configured_settings(), sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
     )  # fmt: skip

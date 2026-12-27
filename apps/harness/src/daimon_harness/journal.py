@@ -442,11 +442,15 @@ class Journal:
     ) -> Event:
         self.require_converged()
         db = self.connection(request.session_id)
-        if db.execute(
-            "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
-            (request.turn_id,),
-        ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
-            raise ConflictError("turn already ended; events refused")
+
+        def refuse_after_end() -> None:
+            if db.execute(
+                "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
+                (request.turn_id,),
+            ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
+                raise ConflictError("turn already ended; events refused")
+
+        refuse_after_end()
         try:
             self.reserve_append(request.session_id)
         except Exception:
@@ -463,6 +467,7 @@ class Journal:
                         ),
                     )
             raise
+        refuse_after_end()  # the reservation can have appended this very usage, held back before
         remote_attempted = pending_committed = False
         try:
             with db:
@@ -552,7 +557,8 @@ class Journal:
     def late_usage(db: sqlite3.Connection, turn_id: str, data: dict[str, JsonValue]) -> bool:
         """Whether an ended turn takes this `usage`: once, for a request it closed as
         `usage_unavailable` that its provider reported later (`relay.report_late`), and once
-        more, measured, for one billed by its estimate (`relay.keep_looking`)."""
+        more for one billed by its estimate: measured, or the estimate naming no generation when
+        the provider's record is unusable (`relay.keep_looking`)."""
         found = db.execute(
             "SELECT type, json_extract(body, '$.data.kind'), "
             "json_extract(body, '$.data.estimated') FROM events WHERE turn_id=? "
@@ -562,7 +568,8 @@ class Journal:
         ).fetchall()
         usages = [bool(estimated) for kind, _, estimated in found if kind == "usage"]
         if usages:
-            return usages == [True] and data.get("estimated") is not True
+            final = data.get("estimated") is not True or data.get("generation_id") is None
+            return usages == [True] and final
         return ("error", "usage_unavailable", None) in found
 
     def events(
@@ -719,17 +726,15 @@ class Journal:
             request = self.find(turn_id)
             if request is None:
                 raise HarnessError("durability_unavailable", "Pending usage has no turn claim")
+            record = json.loads(body)
+            # A row written before worker threads holds the usage data alone.
+            data, thread_id = (
+                (record["data"], record["thread_id"]) if "thread_id" in record else (record, None)
+            )
             if not any(
                 event.type == "usage" and event.data.get("request_id") == request_id
                 for event in self.events(session_id, include_pending=True)
-            ):
-                record = json.loads(body)
-                # A row written before worker threads holds the usage data alone.
-                data, thread_id = (
-                    (record["data"], record["thread_id"])
-                    if "thread_id" in record
-                    else (record, None)
-                )
+            ) or self.late_usage(db, turn_id, data):
                 self.append(request, "usage", data, thread_id)
             with db:
                 db.execute("DELETE FROM pending_usage WHERE request_id=?", (request_id,))

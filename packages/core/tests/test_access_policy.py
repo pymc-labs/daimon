@@ -8,7 +8,9 @@ from daimon.core.access_policy import (
     AgentRule,
     ChannelRule,
     TenantAccessPolicy,
+    attach_automatic_rules,
     is_invoker_allowed,
+    with_public_thread_room,
 )
 from daimon.core.permissions import agent_permissions, channel_permissions, outside_runs_in
 from pydantic import ValidationError
@@ -18,6 +20,33 @@ def test_open_policy_admits_everyone_and_limits_nothing() -> None:
     assert is_invoker_allowed(OPEN_ACCESS_POLICY, external_user_id="u1", is_admin=False)
     here = channel_permissions(OPEN_ACCESS_POLICY, channel_id="c1", parent_channel_id="p1")
     assert (here.readers, here.writers) == ("any", "any")
+
+
+def test_policy_copies_rebuild_a_warmed_room_index() -> None:
+    original = TenantAccessPolicy()
+    original_index = original.limited_rooms
+    assert not original_index
+
+    stored = original.model_copy(
+        update={"channel_rules": {"vault": ChannelRule(readers="own", writers="own")}}
+    )
+    assert stored.limited_rooms.listed == {"vault"}
+
+    automatic = attach_automatic_rules(
+        stored,
+        {"room": ChannelRule(readers="inside")},
+        unknown_narrow=False,
+        public_threads={"public": "room"},
+    )
+    assert automatic.limited_rooms.listed == {"vault", "room", "public"}
+
+    new_thread = with_public_thread_room(automatic, channel_id="room", thread_id="new-thread")
+    assert new_thread.limited_rooms.room("new-thread") == "room"
+    assert new_thread.limited_rooms.listed == {"vault", "room", "public", "new-thread"}
+    assert "new-thread" not in automatic.limited_rooms
+    assert "room" not in stored.limited_rooms
+    assert original.limited_rooms is original_index
+    assert not original.limited_rooms
 
 
 def test_allowlist_admits_listed_users_and_admins_only() -> None:

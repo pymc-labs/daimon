@@ -55,6 +55,7 @@ from daimon.core.routine_destinations import slack_may_deliver
 from daimon.core.routine_files import deliver_routine_files, payload_for
 from daimon.core.routine_hold import result_is_held
 from daimon.core.rule_views import keeps_routine_inside
+from daimon.core.slack_guest import user_is_guest
 from daimon.core.slack_mrkdwn import escape_mrkdwn_preserving_mentions
 from daimon.core.stores.tenants import get_tenant
 from slack_sdk.errors import SlackApiError
@@ -198,7 +199,7 @@ async def destination_refusal(
         if bot_is_member and not is_archived and not is_im_or_mpim:
             user_info = await client.users_info(user=creator)  # pyright: ignore[reportUnknownMemberType]
             user = cast("dict[str, object]", user_info["user"])
-            is_guest = bool(user.get("is_restricted") or user.get("is_ultra_restricted"))
+            is_guest = user_is_guest(user)
             if is_private or is_guest:
                 is_member = await _is_member(client, channel_id=target.channel_id, user_id=creator)
         if not slack_may_deliver(

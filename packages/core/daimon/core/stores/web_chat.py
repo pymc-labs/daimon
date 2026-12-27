@@ -105,6 +105,19 @@ async def get_ask_thread(
     return None if orm is None else WebThreadRow.model_validate(orm)
 
 
+async def page_of(session: AsyncSession, *, thread_key: str) -> uuid.UUID | None:
+    """The page a web chat asks about, by the thread its turns are recorded under
+    (`web:<chat id>`); None for a chat about no page."""
+    kind, _, thread_id = thread_key.partition(":")
+    if kind != "web":
+        return None
+    try:
+        found = uuid.UUID(thread_id)
+    except ValueError:
+        return None
+    return await session.scalar(select(WebThread.artifact_id).where(WebThread.id == found))
+
+
 async def unlink_ask_thread(session: AsyncSession, *, thread_id: uuid.UUID) -> None:
     """The thread stops being its page's ask thread and stays an ordinary chat."""
     await session.execute(

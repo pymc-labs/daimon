@@ -15,11 +15,6 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from starlette.applications import Starlette
 
 from .test_app import _lifespan, _runtime, _tools_list
-from .test_personal import D19
-from .test_personal_oauth import browser, login, register
-from .test_personal_oauth import oauth_storage as oauth_storage
-from .test_personal_oauth import personal_app as personal_app
-from .test_personal_oauth import platform_http as platform_http
 
 TOKEN_SENTINEL = "hub-sentinel-upstream-token-DO-NOT-LOG"
 CLAIMS_SENTINEL = "hub-sentinel-workspace"
@@ -110,31 +105,3 @@ def _assert_no_credentials_logged(caplog, capfd, *sentinels):
     assert all(value not in output for output in haystacks for value in sentinels), (
         "credential or signed identity found in captured output"
     )
-
-
-async def test_personal_login_logs_neither_credentials_nor_claims(
-    personal_app, caplog, capfd, monkeypatch
-):
-    from daimon.adapters.mcp.hub import personal
-    from sqlalchemy.exc import OperationalError
-
-    build, upstream, _ = personal_app
-    upstream.guilds[0]["name"] = CLAIMS_SENTINEL
-    app, oauth, _, resources = build()
-    caplog.set_level(logging.DEBUG)
-    async with browser(app) as client:
-        client_id = await register(client, "discord")
-        credentials = await login(client, "discord", client_id, D19)
-    bearer, refresh = credentials["access_token"], credentials["refresh_token"]
-
-    async def failed_read(*args, **kwargs):
-        raise OperationalError(
-            "private query", {"credential": refresh}, RuntimeError(CLAIMS_SENTINEL)
-        )
-
-    monkeypatch.setattr(personal, "get_tenant", failed_read)
-    failure = await oauth["discord"].authenticate(resources[D19], bearer)
-    assert failure.status_code == 503
-    for value in (bearer, refresh, "user-one", CLAIMS_SENTINEL):
-        assert value not in failure.body.decode()
-    _assert_no_credentials_logged(caplog, capfd, bearer, refresh, "user-one", CLAIMS_SENTINEL)

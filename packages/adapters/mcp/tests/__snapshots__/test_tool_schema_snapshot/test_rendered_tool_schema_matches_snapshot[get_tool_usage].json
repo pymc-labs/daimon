@@ -1,0 +1,22 @@
+{
+  "description": [
+    "Calls to the workspace's data tools over the last ``days`` days, most used first:",
+    "people, places, chat or routine, outcomes with reasons, and typical and slow times in",
+    "milliseconds, with the part spent waiting for the data server. ``limit`` caps the tools",
+    "listed; ``total_tools`` says how many there were. Admin-only."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "days": {
+        "default": 30,
+        "type": "integer"
+      },
+      "limit": {
+        "default": 50,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  }
+}

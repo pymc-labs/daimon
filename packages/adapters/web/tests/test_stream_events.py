@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import uuid
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
+
+from daimon.adapters.web.lifecycle import WebTurnLifecycle
+from daimon.adapters.web.stream import TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, view_of
-from daimon.core.stores.domain import WebStep
-from daimon.core.turn.state import TextBlock, ToolUseBlock
+from daimon.core.stores.domain import WebApprovalCard, WebMessageBlocks, WebMessageRow, WebStep
+from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 
 
 def _tool(status: str = "pending") -> ToolUseBlock:
@@ -46,7 +52,7 @@ def test_a_running_step_has_no_duration() -> None:
     assert (step.status, step.ms) == ("running", None)
 
 
-def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
+async def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
     assert events_between(ReplyView(text="Hel"), ReplyView(text="Hello")) == [
         {"type": "delta", "text": "lo"}
     ]
@@ -54,6 +60,85 @@ def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
         {"type": "text", "text": "Found"}
     ]
     assert events_between(ReplyView(text="same"), ReplyView(text="same")) == []
+
+    stream = TurnStream(uuid.uuid4())
+    lifecycle = WebTurnLifecycle(stream, AsyncMock(), clock=lambda: 0.0)
+    partial = "Created [report](/workspace/outputs/report.txt"
+    await lifecycle.on_render(TurnState(content=[TextBlock(kind="text", text=partial)]))
+    await lifecycle.on_render(TurnState(content=[TextBlock(kind="text", text=partial + ").")]))
+    lifecycle.next_segment()
+    await lifecycle.on_render(
+        TurnState(content=[TextBlock(kind="text", text=partial + "). More follows.")])
+    )
+    await stream.close()
+
+    assert [event async for _, event in stream.segment(0)] == [
+        {"type": "delta", "text": partial},
+        {"type": "text", "text": "Created report."},
+        {"type": "delta", "text": "More follows."},
+    ]
+
+
+async def test_later_segment_shows_a_different_file_with_the_same_label() -> None:
+    stream = TurnStream(uuid.uuid4())
+    lifecycle = WebTurnLifecycle(stream, AsyncMock(), clock=lambda: 0.0)
+    jan = TextBlock(kind="text", text="Created [Report](/workspace/outputs/jan.pdf).")
+    feb = TextBlock(kind="text", text="Created [Report](/workspace/outputs/feb.pdf).")
+    await lifecycle.on_render(TurnState(content=[jan]))
+    lifecycle.next_segment()
+    await lifecycle.on_render(TurnState(content=[jan, _tool("complete"), feb]))
+    await stream.close()
+
+    events = [event async for _, event in stream.segment(0)]
+    assert [event for event in events if event["type"] in ("text", "delta")] == [
+        {"type": "delta", "text": "Created Report."},
+        {"type": "delta", "text": "Created Report."},
+    ]
+
+
+async def test_an_answer_after_approval_keeps_its_opening_text() -> None:
+    stream = TurnStream(uuid.uuid4())
+    row = WebMessageRow(
+        id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        thread_id=uuid.uuid4(),
+        role="assistant",
+        content="",
+        blocks=WebMessageBlocks(),
+        turn_id=None,
+        status="done",
+        cost_usd=None,
+        duration_ms=None,
+        feedback=None,
+        seq=0,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    save = AsyncMock(
+        side_effect=lambda reply_id, view, *_: row.model_copy(
+            update={"id": reply_id, "content": view.text}
+        )
+    )
+    lifecycle = WebTurnLifecycle(stream, save, clock=lambda: 0.0)
+    before = TextBlock(kind="text", text="Total: 1")
+    await lifecycle.on_render(TurnState(content=[before]))
+    first = await lifecycle.end_segment(
+        WebApprovalCard(id="approval", state="pending", title="Update the total?")
+    )
+    after_approval = stream.last_id
+    lifecycle.next_segment()
+    await lifecycle.on_render(TurnState(content=[before, _tool()]))
+    after = TextBlock(kind="text", text="Total: 100")
+    await lifecycle.on_render(TurnState(content=[before, _tool("complete"), after]))
+    second = await lifecycle.finish("done")
+    await stream.close()
+
+    assert first.content == "Total: 1"
+    assert second.content == "Total: 100"
+    assert [
+        event["text"]
+        async for _, event in stream.segment(after_approval)
+        if event["type"] in ("text", "delta")
+    ] == ["Total: 100"]
 
 
 def test_only_new_or_changed_steps_are_sent() -> None:

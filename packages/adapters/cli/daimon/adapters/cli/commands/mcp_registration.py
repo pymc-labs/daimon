@@ -37,20 +37,32 @@ from daimon.core.erasure_wire import erasure_request_id
 from daimon.core.mcp_server_url import valid_door_url
 from daimon.core.stores.erasure_work import ErasureWorkRow
 from daimon.core.tool_safety import is_daimon_server
+from daimon.core.tool_titles import TITLE_MAX_CHARS
 from daimon_door import JsonValue, strict_json
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 from typer.core import TyperCommand
 
 _FILE_READ = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
-_TOOLS = "Invalid tools. List each tool once with read, write or needs_a_person."
+_FILE_SHAPE = (
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+)
+_TOOLS = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS = "Invalid cannot_undo. List each irreversible write once."
+_FROM_APPS = (
+    "Invalid from_apps. When you give it, or list a file_edit, classify every change: a write or "
+    "needs_a_person as everyday, sensitive or chat_only, and a file_edit as file. A read may be "
+    "file or facts."
+)
+_TITLES = (
+    "Invalid titles. Name a listed tool and give it at most "
+    f"{TITLE_MAX_CHARS} Latin letters, digits and plain punctuation."
+)
 _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
     "Invalid deployment choices. Check the required fields and remove unsupported fields."
 )
-_MEMBERS = "Give one workspace and at least one distinct, nonblank agent name."
+_MEMBERS = "Give one workspace."
 _RECEIVER = "Give a valid receiver name, HTTPS address, issuer and public certificate if needed."
 _BOOLEAN = "Use true or false for erasure, personal_claims and private_answers."
 _SETTINGS = "Could not load deployment settings. Check the configuration. Values are hidden."
@@ -67,7 +79,7 @@ _COMBINED = (
 )
 _PUBLIC_ADDRESS = "Set a public MCP address without credentials, a query or a fragment."
 _NO_SIGNED_READS = (
-    "This receiver is unavailable for signed reads. Check its agents, read tools and channel scope."
+    "This receiver is unavailable for signed reads. Check its read tools and channel scope."
 )
 _ADDRESS = (
     "The receiver address conflicts with another connection or cannot be proved distinct. "
@@ -90,8 +102,8 @@ _OFFLINE_LIMIT = (
     "No access was enabled."
 )
 
-_REQUIRED_CHOICES = {"name", "url", "issuer", "workspaces", "agents"}
-_ALLOWED_CHOICES = _REQUIRED_CHOICES | {"ca_certificate", "door"}
+_REQUIRED_CHOICES = {"name", "url", "issuer", "workspaces"}
+_ALLOWED_CHOICES = _REQUIRED_CHOICES | {"agents", "ca_certificate", "door"}
 _PERMISSIONS = ("erasure", "personal_claims", "private_answers")
 
 
@@ -110,6 +122,8 @@ class ToolDifferences:
     kinds: tuple[str, ...]
     warnings: tuple[str, ...]
     cards: tuple[str, ...]
+    app_uses: tuple[str, ...]
+    titles: tuple[str, ...]
     order_changed: bool
 
 
@@ -167,7 +181,11 @@ def read_reviewed(data: bytes) -> DoorSettings:
     except ValueError:
         raise InvalidInput(_FILE_READ) from None
     required = {"tools", "cannot_undo"}
-    if not isinstance(value, dict) or not required <= value.keys() <= required | {"cards"}:
+    if not isinstance(value, dict) or not required <= value.keys() <= required | {
+        "cards",
+        "from_apps",
+        "titles",
+    }:
         raise InvalidInput(_FILE_SHAPE)
     try:
         return DoorSettings.model_validate(value)
@@ -177,8 +195,12 @@ def read_reviewed(data: bytes) -> DoorSettings:
             raise InvalidInput(_TOOLS) from None
         if location[:1] == ("cannot_undo",):
             raise InvalidInput(_WARNINGS) from None
+        if location[:1] == ("titles",):
+            raise InvalidInput(_TITLES) from None
         if refusal := card_refusal(error):
             raise InvalidInput(refusal) from None
+        if location[:1] in ((), ("from_apps",)):
+            raise InvalidInput(_FROM_APPS) from None
         raise
 
 
@@ -202,20 +224,12 @@ def compose_entry(
     if not isinstance(choices, dict) or choices.keys() - _PERMISSIONS:
         raise InvalidInput(_DEPLOYMENT_SHAPE)
 
-    workspaces, agents = supplied["workspaces"], supplied["agents"]
+    workspaces = supplied["workspaces"]
     if (
         not isinstance(workspaces, list)
         or len(workspaces) != 1
         or not valid_door_workspace(workspaces[0])
-        or not isinstance(agents, list)
-        or not agents
-        or any(
-            not isinstance(agent, str) or not agent or agent != agent.strip() for agent in agents
-        )
     ):
-        raise InvalidInput(_MEMBERS)
-    agent_names = {agent for agent in agents if isinstance(agent, str)}
-    if len(agent_names) != len(agents):
         raise InvalidInput(_MEMBERS)
 
     name, url, issuer = supplied["name"], supplied["url"], supplied["issuer"]
@@ -231,7 +245,8 @@ def compose_entry(
     ):
         raise InvalidInput(_RECEIVER)
     outer: dict[str, JsonValue] = {
-        **{key: value for key, value in supplied.items() if key != "door"},
+        # `agents` decides nothing now: accepted, and left out of the entry.
+        **{key: value for key, value in supplied.items() if key not in ("agents", "door")},
         "auth": "signed",
         "audience": supplied["name"],
         "channel_scoped": False,
@@ -246,7 +261,7 @@ def compose_entry(
     door = {
         "tools": [[name, kind] for name, kind in reviewed.tools],
         "cannot_undo": sorted(reviewed.cannot_undo),
-        **reviewed.model_dump(mode="json", include={"cards"}),
+        **reviewed.model_dump(mode="json", include={"cards", "from_apps", "titles"}),
         **{key: True for key, value in choices.items() if value is True},
     }
     element: dict[str, JsonValue] = {**outer, "door": cast("JsonValue", door)}
@@ -294,10 +309,8 @@ def check_registration(settings: Settings, target: DoorServer) -> DoorRegistrati
     registration = DoorRegistration.from_declaration(target, settings.mcp.public_url)
     if registration is None:
         raise RegistrationRefused(_PUBLIC_ADDRESS)
-    if (
-        target.channel_scoped is not False
-        or not target.agents
-        or not any(kind == "read" for _, kind in target.door.tools)
+    if target.channel_scoped is not False or not any(
+        kind == "read" for _, kind in target.door.tools
     ):
         raise RegistrationRefused(_NO_SIGNED_READS)
     if registration not in eligible_door_registrations(settings):
@@ -399,6 +412,20 @@ def registration_differences(
                 if reviewed.cards.get(name) != configured.cards.get(name)
             )
         ),
+        app_uses=tuple(
+            sorted(
+                name
+                for name in reviewed.from_apps.keys() | configured.from_apps.keys()
+                if reviewed.from_apps.get(name) != configured.from_apps.get(name)
+            )
+        ),
+        titles=tuple(
+            sorted(
+                name
+                for name in reviewed.titles.keys() | configured.titles.keys()
+                if reviewed.titles.get(name) != configured.titles.get(name)
+            )
+        ),
         order_changed=(expected.keys() == actual.keys() and tuple(expected) != tuple(actual)),
     )
 
@@ -462,6 +489,7 @@ def _entry_explanation(target: DoorServer, registration: DoorRegistration) -> st
     reads = sum(kind == "read" for _, kind in declared.tools)
     writes = sum(kind == "write" for _, kind in declared.tools)
     restricted = sum(kind == "needs_a_person" for _, kind in declared.tools)
+    edits = sum(kind == "file_edit" for _, kind in declared.tools)
     warnings = len(declared.cannot_undo)
     counts = " ".join(
         (
@@ -471,6 +499,8 @@ def _entry_explanation(target: DoorServer, registration: DoorRegistration) -> st
             "1 always needs a person."
             if restricted == 1
             else f"{restricted} always need a person.",
+            *(["1 edits a file you allow for 30 minutes."] if edits == 1 else []),
+            *([f"{edits} edit files you allow for 30 minutes."] if edits > 1 else []),
         )
     )
     status = {True: "on", False: "off"}
@@ -501,12 +531,14 @@ def _check_report(
         or differences.kinds
         or differences.warnings
         or differences.cards
+        or differences.app_uses
+        or differences.titles
         or differences.order_changed
     ):
         count = "1 tool" if len(reviewed.tools) == 1 else f"{len(reviewed.tools)} tools"
         return (
             f"Checked {count} against the reviewed file. "
-            "All names, kinds, order, warnings and cards match.\n"
+            "All names, kinds, order, warnings, cards, app uses and titles match.\n"
             f"Registration digest: {registration.digest}\n"
             f"{_OTHER_RECEIVERS}\n"
             f"{_OFFLINE_LIMIT}",
@@ -535,6 +567,8 @@ def _check_report(
         f"Changed kinds: {safe_names(differences.kinds)}\n"
         f"Changed warnings: {safe_names(differences.warnings)}\n"
         f"Changed cards: {safe_names(differences.cards)}\n"
+        f"Changed app uses: {safe_names(differences.app_uses)}\n"
+        f"Changed titles: {safe_names(differences.titles)}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n"
         f"{_OFFLINE_LIMIT}",

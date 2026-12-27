@@ -247,6 +247,36 @@ async def test_a_dm_burst_drops_what_its_reply_took():
     assert answered == [["m0"], ["m1"]], "m2 was taken, m1 left the turn"
 
 
+async def test_an_interrupted_dm_burst_keeps_only_messages_still_waiting() -> None:
+    burst = DmBurst("first", str, str)
+    burst.add("second")
+    burst.stop()
+    harness = Harness("processed")
+
+    async def mark(item: str, on: bool) -> None:
+        pass
+
+    async def answer(group: list[str]) -> None:
+        assert group == ["first", "second"]
+        reply = steering.bind("ann", "s")
+        assert reply is not None
+        reply.open("s", harness, harness.end)
+        burst.add("processed")
+        assert await burst.offer("ann", "processed")
+        burst.add("waiting")
+        await steering.settle(reply)
+        burst.discard_started(group)
+        raise asyncio.CancelledError
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await burst.answer(0.01, mark, answer)
+        assert await burst.close() == ["waiting"]
+        assert not steering.take_processed("processed"), "discarding consumes the receipt"
+    finally:
+        steering.take_processed("processed")
+
+
 async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     sent: list[tuple[Any, str, str | None]] = []
     cancels: list[str] = []

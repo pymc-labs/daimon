@@ -169,7 +169,7 @@ cannot set them:
 | Feature | Keeps |
 | --- | --- |
 | `monitor_direct_messages` | Questions and answers in direct messages. |
-| `monitor_mcp` | Questions and answers from coding tools, plus the name, time and outcome of each other tool call, never its content. |
+| `monitor_mcp` | Questions and answers from coding tools, including answers with company data. For other tool calls, it keeps only the name, time and outcome. |
 
 Monitoring starts when it is turned on and keeps nothing from before. Daimon does not
 tell people in the conversation, so tell them yourself. The privacy panel in Discord,

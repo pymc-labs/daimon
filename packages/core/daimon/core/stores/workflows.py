@@ -27,7 +27,7 @@ from daimon.core._models import (
     WorkflowWait,
     WorkflowWaitAnswer,
 )
-from daimon.core.stores import workflow_triggers
+from daimon.core.stores import connection_consents, workflow_triggers
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.state import merged, oversized
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -283,24 +283,6 @@ async def set_status(
     )
 
 
-async def is_live(
-    session: AsyncSession,
-    *,
-    workflow_id: uuid.UUID,
-    version: int,
-    owner_account_id: uuid.UUID | None,
-) -> bool:
-    """Whether `version` is still the live one, under the same owner."""
-    found = await session.scalar(
-        select(Workflow.id).where(
-            Workflow.id == workflow_id,
-            Workflow.live_version == version,
-            Workflow.owner_account_id.is_not_distinct_from(owner_account_id),
-        )
-    )
-    return found is not None
-
-
 async def pause_active(session: AsyncSession, *, workflow_id: uuid.UUID) -> bool:
     """Pause the workflow if it is active; whether this call paused it."""
     paused = await session.execute(
@@ -328,6 +310,8 @@ async def delete_workflow(
     )
     gone = result.scalars().all()
     await _unbind_intake(session, gone)
+    for gone_id in gone:
+        await connection_consents.end_for_place(session, kind="workflow", place_id=str(gone_id))
     return bool(gone)
 
 

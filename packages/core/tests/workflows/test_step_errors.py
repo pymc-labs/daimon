@@ -12,7 +12,13 @@ from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, Back
 from daimon.core.workflows.step_errors import Restart, classify_step_error
 
 RETRY_REASONS = {"provider_setup_pending", "membership_unavailable"}
-RETRY_CAUSES = {"preparation_busy", "provider_busy", "provider_cooling", "session_lost"}
+RETRY_CAUSES = {
+    "harness_unreachable",
+    "preparation_busy",
+    "provider_busy",
+    "provider_cooling",
+    "session_lost",
+}
 JARGON = re.compile(r"\b(backend|tenant|session|admission|traceback)\b", re.IGNORECASE)
 
 

@@ -91,6 +91,10 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/adapters/discord/daimon/adapters/discord/agent_setup/mcp_access.py",
         "claude mcp add",
     ): "a shell command the person pastes",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py",
+        "Authentication failed. The provided bearer token",
+    ): "the bearer challenge a model provider's client reads; same words as the main route",
     ("packages/core/daimon/core/chat_history.py", "a turn starts when"): (
         "a hint to the model; never shown"
     ),
@@ -263,11 +267,14 @@ def test_person_facing_text_uses_everyday_words() -> None:
 
 
 def test_person_facing_text_has_no_dot_separators() -> None:
+    # Discord keeps the clickable links for a single table row on one line.
+    table_link_separator = ("packages/adapters/discord/daimon/adapters/discord/tables.py", " · ")
     offences = [
         f"{path.relative_to(REPO_ROOT).as_posix()}:{line}: {text[:90]!r}"
         for path in _scanned_files()
         for line, text in _person_facing_text(path)
-        if " · " in text or text.startswith("· ") or text.endswith(" ·")
+        if (" · " in text or text.startswith("· ") or text.endswith(" ·"))
+        and (path.relative_to(REPO_ROOT).as_posix(), text) != table_link_separator
     ]
 
     assert offences == [], (
@@ -304,3 +311,21 @@ def test_the_terms_match_what_they_should() -> None:
     assert not _internal_terms("no narrower scope can turn it back on")
     assert not _internal_terms("saved under /mnt/session/outputs and `mcp_servers`")
     assert not _internal_terms("run `daimon mcp revoke-token`")
+
+
+#: Sentences a person reads that a change added: the scan must reach each one.
+_SENTENCES = {
+    "packages/adapters/mcp/daimon/adapters/mcp/personal_access.py": (
+        "Nothing changed. Ask in a Daimon chat so you can approve it."
+    ),
+    "packages/core/daimon/core/turn/approvals.py": (
+        "The check couldn't be completed just now. Nothing ran. Call the tool again once."
+    ),
+}
+
+
+def test_the_scan_reaches_the_sentences_a_person_reads() -> None:
+    for rel, sentence in _SENTENCES.items():
+        seen = [text for _, text in _person_facing_text(REPO_ROOT / rel)]
+        assert sentence in seen, f"{rel} no longer says {sentence!r}, or the scan skips it"
+        assert not _internal_terms(sentence)

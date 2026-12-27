@@ -35,13 +35,13 @@ _TURN = TurnState(
         )
     ]
 )
-_PLAN = ["☑️ Load the data", "⏳ Fit the model", "\u2007\u2007\u2007Write it up"]
+_PLAN = ["☑️ Load the data", "⏳ Fit the model", "☐ Write it up"]
 
 
 def _discord() -> list[str]:
     state = discord_embed.update_activity(discord_embed.EmbedState(started_at=100.0), _TURN)
     plan = discord_embed.to_embed_data(state, now=165.0).plan
-    return [line.strip("`") for line in plan.splitlines()] if plan else []
+    return [line.removeprefix("-# ") for line in plan.splitlines()] if plan else []
 
 
 def _slack() -> list[str]:
@@ -49,7 +49,7 @@ def _slack() -> list[str]:
     for block in blockkit.to_blocks(state, now=165.0):
         text = block["elements"][0]["text"] if block["type"] == "context" else ""
         if text.startswith("*Plan*"):
-            return [line.strip("`") for line in text.splitlines()[1:]]
+            return text.splitlines()[1:]
     return []
 
 

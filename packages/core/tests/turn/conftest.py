@@ -275,12 +275,6 @@ def make_overloaded_error(*, message: str = "overloaded") -> BetaManagedAgentsMo
     )
 
 
-@pytest.fixture
-def native_budget():
-    """Imported worker fixtures retain ordinary behavior unless explicitly budgeted."""
-    return None
-
-
 CancelMode = Literal["driver", "prepared", "parent"]
 
 

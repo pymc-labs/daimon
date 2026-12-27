@@ -11,10 +11,12 @@ import io
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import structlog
+from daimon.core.config import Settings
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ISOLATED,
@@ -25,8 +27,14 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
     tenant_scoped_display_title,
 )
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.reader_agent import refuse_reader_name
-from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_upload
+from daimon.core.skills.ingest import (
+    SkillBundle,
+    SkillIngestError,
+    bundle_from_stored,
+    left_off_reason,
+)
 from daimon.core.skills.latest_versions import LATEST_VERSIONS
 from daimon.core.skills.service import (
     AddedSkill,
@@ -110,7 +118,7 @@ class HostAgentCopy:
 
 
 def skill_upload(bundle: SkillBundle) -> SkillUpload:
-    checked = bundle_from_upload(bundle.zip_bytes, filename="SKILL.zip")
+    checked = bundle_from_stored(bundle.zip_bytes)
     if checked != bundle:
         raise SkillIngestError("The skill preview doesn't match its checked upload.")
     with zipfile.ZipFile(io.BytesIO(bundle.zip_bytes)) as archive:
@@ -196,6 +204,12 @@ class NeutralResourceHost:
             shared_slot=shared_slot,
         )
 
+    def with_records(self, sessions: async_sessionmaker[AsyncSession]) -> NeutralResourceHost:
+        host = copy(self)
+        host.sessions = sessions
+        host.catalog = self.catalog.with_records(sessions)
+        return host
+
     def check(self, agent: Agent) -> None:
         ref = agent.ref
         if (
@@ -262,6 +276,17 @@ class NeutralResourceHost:
             self.check(row.agent)
         return tuple(row for row in rows if row.agent.lifecycle == "active")
 
+    async def used_names(self) -> set[str]:
+        """Reserve catalog IDs with any history and the display names of active agents."""
+        names: set[str] = set()
+        for row in await self.catalog.list_agents(self.scope):
+            self.check(row.agent)
+            names.add(row.catalog_id)
+            if row.agent.lifecycle == "active":
+                spec = row.agent.spec
+                names.add((spec.metadata or {}).get(MA_METADATA_KEY_NAME) or spec.name)
+        return names
+
     async def find(self, name: str) -> HostAgentView | None:
         matches = [
             row
@@ -280,6 +305,7 @@ class NeutralResourceHost:
         *,
         expected_revision: int,
         key: str,
+        on_provider_create: Callable[[Agent], None] | None = None,
     ) -> AgentRevision:
         """Publish authored intent with native creation and a catalog revision check."""
         current = await self.catalog.get_agent(self.scope, catalog_id)
@@ -287,6 +313,8 @@ class NeutralResourceHost:
             raise CatalogConflict("agent changed before native creation")
         created = await self.backend.agents.create(self.scope, spec, key=key)
         self.check(created)
+        if on_provider_create is not None:
+            on_provider_create(created)
         # Keep authored intent, rather than losing compiled tool declarations on edits.
         authored = created.model_copy(update={"spec": spec})
         published = False
@@ -298,7 +326,7 @@ class NeutralResourceHost:
             return row
         finally:
             # A lost CAS or commit ACK never proves the native identity unpublished.
-            if not published:
+            if not published and on_provider_create is None:
                 _log.warning(
                     "neutral_resources.agent_publication_failed_native_retained",
                     catalog_id=catalog_id,
@@ -380,11 +408,16 @@ class NeutralResourceHost:
         new_name: str,
         *,
         recheck: AgentGate,
-        public_url: str | None,
+        settings: Settings | None,
         extra_metadata: Mapping[str, str] | None = None,
+        on_provider_create: Callable[[Agent], None] | None = None,
     ) -> HostAgentCopy:
         from daimon.core.agent_guidance import apply_credential_guidance
-        from daimon.core.features.model_input import guidance_applies
+        from daimon.core.features.model_input import (
+            MEMORY_KEYS,
+            guidance_applies,
+            memory_applies,
+        )
         from daimon.core.features.snapshot import resolve_agent_features
 
         source = await self.read(source_id)
@@ -472,9 +505,12 @@ class NeutralResourceHost:
                 from daimon.core.channel_backend import backend_refusal_causes
 
                 _log.warning(
-                    "neutral_resources.skill_copy_failed", causes=backend_refusal_causes(error)
+                    "neutral_resources.skill_copy_failed",
+                    causes=backend_refusal_causes(error),
+                    skill=record.bundle.preview.name,
+                    why=(why := left_off_reason(error, "couldn't be copied")),
                 )
-                dropped.append(record.bundle.preview.name)
+                dropped.append(f"{record.bundle.preview.name} ({why})")
                 continue
             kept.append(concrete)
             copied.append(f"{new_name}/{record.bundle.preview.name}")
@@ -484,9 +520,12 @@ class NeutralResourceHost:
             raise CatalogConflict("source changed before native copy creation")
         original = source.agent.spec
         servers = tuple(
-            server for server in original.mcp_servers or () if server.credential_ref is None
+            server
+            for server in original.mcp_servers or ()
+            if server.credential_ref is None and definition_may_hold(server.url, settings)
         )
-        if public_url is not None:
+        if settings is not None and settings.mcp.public_url is not None:
+            public_url = str(settings.mcp.public_url)
             servers = tuple(server for server in servers if server.name != "daimon-mcp") + (
                 MCPConnection(name="daimon-mcp", url=public_url),
             )
@@ -504,13 +543,14 @@ class NeutralResourceHost:
             None,
             tenant_id=uuid.UUID(self.scope.tenant_id),
             agent_id=source_id,
-            keys=("guidance",),
+            keys=("guidance", *MEMORY_KEYS),
         )
         isolated = (original.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
         system = apply_credential_guidance(
             original.system or "",
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
+            memory=memory_applies(features),
         )
         spec = original.model_copy(
             update={
@@ -523,23 +563,53 @@ class NeutralResourceHost:
             }
         )
         created_agent = await self.publish(
-            new_name, spec, expected_revision=0, key=self.operation_key + ":copy:agent"
+            new_name,
+            spec,
+            expected_revision=0,
+            key=self.operation_key + ":copy:agent",
+            on_provider_create=on_provider_create,
         )
         return HostAgentCopy(HostAgentView(created_agent), tuple(dropped), tuple(copied))
 
+    async def discard_copy(self, catalog_id: str, created: Agent) -> None:
+        """Remove the exact native copy, even if its catalog transaction rolled back."""
+        self.check(created)
+        self._require_native_delete()
+        row = await self.catalog.get_agent(self.scope, catalog_id)
+        if row is not None and row.agent.ref != created.ref:
+            raise CatalogConflict("another agent now uses the copy's catalog name")
+        try:
+            await self._delete_native(catalog_id, created)
+        except ProviderError as exc:
+            if exc.category != "not_found":
+                raise
+        if row is not None:
+            await self.catalog.put_agent(
+                self.scope,
+                catalog_id,
+                row.agent.model_copy(update={"lifecycle": "deleted"}),
+                expected_revision=row.local_revision,
+            )
+
     async def retire(self, catalog_id: str) -> None:
         row = await self.entry(catalog_id)
-        if self.profile.support_for("agent_delete") not in SUPPORTED:
-            # No fictional native deletion or local tombstone on a refused delete.
-            raise UnsupportedCapability(("agent_delete",), self.backend.capabilities().profile_id)
+        self._require_native_delete()
         await self.catalog.put_agent(
             self.scope,
             catalog_id,
             row.agent.model_copy(update={"lifecycle": "deleted"}),
             expected_revision=row.local_revision,
         )
+        await self._delete_native(catalog_id, row.agent)
+
+    def _require_native_delete(self) -> None:
+        if self.profile.support_for("agent_delete") not in SUPPORTED:
+            # No fictional native deletion or local tombstone on a refused delete.
+            raise UnsupportedCapability(("agent_delete",), self.backend.capabilities().profile_id)
+
+    async def _delete_native(self, catalog_id: str, agent: Agent) -> None:
         await self.backend.agents.delete(
-            self.scope, row.agent.ref, key=self.operation_key + ":retire:" + catalog_id
+            self.scope, agent.ref, key=self.operation_key + ":retire:" + catalog_id
         )
 
 
@@ -577,12 +647,15 @@ async def add_catalog_skill(
     *,
     recheck: AgentGate,
     attach: bool = True,
+    dry: bool = False,
 ) -> AddedSkill:
     """Add one checked bundle to a catalog agent through `host`; one rule for every provider."""
     row = await host.read(catalog_id)
     await recheck(row.agent)
     adder = _NeutralSkillAddHost(host, catalog_id, row.agent.spec.name, recheck, attach=attach)
-    return await add_skill(adder, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle)
+    return await add_skill(
+        adder, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle, dry=dry
+    )
 
 
 class _NeutralSkillAddHost:

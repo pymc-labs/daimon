@@ -18,7 +18,9 @@ from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_connections import seed_private_yeses
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 async def test_a_foreign_reread_keeps_the_existing_refusal_and_does_not_upload() -> None:
@@ -64,9 +66,12 @@ async def test_a_foreign_reread_keeps_the_existing_refusal_and_does_not_upload()
 
 @pytest.mark.parametrize("status", ["success", "retry", "exhausted"])
 async def test_imported_skill_attachment_keeps_requests_retry_limit_and_notice(
-    monkeypatch: pytest.MonkeyPatch, status: str
+    monkeypatch: pytest.MonkeyPatch,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    status: str,
 ) -> None:
-    tenant = UUID("00000000-0000-0000-0000-000000000007")
+    yeses = await seed_private_yeses(committing_sessionmaker, "agent1")
+    tenant = yeses.tenant_id
     initial = ma_agent(
         id="agent1",
         name="project",
@@ -151,17 +156,21 @@ async def test_imported_skill_attachment_keeps_requests_retry_limit_and_notice(
         result = await credentials.SkillRepoModal._attach_to_requested_agent(
             cast(
                 credentials.SkillRepoModal,
-                SimpleNamespace(_runtime=SimpleNamespace(anthropic=new, sessionmaker=None)),
+                SimpleNamespace(
+                    _runtime=SimpleNamespace(anthropic=new, sessionmaker=committing_sessionmaker)
+                ),
             ),
             tenant_id=tenant,
             agent_id=UUID("00000000-0000-0000-0000-000000000008"),
             outcomes=outcomes,
+            by=yeses.sender,
         )
     assert result == (
         "Attaching them did not finish. Try again using the same form."
         if status == "exhausted"
         else None
     )
+    assert await yeses.standing() == {yeses.sender}, "the sender's own yes stays, the other's ends"
     for transport in (before, after):
         transport.assert_consumed()
     assert [r.to_dict() for r in after.requests] == [r.to_dict() for r in before.requests]

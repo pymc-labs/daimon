@@ -7,10 +7,14 @@ the last six characters of the request id, and the full id is logged with it.
 
 from __future__ import annotations
 
-import anthropic
+import asyncio
+from typing import Any
+
 import structlog
-from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
+from daimon.core.audience_refusal import (
+    AUDIENCE_UNCONFIRMED,
+    room_stop_words,
+)
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget import ChannelBudgetError
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
@@ -24,13 +28,21 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
-from daimon.core.turn.notices import provider_quota_copy, short_ref
-from mux.errors import ProviderError
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy, short_ref
 from ulid import ULID
 
 import discord
 
 log = structlog.get_logger(__name__)
+
+
+def log_bg_task_exception(task: asyncio.Task[Any]) -> None:
+    """Log an escaped background-task exception as soon as the task ends."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("bg_task_failed", task_name=task.get_name(), exc_info=exc)
 
 
 def generate_request_id() -> str:
@@ -55,25 +67,15 @@ NOT_SET_UP_NOTICE = (
 SETUP_OUT_OF_DATE_NOTICE = (
     "This channel's setup is out of date.\n\nAsk an admin to check `/agent-setup`."
 )
-USAGE_LIMIT_LINES = (
-    "Daimon has reached its usage limit.",
-    "Ask the team running it to check the limit.",
-)
 
-_AI_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
-_AI_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
-_AI_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
 _PLATFORM_REFUSED = ("Discord didn't accept that.", "Try again.")
 _OUR_SIDE = (
     "Something went wrong on our side.",
     "Try again. If it keeps happening, tell an admin.",
 )
-#: A turn whose room became contained while it ran: the gate stopped its post, and nothing
-#: is wrong on our side. Short, with no Ref: there is nothing for support to find.
-AUDIENCE_STOPPED = "Answer stopped: people outside the team can see this room now."
 #: The room's facts were being read again and did not come back in time, so the gate held
 #: the answer back. The room may be fine; asking again a little later works.
 AUDIENCE_UNCONFIRMED_LINES = (
@@ -82,10 +84,10 @@ AUDIENCE_UNCONFIRMED_LINES = (
 )
 
 
-def _audience_stopped(exc: BaseException) -> bool:
+def _room_stop_words(exc: BaseException) -> str | None:
     if isinstance(exc, TurnError) and isinstance(exc.cause, Exception):
-        return _audience_stopped(exc.cause)
-    return isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_CONTAINED
+        return _room_stop_words(exc.cause)
+    return room_stop_words(exc.detail) if isinstance(exc, AdmissionDenied) else None
 
 
 def _guidance(exc: BaseException) -> str | None:
@@ -135,32 +137,16 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
     """What happened and what to do, by cause. Never the exception's text."""
     if isinstance(exc, TurnError) and isinstance(exc.cause, Exception):
         return _cause_lines(exc.cause)
+    if isinstance(exc, AdmissionDenied) and exc.cause == "publishing_hold_unavailable":
+        return PUBLISHING_HOLD_LINES
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
     if isinstance(exc, AudienceUnconfirmed) or (
         isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_UNCONFIRMED
     ):
         return AUDIENCE_UNCONFIRMED_LINES
-    if spend_limit_error(exc) is not None:
-        return USAGE_LIMIT_LINES
-    if isinstance(exc, anthropic.APIStatusError):
-        if exc.status_code in {429, 529}:
-            return _AI_BUSY
-        if 400 <= exc.status_code < 500:
-            return _AI_REFUSED
-        return _AI_UNREACHABLE
-    if isinstance(exc, anthropic.APIError):
-        # Connection failures, timeouts and errors with no status.
-        return _AI_UNREACHABLE
-    if isinstance(exc, ProviderError):
-        if (quota := provider_quota_copy(exc)) is not None:
-            return quota  # a model the plan gives no quota names that, not "busy"
-        # Any provider behind the neutral driver layer (Gemini, OpenAI...).
-        if exc.category in {"rate_limited", "overloaded"}:
-            return _AI_BUSY
-        if exc.category == "transient_network" or (exc.category == "upstream" and exc.retryable):
-            return _AI_UNREACHABLE
-        return _AI_REFUSED
+    if (service := ai_failure_copy(exc)) is not None:
+        return service
     if isinstance(exc, discord.HTTPException):
         return _PLATFORM_REFUSED
     return _OUR_SIDE
@@ -203,9 +189,10 @@ def render_error(
             offer_button=offer_button,
         )
     lines = list(error_lines(exc))
-    if _audience_stopped(exc):
+    stopped = _room_stop_words(exc)
+    if stopped is not None:
         log.info("error.audience_stopped", rid=request_id)
-        return AUDIENCE_STOPPED
+        return stopped
     if request_id:
         log.warning(
             "error.rendered",

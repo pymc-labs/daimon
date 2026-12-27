@@ -28,7 +28,9 @@ CAP_REASONS: Final = frozenset({"provider_daily_cap_reached", "provider_daily_ce
 #: The provider dropped the lane's conversation (it sat idle through a long ask).
 SESSION_LOST: Final = "session_lost"
 #: Refusal causes a retry clears: busy, cooling, or an edit still settling.
-_TRANSIENT_CAUSES: Final = frozenset({"preparation_busy", "provider_busy", "provider_cooling"})
+_TRANSIENT_CAUSES: Final = frozenset(
+    {"preparation_busy", "provider_busy", "provider_cooling", "harness_unreachable"}
+)
 _NOUNS: Final = RefusalNouns.for_caller(None)
 _BUSY: Final = "Daimon was busy and couldn't run this step. It tries again shortly."
 _BROKEN: Final = "Something went wrong running this step. Ask an admin to check the logs."

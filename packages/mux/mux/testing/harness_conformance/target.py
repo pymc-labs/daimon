@@ -95,6 +95,8 @@ class HarnessTarget:
     models_ttl_s: float = 0
     fail_listing: ListingSwitch | None = None
     """With the harness's model list cache lifetime, lets the stale-list case break discovery."""
+    expire_turn_deadline: Callable[[HarnessClient, str], Awaitable[None]] | None = None
+    """Optionally advance the harness's deadline timer for a turn already in flight."""
 
 
 Status = Literal["pass", "skip", "fail"]

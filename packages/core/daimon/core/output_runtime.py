@@ -8,6 +8,8 @@ whatever provider ran the session. The Anthropic runtime keeps the Files API
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -21,8 +23,10 @@ from daimon.core.output_ports_compat import (
     read_output_record,
 )
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
-from mux.contracts.ports import Artifacts
+from mux.contracts.ports import Artifacts, DismissesArtifacts
+from mux.contracts.resources import in_outputs_folder
 from mux.errors import ProviderError, UnsupportedCapability
+from mux.profiles import chat_output_file_limit_for
 
 _log = structlog.get_logger(__name__)
 
@@ -41,10 +45,107 @@ class SessionOutput:
     size_bytes: int
     max_read_bytes: int | None = None
     """The provider's own download limit; a larger file is never read."""
+    carried_over: bool = False
+    """In a workspace listing: an earlier turn made this file, or may have."""
+
+
+Previews = Callable[[Mapping[str, str]], Mapping[str, str | None]]
+"""From listed files, id to name: each that only pictures another, and that document's id."""
+
+
+@dataclass(frozen=True)
+class NewWork:
+    """What one delivery offers, out of all the new files its session lists."""
+
+    files: tuple[SessionOutput, ...]
+    skipped: tuple[tuple[str, str], ...]
+    held_back: tuple[SessionOutput, ...]
+    """Work files beside the outputs folder that this delivery leaves out."""
+    held_back_links: tuple[tuple[str, str], ...]
+    deciding: frozenset[str]
+    """The ids that held the rest back: once one arrives, the rest is not news."""
+    pictures: Mapping[str, str | None]
+    """Each preview's id, and its document's: it follows that one in `files`."""
+    beside: frozenset[str]
+    """The ids in `files` that are work files, with no part in the outputs folder."""
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def choose_new_work(
+    runtime: OutputRuntime,
+    listed: Sequence[SessionOutput],
+    skipped: Sequence[tuple[str, str]],
+    *,
+    can_send: Callable[[SessionOutput], bool],
+    made_now: Callable[[SessionOutput], bool],
+    exclude_prefixes: tuple[str, ...],
+    previews: Previews = lambda _: {},
+) -> NewWork:
+    """The outputs folder comes first where a listing covers the whole workspace.
+
+    `listed` and `skipped` hold only what earlier deliveries did not: chat and steps know
+    that in different ways, so the choice is made here and not in the listing. Only a file
+    that can be sent decides: a link or an oversize file stays in the folder on every
+    later turn, and must not hold back the files those turns make elsewhere.
+
+    `made_now` tells what this delivery's own turns made. Only such a file holds others
+    back or is held back: one carried over from an earlier delivery is sent, whatever is new.
+    Names with one of `exclude_prefixes` are nobody's to send: they take no part.
+    `previews` tells which files are only a picture of another. Beside a document that can
+    be sent, such a file decides nothing: it goes or stays with that document.
+    """
+    kept: list[SessionOutput] = []
+    for output in listed:
+        if exclude_prefixes and _basename(output.filename).startswith(exclude_prefixes):
+            # Left listed on purpose: the owner of this file deletes it.
+            _log.info(
+                "output_delivery.skipped_excluded",
+                session_id=runtime.session_id,
+                file_id=output.id,
+                filename=output.filename,
+            )
+            continue
+        kept.append(output)
+    sendable = {m.id for m in kept if can_send(m)}
+    pictured = previews({m.id: m.filename for m in kept if m.size_bytes})
+    pictures = {id_: document for id_, document in pictured.items() if id_ in sendable}
+    whole = isinstance(runtime, ArtifactOutputRuntime) and runtime.lists_workspace
+    deciding = frozenset(
+        m.id
+        for m in kept
+        if whole
+        and in_outputs_folder(m.filename)
+        and made_now(m)
+        and can_send(m)
+        and pictures.get(m.id) not in sendable
+    )
+
+    def unit(m: SessionOutput) -> str:
+        return pictures.get(m.id) or m.id
+
+    shared = {unit(m) for m in kept if in_outputs_folder(m.filename)}
+    going = shared | {unit(m) for m in kept if not deciding or not made_now(m)}
+    files = [m for m in kept if unit(m) in going]
+    place = {m.id: index for index, m in enumerate(files)}
+    files.sort(key=lambda m: (place[unit(m)], m.id in pictures))
+    return NewWork(
+        tuple(files),
+        tuple(entry for entry in skipped if not deciding or in_outputs_folder(entry[0])),
+        tuple(m for m in kept if unit(m) not in going),
+        tuple(entry for entry in skipped if deciding and not in_outputs_folder(entry[0])),
+        deciding,
+        pictures,
+        frozenset(m.id for m in files if unit(m) not in shared),
+    )
 
 
 class OutputRuntime(Protocol):
     """One session's outputs, bound to its provider and the turn's scope."""
+
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     @property
     def session_id(self) -> str: ...
@@ -65,6 +166,7 @@ class OutputRuntime(Protocol):
 
 class AnthropicOutputRuntime:
     settles = True
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, client: AsyncAnthropic, session_id: str, *, scope: Scope) -> None:
         self._client = client
@@ -105,20 +207,44 @@ class ArtifactOutputRuntime:
 
     settles = False
 
-    def __init__(self, artifacts: Artifacts, session: ResourceRef, *, scope: Scope) -> None:
+    def __init__(
+        self,
+        artifacts: Artifacts,
+        session: ResourceRef,
+        *,
+        scope: Scope,
+        page_limit: int = _PAGE_LIMIT,
+        max_pages: int = _MAX_PAGES,
+    ) -> None:
         self._artifacts = artifacts
         self._session = session
         self._scope = scope
         self._refs: dict[str, ResourceRef] = {}
         self.session_id = session.id
+        self.chat_file_limit = chat_output_file_limit_for(session.provider)
+        self.lists_workspace = isinstance(artifacts, DismissesArtifacts)
+        self._page_limit, self._max_pages = page_limit, max_pages
+        self.listing_limit: int | None = None
+        self.skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         found: list[SessionOutput] = []
+        self.skipped_output_entries = ()
+        self.listing_limit = None
         cursor: str | None = None
-        for _ in range(_MAX_PAGES):
+        checked = 0
+        started = time.monotonic()
+        # Before the provider is asked: if listing ends the process, the log says where.
+        _log.info("output_delivery.listing", session_id=self.session_id)
+        for index in range(self._max_pages):
             page = await self._artifacts.list(
-                self._scope, self._session, page=PageRequest(cursor=cursor, limit=_PAGE_LIMIT)
+                self._scope, self._session, page=PageRequest(cursor=cursor, limit=self._page_limit)
             )
+            if page.skipped_entries:
+                self.skipped_output_entries += tuple(page.skipped_entries)
+            if page.stopped_after is not None:
+                self.listing_limit = page.stopped_after
+            checked += len(page.data)
             for artifact in page.data:
                 if artifact.size_bytes is None:
                     # Without a size the cap cannot apply and an empty file cannot be told apart.
@@ -132,12 +258,24 @@ class ArtifactOutputRuntime:
                         artifact.media_type,
                         artifact.size_bytes,
                         artifact.max_download_bytes,
+                        carried_over=self.lists_workspace and artifact.turn_id != page.turn_id,
                     )
                 )
             if not page.has_more or page.next_cursor is None:
                 break
+            if index + 1 == self._max_pages:
+                self.listing_limit = checked  # a driver may cap a page below what was asked
+                break
             cursor = page.next_cursor
-        return tuple(found)
+        _log.info(
+            "output_delivery.listed",
+            session_id=self.session_id,
+            files=len(found),
+            stopped_at=self.listing_limit,
+            seconds=round(time.monotonic() - started, 1),
+        )
+        # A backlog must not use up a delivery's limit before the newest files.
+        return tuple(sorted(found, key=lambda output: output.carried_over))
 
     async def read_output(self, output_id: str) -> bytes:
         chunks = [
@@ -156,6 +294,22 @@ class ArtifactOutputRuntime:
             self._delete_failed(output_id, exc)
         except UnsupportedCapability as exc:
             self._delete_failed(output_id, exc)
+
+    async def dismiss_outputs(self, output_ids: Sequence[str]) -> None:
+        """Leave these files out of later listings; a failure only offers them again."""
+        if not output_ids or not isinstance(self._artifacts, DismissesArtifacts):
+            return
+        try:
+            await self._artifacts.dismiss(
+                self._scope, self._session, [self._ref(id_) for id_ in output_ids]
+            )
+        except Exception as exc:
+            _log.warning(
+                "output_delivery.dismiss_failed",
+                session_id=self.session_id,
+                count=len(output_ids),
+                error=str(exc)[:300],
+            )
 
     def _ref(self, output_id: str) -> ResourceRef:
         return self._refs[output_id]

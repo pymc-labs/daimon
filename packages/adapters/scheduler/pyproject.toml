@@ -12,7 +12,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2",
     "asyncpg>=0.29",
     "pydantic>=2.7",
-    "pydantic-settings>=2.4",
+    "pydantic-settings>=2.14.2",
     "sentry-sdk>=2.61",
     "structlog>=24",
 ]

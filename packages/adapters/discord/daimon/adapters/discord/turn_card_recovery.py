@@ -18,7 +18,13 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import structlog
-from daimon.adapters.discord.card import card_edit, card_view, is_card_message, notice_card
+from daimon.adapters.discord.card import (
+    TURN_RESTARTED_TITLE,
+    card_edit,
+    card_view,
+    is_card_message,
+    notice_card,
+)
 from daimon.adapters.discord.embed import is_working_content, is_working_headline
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, edit_recovered_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
@@ -614,7 +620,7 @@ async def _mark_card_interrupted(
         )
         card = notice_card(
             "@mention Daimon with your request to try again.",
-            title="Daimon restarted before this request finished." if restarted else "Stopped.",
+            title=TURN_RESTARTED_TITLE if restarted else "Stopped.",
         )
         if client is not None and message.webhook_id is not None:
             transport = DiscordPostTransport(

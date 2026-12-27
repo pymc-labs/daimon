@@ -89,6 +89,9 @@ class PurgePreview(BaseModel):
     dm_carry_overs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     held_timers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     tag_opt_outs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    door_offers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    company_data_changes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    file_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_picks: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_rules: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_grant_users: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -118,6 +121,10 @@ class PurgePreview(BaseModel):
     github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     routine_tool_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     prompt_rewrite_backups: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    connection_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    connection_shares: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    connection_consents: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    message_choices: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifacts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifact_mentions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -191,6 +198,12 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "dm_carry_overs": ("imported earlier conversation", "imported earlier conversations"),
     "held_timers": ("imported timer", "imported timers"),
     "tag_opt_outs": ("never-tag setting", "never-tag settings"),
+    "door_offers": ("file or team lookup", "file or team lookups"),
+    "company_data_changes": (
+        "company data change from your app",
+        "company data changes from your app",
+    ),
+    "file_grants": ("permission to edit a file", "permissions to edit a file"),
     "dm_picks": ("private conversation agent choice", "private conversation agent choices"),
     "dm_rules": ("private conversation routing rule", "private conversation routing rules"),
     "dm_grant_users": (
@@ -201,6 +214,16 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "access_policy_notes": ("note on an access change", "notes on access changes"),
     "routine_tool_approvals": ("routine approval you decided", "routine approvals you decided"),
     "prompt_rewrite_backups": ("backup of text you wrote", "backups of text you wrote"),
+    "connection_requests": ("connection request you sent", "connection requests you sent"),
+    "connection_shares": (
+        "connection or agent shared with you",
+        "connections or agents shared with you",
+    ),
+    "connection_consents": (
+        "permission to use your connections",
+        "permissions to use your connections",
+    ),
+    "message_choices": ("private message setting", "private message settings"),
     "agent_post_requesters": ("post an agent made for you", "posts agents made for you"),
     "platform_user_names": ("remembered name", "remembered names"),
     "away_statuses": ("away status", "away statuses"),

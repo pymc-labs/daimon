@@ -59,7 +59,7 @@ from mux.contracts.events import (
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
-from mux.errors import BindingConflict, MuxError, UnsupportedCapability
+from mux.errors import BindingConflict, MuxError, ProviderError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.store import ERA_REF, SESSION_REF, StateStore
 
@@ -103,6 +103,7 @@ class BindingFacts:
     """Set by a host whose plan names its environment (self-hosted)."""
     env_sha256: str = ""
     """The mounted keys file's hash, set by a host that mounts it only at creation (OpenAI)."""
+    space_binding: str | None = None
 
 
 def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> BindingFacts:
@@ -118,6 +119,7 @@ def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> Bi
         model=refs.get("model", ""),
         plan_digest=refs.get("plan_digest", ""),
         env_sha256=refs.get(ENV_REF, ""),
+        space_binding=refs.get("space_binding"),
     )
 
 
@@ -141,6 +143,7 @@ def _snapshot(facts: BindingFacts, updatable: frozenset[BindingField]) -> Sessio
         env_sha256=facts.env_sha256 or None,
         agent_version=0,
         agent_name="",
+        space_binding=facts.space_binding,
     )
 
 
@@ -267,6 +270,33 @@ async def hold_slot(
     finally:
         # Shielded: a cancelled caller must not leave the lease held until it expires.
         await asyncio.shield(_release(store, lease))
+
+
+async def adopt_space_binding(
+    store: StateStore,
+    slot: Slot,
+    binding: ProviderBinding,
+    space: str | None,
+    *,
+    now: datetime,
+) -> ProviderBinding:
+    """Stamp an old provider binding in place, keeping its native session and work."""
+    if space is None or binding.native_refs.get("space_binding") is not None:
+        return binding
+    async with hold_slot(store, slot, now):
+        current = await store.get_binding(slot)
+        if current != binding:
+            raise _busy(now, "binding_changed")
+        adopted = binding.model_copy(
+            update={
+                "generation": binding.generation + 1,
+                "native_refs": {**binding.native_refs, "space_binding": space},
+            }
+        )
+        try:
+            return await store.put_binding(adopted, expected_generation=binding.generation)
+        except BindingConflict as error:
+            raise _busy(now, "binding_changed") from error
 
 
 async def read_turns(scope: Scope, old: OldSession) -> OldConversation | None:
@@ -476,20 +506,28 @@ async def delete_env_file(
     refs: Mapping[str, str],
     *,
     key: str,
-) -> None:
-    """Delete the keys file (`ENV_FILE_REF`) the session `ref` mounted, if any."""
-    if backend is not None and ref is not None and (file_id := refs.get(ENV_FILE_REF)):
-        try:
-            await backend.artifacts.delete(
-                scope, ref.model_copy(update={"id": file_id, "kind": "artifact"}), key=key + ":env"
-            )
-        except MuxError as error:
-            # Left at the provider; logged by category, never content.
-            log.warning(
-                "binding.env_file_kept",
-                error=type(error).__name__,
-                causes=backend_refusal_causes(error),
-            )
+) -> bool:
+    """Delete the keys file (`ENV_FILE_REF`) the session `ref` mounted, if any.
+
+    True when no such file is left: there was none, or it went, or the provider no longer
+    has it. False when it may still be there; logged by category, never content.
+    """
+    if backend is None or ref is None or not (file_id := refs.get(ENV_FILE_REF)):
+        return True
+    try:
+        await backend.artifacts.delete(
+            scope, ref.model_copy(update={"id": file_id, "kind": "artifact"}), key=key + ":env"
+        )
+    except MuxError as error:
+        if isinstance(error, ProviderError) and error.native_code == "404":
+            return True
+        log.warning(
+            "binding.env_file_kept",
+            error=type(error).__name__,
+            causes=backend_refusal_causes(error),
+        )
+        return False
+    return True
 
 
 async def _terminate(scope: Scope, old: OldSession, key: str) -> bool:
@@ -548,13 +586,15 @@ async def replace_binding(
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
+    crossed_space: bool = False,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
     `carry_workspace` puts the old working files in the successor; when it cannot, the
-    old session's output files are carried instead.
+    old session's output files are carried instead. With `crossed_space` (the room changed
+    Space), nothing of the old session is read or carried.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -573,7 +613,7 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            conversation = await read_turns(reading_scope, old)
+            conversation = None if crossed_space else await read_turns(reading_scope, old)
             workspace = (
                 await carry_workspace(old, reading_scope, era)
                 if carry_workspace is not None and conversation is not None
@@ -604,12 +644,16 @@ async def replace_binding(
                 await abandon(successor)
             raise _busy(renewed_at, "binding_changed") from error
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
-    carried = carry_framing(
-        conversation=conversation,
-        files=files,
-        model_id=model_id,
-        agent_name=agent_name,
-        workspace=workspace,
+    carried = (
+        None
+        if crossed_space
+        else carry_framing(
+            conversation=conversation,
+            files=files,
+            model_id=model_id,
+            agent_name=agent_name,
+            workspace=workspace,
+        )
     )
     log.info(
         "binding.replaced",
@@ -618,8 +662,8 @@ async def replace_binding(
         provider=binding.provider,
         profile=binding.profile,
         reasons=list(reasons),
-        state=carried.state,
-        transfer_kind=carried.transfer_kind,
+        state=carried.state if carried is not None else "replaced",
+        transfer_kind=carried.transfer_kind if carried is not None else None,
         files_carried=len(files),
         workspace_in_place=workspace is not None and workspace.in_place,
         old_session_terminated=terminated,
@@ -637,5 +681,13 @@ async def replace_binding(
             predecessor_session_id=old.session_id,
             files=held_files(target_artifacts),
             has_previous_session=carried.framing.has_previous_session,
+        )
+        if carried is not None
+        else ContinuityOutcome(
+            state="replaced",
+            applied=reasons,
+            # Named only so its unsent framing is dropped with it (`crossed_space`).
+            predecessor_session_id=old.session_id,
+            crossed_space=True,
         ),
     )

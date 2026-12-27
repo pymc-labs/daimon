@@ -14,8 +14,8 @@ from pydantic import JsonValue
 
 from mux.profiles import PACKAGE_MANAGERS
 
-# Both paths are in the documented hook discovery list. The workspace snapshot lists
-# them as `.agents/...`; `bundles.mounted_files` keeps them out of the agent's output.
+# Both paths are in the documented hook discovery list, outside the workspace folder whose
+# files are the agent's output.
 HOOKS_TARGET = "/.agents/hooks.json"
 SCRIPT_TARGET = "/.agents/hooks-scripts/daimon-packages.sh"
 # A sandbox tool call fails at about 300 seconds, hook time included, so a call

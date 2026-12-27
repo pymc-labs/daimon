@@ -36,6 +36,11 @@ from daimon.core.confirmation import (
 )
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.context_provider import ContextHook, ContextRequest, LoadedProvider
+from daimon.core.continuity.continuation import (
+    HANDOFF_WORK_LEFT_OUT,
+    HANDOFF_WORK_LOSS,
+    handoff_work_may_cross,
+)
 from daimon.core.errors import TurnError
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.features.snapshot import deployment_on
@@ -75,6 +80,7 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
+from daimon.core.session_compat import resolve_space_label, space_binding_changed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
@@ -85,6 +91,7 @@ from daimon.core.session_snapshot import (
     private_chat_shared_memory_read_only,
     session_mcp_servers,
 )
+from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -101,7 +108,11 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     transfer_active_turn,
 )
-from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
+from daimon.core.stores.turn_origins import (
+    bind_origin_session,
+    get_live_origin,
+    revoke_origin_read_stamp,
+)
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import ToolCall, daimon_endpoint, trusted_servers_for
 from daimon.core.turn import steering
@@ -121,17 +132,20 @@ from daimon.core.turn.agent_notices import (
     without_skill_notice,
 )
 from daimon.core.turn.approvals import (
+    DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
+    OwnCardFor,
     RoomWriteHost,
+    admitted_page_publish,
     agent_rule_lookup,
+    attached_pause,
     channel_for_tool_rules,
     chat_tool_confirmation,
-    decide_door_pause,
     decide_room_write,
     declared_write,
     door_posture,
-    installed_read_pause,
     read_pause_stamp,
+    refuse_routine_file_edits,
     skill_update_lookup,
     unattended_decider,
 )
@@ -148,6 +162,7 @@ from daimon.core.turn.driver import (
     READ_BINDING_OWNER,
     SEND_ATTEMPTED,
     SEND_CLAIM,
+    SEND_SUCCEEDED,
     SendClaim,
     cancel_and_drain,
     run_turn,
@@ -164,7 +179,8 @@ from daimon.core.turn.lifecycle import (
     TurnLifecycle,
     acknowledge,
 )
-from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
+from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
+from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     OutputAuthorization,
@@ -191,6 +207,7 @@ from daimon.core.turn.prepare import (
     insert_mapping,
     private_receiver_listing,
     private_routine_receiver,
+    room_space_for_turn,
     stamp_session_seal,
 )
 from daimon.core.turn.progress_plans import progress_plans_prefix
@@ -239,9 +256,12 @@ from daimon.core.turn_origin import (
     current_execution_origin_id,
     current_origin_id,
     execution_origin,
+    render_turn_origin,
+    with_session_loss,
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from daimon_door import may_run_under_sitting
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
@@ -752,6 +772,73 @@ def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: b
     return sources_prefix(on=native_searches(native) if native is not None else wanted)
 
 
+async def _connections(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    origin_id: uuid.UUID | None,
+    tenant_id: uuid.UUID,
+    platform: str,
+    attended: bool,
+    recheck: Callable[[], Awaitable[None]],
+) -> tuple[str, AskNamed | None]:
+    """What this message is told of the connections the agent can use (`connections_line`), and
+    how to ask some of them about it. Nothing for a turn whose caller registered no record: a
+    routine, a workflow step and an agent chat say it in the message they send. What cannot be
+    read costs the turn this line, never the turn."""
+    # Deferred: the connection rules import the turn's own machinery.
+    from daimon.core.connections.agent_use import turn_on_record
+    from daimon.core.connections.turn_line import connections_line
+
+    settings, ask = deps.settings, deps.named_context
+    if origin_id is None or settings is None:
+        return "", None
+    human = admission.grant is not None and admission.grant.human_invocation
+    try:
+        async with deps.sessionmaker() as session:
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=admission.hold and admission.hold.channel_id,
+                now=datetime.now(UTC),
+                shared=admission.shared_owner is not None,
+                starts=(human, attended),
+            )
+    except Exception:  # named boundary: the message goes out without the line
+        log.warning("connection.line_read_failed", exc_info=True)
+        return "", None
+    if found is None:
+        return "", None
+    turn = found[1]
+
+    async def asked(*, thread_scope: str, prompt: str) -> str:
+        assert ask is not None, "passed only with it"
+        try:
+            await recheck()
+            # Only what was a server of this agent, which was asked before each message then.
+            async with deps.sessionmaker() as session:
+                moved = await connection_moves.list_moves(
+                    session, tenant_id=tenant_id, agent_id=turn.agent_id
+                )
+            had = {row.connection_id for row in moved if row.entry and not row.undone_at}
+            return await ask(
+                turn,
+                deps.tool_safety,
+                connections=had - {None},
+                thread_scope=thread_scope,
+                prompt=prompt,
+            )
+        # Boundary, as in `mcp_context`: a read that fails costs the turn its context only.
+        except Exception as err:
+            log.warning("mcp_context.failed", server=None, error=type(err).__name__)
+            return ""
+
+    line = await connections_line(deps.sessionmaker, settings, turn)
+    return line, None if ask is None else asked
+
+
 def _install_audience_gate(
     deps: TurnDeps,
     *,
@@ -760,6 +847,7 @@ def _install_audience_gate(
     admission: Admission,
     lifecycle: TurnLifecycle,
     prior: OutputAuthorization | None,
+    space_binding: str | None = None,
 ) -> OutputAuthorization | None:
     """The output guard of a turn: its earlier latch (a watch's, a DM's) and the audience check.
 
@@ -767,6 +855,14 @@ def _install_audience_gate(
     audience check to make (a platform without `audience_hold`, or a turn with no room) it
     returns None and changes nothing.
     """
+
+    async def current_space() -> str | None:
+        from daimon.core.turn.prepare import room_space_for_turn
+
+        return await room_space_for_turn(
+            deps, admission, tenant_id=tenant_id, platform=platform, now=lambda: datetime.now(UTC)
+        )
+
     check = audience_output_check(
         deps.sessionmaker,
         tenant_id=tenant_id,
@@ -776,6 +872,8 @@ def _install_audience_gate(
         hold=admission.hold,
         agent=admission.agent.name,
         mode=admission.audience_mode,
+        space_binding=space_binding,
+        space_check=current_space if space_binding is not None else None,
     )
     if check is None:
         return None
@@ -832,10 +930,12 @@ class _Replacement:
     ma_session_id: str
     mapping_id: uuid.UUID
     model_id: str
-    transfer_kind: TransferKind
+    transfer_kind: TransferKind | None
     previous_session: str | None
     adopted: bool
     """True when another turn had already replaced the dead session."""
+    crossed_space: bool = False
+    """True when the dead session's known Space no longer fits the room."""
     admission: Admission | None = None
     """The admission as decided again for the replacement (`reauthorize`)."""
     skill_notice: str | None = None
@@ -951,6 +1051,7 @@ async def _replace_dead_session(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> _Replacement:
     async def attempt():
         async with deps.preparation_gate.hold(), pool_headroom(deps.sessionmaker, preparation=True):
@@ -963,6 +1064,7 @@ async def _replace_dead_session(
                 dead_session_id=dead_session_id,
                 dead_mapping_id=dead_mapping_id,
                 active_turn_message_id=active_turn_message_id,
+                space_check=space_check,
             )
 
     return await retry_fences(attempt)
@@ -978,6 +1080,7 @@ async def _replace_dead_session_locked(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> _Replacement:
     """Mark the dead mapping dead and move onto one live replacement.
 
@@ -1039,6 +1142,32 @@ async def _replace_dead_session_locked(
                 # back the dead-mark) so the next turn rebuilds it read-only.
                 current = await reauthorize(deps, admission)
                 snapshot = live.effective_config
+                dead_snapshot = dead_row.effective_config if dead_row is not None else None
+                recorded_space = (
+                    dead_snapshot.space_binding
+                    if dead_snapshot is not None
+                    else prepared.space_binding
+                )
+                current_space = await (
+                    space_check()
+                    if space_check is not None
+                    else room_space_for_turn(
+                        deps,
+                        current,
+                        tenant_id=tenant_id,
+                        platform=platform,
+                        now=lambda: datetime.now(UTC),
+                    )
+                )
+                live_space = snapshot.space_binding if snapshot is not None else None
+                if space_binding_changed(live_space, current_space) or (
+                    live_space is None and space_binding_changed(recorded_space, current_space)
+                ):
+                    raise SessionBusyError(
+                        pending_reasons=("space_binding",),
+                        retry_after=datetime.now(UTC) + timedelta(seconds=1),
+                    )
+                crossed_space = space_binding_changed(recorded_space, live_space)
                 writable = snapshot is None or not snapshot.memory_read_only
                 if (
                     current.origin_seal_ids != admission.origin_seal_ids
@@ -1094,6 +1223,7 @@ async def _replace_dead_session_locked(
                     transfer_kind=live.transfer_kind or "history",
                     previous_session=None,
                     adopted=True,
+                    crossed_space=crossed_space,
                     snapshot=snapshot,
                     admission=admission,
                 )
@@ -1102,6 +1232,24 @@ async def _replace_dead_session_locked(
             # the snapshot the dead session actually froze, or the responder
             # resolved for this turn on a row written before snapshots existed.
             dead_snapshot = dead_row.effective_config if dead_row is not None else None
+            recorded_space = (
+                dead_snapshot.space_binding if dead_snapshot is not None else prepared.space_binding
+            )
+            current_space = await (
+                space_check()
+                if space_check is not None
+                else room_space_for_turn(
+                    deps,
+                    admission,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    now=lambda: datetime.now(UTC),
+                )
+            )
+            label = resolve_space_label(recorded_space, current_space)
+            crossed_space, successor_space = label.changed, label.value
+            if crossed_space:
+                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=dead_session_id)
             from_agent_name = (
                 dead_snapshot.agent_name if dead_snapshot is not None else admission.agent.name
             )
@@ -1115,18 +1263,26 @@ async def _replace_dead_session_locked(
                 and "profile" not in port_kwargs
                 else None
             )
-            previous_session = await _replay_previous_session(
-                turn_io(deps.anthropic, dead_session_id, **port_kwargs),
-                session_id=dead_session_id,
-                from_agent_name=from_agent_name,
-                legacy_io=legacy_io,
+            previous_session = (
+                None
+                if crossed_space
+                else await _replay_previous_session(
+                    turn_io(deps.anthropic, dead_session_id, **port_kwargs),
+                    session_id=dead_session_id,
+                    from_agent_name=from_agent_name,
+                    legacy_io=legacy_io,
+                )
             )
 
             # What the successor actually inherited, recorded on its row as the
             # rung it came in on: `transcript` when the archived log read,
             # `history` when nothing of the old session was left to read.
-            loss_transfer_kind: TransferKind = (
-                "transcript" if previous_session is not None else "history"
+            loss_transfer_kind: TransferKind | None = (
+                None
+                if crossed_space
+                else "transcript"
+                if previous_session is not None
+                else "history"
             )
             # The upstream session first, then its row IN this locked transaction:
             # a cancel or ceiling landing anywhere up to the commit rolls back the
@@ -1137,8 +1293,9 @@ async def _replace_dead_session_locked(
                 deps,
                 admission,
                 tenant_id=tenant_id,
-                predecessor_session_id=dead_session_id,
+                predecessor_session_id=None if crossed_space else dead_session_id,
                 platform=platform,
+                space_binding=successor_space,
             )
             fresh = await insert_mapping(
                 db,
@@ -1198,6 +1355,7 @@ async def _replace_dead_session_locked(
         transfer_kind=loss_transfer_kind,
         previous_session=previous_session,
         adopted=False,
+        crossed_space=crossed_space,
         snapshot=fresh.snapshot,
         admission=created.admission or admission,
         skill_notice=created.skill_notice,
@@ -1212,7 +1370,8 @@ async def _with_handoff_summary(
     platform: str,
     thread_id: str,
     user_message: str,
-) -> tuple[str, tuple[str, str] | None]:
+    omitted: list[str] | None = None,
+) -> tuple[str, tuple[str, str, str | None] | None]:
     """The person's message, after the summary a cross-provider hand-off left here.
 
     Taken once, for the agent the thread was handed to and the person who
@@ -1235,6 +1394,8 @@ async def _with_handoff_summary(
             thread_id=thread_id,
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
+            space_binding=getattr(prepared, "space_binding", None),
+            omitted=omitted,
         )
     if taken is None:
         return user_message, None
@@ -1242,7 +1403,7 @@ async def _with_handoff_summary(
         # A relay turn is handed no summary: it is taken (so it is not kept) and dropped.
         log.info("turn.handoff_summary_dropped_for_relay", thread_id=thread_id)
         return user_message, None
-    from_name, summary = taken
+    from_name, summary, _recorded_space = taken
     log.info("turn.handoff_summary_seeded", thread_id=thread_id, chars=len(summary))
     seeded = f"{render_handoff_summary(summary, from_agent_name=from_name)}\n\n{user_message}"
     return seeded, taken
@@ -1260,6 +1421,7 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
+    crossed_space = continuity.crossed_space
     # Only a replacement's, or a new, session not yet sent to can hold one.
     if not replaced and prepared.watermark is not None:
         return prepared, False
@@ -1275,9 +1437,12 @@ async def _with_pending_carry_over(
     try:
         async with deps.sessionmaker.begin() as db:
             held = continuity.predecessor_session_id if replaced else session_id
+            if crossed_space and held is not None:
+                # The predecessor's unsent framing belongs to its old Space forever.
+                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
             kept = (
                 await get_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
-                if held is not None
+                if held is not None and not crossed_space
                 else None
             )
             merged = continuity
@@ -1369,7 +1534,7 @@ async def _keep_recovery_notice(
 async def _restore_handoff_summary(
     deps: TurnDeps,
     prepared: PreparedTurn,
-    taken: tuple[str, str],
+    taken: tuple[str, str, str | None],
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -1381,7 +1546,7 @@ async def _restore_handoff_summary(
     parent = getattr(prepared.admission, "origin_channel_id", None)
     if parent is None:
         return
-    from_name, summary = taken
+    from_name, summary, recorded_space = taken
     try:
         async with deps.sessionmaker.begin() as db:
             await set_handoff_summary(
@@ -1394,13 +1559,43 @@ async def _restore_handoff_summary(
                 account_id=prepared.admission.account_id,
                 from_name=from_name,
                 summary=summary,
+                space_binding=recorded_space,
             )
     except Exception as error:  # a lost summary must never mask the turn's own outcome
         log.warning("turn.handoff_summary_restore_failed", error=type(error).__name__)
 
 
+#: Sent for what approved calls returned before the room changed Space.
+CALL_RESULTS_LEFT_OUT = (
+    "The approved calls ran before this room's data access changed, so their results were "
+    "left out. Do not run them again unless the person asks."
+)
+
+
+def _call_results_left_out(
+    results: Callable[[], Awaitable[str]],
+) -> Callable[[], Awaitable[str]]:
+    """The send prefix after a Space change: that approved calls ran, not what they returned."""
+
+    async def prefix() -> str:
+        return CALL_RESULTS_LEFT_OUT if await results() else ""
+
+    return prefix
+
+
 #: A queued notice older than this is about a failure the thread has moved past.
 _NOTICE_TTL = timedelta(days=1)
+#: Read here as a loss of this session; a process that does not know it shows the sentence.
+OMITTED_SUMMARY_NOTICE = (
+    "The hand-off summary was left out because this room's data access changed. "
+    "Ask the person for what you need to continue."
+)
+#: Read here as the losses of a Space change, for the same reason.
+CROSSED_SPACE_NOTICE = (
+    "This room's data access changed, so you start fresh here. The earlier conversation, "
+    "tool results, files, hand-off summary and carried context were left behind."
+)
+_LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
 async def _with_agent_notices(
@@ -1438,16 +1633,54 @@ async def _with_agent_notices(
     except SQLAlchemyError as error:  # notices are advisory; never block the turn
         log.warning("turn.agent_notices_take_failed", error=type(error).__name__)
         taken, restarted = [], False
-    notices = [*taken, GITHUB_KEY_RESTART_NOTICE] if restarted else list(taken)
+    notices = [text for text in taken if text not in _LOSS_NOTICES]
+    if restarted:
+        notices.append(GITHUB_KEY_RESTART_NOTICE)
+        taken = [*taken, GITHUB_KEY_RESTART_NOTICE]
+    if not _LOSS_NOTICES.isdisjoint(taken):
+        from daimon.core.turn_origin import with_session_loss
+
+        continuity = prepared.continuity
+        if CROSSED_SPACE_NOTICE in taken:
+            told_as = "replaced" if continuity.state == "continued" else continuity.state
+            continuity = replace(continuity, state=told_as, crossed_space=True)
+        state = continuity.session_state()
+        omitted = ["hand-off summary"] if OMITTED_SUMMARY_NOTICE in taken else []
+        user_message = with_session_loss(user_message, state, omitted)
+        original_reseed = reseed_user_message
+
+        async def reseed_with_loss() -> str:
+            return with_session_loss(await original_reseed(), state, omitted)
+
+        reseed_user_message = reseed_with_loss
     if not notices:
-        return user_message, reseed_user_message, []
+        return user_message, reseed_user_message, taken
     log.info("turn.agent_notices_sent", count=len(notices))
     block = render_agent_notices(notices)
 
     async def reseed() -> str:  # a recovered session is told too
         return f"{block}\n\n{await reseed_user_message()}"
 
-    return f"{block}\n\n{user_message}", reseed, notices
+    return f"{block}\n\n{user_message}", reseed, taken
+
+
+def _untold_notices(
+    taken: Sequence[str],
+    *,
+    omitted_summary: bool,
+    crossings: Sequence[int],
+    sent: bool,
+    succeeded: int,
+) -> list[str]:
+    """What the next turn must still hear, each once. A loss counts as told only when the
+    message that said so was accepted: `crossings` holds, for each move to a clean session,
+    how many of the turn's `succeeded` sends came before it."""
+    untold = [] if sent else [text for text in taken if text not in _LOSS_NOTICES]
+    if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken) and not succeeded:
+        untold.append(OMITTED_SUMMARY_NOTICE)
+    if crossings and succeeded <= crossings[-1]:
+        untold.append(CROSSED_SPACE_NOTICE)
+    return untold
 
 
 async def _queue_agent_notices(
@@ -1509,11 +1742,13 @@ async def run_prepared_turn(
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
     request_text: str | None = None,
+    request_attachments_text: str = "",
     request_ref: str | None = None,
     continues: TaskContinuationRow | None = None,
     steerable: bool = False,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
+    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -1539,14 +1774,19 @@ async def run_prepared_turn(
     )
     # This turn may edit the thread's earlier footers.
     LATE_TURN_COSTS.release(tenant_id, platform, thread_id)
+    clean_user_message = request_text if request_text is not None else user_message
+    if request_attachments_text:
+        clean_user_message = request_attachments_text + "\n" + clean_user_message
     prepared, carry_over_pending = await _with_pending_carry_over(
         deps, prepared, tenant_id=tenant_id
     )
-    seeded: tuple[str, str] | None = None
+    seeded: tuple[str, str, str | None] | None = None
     # Marked by the driver once the message is handed to the provider: a summary
     # goes back only if this turn never sent it (`_restore_handoff_summary`).
     sent: list[bool] = []
+    send_succeeded: list[bool] = []
     taken_notices: list[str] = []
+    omitted_summary: list[str] = []
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
             deps,
@@ -1555,7 +1795,19 @@ async def run_prepared_turn(
             platform=platform,
             thread_id=thread_id,
             user_message=user_message,
+            omitted=omitted_summary,
         )
+        if omitted_summary:
+            from daimon.core.turn_origin import with_session_loss
+
+            state = prepared.continuity.session_state()
+            user_message = with_session_loss(user_message, state, omitted_summary)
+            original_reseed = reseed_user_message
+
+            async def reseed_with_loss() -> str:
+                return with_session_loss(await original_reseed(), state, omitted_summary)
+
+            reseed_user_message = reseed_with_loss
         user_message, reseed_user_message, taken_notices = await _with_agent_notices(
             deps,
             prepared,
@@ -1566,6 +1818,12 @@ async def run_prepared_turn(
             reseed_user_message=reseed_user_message,
             now=now(),
         )
+    chat = origin in _CHAT_RENDERED_ORIGINS
+    crossings = (
+        [0]
+        if chat and (prepared.continuity.crossed_space or CROSSED_SPACE_NOTICE in taken_notices)
+        else []
+    )
     kept = await _keep_question(
         deps,
         prepared,
@@ -1606,6 +1864,7 @@ async def run_prepared_turn(
         else None
     )
     marking = SEND_ATTEMPTED.set(sent)
+    succeeding = SEND_SUCCEEDED.set(send_succeeded)
     claiming = SEND_CLAIM.set(
         _claim_carry_over(
             deps, prepared.ma_session_id, prepared.continuity.user_prefix, tenant_id=tenant_id
@@ -1647,6 +1906,26 @@ async def run_prepared_turn(
     # Only this turn may open its reply; a turn it starts sees none.
     steering_token = steering.current.set(reply)
     try:
+        # A prepared session can outlive a cancelled caller. Renewal belongs to
+        # this guarded run, whose finally owns credential revocation.
+        start_renewal = getattr(prepared, "_start_credential_renewal", None)
+        if start_renewal is not None:
+            admitted = prepared.admission.request
+            # An agent chat message is a person's, though nobody can answer a card during its
+            # turn: like any other request, it renews only while they are a member.
+            agent_chat = admitted is not None and admitted.origin == "agent_chat"
+            start_renewal(
+                not agent_chat
+                and (
+                    (
+                        origin not in _CHAT_RENDERED_ORIGINS
+                        and not (origin == "helper" and attended is True)
+                    )
+                    or attended is False
+                    or watch_row is not None
+                    or job_row is not None
+                )
+            )
         # Videos ride as native blocks only where the profile and the admitted model watch
         # them; elsewhere the link already in the message is all the agent gets
         # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
@@ -1678,6 +1957,12 @@ async def run_prepared_turn(
                     thread_id=thread_id,
                     external_user_id=external_user_id,
                     user_message=user_message,
+                    clean_user_message=clean_user_message,
+                    omitted_summary=tuple(omitted_summary)
+                    if omitted_summary
+                    else ("hand-off summary",)
+                    if OMITTED_SUMMARY_NOTICE in taken_notices
+                    else (),
                     lifecycle=lifecycle,
                     cancel=cancel,
                     reseed_user_message=reseed_user_message,
@@ -1702,6 +1987,9 @@ async def run_prepared_turn(
                     request_text=request_text,
                     direct_mention_message_id=direct_mention_message_id,
                     mention_check=mention_check,
+                    recovery_space_check=recovery_space_check,
+                    continues=continues,
+                    crossings=crossings if chat else None,
                 )
     except BaseException as exc:
         if sent and isinstance(exc, AdmissionDenied):
@@ -1723,19 +2011,25 @@ async def run_prepared_turn(
             await _restore_handoff_summary(
                 deps, prepared, seeded, tenant_id=tenant_id, platform=platform, thread_id=thread_id
             )
-        if not sent:
-            await _queue_agent_notices(
-                deps,
+        await _queue_agent_notices(
+            deps,
+            _untold_notices(
                 taken_notices,
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=prepared.admission.agent.id,
-            )
+                omitted_summary=bool(omitted_summary),
+                crossings=crossings,
+                sent=bool(sent),
+                succeeded=len(send_succeeded),
+            ),
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+            agent_id=prepared.admission.agent.id,
+        )
         raise
     finally:
         try:
             SEND_ATTEMPTED.reset(marking)
+            SEND_SUCCEEDED.reset(succeeding)
             SEND_CLAIM.reset(claiming)
             try:
                 # Before cleanup, while the backend still answers for what it was offered.
@@ -1783,7 +2077,13 @@ async def run_prepared_turn(
         await _queue_agent_notices(
             deps,
             [
-                *([] if sent else taken_notices),
+                *_untold_notices(
+                    taken_notices,
+                    omitted_summary=bool(omitted_summary),
+                    crossings=crossings,
+                    sent=bool(sent),
+                    succeeded=len(send_succeeded),
+                ),
                 *(() if failed else mcp_failure_notices(result.state.mcp_failures)),
                 *((LOST_WORKSPACE_NOTICE,) if lost else ()),
             ],
@@ -1906,6 +2206,8 @@ async def run_prepared_turn_impl(
     thread_id: str,
     external_user_id: str,
     user_message: str,
+    clean_user_message: str | None = None,
+    omitted_summary: tuple[str, ...] = (),
     lifecycle: TurnLifecycle,
     cancel: asyncio.Event,
     reseed_user_message: Callable[[], Awaitable[str]],
@@ -1930,6 +2232,9 @@ async def run_prepared_turn_impl(
     request_text: str | None = None,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
+    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
+    continues: TaskContinuationRow | None = None,
+    crossings: list[int] | None = None,
 ) -> RunOutcome:
     """Run one turn against `prepared`'s session; on a dead-session (404)
     signature, recover exactly once: mark the stale mapping dead, create a
@@ -2033,6 +2338,13 @@ async def run_prepared_turn_impl(
     # The mux persistence of the attempt now running; while it waits for a
     # thread lease held by another turn, this turn runs nothing on its mapping.
     active_persistence_cell: list[TurnPersistence | None] = [None]
+    # The running attempt's own-card decider: each attempt makes one for its session.
+    own_card_cell: list[OwnCardFor | None] = [None]
+    has_doors = deps.settings is not None and bool(deps.settings.mcp_identity.doors)
+
+    async def own_card(call: ToolCall) -> ToolConfirmationResult:
+        decide = own_card_cell[0]
+        return DOOR_WRITE_DENIED if decide is None else await decide(call)
 
     # A replacement session's first user message opens with daimon's framing
     # for the work it inherited (`daimon.core.handoff_context`). Empty for
@@ -2049,6 +2361,11 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
+        if deps.settings is not None:
+            observation.tool_titles = {
+                **observation.tool_titles,
+                **deps.settings.mcp_identity.tool_titles,
+            }
     entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
     entry_policy = capability_policy(
         entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
@@ -2169,12 +2486,23 @@ async def run_prepared_turn_impl(
         else None
     )
     briefing_cell: list[tuple[Admission, str]] = []
+    # Read before a provider turn with no record is given one (`provider_origin`).
+    callers_origin = current_origin_id.get()
 
     async def briefing(admission: Admission, attempt_cancel: asyncio.Event) -> str:
         # Asked just before a send, past its lease wait and under the ceiling; a
         # recovery on the same admission re-sends the same answer.
         if briefing_cell and briefing_cell[0][0] is admission:
             return briefing_cell[0][1]
+        line, named = await _connections(
+            deps,
+            admission,
+            origin_id=callers_origin,
+            tenant_id=tenant_id,
+            platform=platform,
+            attended=not unattended,
+            recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
+        )
         text = await mcp_context_prefix(
             deps.turn_context,
             admission,
@@ -2192,7 +2520,11 @@ async def run_prepared_turn_impl(
             ),
             cancel=attempt_cancel,
             mounted=_mounted_connectors(prepared),
+            named=named,
         )
+        # A watch's report and a finished job's turn may call no tool of a connection.
+        if watch_row is None and job_row is None:
+            text = line + text
         briefing_cell[:] = [(admission, text)]
         return text
 
@@ -2293,11 +2625,16 @@ async def run_prepared_turn_impl(
             )
 
         async def decide_generated(
-            call: ToolCall, slot: DeclaredReceiver
+            call: ToolCall, slot: DeclaredReceiver | None = None
         ) -> ToolConfirmationResult:
-            from daimon.core.door_selection import PRIVATE_DRAFT
+            """Decide a declared server's own tool, which came through the server's connection.
+            `slot` is the server a session from before connections still has attached. Both show
+            the same cards."""
+            from daimon.core.door_selection import PRIVATE_DRAFT, private_write_permitted
 
-            assert snapshot is not None
+            server = call.server_name
+            if snapshot is None or server is None or (slot is not None and slot.name != server):
+                return DOOR_WRITE_DENIED
             denied = ToolConfirmationResult(
                 allow=False, deny_message="You can't use this tool here."
             )
@@ -2308,14 +2645,14 @@ async def run_prepared_turn_impl(
             if (
                 settings is not None
                 and (call.tool_name != PRIVATE_DRAFT or not private)
-                and (declared := declared_write(settings, slot.name, call.tool_name)) is not None
+                and (declared := declared_write(settings, server, call.tool_name)) is not None
             ):
                 if (
                     room_write is None
                     or write_owner is None
                     or pause_pin is None
                     or unattended
-                    or not is_public_managed_room
+                    or not (is_public_managed_room or private_pause_stamped)
                     or attempt_cancel.is_set()
                     or cancel.is_set()
                     or READ_BINDING_OWNER.get() is not current_execution_flags.get()
@@ -2339,6 +2676,7 @@ async def run_prepared_turn_impl(
                     stopped=write_stopped,
                     turn_ends_at=turn_ends_at,
                     clock=now,
+                    connection=effective_session if slot is None else None,
                 )
                 if result.retire_unsent is not None:
                     pending_writes[call.tool_use_id] = result.retire_unsent
@@ -2348,15 +2686,18 @@ async def run_prepared_turn_impl(
                 from daimon.core.door_registration import eligible_door_registrations
                 from daimon.core.door_selection import (
                     door_declaration,
-                    private_draft_place_permits,
+                    private_write_place_permits,
                 )
+                from daimon.core.place_decision import Unreadable
+                from daimon.core.stores.file_grants import Conversation
+                from daimon.core.turn.file_edits import decide_file_edit
 
                 settings = deps.settings
                 if (
                     attempt_cancel.is_set()
                     or cancel.is_set()
                     or not private_receiver_listing(admission, thread_id)
-                    or slot not in snapshot.receiver_bindings
+                    or not (slot is None or slot in snapshot.receiver_bindings)
                     or settings is None
                 ):
                     return denied
@@ -2364,81 +2705,107 @@ async def run_prepared_turn_impl(
                     (
                         entry
                         for entry in eligible_door_registrations(settings)
-                        if entry.name == slot.name
+                        if entry.name == server
                     ),
                     None,
                 )
                 if registration is None:
                     return denied
-                draft_allowed = False
-                if call.tool_name == PRIVATE_DRAFT:
-                    owner = READ_BINDING_OWNER.get()
-                    if (
-                        not private_pause_stamped
-                        or owner is None
-                        or owner is not current_execution_flags.get()
-                        or current_execution_origin_id.get() != origin_id
-                    ):
-                        return denied
-                    caller = CallPlace(
-                        tenant_id,
-                        "turn",
-                        "discord",
-                        "dm",
-                        admission.account_id,
-                        external_user_id,
-                        None,
-                        thread_id,
-                        attended=True,
+                declaration = door_declaration(settings, registration)
+                asks_first = declaration is not None and may_run_under_sitting(
+                    dict(declaration.door.tools).get(call.tool_name)
+                )
+                if not asks_first and (slot is None or call.tool_name != PRIVATE_DRAFT):
+                    return (
+                        denied
+                        if slot is None
+                        else attached_pause(call, settings=settings, policy=deps.tool_safety)
                     )
-                    draft_allowed = await private_draft_place_permits(
-                        deps.sessionmaker, caller, registration, agent_id=admission.agent.id
-                    )
-                if snapshot.declared_receivers and settings.mcp.public_url is not None:
-                    registration = registration.for_session(str(settings.mcp.public_url))
+                cards = room_write.file_edits if room_write is not None else None
+                if asks_first and (
+                    cards is None
+                    or pause_pin is None
+                    or unattended
+                    or snapshot.mcp_hold is not None
+                    or snapshot.memory_scope is not None
+                ):
+                    return DOOR_WRITE_DENIED
+                owner = READ_BINDING_OWNER.get()
+                if (
+                    not private_pause_stamped
+                    or owner is None
+                    or owner is not current_execution_flags.get()
+                    or current_execution_origin_id.get() != origin_id
+                ):
+                    return denied
+                write_caller = CallPlace(
+                    tenant_id,
+                    "turn",
+                    "discord",
+                    "dm",
+                    admission.account_id,
+                    external_user_id,
+                    None,
+                    thread_id,
+                    attended=True,
+                )
                 try:
+                    placed = await private_write_place_permits(
+                        deps.sessionmaker,
+                        write_caller,
+                        registration,
+                        agent_id=admission.agent.id,
+                        tool=call.tool_name,
+                        clock=now,
+                    )
+                    if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
+                        return DOOR_CHECK_UNAVAILABLE
+                    permitted = placed is True
                     live = await effective_session()
+                except (ScopeViolation, UnsupportedCapability):
+                    return denied
                 except Exception as error:
                     log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-                    return denied
+                    return DOOR_CHECK_UNAVAILABLE
                 if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
                     return denied
-                return installed_read_pause(
+                if not asks_first:
+                    return attached_pause(
+                        call,
+                        settings=settings,
+                        policy=deps.tool_safety,
+                        private_draft=permitted,
+                    )
+                if not permitted or not private_write_permitted(
+                    deps.tool_safety, server=server, tool=call.tool_name
+                ):
+                    return denied
+                if cards is None or pause_pin is None or declaration is None:
+                    return denied
+                pin, stamp = pause_pin
+                (workspace,) = declaration.workspaces or ("",)
+                loop_time = asyncio.get_running_loop().time()
+                return await decide_file_edit(
                     call,
-                    slot,
-                    registration,
-                    door_declaration(settings, registration),
-                    servers=live.agent.mcp_servers,
-                    tools=live.agent.tools,
-                    policy=deps.tool_safety,
-                    private_draft=draft_allowed,
+                    cards=cards,
+                    where=Conversation(
+                        pin.tenant_id,
+                        pin.account_id,
+                        stamp.author_id,
+                        pin.thread_id,
+                        pin.agent_id,
+                        server,
+                        "chat",
+                    ),
+                    workspace_id=workspace.partition(":")[2],
+                    channel_id=pin.parent_id,
+                    message_id=pin.message_id,
+                    stopped=write_stopped,
+                    wait_s=min(deps.tool_safety.confirmation_timeout_s, turn_ends_at - loop_time),
                 )
-            owner = READ_BINDING_OWNER.get()
-            active = (
-                pause_pin
-                if owner is not None
-                and owner is current_execution_flags.get()
-                and current_execution_origin_id.get() == origin_id
-                and not attempt_cancel.is_set()
-                and not cancel.is_set()
-                else None
-            )
-            result = await decide_door_pause(
-                call,
-                slot,
-                sessions=deps.sessionmaker,
-                settings=deps.settings,
-                policy=deps.tool_safety,
-                snapshot=snapshot,
-                pin=active,
-                read_session=effective_session,
-                clock=now,
-            )
-            if result.allow and (
-                attempt_cancel.is_set() or cancel.is_set() or pause_pin is not active
-            ):
-                return denied
-            return result
+            if slot is None or slot not in snapshot.receiver_bindings:
+                return DOOR_WRITE_DENIED
+            return attached_pause(call, settings=settings, policy=deps.tool_safety)
 
         # Host built-ins follow `ENTRY_POINT_POLICY` when nobody attends; set below.
         host_builtins = [not unattended]
@@ -2546,7 +2913,7 @@ async def run_prepared_turn_impl(
                         revision = admission.backend_revision
                         hosted_stamp = (
                             grant is None
-                            and prepared.hosted_receiver_mounted
+                            and prepared.hosted_reads_company_data
                             and mapping_id is None
                             and session_id == prepared.ma_session_id
                             and not unattended
@@ -2636,7 +3003,6 @@ async def run_prepared_turn_impl(
                                 and mapping.platform == "discord"
                                 and mapping.thread_id == thread_id
                                 and mapping.effective_config is not None
-                                and mapping.effective_config.declared_receivers
                                 and lease is not None
                                 and lease.slot.thread.channel.channel_id
                                 == (mapping.channel_id or "")
@@ -2675,11 +3041,11 @@ async def run_prepared_turn_impl(
                             )
                         if (
                             watcher is not None
-                            and expected_message_id is not None
+                            and (expected_message_id is not None or private_pause_stamped)
                             and lease is not None
                             and mapping_id is not None
                             and snapshot is not None
-                            and snapshot.receiver_bindings
+                            and (snapshot.receiver_bindings or has_doors)
                             and snapshot.chat_session_id == stamped_binding[0]
                             and admission.grant is not None
                             and admission.hold is None
@@ -2693,6 +3059,7 @@ async def run_prepared_turn_impl(
                                 origin_id=origin_id,
                                 binding=stamped_binding,
                                 lease=lease,
+                                # A private message mentions nobody: its origin alone names it.
                                 message_id=expected_message_id,
                                 author_id=external_user_id,
                             )
@@ -2967,16 +3334,27 @@ async def run_prepared_turn_impl(
                     ),
                 )
                 active_persistence_cell[0] = persistence
-                if (
-                    snapshot is not None
-                    and snapshot.receiver_bindings
-                    and isinstance(posture, PolicyApproval)
-                ):
-                    posture = door_posture(
-                        posture, receivers=snapshot.receiver_bindings, decide=decide_generated
+                receivers = snapshot.receiver_bindings if snapshot is not None else ()
+                unattended_file_edits = frozenset(
+                    (server.name, tool)
+                    for server in (
+                        deps.settings.mcp_identity.doors
+                        if unattended and origin == "routine" and deps.settings is not None
+                        else ()
                     )
-                    if room_write is not None:
+                    for tool, kind in server.door.tools
+                    if may_run_under_sitting(kind)
+                )
+                if isinstance(posture, PolicyApproval):
+                    if receivers:
+                        posture = door_posture(
+                            posture, receivers=receivers, decide=decide_generated
+                        )
+                    if room_write is not None and (receivers or has_doors):
                         posture = replace(posture, on_render=finish_writes)
+                    if unattended_file_edits:
+                        posture = refuse_routine_file_edits(posture, unattended_file_edits)
+                own_card_cell[0] = decide_generated
                 with persistence.activate():
                     yield posture
 
@@ -3004,6 +3382,7 @@ async def run_prepared_turn_impl(
                 tool_safety=deps.tool_safety,
                 public_url=deps.public_url,
                 confirmed_tools=confirmed_tools,
+                toolset=prepared.admission.toolset,
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)
@@ -3057,6 +3436,9 @@ async def run_prepared_turn_impl(
                     sessionmaker=deps.sessionmaker,
                     tenant_id=tenant_id,
                     agent_name=prepared.admission.agent.name,
+                    agent_id=derive_agent_uuid(
+                        tenant_id=tenant_id, ma_agent_id=str(prepared.admission.agent.id)
+                    ),
                 )
                 if deps.settings is not None
                 else None,
@@ -3099,6 +3481,9 @@ async def run_prepared_turn_impl(
                 tool_confirmation, tool_allowlist=_JOB_ALLOWLIST if job_row is not None else None
             )
         else:
+            # Deferred: the connection rules import the turn's own machinery.
+            from daimon.core.connections.agent_safety import connection_card_lookup
+
             tool_confirmation = chat_tool_confirmation(
                 deps.tool_safety,
                 provider_permissions=(
@@ -3109,9 +3494,23 @@ async def run_prepared_turn_impl(
                 confirm=confirm_write,
                 trusted_servers=trusted_servers,
                 asks_before_publishing=prepared.admission.asks_before_publishing,
+                page_publish_for=lambda call: admitted_page_publish(
+                    deps.sessionmaker, prepared.admission, call
+                ),
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
+                connection_card_for=connection_card_lookup(
+                    deps.sessionmaker,
+                    deps.settings,
+                    origin_id=current_origin_id.get(),
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    held=prepared.admission.hold and prepared.admission.hold.channel_id,
+                    client=deps.anthropic,
+                    admin=prepared.admission.is_admin,
+                ),
+                own_card_for=own_card,
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),
                 rules_for=(
@@ -3206,6 +3605,7 @@ async def run_prepared_turn_impl(
             admission=prepared.admission,
             lifecycle=lifecycle,
             prior=delivery or getattr(lifecycle, "output_authorization", None),
+            space_binding=prepared.space_binding,
         )
         guard = audience_guard or delivery
         if delivery is not None:
@@ -3339,6 +3739,7 @@ async def run_prepared_turn_impl(
                 dead_session_id=ma_session_id,
                 dead_mapping_id=mapping_id,
                 active_turn_message_id=active_turn_message_id,
+                space_check=recovery_space_check,
             )
             new_session_id = recovery.ma_session_id
             new_mapping_id = recovery.mapping_id
@@ -3348,7 +3749,10 @@ async def run_prepared_turn_impl(
             active_session_id_cell[0] = new_session_id
             active_mapping_id_cell[0] = new_mapping_id
             active_persistence_cell[0] = None
+            own_card_cell[0] = None
             recovered_cell[0] = True
+            if recovery.crossed_space and crossings is not None:
+                crossings.append(len(SEND_SUCCEEDED.get() or ()))
 
             # The session this turn was bound to is gone, so whatever the bind
             # decided has been overtaken: this is a replacement after a loss.
@@ -3362,7 +3766,7 @@ async def run_prepared_turn_impl(
             # An adopted replacement was framed by the turn that created it;
             # telling it about the same loss a second time would only repeat
             # the quoted conversation, so this turn sends its message bare.
-            if recovery.adopted:
+            if recovery.adopted or recovery.crossed_space:
                 loss_user_prefix = ""
                 loss_system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
             else:
@@ -3380,7 +3784,8 @@ async def run_prepared_turn_impl(
                 )
             continuity_cell[0] = replace(
                 prepared.continuity,
-                state="replaced_after_loss",
+                state="replaced" if recovery.crossed_space else "replaced_after_loss",
+                crossed_space=recovery.crossed_space,
                 transfer_kind=loss_transfer_kind,
                 user_prefix=loss_user_prefix,
                 system_blocks=loss_system_blocks,
@@ -3433,7 +3838,28 @@ async def run_prepared_turn_impl(
             # died. What goes instead is this loss's own framing -- daimon's
             # words on the privileged channel where the replacement's model
             # takes one, the quoted conversation always in the user message.
-            reseed = await reseed_user_message()
+            recovered_space = (
+                recovery.snapshot.space_binding
+                if recovery.snapshot is not None
+                else prepared.space_binding
+            )
+            # The first send took a hand-off's queued words; the room may refuse them now.
+            handoff_left_out = (
+                continues is not None
+                and handoff_work_may_cross(continues, destination=prepared.space_binding)
+                and not handoff_work_may_cross(continues, destination=recovered_space)
+            )
+            fresh_controls = recovery.crossed_space or handoff_left_out
+            told_state = continuity_cell[0].session_state()
+            if handoff_left_out:
+                reseed = HANDOFF_WORK_LEFT_OUT
+                told_state = told_state.model_copy(
+                    update={"lost": (*told_state.lost, HANDOFF_WORK_LOSS)}
+                )
+            elif recovery.crossed_space:
+                reseed = clean_user_message if clean_user_message is not None else user_message
+            else:
+                reseed = await reseed_user_message()
             # A replacement needs the full state even if the old session already
             # had it. Reuse this turn's single read, only for the same principal
             # and repo-binding agent under an equally eligible admission.
@@ -3459,6 +3885,13 @@ async def run_prepared_turn_impl(
                 _mirror_cancel(cancel, fresh_cancel), name="turn.cancel_mirror"
             )
             notice_claiming = SEND_CLAIM.set(notice_claim) if notice_claim is not None else None
+            call_results = initial_send_prefix.get()
+            leaving_results = (
+                initial_send_prefix.set(_call_results_left_out(call_results))
+                # An attempted send already ran them; otherwise they run in the room as it is.
+                if recovery.crossed_space and call_results is not None and SEND_ATTEMPTED.get()
+                else None
+            )
             try:
                 sent = SEND_ATTEMPTED.get()
                 async with persisted(
@@ -3472,15 +3905,51 @@ async def run_prepared_turn_impl(
                     ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
+                    controls = ""
+                    if fresh_controls and (origin_id := current_origin_id.get()) is not None:
+                        async with deps.sessionmaker() as db:
+                            current_origin = await get_live_origin(
+                                db,
+                                origin_id=origin_id,
+                                tenant_id=tenant_id,
+                                platform=platform,
+                                now=datetime.now(UTC),
+                            )
+                        if (
+                            current_origin is not None
+                            and current_origin.account_id == recovery_admission.account_id
+                            and current_origin.thread_id == thread_id
+                        ):
+                            controls = (
+                                render_turn_origin(
+                                    current_origin,
+                                    effective_is_admin=recovery_admission.is_admin,
+                                    features=recovery_admission.features,
+                                    session_state=told_state,
+                                )
+                                + "\n"
+                            )
+                    if fresh_controls:
+                        # One control block: the message's own when it brought one.
+                        own = request_text is None and reseed.startswith("<turn_controls>")
+                        reseed = reseed if own else controls + reseed
+                        if own or omitted_summary:
+                            reseed = with_session_loss(reseed, told_state, list(omitted_summary))
                     reseeded_message = _frame_user_message(
                         prefix=(
-                            plans
+                            await briefing(recovery_admission, fresh_cancel)
+                            if recovery.crossed_space
+                            else plans
                             + sources
                             + loss_user_prefix
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
-                        message=with_memory_prefix(reseed, recovery_memory),
-                        context=context,
+                        message=(
+                            reseed
+                            if recovery.crossed_space
+                            else with_memory_prefix(reseed, recovery_memory)
+                        ),
+                        context="" if recovery.crossed_space else context,
                         origin=origin,
                     )
                     mark = SEND_ATTEMPTED.get()
@@ -3492,6 +3961,7 @@ async def run_prepared_turn_impl(
                         admission=recovery.admission or prepared.admission,
                         lifecycle=new_lifecycle,
                         prior=getattr(new_lifecycle, "output_authorization", None),
+                        space_binding=recovered_space,
                     )
                     with (
                         output_authorization(recovery_guard)
@@ -3543,6 +4013,8 @@ async def run_prepared_turn_impl(
             finally:
                 if notice_claiming is not None:
                     SEND_CLAIM.reset(notice_claiming)
+                if leaving_results is not None:
+                    initial_send_prefix.reset(leaving_results)
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":

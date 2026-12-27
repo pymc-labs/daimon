@@ -4,9 +4,9 @@ import { cn } from "@/lib/utils"
 export function Section({ title, aside, children, className }: { title: string; aside?: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
     <section className={cn("mt-8 first:mt-0", className)}>
-      <div className="mb-2 flex items-baseline justify-between gap-3">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 className="text-sm font-semibold">{title}</h2>
-        {aside && <span className="text-xs text-muted-foreground">{aside}</span>}
+        {aside && <span className="min-w-0 text-xs text-muted-foreground">{aside}</span>}
       </div>
       {children}
     </section>

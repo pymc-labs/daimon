@@ -7,13 +7,13 @@ import logging
 import os
 import threading
 import traceback
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
-from mux.drivers.selfhosted.wire import MCPServer, TurnRequest
+from mux.drivers.selfhosted.wire import MCPServer, TurnRequest, daimon_relayed
 from pydantic import JsonValue, TypeAdapter
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -86,11 +86,12 @@ def load_bindings() -> dict[str, str]:
     return bindings
 
 
-def validate_server(server: MCPServer) -> None:
+def validate_server(server: MCPServer, servers: Sequence[MCPServer]) -> None:
+    """Refuse a server of a turn's `servers` whose address or credentials are not its own."""
     normalized_mcp_url(server.url)
     for env in server.headers_env.values():
         if env == VIRTUAL_ENV:
-            if server.name != RESERVED_SERVER:
+            if server.name != RESERVED_SERVER and not daimon_relayed(server, servers):
                 raise ValueError("reserved MCP credential referenced by another server")
         elif not env.startswith("HARNESS_MCP_CRED_"):
             raise ValueError("MCP credential references must start with HARNESS_MCP_CRED_")
@@ -102,9 +103,10 @@ def validate_server(server: MCPServer) -> None:
             loopback = parsed.hostname == "localhost"
         if parsed.scheme != "https" and not loopback:
             raise ValueError("credential-bearing MCP servers require HTTPS")
+    # Optional: without it the host's address stands, as only the host's token starts a turn.
     expected_url = os.environ.get("HARNESS_DAIMON_MCP_URL")
     if server.name == RESERVED_SERVER:
-        if not expected_url or normalized_mcp_url(server.url) != normalized_mcp_url(expected_url):
+        if expected_url and normalized_mcp_url(server.url) != normalized_mcp_url(expected_url):
             raise ValueError("Daimon MCP URL does not match harness configuration")
     elif expected_url and normalized_mcp_url(server.url) == normalized_mcp_url(expected_url):
         raise ValueError("Daimon MCP URL requires its reserved server name")
@@ -119,7 +121,7 @@ def turn_credentials(
     credentials: dict[str, str] = {}
     bindings = load_bindings() if bindings is None else bindings
     for server in request.mcp_servers:
-        validate_server(server)
+        validate_server(server, request.mcp_servers)
         if server.name == RESERVED_SERVER:
             if not any(
                 header.lower() == "authorization" and env == VIRTUAL_ENV
@@ -147,10 +149,14 @@ def turn_credentials(
 
 
 def mcp_headers(
-    server: MCPServer, credentials: dict[str, str], bindings: dict[str, str] | None = None
+    server: MCPServer,
+    credentials: dict[str, str],
+    bindings: dict[str, str] | None = None,
+    *,
+    servers: Sequence[MCPServer] = (),
 ) -> dict[str, str]:
     # Repeat validation at the resolution boundary, even for direct adapter callers.
-    validate_server(server)
+    validate_server(server, servers)
     bindings = load_bindings() if bindings is None else bindings
     for env in server.headers_env.values():
         if env != VIRTUAL_ENV and bindings.get(env) != mcp_origin(server.url):

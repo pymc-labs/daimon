@@ -185,13 +185,15 @@ def test_cost_of_gemini_catalog_name_returns_none() -> None:
 # The published list price of every agent model, as read from
 # AGENT_PRICING_SOURCE on the date below. Changing a row in pricing.py without
 # changing it here fails, so a price edit always comes with a fresh check.
-_PUBLISHED_AGENT_PRICES_2026_11_10: dict[str, ModelRates] = {
+_PUBLISHED_AGENT_PRICES_2026_12_23: dict[str, ModelRates] = {
     "claude-opus-5-5-fast": ModelRates(input=8.0, output=40.0, cache_write=10.0, cache_read=0.40),
+    "claude-opus-5-6": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     "claude-opus-5-5": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     "claude-fable-5-2": ModelRates(input=8.0, output=40.0, cache_write=10.0, cache_read=0.20),
     "claude-opus-5": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-8": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-7": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
+    "claude-sonnet-5-6": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.20),
     "claude-sonnet-4-6": ModelRates(input=3.0, output=15.0, cache_write=3.75, cache_read=0.30),
@@ -207,10 +209,10 @@ _PUBLISHED_AGENT_PRICES_2026_11_10: dict[str, ModelRates] = {
 
 
 def test_agent_rows_match_the_dated_price_list() -> None:
-    assert AGENT_PRICING_CHECKED_ON == "2026-11-10", (
+    assert AGENT_PRICING_CHECKED_ON == "2026-12-23", (
         "re-check every row against the pricing page, then move this date and the table name"
     )
-    assert AGENT_MODEL_PRICING == _PUBLISHED_AGENT_PRICES_2026_11_10, (
+    assert AGENT_MODEL_PRICING == _PUBLISHED_AGENT_PRICES_2026_12_23, (
         "an agent price changed: check it against AGENT_PRICING_SOURCE and update both tables"
     )
 
@@ -378,6 +380,18 @@ def test_a_selfhosted_request_bills_its_reported_cost(
     price = _frozen(source, rate, "0" if source == "free" else "0.01")
     cost = provider_cost_of(usage, price, infrastructure_usd=Decimal("0.01"))
     assert cost == Decimal(billed) + Decimal("0.01"), f"{source} bills {billed} plus infrastructure"
+
+
+@pytest.mark.parametrize("source", ["reported", "table", "free"])
+def test_a_refused_request_bills_nothing(source: _Source) -> None:
+    """Each refused try has its own record: no request fee and no infrastructure either."""
+    price = _frozen(source, request="0.005")
+    refused = _selfhosted(input_tokens=0, output_tokens=0, reported_cost_usd="0")
+    assert provider_cost_of(refused, price, infrastructure_usd=Decimal("0.001")) == 0
+    unreported = _selfhosted(input_tokens=0, output_tokens=0)
+    assert provider_cost_of(unreported, price, infrastructure_usd=Decimal("0.001")) == Decimal(
+        "0.006"
+    ), "without the provider's word the fees stay"
 
 
 def test_a_request_fee_prices_only_one_model_request() -> None:

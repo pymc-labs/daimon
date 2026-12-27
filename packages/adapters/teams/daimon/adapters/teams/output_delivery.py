@@ -11,8 +11,10 @@ signed token (`daimon.core.teams_file_offers`); its bytes are a staged upload.
 In a channel each file is uploaded to the channel's Files folder through
 Graph (`channel_files`), and the links are edited in below the answer, or
 sent as one message when they do not fit (never after an unprompted
-answer). A failed, oversize or declined file is only logged: status text
-around an answer is thread clutter. Without access a file goes down the
+answer). A failed or declined file is only logged: status text around an
+answer is thread clutter. A file too large, a link, or the limit of ten gets a
+notice of its own (`render_skip_notice`), as on Discord and Slack, but not after
+an unprompted answer: the files then stay listed. Without access a file goes down the
 skip path to be logged, and the agent guidance has the agent say so in its
 reply.
 Image outputs also travel as inline previews (`image_preview`), up to
@@ -42,10 +44,11 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import posixpath
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -69,8 +72,11 @@ from daimon.core.media.vision import sniff_image_media_type
 from daimon.core.output_delivery import (
     MAX_BYTES_PER_FILE,
     DeliverableFile,
+    NoticedFiles,
+    NoticeWithheld,
     OutputDeliveryDeferred,
     SkippedFile,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
@@ -92,6 +98,7 @@ from microsoft_teams.api import (
     MessageActivityInput,
 )
 from microsoft_teams.apps import ActivityContext
+from mux.contracts.resources import in_outputs_folder
 from mux.errors import ProviderError
 
 log = structlog.get_logger()
@@ -126,53 +133,54 @@ def _is_thumbnail_host(url: httpx.URL) -> bool:
 
 def is_preview_output(filename: str) -> bool:
     """An output the agent made only to be seen inline: `<file>.preview.png`."""
-    return filename.lower().endswith(PREVIEW_SUFFIX)
+    name = posixpath.basename(filename).lower()
+    return name.endswith(PREVIEW_SUFFIX) and name != PREVIEW_SUFFIX
 
 
 def preview_label(filename: str) -> str:
     """The name a preview output shows: the file it pictures."""
-    return filename[: -len(PREVIEW_SUFFIX)] or filename
+    return filename[: -len(PREVIEW_SUFFIX)]
 
 
-def picture_key(filename: str) -> str:
-    """Matches a preview output's label to its document, as saved (`sanitize_title`)."""
-    return sanitize_title(filename).lower()
+def pictured_documents(listed: Mapping[str, str]) -> dict[str, str | None]:
+    """Each preview output among the listed files (id to name), and the id of the document
+    it pictures, None when that is not listed: for `sweep_outputs`.
 
-
-def previews_first(filenames: Sequence[str]) -> list[int]:
-    """A sweep's order: each preview output just before its document, else in place.
-
-    The agent renders a document before picturing it, so the listing may name
-    the picture second; the previews then keep the order of the cards below.
-    A picture of `report.pdf` also pairs with `report`, which a mime type saves so.
+    Names match as they are saved (`sanitize_title`), whatever their folders. A picture of
+    `report.pdf` also fits `report`, which a mime type saves so. A document in the picture's
+    own folder comes first, then one in the outputs folder, then one of the exact name.
     """
-    documents = {picture_key(name) for name in filenames if not is_preview_output(name)}
 
-    def pictured(name: str) -> str | None:
-        label = preview_label(name)
-        keys = (picture_key(label), picture_key(label.rsplit(".", 1)[0]))
-        return next((key for key in keys if key in documents), None)
+    def saved(path: str) -> str:
+        return sanitize_title(posixpath.basename(path)).lower()
 
-    held: dict[str, list[int]] = {}
-    for index, name in enumerate(filenames):
-        if is_preview_output(name) and (key := pictured(name)) is not None:
-            held.setdefault(key, []).append(index)
-    order: list[int] = []
-    for index, name in enumerate(filenames):
+    documents: dict[str, list[str]] = {}
+    for id_, name in listed.items():
         if not is_preview_output(name):
-            order.extend(held.pop(picture_key(name), []))
-            order.append(index)
-        elif pictured(name) is None:
-            order.append(index)
-    return order
+            documents.setdefault(saved(name), []).append(id_)
+
+    def pictured(label: str) -> str | None:
+        folder, name = posixpath.split(label)
+        names = (saved(label), saved(posixpath.splitext(label)[0]))
+        return min(
+            (id_ for key in names for id_ in documents.get(key, ())),
+            key=lambda id_: (
+                posixpath.dirname(listed[id_]) != folder,
+                not in_outputs_folder(listed[id_]),
+                posixpath.basename(listed[id_]) != name,
+            ),
+            default=None,
+        )
+
+    return {
+        id_: pictured(preview_label(name))
+        for id_, name in listed.items()
+        if is_preview_output(name)
+    }
 
 
 async def _log_channel_skip(file: SkippedFile) -> None:
     log.info("teams.channel_output.skipped", file_id=file.file_id, size_bytes=file.size_bytes)
-
-
-async def _log_skip(file: SkippedFile) -> None:
-    log.info("teams.output.oversize", file_id=file.file_id, size_bytes=file.size_bytes)
 
 
 def _tenant(inbound: TeamsInbound) -> uuid.UUID:
@@ -255,12 +263,21 @@ class TeamsOutputDelivery:
         self._previewed: set[str] = set()
         self._neutral_claimed_bytes: dict[str, int] = {}
         self._sweeps: dict[str, asyncio.Task[Any]] = {}
+        self._noticed = NoticedFiles()
         # A decode can take hundreds of MB: at most two at once across all sweeps. Its own
         # pool, so queued decodes never fill the loop's default executor (to_thread, DNS).
         self._decoder = ThreadPoolExecutor(max_workers=2, thread_name_prefix="teams-preview")
 
     async def _say(self, conversation_id: str, service_url: str | None, text: str) -> None:
         await self._sender.send(conversation_id, notice_card(text), service_url=service_url)
+
+    async def _notice(self, inbound: TeamsInbound, file: SkippedFile) -> None:
+        """Tell the person what a reply could not send, in a message after the answer."""
+        event = "teams.output.oversize" if file.reason == "oversize" else "teams.output.skipped"
+        log.info(event, file_id=file.file_id, size_bytes=file.size_bytes, reason=file.reason)
+        if inbound.unprompted:
+            raise NoticeWithheld("an unprompted turn posts its answer and nothing else")
+        await self._say(inbound.conversation_id, inbound.service_url, render_skip_notice(file))
 
     def close(self) -> None:
         """Drop queued decodes; one already running finishes on its thread."""
@@ -337,9 +354,11 @@ class TeamsOutputDelivery:
             await sweep_outputs(
                 outputs,
                 post=functools.partial(self._post_direct, inbound, outputs, previews),
-                on_skip=_log_skip,
+                on_skip=functools.partial(self._notice, inbound),
+                noticed=self._noticed,
                 sleep=self._sleep,
-                order=previews_first,
+                previews=pictured_documents,
+                waiting=self._waiting,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
                 platform="teams",
@@ -400,11 +419,9 @@ class TeamsOutputDelivery:
         # Uploaded documents, by the name asked for, each with its first-page lookup,
         # started at the upload; one the agent made a preview output of needs none.
         documents: list[asyncio.Task[Attachment | None]] = []
-        pictured: set[str] = set()
 
         async def upload(file: DeliverableFile) -> None:
             if is_preview_output(file.filename):
-                pictured.add(picture_key(preview_label(file.filename)))
                 if (
                     not inbound.unprompted
                     and len(previews) < MAX_PREVIEWS
@@ -439,21 +456,20 @@ class TeamsOutputDelivery:
                 previews.append(preview)
             elif (
                 not inbound.unprompted
+                and not file.previewed
                 and len(documents) < MAX_PREVIEWS
                 and (item.name or name).lower().endswith(THUMBNAIL_SUFFIXES)
             ):
-                # The name asked for, or as saved: a mime type may have added an extension.
-                keys = {picture_key(file.filename), picture_key(name)}
-                if not keys & pictured:  # Its preview output, if any, went first.
-                    documents.append(asyncio.create_task(self._thumbnail(files, item)))
+                documents.append(asyncio.create_task(self._thumbnail(files, item)))
 
         try:
             await sweep_outputs(
                 outputs,
                 post=upload,
-                on_skip=_log_skip,
+                on_skip=functools.partial(self._notice, inbound),
+                noticed=self._noticed,
                 sleep=self._sleep,
-                order=previews_first,
+                previews=pictured_documents,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
                 platform="teams",
@@ -639,6 +655,12 @@ class TeamsOutputDelivery:
         )
         return True
 
+    def _waiting(self) -> set[str]:
+        """The files whose card is unanswered, or whose accepted upload is running."""
+        now = self._clock()
+        self._offers = {k: v for k, v in self._offers.items() if v.expires_at > now}
+        return {offer.file_id for offer in self._offers.values()} | self._claimed
+
     async def _offer(
         self,
         inbound: TeamsInbound,
@@ -654,10 +676,8 @@ class TeamsOutputDelivery:
         The file's preview goes into `previews` when given, else just before the card.
         """
         now = self._clock()
-        self._offers = {k: v for k, v in self._offers.items() if v.expires_at > now}
-        pending = {offer.file_id for offer in self._offers.values()} | self._claimed
-        if file.file_id in pending:
-            raise OutputDeliveryDeferred(file.file_id)  # Still waiting on the last card.
+        if file.file_id in self._waiting():
+            raise OutputDeliveryDeferred(file.file_id)
         name = display_filename_for(file.filename, file.mime_type)
         if file.file_id not in self._previewed:
             self._previewed.add(file.file_id)

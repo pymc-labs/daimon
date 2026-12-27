@@ -278,6 +278,16 @@ def test_legacy_claim_keys_on_several_servers_warn_once(monkeypatch: pytest.Monk
     ]
 
 
+def test_the_agents_of_a_connection_are_kept_for_the_move_and_warned_about(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = {**_SIGNED, "workspaces": ["discord:1"], "agents": ["Helper"]}
+    settings, warned = _load_servers(monkeypatch, [{**entry, "connection": True}])
+    assert settings.mcp_identity.servers[0].agents == ("Helper",)
+    assert [each["fields"] for each in warned] == [{"tools": ["agents"]}]
+    assert _load_servers(monkeypatch, [entry])[1] == [], "it still counts for a relayed server"
+
+
 def test_last_claim_enabled_server_can_be_removed_without_losing_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

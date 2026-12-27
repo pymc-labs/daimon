@@ -1606,13 +1606,39 @@ async def test_a_turn_streams_calls_a_tool_and_survives_a_restart(
         d = Discord(w)
         await d.install()
         await _on(w, d, provider)
-        w.script.add(Turn("Found the launch notes.", SEARCH, input_tokens=1500, output_tokens=90))
+        filename, body = "launch-notes.txt", b"Launch notes\n"
+        makes_file = provider == "openai" and not late_usage
+        w.script.add(
+            Turn(
+                "Found the launch notes.",
+                SEARCH,
+                input_tokens=1500,
+                output_tokens=90,
+                output_files=((filename, body),) if makes_file else (),
+            )
+        )
         w.script.add(Turn("Still here after the restart.", input_tokens=1700, output_tokens=40))
 
+        start = len(d.http.posts)
         first = await d.say("find the launch notes")
         assert first[0].startswith("**Thinking**"), f"the turn shows progress first: {first}"
-        assert "Found the launch notes." in answer_of(first), f"the reply is posted: {first}"
+        # Uploading onto the answer edits the same Discord message once more.
+        reply_posts = [
+            text
+            for text, post in zip(first, d.http.posts[start:], strict=True)
+            if filename not in post.message.attachment_names
+        ]
+        assert "Found the launch notes." in answer_of(reply_posts), f"the reply is posted: {first}"
         thread = d.thread_of_last_reply()
+        if makes_file:
+            (posted,) = [
+                message
+                for message in d.http.surface(thread).surviving_messages()
+                if filename in message.attachment_names
+            ]
+            (attachment,) = json.loads(posted.payload_json)["attachments"]
+            assert await d.http.surface(thread).get_from_cdn(attachment["url"]) == body
+            assert not any(session.artifacts for session in w.openai.sessions.values())
         metered, billed = await _metering(w, d, provider)
         assert metered == billed, f"a turn is metered as it ends: {metered} != {billed}"
 
@@ -1621,6 +1647,14 @@ async def test_a_turn_streams_calls_a_tool_and_survives_a_restart(
         assert "Still here after the restart." in answer_of(second), (
             f"the restarted bot replies: {second}"
         )
+        if makes_file:
+            uploads = {
+                attachment["id"]
+                for post in d.http.posts
+                for attachment in json.loads(post.message.payload_json)["attachments"]
+                if attachment["filename"] == filename
+            }
+            assert len(uploads) == 1, "only the first turn uploaded the file"
 
         metered, billed = await _metering(w, d, provider)
         assert metered == billed, f"one usage row per model call: {metered} != {billed}"

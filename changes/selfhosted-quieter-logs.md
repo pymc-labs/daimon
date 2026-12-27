@@ -1,0 +1,1 @@
+- **Self-hosted logs are shorter.** `daimon selfhosted init` and each catalog refresh report the models they left out as one line with a count by reason, and a self-hosted reply no longer logs a warning for each agent that has no Daimon tool set to carry over.

@@ -14,10 +14,12 @@ existing thread cold-creates a fresh per-caller session on the next turn.
 No unique constraint on thread identity — recreate intentionally inserts a
 second row while marking the old row 'dead'.
 
-Two read helpers exist for deliberately different purposes:
+The read helpers have deliberately different purposes:
 `get_live_thread_session` is the turn pipeline's caller-scoped lookup (see the
 security invariant above); `get_latest_thread_session` drops the account_id
 predicate and exists only to give message feedback an attribution hint.
+`get_thread_session_for_chat_grant` also crosses account ownership, but only to
+label a hand-off summary with the Space of the session that actually ran.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import uuid as _uuid
 from collections.abc import Collection
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
@@ -226,22 +228,28 @@ async def list_live_sessions_for_agent(
     ]
 
 
-async def mark_github_key_restart(
-    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: _uuid.UUID
+async def mark_workspace_fresh_start(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, at: datetime, dry_run: bool
 ) -> int:
-    """Force each open PAT session to start fresh after its key is retired."""
-    from daimon.core.stores.thread_session_lineage import request_fresh_start
-
-    live = await list_live_sessions_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    moment = datetime.now(UTC)
-    for mapped in live:
-        await request_fresh_start(session, id=mapped.id, at=moment)
-        await session.execute(
-            update(ThreadSession)
-            .where(ThreadSession.id == mapped.id)
-            .values(github_key_restart_notice=True)
+    """Count or mark live thread sessions that have no pending fresh start."""
+    pending = (
+        ThreadSession.tenant_id == tenant_id,
+        ThreadSession.status == "live",
+        ThreadSession.fresh_start_requested_at.is_(None),
+    )
+    if dry_run:
+        return int(
+            await session.scalar(select(func.count()).select_from(ThreadSession).where(*pending))
+            or 0
         )
-    return len(live)
+    marked = (
+        update(ThreadSession)
+        .where(*pending)
+        .values(fresh_start_requested_at=at)
+        .returning(ThreadSession.id)
+        .cte("marked")
+    )
+    return int(await session.scalar(select(func.count()).select_from(marked)) or 0)
 
 
 async def is_github_key_restart(session: AsyncSession, *, mapping_id: _uuid.UUID) -> bool:
@@ -300,6 +308,33 @@ async def thread_id_for_chat_grant(
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+async def get_thread_session_for_chat_grant(
+    session: AsyncSession,
+    *,
+    tenant_id: _uuid.UUID,
+    platform: str,
+    thread_id: str,
+    grant: str,
+) -> ThreadSessionRow | None:
+    """The Claude row whose grant ran this origin, including shared and retired rows.
+
+    Used only to label a hand-off summary with the source Space. A grant is scoped to
+    this tenant, platform and thread; it grants no read of the row's conversation.
+    """
+    row = await session.scalar(
+        select(ThreadSession)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.platform == platform,
+            ThreadSession.thread_id == thread_id,
+            ThreadSession.effective_config["chat_session_id"].astext == grant,
+        )
+        .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+        .limit(1)
+    )
+    return ThreadSessionRow.model_validate(row) if row is not None else None
 
 
 async def thread_had_receiver(

@@ -1,6 +1,9 @@
 SHELL := /bin/bash
 
-.PHONY: lint typecheck test check up migrate
+.PHONY: dev-setup lint typecheck test check up migrate
+
+dev-setup:
+	bash scripts/dev_setup.sh
 
 lint:
 	uv run ruff check .

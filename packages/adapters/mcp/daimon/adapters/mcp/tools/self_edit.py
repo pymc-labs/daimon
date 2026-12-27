@@ -255,6 +255,7 @@ async def _self_delete_file_impl(
             tenant_id=auth.tenant_id,
             agent_id=agent_id,
             key=key,
+            deleted_by_account_id=auth.account_id,
         )
     logger.info("self_delete_file outcome=success agent=%s key=%s", agent_id, key)
     return {"deleted": True, "key": key}

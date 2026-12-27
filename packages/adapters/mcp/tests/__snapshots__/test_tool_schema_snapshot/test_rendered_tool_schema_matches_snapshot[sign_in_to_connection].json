@@ -1,0 +1,43 @@
+{
+  "description": [
+    "Let the person use their own account on a connection where each person has one, or",
+    "sign them out with sign_out. Posts a card in this conversation for the asker alone:",
+    "when they press it, their private sign-in link is shown only to them and works for ten",
+    "minutes. The link never appears in chat. Signing out is done at once and posts nothing.",
+    "Where a chat shows no card, you get a link for the person. Needs an attended",
+    "conversation."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "origin_context_id": {
+        "type": "string"
+      },
+      "requested_work": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The work that waits for this, in the person's own words. It runs by itself once they are done. Omit it when they asked for nothing else; the request itself is never a task."
+      },
+      "sign_out": {
+        "default": false,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "origin_context_id",
+      "connection"
+    ],
+    "type": "object"
+  }
+}

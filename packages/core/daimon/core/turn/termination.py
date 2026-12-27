@@ -66,7 +66,7 @@ class TerminationReason(StrEnum):
     REFUSED = "refused"
     """The model declined the request: an idle carrying refusal `stop_details`."""
     RATE_LIMITED = "rate_limited"
-    """The API refused the turn with a 429."""
+    """The AI service was too busy for the turn: a 429, or an overload before it ran."""
     SESSION_TERMINATED = "session_terminated"
     """MA terminated the session mid-turn."""
     MCP_DEGRADED_EMPTY = "mcp_degraded_empty"
@@ -221,13 +221,16 @@ def termination_reason(err: BaseException | None) -> TerminationReason:
     A `TurnError` maps by its kind; the driver-only distinctions that share a
     kind (`SESSION_TERMINATED`, `MCP_DEGRADED_EMPTY`, `RETRYING_UNSETTLED`,
     `RATE_LIMITED`) are set where they are known, on `TurnState.termination`,
-    so prefer that when there is a state.
+    so prefer that when there is a state. A provider's own error reaches here
+    bare when preparing the turn failed, before a driver ran.
     """
     match err:
         case None:
             return TerminationReason.COMPLETED
         case ProviderTerminalFailure():
             return err.reason
+        case ProviderError(category="rate_limited" | "overloaded"):
+            return TerminationReason.RATE_LIMITED
         case TurnError():
             return _BY_VALUE.get(str(err.kind), TerminationReason.UNKNOWN)
         case AdmissionDenied():

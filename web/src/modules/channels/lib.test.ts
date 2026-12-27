@@ -281,7 +281,7 @@ describe("channel rows", () => {
   })
 
   it("compares a tool rule with the revision of the same agent and tool", () => {
-    const rules = [{ agent: "a", tool: "x", tool_label: "X", server_name: "S", rule: "ask" as const, scope: "chat_and_routines" as const, revision: 4 }]
+    const rules = [{ agent: "a", tool: "x", tool_label: "X", server_name: "S", rule: "ask" as const, scope: "chat_and_routines" as const, revision: 4, active: true }]
     expect(toolRuleChange({ agent: "a", tool: "x", rule: "deny" }, rules)).toMatchObject({ scope: "chat_and_routines", expected_revision: 4 })
     expect(toolRuleChange({ agent: "a", tool: "y", rule: "allow" }, rules).expected_revision).toBe(0)
   })

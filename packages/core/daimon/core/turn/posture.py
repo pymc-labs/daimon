@@ -113,11 +113,24 @@ class ToolConfirmationResult:
     verdict: ToolVerdict | None = None
     #: A person pressed Approve on Daimon's card for exactly this call.
     on_card: bool = False
+    #: Recheck an approval held for other decisions. Return a refusal message if it ended.
+    recheck_before_send: Callable[[], Awaitable[str | None]] | None = None
 
 
 #: The blocked ids a person approved on a card (`on_card`), while their batch is sent.
 #: Only a self-hosted conversation records it, as the proof Daimon's own tools read.
 approved_on_card: ContextVar[frozenset[str]] = ContextVar("approved_on_card", default=frozenset())
+
+#: Consulted by a card while its decider is running in a confirmation batch.
+other_tool_decisions_pending: ContextVar[Callable[[], bool]] = ContextVar(
+    "other_tool_decisions_pending", default=lambda: False
+)
+
+
+#: An approval may need to wait for another decision or an earlier approval's recheck.
+tool_approval_may_wait: ContextVar[Callable[[], bool]] = ContextVar(
+    "tool_approval_may_wait", default=lambda: False
+)
 
 
 ToolCallDecider = Callable[[ToolCall], Awaitable[ToolConfirmationResult]]

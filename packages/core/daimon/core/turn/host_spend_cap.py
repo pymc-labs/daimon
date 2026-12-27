@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import structlog
 from daimon.core.pricing import ProviderPrice, provider_cost_of
@@ -33,14 +33,29 @@ from mux.profiles.openai import PERSISTENT_WORKSPACE
 if TYPE_CHECKING:
     from daimon.core.turn.prepare import ProviderPreparationRequest
 
-__all__ = ["HOST_SPEND_CAP_NOTICE", "SpendGuard", "priced_cents", "spend_cap_notifier"]
+__all__ = [
+    "HOST_SPEND_CAP_NOTICE",
+    "SpendGuard",
+    "SpendLimitPassed",
+    "priced_cents",
+    "spend_cap_notifier",
+]
 
 log = structlog.get_logger(__name__)
 
 HOST_SPEND_CAP_NOTICE = (
-    "Your last reply was stopped because it passed the spend limit set for this agent."
+    "Your last reply was stopped because it passed the spend limit for one reply, which "
+    "whoever runs Daimon sets. No balance, budget or billing command changes it."
 )
 POLL_INTERVAL_S = 5.0
+
+
+class SpendLimitPassed(Exception):
+    """Why a stopped reply ended: its cost passed the limit for one reply."""
+
+    def __init__(self, limit_cents: Decimal) -> None:
+        super().__init__(f"the reply passed its {limit_cents} cent limit")
+        self.limit_cents = limit_cents
 
 
 def priced_cents(
@@ -159,6 +174,14 @@ class SpendGuard:
             return self._missed("unpriced")
         self._misses = 0
         return self._spent + self._held > self._limit
+
+    async def stop(self, interrupt: Callable[..., Awaitable[object]]) -> NoReturn:
+        """Cancel the reply that passed the limit and end it, saying why."""
+        from daimon.core.turn.driver import InterruptedDuringRecovery
+
+        await interrupt(timeout_s=30.0)
+        await self.notify()
+        raise InterruptedDuringRecovery(phase="replay") from SpendLimitPassed(self._limit)
 
     def unread(self, error: Exception) -> bool:
         """The meter could not be read: keep the last known total."""

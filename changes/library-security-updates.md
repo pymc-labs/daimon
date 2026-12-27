@@ -1,0 +1,1 @@
+- **Updated libraries with security fixes.** Daimon's Python services, notebook host, report host, and web app use fixed versions of affected libraries, including Pillow, PyJWT, marimo, Vite, and React Router.

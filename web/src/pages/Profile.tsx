@@ -25,7 +25,7 @@ type AgentRef = { id: string; name: string }
 export type Profile = {
   name: string
   memory: { agent: AgentRef; files: string[] }[]
-  connections: { kind: "microsoft" | "slack" | "mcp"; label: string; agent: AgentRef | null; key: string }[]
+  connections: { kind: "microsoft" | "slack" | "connection"; label: string; key: string }[]
   sign_ins: { id: string; provider: string; label: string }[]
   chat_accounts: { platform: string; name: string | null }[]
   keys: { id: string; agent: AgentRef | null; client: string | null; created_at: string; expires_at: string | null; bound: boolean }[]
@@ -41,7 +41,7 @@ export type DeletePreview = {
   display_name: string
 }
 
-export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean }
+export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean; warnings: string[] }
 
 async function readDeletePreview(): Promise<DeletePreview> {
   const p = await api.get<DeletePreview>("/api/profile/delete")
@@ -95,7 +95,9 @@ function Body({ d }: { d: Profile }) {
     onSuccess: (r) => done(`Forgot ${plural(r.removed, "file")}`),
   })
   const disconnect = useMutation({
-    mutationFn: (c: Profile["connections"][number]) => api.post("/api/profile/connections/disconnect", { kind: c.kind, agent_id: c.agent?.id, key: c.key }),
+    // A sign-in to a connection ends where the connection is managed; a chat account here.
+    mutationFn: (c: Profile["connections"][number]) =>
+      c.kind === "connection" ? api.del(`/api/integrations/connections/${encodeURIComponent(c.key)}/sign-in`) : api.post("/api/profile/connections/disconnect", { kind: c.kind }),
     onSuccess: () => done("Disconnected"),
   })
   const me = useMe()
@@ -160,8 +162,8 @@ function Body({ d }: { d: Profile }) {
 
       <Section title="Connected accounts">
         {d.connections.map((c) => (
-          <Row key={`${c.kind}:${c.agent?.id}:${c.key}`}>
-            <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate">{c.label}{c.agent && <><span className="text-muted-foreground">for</span><AgentLink id={c.agent.id} name={c.agent.name} /></>}</span>
+          <Row key={`${c.kind}:${c.key}`}>
+            <span className="min-w-0 flex-1 truncate">{c.label}</span>
             <Button variant="ghost" size="sm" disabled={disconnect.isPending} aria-label={`Disconnect ${c.label}`} onClick={async () => {
               if (await confirm({ title: `Disconnect ${c.label}?`, action: "Disconnect", destructive: true })) disconnect.mutate(c)
             }}>Disconnect</Button>
@@ -228,10 +230,10 @@ function DeleteDialog({ onClose, onUncertain }: { onClose: () => void; onUncerta
   const erase = useMutation({
     mutationFn: (body: { confirm: string; account_id: string }) =>
       api.post<DeleteReceipt>("/api/profile/delete", body),
-    onSuccess: ({ receiver_cleanup_queued }) => {
+    onSuccess: ({ receiver_cleanup_queued, warnings }) => {
       qc.clear()
       reset()
-      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued } })
+      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued, warnings } })
     },
     onError: (error) => {
       if (error instanceof ApiError && error.status === 503 && error.code === "delete_commit_uncertain") {

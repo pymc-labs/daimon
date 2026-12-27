@@ -215,13 +215,14 @@ def test_redaction_is_linear_on_adversarial_text(name: str) -> None:
     fixed_width = len(make_text(0))
     repeat_width = len(make_text(1)) - fixed_width
     repeats = (64 * 1024 - fixed_width) // (4 * repeat_width)
-    text_16k = make_text(repeats)
+    # Python 3.12's JSON parser gives up on deep nesting somewhere past 16 KiB, at a fixed cost,
+    # so compare two sizes above that.
     text_32k = make_text(2 * repeats)
     text_64k = make_text(4 * repeats)
 
     growth_limit = 3.5
-    growth = cpu_ratio(text_32k, text_16k, growth_limit)
-    assert growth < growth_limit, f"{name}: 32 KiB took {growth:.2f}x the 16 KiB CPU time"
+    growth = cpu_ratio(text_64k, text_32k, growth_limit)
+    assert growth < growth_limit, f"{name}: 64 KiB took {growth:.2f}x the 32 KiB CPU time"
 
     diagnostic = "ok=1 status: fine "
     harmless = (diagnostic * (len(text_64k) // len(diagnostic) + 1))[: len(text_64k)]
@@ -508,8 +509,9 @@ def test_percent_encoded_text_never_leaks_later_params(
         ("GET https://h/uploads/{token} -> https://h/uploads/" + "Zx9" * 10, "/uploads/"),
         ("see https://h/slack/file/eyJ0ZWFtIjoiVDEifQ.c2lnbmF0dXJlLXZhbHVl ok", "/slack/file/"),
         ("open /r/quarterly-review/2026/f47ac10b-58cc-4372-a567-0e02b2c3d479", "f47ac10b-58cc"),
+        ("model openrouter/deepseek/deepseek-v3.1-terminus failed", "deepseek-v3.1-terminus"),
     ],
-    ids=["upload-path", "signed-file-token", "uuid-and-slug-kept"],
+    ids=["upload-path", "signed-file-token", "uuid-and-slug-kept", "dotted-model-id-kept"],
 )
 def test_path_capability_tokens_are_redacted_in_text(text: str, kept: str) -> None:
     from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]

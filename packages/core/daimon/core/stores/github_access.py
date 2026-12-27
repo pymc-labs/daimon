@@ -15,6 +15,7 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.github_app_auth import PermissionProfile
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
@@ -458,6 +459,7 @@ async def set_working_repo(
             changed_ids.append(grant.repo_id)
     await session.flush()
     if changed_ids:
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent_id, by=account_id)
         await append_event(
             session,
             tenant_id=tenant_id,
@@ -586,6 +588,10 @@ async def stage_grant(
     if authorized is None or authorized.status != "active":
         raise ValueError("repository is not actively authorized for this workspace")
     await require_may_grant(session, repo=authorized, account_id=granted_by_account_id)
+    if granted_by_account_id is not None:  # else Daimon's own follow of an org, or an operator
+        await end_for_change(
+            session, tenant_id=tenant_id, agent_id=agent_id, by=granted_by_account_id
+        )
     installation = await session.get(GitHubAppInstallation, authorized.installation_id)
     if not installation_covers_repo(installation, authorized.repo_full_name):
         raise ValueError("GitHub App installation is not active")
@@ -689,6 +695,10 @@ async def remove_grant(
     if row is None or not row.app_visible:
         return False
     await session.delete(row)
+    if changed_by_account_id is not None:
+        await end_for_change(
+            session, tenant_id=tenant_id, agent_id=agent_id, by=changed_by_account_id
+        )
     # Kept, so an agent that follows its org is not handed the repo back.
     await session.execute(
         pg_insert(AgentGitHubGrantRemoval)

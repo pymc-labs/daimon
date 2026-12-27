@@ -9,6 +9,7 @@ Subcommands:
   * sweep-credentials  — delete+recreate stale is_admin creds (defense-in-depth).
   * identity-keygen, identity-public-key — the key for signed MCP caller identities.
   * identity-entry, identity-check-tools — prepare and check a signed receiver declaration.
+  * signed-pairs       — which agents reach which signed server on OpenAI or Gemini.
   * identity-erasure-pending, identity-erasure-acknowledge — review outstanding erasure requests.
 
 No `serve` subcommand; deployment invokes uvicorn against
@@ -25,6 +26,7 @@ from daimon.adapters.cli.commands.mcp_erasure import register_erasure_commands
 from daimon.adapters.cli.commands.mcp_registration import (
     register_registration_commands,
 )
+from daimon.adapters.cli.commands.mcp_signed_pairs import register_signed_pairs_command
 from daimon.adapters.cli.commands.mcp_tokens import register_token_commands
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -33,7 +35,11 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import ConfigError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import mint_agent_mcp_token, mint_cli_mcp_token
+from daimon.core.mcp_auth import (
+    TEMPLATE_TURN_LABELS,
+    mint_agent_mcp_token,
+    mint_cli_mcp_token,
+)
 from daimon.core.mcp_credential_sweep import sweep_stale_admin_credentials
 from daimon.core.mcp_identity import (
     SigningKey,
@@ -52,6 +58,7 @@ mcp_app = typer.Typer(help="Operator commands for the daimon-mcp adapter.")
 register_token_commands(mcp_app)
 register_erasure_commands(mcp_app)
 register_registration_commands(mcp_app)
+register_signed_pairs_command(mcp_app)
 
 
 @mcp_app.command("url")
@@ -176,6 +183,8 @@ async def mint_agent_token(
             "DAIMON_MCP__JWT_SECRET is unset. Generate one with "
             "`python -c 'import secrets; print(secrets.token_hex(32))'`."
         )
+    if label in TEMPLATE_TURN_LABELS:
+        raise ConfigError(f"The label {label!r} is Daimon's own. Choose another.")
 
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, TenantSelector(tenant_id=tenant))

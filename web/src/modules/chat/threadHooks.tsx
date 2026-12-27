@@ -29,6 +29,8 @@ export function useSessionDetail(id: string | undefined) {
     queryFn: () => api.get<SessionDetail>(`/api/chat/sessions/${id}`),
     enabled: !!id,
     refetchOnWindowFocus: () => !busy,
+    // Work that waited for a connection goes on by itself.
+    refetchInterval: busy ? false : 15_000,
     retry: (n, e) => !(e instanceof ApiError && e.status < 500) && n < 2,
   })
 }

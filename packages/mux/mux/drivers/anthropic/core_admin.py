@@ -120,7 +120,11 @@ class AnthropicCoreAdmin:
         self, scope: Scope, agent: ResourceRef
     ) -> AsyncIterator[dict[str, JsonValue]]:
         self._check(scope, agent, "agent")
-        async for item in provider_iter(self._client.beta.sessions.list(agent_id=agent.id)):
+        # An erasure needs the archived ones too. A larger page is a 400 (observed 2026-12-25).
+        sessions = self._client.beta.sessions.list(
+            agent_id=agent.id, limit=100, include_archived=True
+        )
+        async for item in provider_iter(sessions):
             yield native_snapshot(item).native
 
     async def delete_session(self, scope: Scope, session: ResourceRef) -> None:

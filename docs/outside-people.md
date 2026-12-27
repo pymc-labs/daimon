@@ -45,6 +45,13 @@ from a person with no internal role stays inside that room. The choice covers th
 room and its public threads. A private thread, a DM and every other room keep
 their own rules.
 
+When Rooms with outside people is on, signed-identity tool servers close some rooms.
+They offer no tools in a room that outside people can see, or whose readers are
+not known. That holds with Spaces Off too. With Spaces On, marked team rooms also
+have no tools from these servers. A thread
+uses its parent room for this check. Staff can use the data server under the
+[Space rules](#data-servers-in-rooms).
+
 Only a text channel can be a team room, and never one with "client" in its name.
 **Stop counting everyone as team** undoes it. Operators can do the same:
 
@@ -58,30 +65,96 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
-## Read a narrow room from your own DM
+## Signed servers on OpenAI and Gemini
 
-Only people inside a narrow room can read it through Daimon. On Discord, a routine that
-posts to a narrow room, or to a thread in it, also reads that room, as a chat there does. It
-reads no other narrow room. A routine with no destination, one that reports to a DM, or one
-on another platform gets only the exception below. That exception: in
-your own DM, Daimon reads a narrow room for you when Discord lets you view it
-and read its history. This covers your DM chats and your own DM routines.
+An agent on OpenAI or Gemini uses a
+[signed server](mcp-servers.md#let-a-server-verify-who-is-calling) while the
+`mcp_connector_relay` feature is on. Daimon checks the reply's own credential and signs
+inside Daimon, so neither the provider nor the model gets the signature. Claude's rules
+apply, and these are stricter:
 
-Daimon checks your access on every read, so a removed person loses it at once.
-Private threads need membership. Watches, timers, helpers, agent keys and Slack
+- The server must name the agent in `agents`. Without a list it stays closed there.
+- Daimon must be able to prove the caller: a person's own message, a queued turn in its own
+  thread, or a live routine or workflow step that posts in a room.
+- A held reply, a shared thread, a helper and a run into a private chat are refused.
+- An agent with a server left at `channel_scoped: true` is held in every room, so there its
+  signed servers open in private chats only. Set `channel_scoped: false` on a server that
+  checks each person itself, and it opens in rooms too.
+- A write waits for Daimon's Approve card. The approved call is signed as the person who
+  asked, in that place; every rule is checked again when it runs. An unattended run makes
+  only the calls its rules allow.
+
+Self-hosted agents can't use these servers. `daimon mcp signed-pairs` lists each agent and
+server, and whether the pair opens on OpenAI or Gemini, or in private chats only. It only reads.
+
+## Data servers in rooms
+
+With Spaces On, a staff member of the one fitting Space can use its data server, a
+[connection](connections.md), with a typed mention in a public thread. A room routine can read on behalf of its owner,
+who must also be a staff member of that Space and able to view the room.
+
+If a Space lists rooms, it fits only those rooms and every viewer must hold a member
+or guest role of the Space. If it lists no rooms, it fits rooms pinned to no named Space
+when every viewer holds both a member role and an internal role. Assigning these Discord
+roles can grant access to data.
+
+Everything listed for a guest room can reach its guests, including progress text.
+Writes and staff-only tools stay closed in rooms with outside viewers.
+After taking away someone's Space role, also remove their view of the room and start new
+threads there, since an open thread can still show earlier messages to its viewers.
+
+If the fitting Space changes during an answer, Daimon stops posting it. The next
+request starts a clean conversation for the room's current Space. A conversation
+with no Space recorded keeps its earlier work and takes the room's current Space
+on its next turn. While room facts are unavailable, Daimon keeps that conversation;
+its usual checks still decide whether a read or post may finish.
+
+Data that Daimon fetches from an attached server is checked twice: before the request
+and before the result reaches the agent. Daimon's own reads of Discord messages are
+checked once, before the read.
+
+A routine's result is not posted in a room that Daimon knows has another Space, or none.
+While the room's facts are unavailable, the result is posted. A result with
+no Space recorded is posted only while the room has no known Space facts. A withheld
+result shows as skipped, with the reason, in `/routines`. The same rule covers work that
+one agent hands to another. Workflow posts, and messages an
+agent sends with its own tools, have no Space check.
+
+Contained rooms cannot use these servers. Data-server reads use the definition of narrow
+above when checking memory access.
+
+## Read a limited room from your own DM
+
+A limited room is a narrow room, or one an admin set to `readers: inside`. Daimon repeats
+a limited room only inside it, and on Discord also in a private chat to a person who can
+open it.
+
+On Discord, a routine that posts to a narrow room, or to a thread in it, also reads that
+room, as a chat there does. It reads no other narrow room. A routine with no destination,
+one that reports to a DM, or one on another platform gets only the exception below.
+
+The exception is your own DM chat on Discord. There Daimon reads a limited room for
+you when Discord lets you view it and read its history. The same holds for a room
+pinned to a Space, and for the chat history Daimon copies into your private answers.
+Your own DM routines read only rooms that Discord's permissions made narrow.
+
+Live reads check your access each time. Copied history follows Daimon's stored view
+of the server, so a person who loses a room loses its copy within 60 seconds. A room
+the bot cannot read is left out of the copy, and the rest stays.
+
+Rooms kept to their own agents (`readers: own`) stay shut. An excluded room, or a thread
+under one, is never copied into history, and a limit set by hand is not lifted for it.
+A narrow room that is also excluded is read live as before. The copied history of a
+private thread stays shut; a live read of one needs membership. Watches, timers, helpers, agent keys, clients and Slack
 get no exception.
 
 <!-- knowledge: web -->
 Web chat gets no exception either.
 <!-- /knowledge -->
 
-The exception covers only rooms that this feature made narrow. A room whose
-readers an admin limited by hand ([Permissions](permissions.md)) keeps its rule:
-only conversations inside it read it.
+## After a limited read
 
-## After a narrow read
-
-For the rest of a turn that read a narrow room this way, Daimon:
+For the rest of a turn that read a limited room live this way, Daimon:
 
 - posts in no channel, and sends a direct message only to you;
 - saves no routine and no timer, because a later run would carry what it read.
@@ -93,4 +166,4 @@ nobody watches follows the [unattended rules](unattended.md). The limit does
 not seal the content: a person who can read a room can carry it out.
 
 A turn that you start later is your own act and has no such limit. DM memory
-stays read-only, so a narrow room's content does not enter shared memory.
+stays read-only, so a limited room's content does not enter shared memory.

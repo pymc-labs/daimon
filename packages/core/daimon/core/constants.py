@@ -19,12 +19,14 @@ ALLOWED_MODEL_IDS: tuple[str, ...] = tuple(AGENT_MODEL_PRICING.keys())
 # one here — `models_catalog.claude_model_choices` falls back to the raw id for
 # any id missing from this map, and `test_models_catalog` asserts none does.
 MODEL_DISPLAY_NAMES: Final[dict[str, str]] = {
+    "claude-opus-5-6": "Opus 5.6",
     "claude-opus-5-5": "Opus 5.5",
     "claude-opus-5-5-fast": "Opus 5.5 fast",
     "claude-fable-5-2": "Fable 5.2",
     "claude-opus-5": "Opus 5",
     "claude-opus-4-8": "Opus 4.8",
     "claude-opus-4-7": "Opus 4.7",
+    "claude-sonnet-5-6": "Sonnet 5.6",
     "claude-sonnet-5-5": "Sonnet 5.5",
     "claude-sonnet-5": "Sonnet 5",
     "claude-sonnet-4-6": "Sonnet 4.6",

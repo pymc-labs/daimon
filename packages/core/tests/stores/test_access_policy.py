@@ -786,6 +786,10 @@ WRITERS: dict[str, str] = {
     "core/daimon/core/agent_lifecycle.py": "agent_rules",
     "core/daimon/core/channel_copies.py": "agent_rules",
     "core/daimon/core/stores/agent_rename.py": "rename",
+    "core/daimon/core/connections/access.py": (
+        "a connection shared with a Space: that Space's `mcp_servers` alone, by design "
+        "(`core/tests/connections/test_declared.py`)"
+    ),
     "core/daimon/core/channel_backend.py": (
         "a backend allow-list: `model_validate` of the loaded policy's dump with the new list, "
         "as `invokers` writes"

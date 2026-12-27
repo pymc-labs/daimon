@@ -15,7 +15,7 @@ import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.mcp_auth import mint_chat_mcp_token
+from daimon.core.mcp_auth import ISOLATED_CLAIM, mint_chat_mcp_token
 from daimon.core.mcp_hold import (
     HOLD_CLAIM,
     hold_claim,
@@ -28,6 +28,7 @@ from daimon.core.mcp_hold import (
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.mcp_vault import (
     HOLD_METADATA_KEY,
+    ISOLATED_METADATA_KEY,
     SEAL_METADATA_KEY,
     chat_mcp_credential,
     ensure_agent_mcp_vault,
@@ -199,6 +200,8 @@ async def _warm_held_metadata(
     account_id: uuid.UUID,
     agent_id: uuid.UUID,
     hold: TurnHold | None,
+    *,
+    isolated: bool = False,
 ) -> dict[str, str]:
     async with factory() as db, db.begin():
         payload = await chat_mcp_credential(
@@ -209,6 +212,7 @@ async def _warm_held_metadata(
             public_url=URL,
             now=NOW,
             hold=hold,
+            isolated=isolated,
         )
     return payload["metadata"]
 
@@ -315,7 +319,9 @@ async def test_refreshing_a_mounted_held_vault_keeps_its_hold(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     account_id, agent_id = await _account(db_session_factory), uuid.uuid4()
-    metadata = await _warm_held_metadata(db_session_factory, account_id, agent_id, HOLD)
+    metadata = await _warm_held_metadata(
+        db_session_factory, account_id, agent_id, HOLD, isolated=True
+    )
     # Stale: expires inside the refresh margin, so the refresh must re-mint.
     later = NOW + dt.timedelta(minutes=55)
     posts: list[dict[str, Any]] = []
@@ -338,6 +344,8 @@ async def test_refreshing_a_mounted_held_vault_keeps_its_hold(
         posts[0]["auth"]["token"], SECRET, algorithms=["HS256"], options={"verify_exp": False}
     )
     assert claims[HOLD_CLAIM] == {"platform": "slack", "channel_id": "C-SYN-1", "client": True}
+    assert claims[ISOLATED_CLAIM] is True, "nor does an isolated agent's credential lose its mark"
+    assert ISOLATED_METADATA_KEY in posts[0]["metadata"]
 
 
 async def test_refreshing_a_mounted_unheld_vault_for_a_held_turn_mints_the_hold(

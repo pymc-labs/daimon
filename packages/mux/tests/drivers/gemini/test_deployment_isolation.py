@@ -65,7 +65,7 @@ async def test_every_request_refuses_present_values_before_sdk_tls_or_http_alloc
             elif operation == "cancel":
                 await transport.cancel("native")
             elif operation == "download":
-                await transport.download_snapshot("workspace")
+                await transport.open_file("e1", "workspace/a")
             else:
                 await transport.open_stream("native")
         if environment.reads:
@@ -135,7 +135,9 @@ async def test_product_request_owns_sync_and_async_lifetime(
         elif operation == "cancel":
             result = await transport.cancel("native")
         else:
-            result = await transport.download_snapshot("workspace")
+            result = b"".join(
+                [part async for part in await transport.open_file("e1", "workspace/a")]
+            )
     assert result and len(requests) == 1
     assert requests[0].headers["x-goog-api-key"] == "offline-selected"
     owned.require_closed()

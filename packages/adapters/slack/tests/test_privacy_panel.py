@@ -22,9 +22,8 @@ from daimon.adapters.slack.privacy_panel.views import (
     build_post_delete_view,
     build_privacy_main_container,
 )
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.privacy import PurgePreview, PurgePreviewRow, summary_line
-from daimon.core.purge import AccountPurgeResult, AccountPurgeWithPendingMemory, PurgeReport
+from daimon.core.purge import AccountPurgeResult, PurgeReport
 from daimon.core.stores.identity import find_platform_principal
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -43,118 +42,37 @@ def test_paused_panel_keeps_policy_and_export() -> None:
     assert actions == ["privacy_policy", "privacy_export"]
 
 
-_MEMORY_WARNING = (
-    "We could not confirm deletion of all your personal memories "
-    "from Anthropic. Ask the person who runs research-bot to check."
-)
-
-
 @pytest.mark.parametrize(
-    ("failed", "upstream_error", "expected", "display_name"),
-    [
-        (
-            0,
-            False,
-            "Your research-bot account has been deleted.\nYou can start again by using research-bot.",
-            "research-bot",
-        ),
-        (
-            1,
-            False,
-            "We could not delete 1 chat transcript from Anthropic.\n• You do not need to retry while research-bot keeps trying.",
-            "research-bot",
-        ),
-        (
-            3,
-            False,
-            "We could not delete 3 chat transcripts from Anthropic.\n• You do not need to retry while research-bot keeps trying.",
-            "research-bot",
-        ),
-        (
-            0,
-            True,
-            "We could not confirm deletion of all chat transcripts from Anthropic.\n• Ask the person who runs research-bot to check and help remove them.",
-            "research-bot",
-        ),
-        (
-            3,
-            True,
-            "We could not confirm deletion of all chat transcripts from Anthropic.\n• Ask the person who runs research-bot to check and help remove them.",
-            "research-bot",
-        ),
-        (
-            0,
-            False,
-            "Your research &amp; &lt;bot&gt; account has been deleted.\n"
-            "You can start again by using research &amp; &lt;bot&gt;.",
-            "research & <bot>",
-        ),
-    ],
+    ("display_name", "shown"),
+    [("research-bot", "research-bot"), ("research & <bot>", "research &amp; &lt;bot&gt;")],
 )
 @pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("memory_pending", [False, True])
-def test_post_delete_copy(
-    failed: int,
-    upstream_error: bool,
-    expected: str,
-    display_name: str,
-    queued: bool,
-    memory_pending: bool,
-) -> None:
-    result_type = AccountPurgeWithPendingMemory if memory_pending else AccountPurgeResult
-    view = build_post_delete_view(
-        result_type(
-            db=PurgeReport(accounts=1),
-            receiver_cleanup_queued=queued,
-            sessions=SessionDeletionReport(deleted=2, failed=failed, upstream_error=upstream_error),
-        ),
-        display_name=display_name,
+@pytest.mark.parametrize("memory_left", [False, True])
+def test_post_delete_copy(display_name: str, shown: str, queued: bool, memory_left: bool) -> None:
+    result = AccountPurgeResult(
+        db=PurgeReport(accounts=1),
+        receiver_cleanup_queued=queued,
+        memory_left=memory_left,
+        conversations_left=True,
     )
+    view = build_post_delete_view(result, display_name=display_name)
     heading = view["blocks"][0]["text"]["text"]
     rows = view["blocks"][2]["text"]["text"]
-    joined = heading + "\n" + rows
-    title = (
-        "⚠ Deletion incomplete"
-        if failed or upstream_error or memory_pending
-        else "✅ Account deleted"
-    )
+    title = "✅ Account deleted"
     assert view["title"]["text"] == title
-    assert heading.splitlines()[0] == f"*{title}*"
-    assert rows.count("✓ 2 conversation transcript(s) deleted from Anthropic") == 1
-    memory_warning = _MEMORY_WARNING
-    if display_name == "research & <bot>":
-        memory_warning = (
-            "We could not confirm deletion of all your personal memories from Anthropic. "
-            "Ask the person who runs research &amp; &lt;bot&gt; to check."
-        )
-    assert rows.count(memory_warning) == int(memory_pending)
-    assert joined.count(expected) == 1
-    if failed or upstream_error:
-        assert (
-            "Your research-bot account was deleted, but chat transcript deletion is incomplete."
-            in heading
-        )
-        if memory_pending:
-            assert rows.index(expected) < rows.index(memory_warning)
-    else:
-        assert "chat transcript deletion is incomplete" not in heading
-        assert "We could not confirm deletion of all chat transcripts" not in rows
-    assert "Usage records are retained" in rows
-    assert "re-run /privacy" not in joined
-    if upstream_error:
-        assert "We could not delete 3 chat transcripts" not in joined
+    assert heading == (
+        f"*{title}*\nYour {shown} account has been deleted.\nYou can start again by using {shown}."
+    )
+    (left,) = result.still_deleting(shown)
+    assert rows.count(f"• {left}") == 1
+    assert rows.index(left) < rows.index("Usage records are retained")
     receipt = (
         "Requests to delete your account records on connected servers were saved. "
         "This receipt confirms local deletion only. You don't need to submit the request again."
     )
-    assert joined.count(receipt) == int(queued)
+    assert rows.count(receipt) == int(queued)
     if queued:
-        assert joined.index(receipt) < joined.index("Usage records are retained")
-
-    if memory_pending:
-        assert rows.index(memory_warning) < rows.index("Usage records are retained")
-        if queued:
-            assert rows.index(memory_warning) < rows.index(receipt)
+        assert rows.index(left) < rows.index(receipt) < rows.index("Usage records are retained")
 
 
 def test_export_without_account_copy() -> None:

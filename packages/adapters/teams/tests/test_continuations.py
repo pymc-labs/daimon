@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,14 +25,22 @@ from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TaskContinuationRow
+from daimon.core.stores.platform_names import ChannelSighting
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.teams_threads import new_setup_thread_id
 from daimon.core.turn.admission import AdmissionDenied
-from daimon.core.turn.errors import AdmissionDenialReason, SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import (
+    SHELL_UNATTENDED,
+    AdmissionDenialReason,
+    SessionAgentMismatch,
+    SessionBusyError,
+)
 from daimon.core.turn.notices import admission_refusal_text
+from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.slots import release_turn_slot
+from daimon.core.turn_origin import HandoffNotice, build_handoff_notice
 from daimon.testing.builders import provision_workspace
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -50,6 +59,7 @@ from .conftest import (
     build_teams_runtime,
     make_inbound,
     patched_admission,
+    patched_turns,
     shown_text,
     teams_settings,
 )
@@ -164,8 +174,41 @@ async def test_a_handoff_runs_after_the_turn_as_the_requester(
         "dm",
     )
     assert follow.thread_id == (setup or CONVERSATION_ID), "a setup handoff stays in setup"
-    assert kw["reraise"] is True and kw["handoff"] is not None
+    assert kw["reraise"] is True
+    assert kw["handoff"](ContinuityOutcome()).requested_work == "finish the writeup"
     assert await _status(db_session_factory, keys[0]) == ("delivered", None)
+
+
+@pytest.mark.usefixtures("instant_output_settle")
+async def test_the_receiving_agent_gets_the_handoff_note(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    teams, _ = await _app(db_session_factory, FakeSender())
+
+    def handoff(continuity: ContinuityOutcome) -> HandoffNotice:
+        return build_handoff_notice(
+            from_name="research-bot",
+            from_ma_agent_id="ag_research",
+            requested_by="the requester",
+            requested_work="finish the writeup",
+            transfer_kind=continuity.transfer_kind,
+        )
+
+    with patched_turns() as turns:
+        await teams._run_turn(
+            make_inbound("continue the work", kind="channel", conversation=CHANNEL_ID),
+            TENANT,
+            handoff=handoff,
+            reraise=True,
+        )
+
+    (turn,) = turns
+    controls = turn["user_message"].split("<turn_controls>\n", 1)[1].split("\n", 1)[0]
+    note = json.loads(controls).get("handoff", {})
+    assert (note.get("from_name"), note.get("requested_work")) == (
+        "research-bot",
+        "finish the writeup",
+    ), "the receiving agent is told who handed over what"
 
 
 async def test_a_newer_message_supersedes_the_queued_work(
@@ -325,6 +368,44 @@ async def test_the_poller_opens_a_due_timer_and_runs_it_once(
     assert await teams._open_wake_thread(foreign) is False, "another organisation's rows wait"
 
 
+@pytest.mark.usefixtures("provisioned_tenant")
+@pytest.mark.parametrize(
+    ("denied", "words"),
+    [
+        (
+            AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED),
+            "This agent's model can't start a reply by itself.",
+        ),
+        (AdmissionDenied(reason="writers_none"), "Sorry, something went wrong"),
+    ],
+    ids=["timer_on_openai", "any_other_refusal"],
+)
+async def test_queued_work_refused_after_its_card_ends_that_card(
+    db_session_factory: async_sessionmaker[AsyncSession], denied: AdmissionDenied, words: str
+) -> None:
+    """A turn refused once its card is up replaces "Working on it…" with the error, in the
+    same message, and still raises so the work is settled."""
+    sender = FakeSender()
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=sender,
+        commands={},
+        bot_token=bot_token,
+    )
+    with (
+        patched_turns(refused=denied) as turns,
+        patch.object(app_module, "capture_exception_with_scope") as sentry,
+        pytest.raises(AdmissionDenied),
+    ):
+        await teams._run_turn(make_inbound("w"), TENANT, reraise=True)
+
+    assert len(turns) == 1, "the turn reached its run, past its card"
+    shown = [shown_text(activity) for activity in sender.activities]
+    assert len(shown) == 2 and (shown[-1] or "").startswith(words), shown
+    assert sender.activities[-1].id is not None, "the card is edited, no second message is posted"
+    sentry.assert_not_called()
+
+
 async def test_a_due_timer_waits_while_the_tenant_is_at_its_turn_cap(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -456,7 +537,7 @@ async def test_start_runs_the_channel_listing_only_when_enabled_and_able_until_d
     enabled: bool,
     listed: bool,
 ) -> None:
-    async def team_channels(_team_id: str) -> dict[str, str]:
+    async def team_listing(_team_id: str) -> dict[str, ChannelSighting]:
         return {}
 
     teams = TeamsApp(
@@ -464,7 +545,7 @@ async def test_start_runs_the_channel_listing_only_when_enabled_and_able_until_d
         sender=FakeSender(),
         commands={},
         bot_token=bot_token,
-        team_channels=team_channels if listed else None,
+        team_listing=team_listing if listed else None,
     )
     await teams.start()
     if not (enabled and listed):

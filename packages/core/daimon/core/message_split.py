@@ -11,6 +11,11 @@ import re
 from daimon.core.outbound.mentions import peel_footer
 
 _FENCE_RE = re.compile(r"^```(\S*)\s*$")
+_EMPTY_OR_BULLET = re.compile(r"(?:[-+*·]|[0-9]+[.)])?")
+
+
+class UnbreakableTextError(ValueError):
+    """A span that must stay whole does not fit in a message."""
 
 
 def _fence_state(text: str) -> tuple[bool, str]:
@@ -39,7 +44,12 @@ def _find_split(window: str, *, word_boundary: bool = False) -> int:
 
 
 def split_fenced(
-    text: str, limit: int, *, blockquote: bool = False, word_boundary: bool = False
+    text: str,
+    limit: int,
+    *,
+    blockquote: bool = False,
+    word_boundary: bool = False,
+    keep_together: re.Pattern[str] | None = None,
 ) -> list[str]:
     """Split `text` into chunks of at most `limit` chars, repairing code fences.
 
@@ -51,14 +61,27 @@ def split_fenced(
     if (peeled := peel_footer(text)) is not None and limit - len(peeled[1] + peeled[2]) >= 16:
         body, sep, footer = peeled
         room = limit - len(sep) - len(footer)
-        chunks = _split_body(body, room, blockquote=blockquote, word_boundary=word_boundary)
+        chunks = _split_body(
+            body,
+            room,
+            blockquote=blockquote,
+            word_boundary=word_boundary,
+            keep_together=keep_together,
+        )
         chunks[-1] += sep + footer
         return chunks
-    return _split_body(text, limit, blockquote=blockquote, word_boundary=word_boundary)
+    return _split_body(
+        text, limit, blockquote=blockquote, word_boundary=word_boundary, keep_together=keep_together
+    )
 
 
 def _split_body(
-    text: str, limit: int, *, blockquote: bool = False, word_boundary: bool = False
+    text: str,
+    limit: int,
+    *,
+    blockquote: bool = False,
+    word_boundary: bool = False,
+    keep_together: re.Pattern[str] | None = None,
 ) -> list[str]:
     """Split `text` into chunks of at most `limit` chars, repairing code fences.
 
@@ -77,6 +100,18 @@ def _split_body(
         # Routine digests keep words together and reserve space for fence repair.
         budget = limit - len(reopen) - len(f"\n{quote}```") if word_boundary else limit
         cut = _find_split(remaining[:budget], word_boundary=word_boundary) or budget
+        if keep_together is not None:
+            for span in keep_together.finditer(remaining):
+                if span.start() >= cut:
+                    break
+                if span.end() > cut:
+                    if not _EMPTY_OR_BULLET.fullmatch(remaining[: span.start()].strip()):
+                        cut = span.start()
+                    elif span.end() <= budget:
+                        cut = span.end()
+                    else:
+                        raise UnbreakableTextError
+                    break
         piece = reopen + remaining[:cut]
         remaining = remaining[cut:] if word_boundary else remaining[cut:].lstrip("\n")
         is_open, lang = _fence_state(piece)

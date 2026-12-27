@@ -1,0 +1,1 @@
+- **An install without an Anthropic key stops calling Anthropic to tidy vaults.** The scheduler listed relay vaults every 10 minutes and logged an error with a 401 each time; it now skips that step when no key is set.

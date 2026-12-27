@@ -36,7 +36,7 @@
     "react-hotkeys-hook": "^5.4.0",
     "react-markdown": "^10.1.0",
     "react-pdf": "^11.1.0",
-    "react-router": "^8.5.0",
+    "react-router": "^8.5.1",
     "recharts": "^3.10.1",
     "remark-breaks": "^4.0.0",
     "remark-gfm": "^4.0.1",
@@ -60,12 +60,19 @@
     "oxlint": "^1.88.0",
     "shadcn": "^4.22.1",
     "typescript": "~6.0.3",
-    "vite": "^8.3.4",
+    "vite": "^8.3.7",
     "vitest": "^5.0.5"
   },
   "msw": {
     "workerDirectory": [
       "public"
     ]
+  },
+  "overrides": {
+    "@hono/node-server": "^2.1.6",
+    "cross-spawn": "^7.1.1",
+    "hono": "^4.13.26",
+    "minimatch": "^11.0.8",
+    "postcss-selector-parser": "^7.1.8"
   }
 }

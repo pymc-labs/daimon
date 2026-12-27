@@ -10,10 +10,10 @@
   },
   "document": "{\"caller\":{\"kind\":\"personal\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"id\":\"card-1\",\"kind\":\"card_write\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"private\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":null,\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
-    "code": "document_unreadable",
+    "code": "needs_a_card",
     "outcome": "refused",
     "retryable": false,
-    "stage": "document",
+    "stage": "approval",
     "tools_run": 0
   },
   "issuer": "daimon-examples",
@@ -30,7 +30,7 @@
   "server_name": "acme-records",
   "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiLWRFbWRPWnNnN05vSWpTSUlZdG1hdXYtZW1GbkJGR0ZHelpydVFSNmhUVSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA2NSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.CtWONH3hJo329jy5jcu69WBdXcgRVHXU3VszU_aB5X3lolMd2G0WnTk66jorQxvxIVmAfhRuTWA2gzb0lIeaBQ",
   "verify_at": 1797206401,
-  "why": "a person's own client carrying a card: it only reads",
+  "why": "a change from a person's own client to a server that lets them make none",
   "workspace": "chat:workspace-1",
   "writes": [
     "records_add",

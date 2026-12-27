@@ -77,6 +77,9 @@ class SessionTurn:
     granted: bool = False
     #: Whether the session's row, or with a grant the turn holding it, is not written yet.
     pending: bool = False
+    #: The queued turn that asked for a call its person approved, when this is the turn the
+    #: press woke (`pressed_call.pressed_turn`): the call keeps that turn's reason.
+    asked_as: FollowUpReason | None = None
 
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -798,6 +801,8 @@ async def verify(
                 )
             ) is not None:
                 reason, channel, room = running
+                if reason == "confirmed_call" and found.asked_as is not None:
+                    reason = found.asked_as
                 match reason:
                     case "watch_fired" | "watch_report":
                         matched = WatchReport(origin, reason)

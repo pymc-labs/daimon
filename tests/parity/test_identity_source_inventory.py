@@ -65,6 +65,9 @@ def test_identity_source_inventory() -> None:
             ("build_door_handler.handle_door_request", "buffer_door_reply"): 1,
             ("build_door_handler.list_for_session", "buffer_door_reply"): 1,
         },
+        "adapters/mcp/daimon/adapters/mcp/door_sender.py": {
+            ("_Session.list_tools", "buffer_door_reply"): 1
+        },
         "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
             ("buffer_door_reply", "door_token"): 1
         },
@@ -74,6 +77,7 @@ def test_identity_source_inventory() -> None:
         "adapters/scheduler/daimon/adapters/scheduler/main.py": {("run", factory): 1},
         f"{_WEB}/nodes/data_server.py": {("DataServerNode.from_settings", _KEY): 1},
         f"{_WEB}/runtime.py": {("build_runtime", factory): 1},
+        f"{_CORE}/connections/signing.py": {("signed_client", factory): 1},
         f"{_CORE}/config.py": {("McpIdentitySettings._readable_key", "load_signing_key"): 1},
         f"{_CORE}/server_skills/node.py": {("skills_node_of", _KEY): 1},
         f"{_CORE}/mcp_identity.py": {

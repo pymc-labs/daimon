@@ -9,14 +9,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from daimon.core._models import ThreadSession
 from daimon.core.errors import TurnError
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn import run as run_module
-from daimon.core.turn.agent_notices import LOST_WORKSPACE_NOTICE
+from daimon.core.turn.agent_notices import GITHUB_KEY_RESTART_NOTICE, LOST_WORKSPACE_NOTICE
 from daimon.core.turn.driver import SEND_ATTEMPTED
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import McpServerFailure, TurnState
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_tenant, make_thread_session
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _DROPPED = McpServerFailure(
@@ -80,6 +82,108 @@ async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
     )
     assert again == "still there?", "a notice is told once"
     assert again_reseed is reseed, "and the reseed is untouched"
+
+
+async def test_an_unsent_restart_turn_leaves_the_restart_notice_for_the_next_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A turn that failed before its message was sent told the agent nothing."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        old = await make_thread_session(db, tenant=tenant, thread_id="T")
+        new = await make_thread_session(db, tenant=tenant, thread_id="T")
+        await db.execute(
+            update(ThreadSession)
+            .where(ThreadSession.id == old.id)
+            .values(github_key_restart_notice=True)
+        )
+        await db.execute(
+            update(ThreadSession).where(ThreadSession.id == new.id).values(predecessor_id=old.id)
+        )
+        await record_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="T",
+            agent_id="agt",
+            texts=["dropped"],
+        )
+    deps: Any = SimpleNamespace(sessionmaker=db_session_factory)
+
+    async def reseed() -> str:
+        return "again"
+
+    async def take(continuity: ContinuityOutcome, mapping_id: uuid.UUID) -> tuple[str, list[str]]:
+        prepared: Any = SimpleNamespace(
+            admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+            continuity=continuity,
+            mapping_id=mapping_id,
+        )
+        message, _, taken = await run_module._with_agent_notices(  # pyright: ignore[reportPrivateUsage]
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="T",
+            user_message="hi",
+            reseed_user_message=reseed,
+            now=datetime.now(UTC),
+        )
+        return message, taken
+
+    def untold(taken: list[str], *, sent: bool) -> list[str]:
+        return run_module._untold_notices(  # pyright: ignore[reportPrivateUsage]
+            taken, omitted_summary=False, crossings=(), sent=sent, succeeded=int(sent)
+        )
+
+    message, taken = await take(ContinuityOutcome(state="replaced"), new.id)
+    assert GITHUB_KEY_RESTART_NOTICE in message
+    assert untold(taken, sent=True) == [], "a sent message told both"
+    unsent = untold(taken, sent=False)
+    assert unsent == ["dropped", GITHUB_KEY_RESTART_NOTICE]
+    await run_module._queue_agent_notices(  # pyright: ignore[reportPrivateUsage]
+        deps, unsent, tenant_id=tenant.id, platform="discord", thread_id="T", agent_id="agt"
+    )
+    # The replacement is the thread's session by then, so only the queue can tell it.
+    message, _ = await take(CONTINUED, new.id)
+    assert message.count(GITHUB_KEY_RESTART_NOTICE) == 1 and "dropped" in message
+
+
+async def test_an_omitted_summary_notice_uses_loss_controls_until_sent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="T",
+            agent_id="agt",
+            texts=[run_module.OMITTED_SUMMARY_NOTICE],
+        )
+    prepared = SimpleNamespace(
+        admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+        continuity=ContinuityOutcome(),
+        mapping_id=None,
+    )
+
+    async def reseed() -> str:
+        return "<turn_controls>\n{}\n</turn_controls>\nAgain"
+
+    message, recovery, taken = await run_module._with_agent_notices(  # pyright: ignore[reportPrivateUsage]
+        SimpleNamespace(sessionmaker=db_session_factory),  # pyright: ignore[reportArgumentType]
+        prepared,  # pyright: ignore[reportArgumentType]
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="T",
+        user_message="<turn_controls>\n{}\n</turn_controls>\nHi",
+        reseed_user_message=reseed,
+        now=datetime.now(UTC),
+    )
+    assert '"hand-off summary"' in message and '"hand-off summary"' in await recovery()
+    assert message.count("<turn_controls>") == 1
+    assert taken == [run_module.OMITTED_SUMMARY_NOTICE]
 
 
 async def test_a_dm_watch_report_reaches_the_dms_next_turn_quoted(

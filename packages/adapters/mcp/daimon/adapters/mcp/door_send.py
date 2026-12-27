@@ -15,11 +15,18 @@ from daimon.adapters.mcp.door_write_transport import (
     WriteUnconfirmed,
     exchange_write,
 )
+from daimon.core.company_data_calls import note, server_time
 from daimon.core.config import Settings
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_execution import Sessions, require_write_dispatch
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_send import WRITE_NOT_SENT, claim_write, refuse_write, settle_write
+from daimon.core.door_send import (
+    WRITE_NOT_SENT,
+    claim_write,
+    may_send_write,
+    refuse_write,
+    settle_write,
+)
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
@@ -39,8 +46,36 @@ def _error(text: str) -> dict[str, JsonValue]:
     return {"isError": True, "content": [{"type": "text", "text": text}]}
 
 
+def _note_end(resolution: Success | WriteResolution) -> None:
+    match resolution:
+        case Success():
+            note("answered")
+        case WriteResolution.REFUSED:
+            note("tool_error", resolution.value)
+        case WriteResolution.SUPPRESSED:
+            note("failed", resolution.value)
+        case _:
+            note("unknown", resolution.value)
+
+
 def _json(value: str | int) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def approved_body(request_id: str | int, tool: str, ordered: str, audience: str) -> bytes:
+    return (
+        '{"jsonrpc":"2.0","id":'
+        + _json(request_id)
+        + ',"method":"tools/call","params":{"name":'
+        + _json(tool)
+        + ',"arguments":'
+        + ordered
+        + ',"_meta":{"daimon/audience":'
+        + _json(audience)
+        + ',"daimon/arguments":'
+        + _json(ordered)
+        + "}}}"
+    ).encode()
 
 
 async def send_approved_write(
@@ -57,8 +92,9 @@ async def send_approved_write(
     tool: str,
     utc_now: Callable[[], datetime],
     deadline: float,
+    on_refusal: Callable[[], None] = lambda: None,
 ) -> dict[str, JsonValue]:
-    if credential.session_kind != "room" or credential.hold is not None:
+    if not may_send_write(credential):
         return _error(refuse_write("ineligible_session").title)
     engine = sessions.kw.get("bind")
     if not isinstance(engine, AsyncEngine) or raw_body is None:
@@ -111,31 +147,20 @@ async def send_approved_write(
             raise ReservedAudience("missing write audience")
         # Paste the approved argument object as JSON, preserving the bytes shown
         # on the card. Only the envelope and audience are encoded here.
-        body = (
-            '{"jsonrpc":"2.0","id":'
-            + _json(call.request_id)
-            + ',"method":"tools/call","params":{"name":'
-            + _json(claim.row.tool)
-            + ',"arguments":'
-            + claim.arguments.ordered
-            + ',"_meta":{"daimon/audience":'
-            + _json(audience)
-            + ',"daimon/arguments":'
-            + _json(claim.arguments.ordered)
-            + "}}}"
-        ).encode()
-        status, content_type, session_id, payload = await exchange_write(
-            engine=engine,
-            claim=claim.row,
-            server=claim.server,
-            token=token,
-            protocol=PROTOCOL_VERSION,
-            body=body,
-            dispatch_deadline=claim.dispatch_deadline,
-            request_deadline=deadline,
-            consume=consume,
-            before_send=before_send,
-        )
+        body = approved_body(call.request_id, claim.row.tool, claim.arguments.ordered, audience)
+        with server_time():
+            status, content_type, session_id, payload = await exchange_write(
+                engine=engine,
+                claim=claim.row,
+                server=claim.server,
+                token=token,
+                protocol=PROTOCOL_VERSION,
+                body=body,
+                dispatch_deadline=claim.dispatch_deadline,
+                request_deadline=deadline,
+                consume=consume,
+                before_send=before_send,
+            )
         resolution, answer = classify_write_response(
             request_id=call.request_id,
             status_code=status,
@@ -149,17 +174,21 @@ async def send_approved_write(
         resolution = WriteResolution.LOST
     except asyncio.CancelledError:
         resolution = WriteResolution.LOST if spent else WriteResolution.SUPPRESSED
+        _note_end(resolution)
         await settle_write(sessions, claim.row, resolution)
         raise
     except Exception as error:
         log.warning("door.write_exchange_failed", error_type=type(error).__name__)
         resolution = WriteResolution.LOST if spent else WriteResolution.SUPPRESSED
+    _note_end(resolution)
     await settle_write(sessions, claim.row, resolution)
+    if resolution is WriteResolution.REFUSED:
+        on_refusal()
 
     if isinstance(answer, dict):
         return answer
     if resolution is WriteResolution.LOST:
-        return _error(_UNKNOWN)
+        return _error(f"{_UNKNOWN}\n{answer}" if answer else _UNKNOWN)
     if resolution is WriteResolution.REFUSED:
         return _error(f"{_RECEIVER_REFUSED}\n{answer}" if answer else _RECEIVER_REFUSED)
     return _error(WRITE_NOT_SENT)

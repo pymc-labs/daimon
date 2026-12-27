@@ -5,7 +5,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,18 +12,12 @@ import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web import integrations as integrations_module
-from daimon.core import integration_views
 from daimon.core.config import Settings
-from daimon.core.credential_requests import mint_request_token
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import credential_requests, security_audit, tenants
-from daimon.core.stores import mcp_oauth_flows as flows_store
+from daimon.core.stores import security_audit
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import get_mcp_token
-from daimon.testing.factories import make_account
 from daimon.testing.turn_router import build_turn_router
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,9 +34,6 @@ from .conftest import PUBLIC_URL, WebClientFactory, web_settings
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _SECRET = "test-jwt-secret-at-least-32-chars-long!!"
-_URL = "https://mcp.example.com/sse"
-_KEYED_URL = f"{_URL}?key=hunter2"
-_SHARED = b"shared-token-value"
 _AGENT = "ag_docs"
 
 
@@ -63,13 +53,7 @@ class Rig:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         self.factory, self.tmp_path, self.web_client = factory, tmp_path, web_client
-        self.agents: list[BetaManagedAgentsAgent] = [
-            ma_agent(
-                id=_AGENT,
-                name="Docs",
-                mcp_servers=[{"type": "url", "name": "docs", "url": _KEYED_URL}],
-            )
-        ]
+        self.agents: list[BetaManagedAgentsAgent] = [ma_agent(id=_AGENT, name="Docs")]
 
         async def listed(runtime: Any, tenant_id: uuid.UUID) -> list[BetaManagedAgentsAgent]:
             return self.agents
@@ -118,8 +102,6 @@ def rig(
 _ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("GET", "/api/integrations/workspaces", None),
     ("GET", "/api/integrations/github", None),
-    ("GET", "/api/integrations/mcp", None),
-    ("GET", "/api/integrations/mcp/expiry", None),
     ("GET", "/api/integrations/tokens", None),
     ("POST", "/api/integrations/tokens", {"scopes": ["tenant:read"]}),
     ("DELETE", f"/api/integrations/tokens/{uuid.uuid4()}", None),
@@ -170,88 +152,6 @@ async def test_github_lists_nothing_before_it_is_connected(rig: Rig) -> None:
         "requests": [],
         "trouble": [],
     }
-
-
-async def _sign_in(rig: Rig, ws: Workspace, *, agent: uuid.UUID) -> None:
-    async with rig.factory.begin() as db:
-        account = await make_account(db, tenant=await _tenant(db, ws))
-        now = datetime.now(UTC)
-        request = await credential_requests.create_credential_request(
-            db,
-            token=mint_request_token(),
-            kind="mcp_oauth",
-            tenant_id=ws.tenant_id,
-            agent_id=agent,
-            account_id=account.id,
-            target="docs",
-            mcp_server_url=_KEYED_URL,
-            requester_platform_user_id="r",
-            channel_id="c",
-            expires_at=now + timedelta(minutes=30),
-            idempotency_key=uuid.uuid4(),
-            target_ma_agent_id=_AGENT,
-            target_name="Docs",
-            requested_work=None,
-        )
-        state = uuid.uuid4().hex
-        await flows_store.create_flow(
-            db,
-            state=state,
-            request_token=request.token,
-            tenant_id=ws.tenant_id,
-            account_id=account.id,
-            agent_id=agent,
-            server_name="docs",
-            mcp_server_url=_KEYED_URL,
-            redirect_uri="https://x.example.com/cb",
-            code_verifier="v",
-            expires_at=now + timedelta(hours=1),
-        )
-        await flows_store.mark_flow_completed(db, state=state, now=now)
-
-
-async def _tenant(db: AsyncSession, ws: Workspace) -> Any:
-    return await tenants.get_tenant(db, ws.tenant_id)
-
-
-async def test_the_catalogue_shows_agents_and_sign_ins_but_no_credential(rig: Rig) -> None:
-    async with rig.open() as (client, ws):
-        agent = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=_AGENT)
-        async with rig.factory.begin() as db:
-            await upsert_credential(
-                db,
-                tenant_id=ws.tenant_id,
-                agent_id=agent,
-                mcp_server_url=_KEYED_URL,
-                encrypted_token=_SHARED,
-            )
-        await _sign_in(rig, ws, agent=agent)
-        res = await client.get("/api/integrations/mcp")
-    assert res.status_code == 200, res.text
-    (server,) = res.json()["servers"]
-    assert server["name"] == "docs"
-    assert server["url"] == _URL, "the query, which can carry a key, is dropped"
-    assert server["signed_in"] == 1
-    assert [(a["name"], a["shared"], a["signed_in"]) for a in server["agents"]] == [
-        ("Docs", True, 1)
-    ]
-    for secret in ("hunter2", _SHARED.decode(), "key="):
-        assert secret not in res.text
-
-
-async def test_expiry_needs_the_provider(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
-    async with rig.open() as (client, _):
-        seen: dict[str, Any] = {}
-
-        async def check(client_: Any, db: Any, **kwargs: Any) -> tuple[list[Any], bool]:
-            seen.update(kwargs)
-            return [], True
-
-        monkeypatch.setattr(integration_views, "check_mcp_expiry", check)
-        res = await client.get("/api/integrations/mcp/expiry")
-    assert res.status_code == 200, res.text
-    assert res.json() == {"complete": True, "servers": []}
-    assert seen["server_urls"] == {_KEYED_URL}
 
 
 async def test_an_owner_mints_a_token_once_and_the_list_never_holds_it(rig: Rig) -> None:

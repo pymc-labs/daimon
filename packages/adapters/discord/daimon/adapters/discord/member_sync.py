@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING
 import structlog
 from daimon.adapters.discord._guild_identity import tenant_of as tenant_of
 from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.core.connections import requests as connection_requests
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
+from daimon.core.stores.file_grants import end_for_member, end_for_tenant
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -88,6 +90,12 @@ class MemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
+                await connection_requests.forget_left(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    user_ids=[user for user, state in late.items() if state is None],
+                )
 
     async def _replace(self, guild: discord.Guild, tenant_id: uuid.UUID) -> bool:
         """Whether the server is installed, and so its list written."""
@@ -104,6 +112,9 @@ class MemberSync:
                 members=members,
                 workspace_name=guild.name,
                 now=self._clock(),
+            )
+            await connection_requests.forget_absent(
+                session, tenant_id=tenant_id, platform="discord", present=members.keys()
             )
         log.info("discord.members.reloaded", guild_id=str(guild.id), members=len(members))
         return True
@@ -144,12 +155,18 @@ class MemberSync:
             )
 
     async def left(self, guild_id: int, user_id: int) -> None:
-        """A member left, was kicked or banned."""
+        """A member left, was kicked or banned: the connection shares made to them and their
+        open connection requests go too."""
         tenant_id = tenant_of(guild_id)
         self._changes.note(tenant_id, str(user_id), None)
         async with self._sessionmaker.begin() as session:
+            # Accounts before the member list, the order a person's own request locks them in.
+            await end_for_member(session, tenant_id=tenant_id, platform_user_id=str(user_id))
             await members_store.delete_member(
-                session, tenant_id=tenant_id, platform_user_id=str(user_id)
+                session, tenant_id=tenant_id, platform_user_id=str(user_id), now=self._clock()
+            )
+            await connection_requests.forget_left(
+                session, tenant_id=tenant_id, platform="discord", user_ids=[str(user_id)]
             )
 
     async def admins_changed(self, guild: discord.Guild, members: Iterable[discord.Member]) -> None:
@@ -166,6 +183,8 @@ class MemberSync:
             )
 
     async def removed(self, guild_id: int) -> None:
-        """The bot left the server: forget its list."""
+        """The bot left the server: forget its list and close its file permissions."""
+        tenant_id = tenant_of(guild_id)
         async with self._sessionmaker.begin() as session:
-            await members_store.clear_members(session, tenant_id=tenant_of(guild_id))
+            await end_for_tenant(session, tenant_id=tenant_id)
+            await members_store.clear_members(session, tenant_id=tenant_id)

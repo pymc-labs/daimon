@@ -1,0 +1,19 @@
+{
+  "description": [
+    "See what became of a change (Notion, Toggl, Dub, HubSpot, LinkedIn, Google Drive,",
+    "Google Calendar, Google Tasks, Google files): waiting, done, not done, or not known.",
+    "It changes nothing."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "request": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "request"
+    ],
+    "type": "object"
+  }
+}

@@ -64,8 +64,6 @@ def test_key_replace_and_remove_need_admin_on_shared_agent() -> None:
     for operation in (
         "key_replace",
         "key_remove",
-        "mcp_replace",
-        "mcp_remove",
         "repo_bind",
         "skill_repo_connect",
     ):
@@ -189,9 +187,9 @@ _OWNED = TargetFacts(is_daimon_managed=False, is_reachable_in_tenant=False, owne
 
 @pytest.mark.parametrize(
     "operation",
-    ["agent_spec_edit", "skill_add", "skill_remove", "mcp_connect", "mcp_replace", "mcp_remove"],
+    ["agent_spec_edit", "skill_add", "skill_remove"],
 )
-def test_the_owner_may_change_its_agents_spec_and_connections(operation: OperationKind) -> None:
+def test_the_owner_may_change_its_agents_spec(operation: OperationKind) -> None:
     assert decide_operation(operation, is_admin=False, target=_OWNED) == "allow"
     unowned = _OWNED.model_copy(update={"owned_by_caller": False})
     assert decide_operation(operation, is_admin=False, target=unowned) == "needs_admin"
@@ -219,12 +217,10 @@ def test_the_owner_may_not_use_the_retired_pasted_token_repo_forms(
 def test_ownership_never_unlocks_a_defaults_managed_agent() -> None:
     managed = _OWNED.model_copy(update={"is_daimon_managed": True})
     assert decide_operation("agent_spec_edit", is_admin=False, target=managed) == "managed_agent"
-    assert decide_operation("mcp_connect", is_admin=False, target=managed) == "managed_agent"
 
 
 def test_a_member_s_change_to_an_unmanaged_agent_reads_its_owner() -> None:
     assert needs_reachability_read("agent_spec_edit", is_admin=False, is_daimon_managed=False)
-    assert needs_reachability_read("mcp_connect", is_admin=False, is_daimon_managed=False)
     assert needs_reachability_read("github_connect", is_admin=False, is_daimon_managed=False)
     assert not needs_reachability_read("repo_bind", is_admin=False, is_daimon_managed=False)
     assert not needs_reachability_read("key_add", is_admin=False, is_daimon_managed=False)

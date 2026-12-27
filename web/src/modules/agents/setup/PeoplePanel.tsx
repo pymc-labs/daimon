@@ -7,14 +7,20 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useConfirm } from "@/lib/confirm"
 import { useMe } from "@/lib/hooks"
+import { AgentShares } from "@/modules/integrations/AgentShares"
 import { Section, type Props } from "../inspector/parts"
 import type { PersonRef } from "../types"
 import { useOwnerOptions, useSetOwners } from "./api"
 
 const NONE = "none"
 
-/** Who owns the agent. Everyone reads it; an admin changes it. */
-export function PeoplePanel({ agent }: Props) {
+/** Who owns the agent, and who else may use it. */
+export function PeoplePanel(p: Props) {
+  return <><Owners {...p} /><AgentShares id={p.agent.id} ro={p.ro} /></>
+}
+
+/** Everyone reads the owners; an admin changes them. */
+function Owners({ agent }: Props) {
   const { data: me } = useMe()
   const admin = me?.role === "owner" || me?.role === "admin"
   if (!admin) {

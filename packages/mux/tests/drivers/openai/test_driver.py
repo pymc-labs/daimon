@@ -75,18 +75,23 @@ def test_profiles_admission_default_and_private_ports(driver: OpenAIDriver) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["empty_input", "page_limit"])
-async def test_caller_validation_is_invalid_request_before_provider_io(
-    driver: OpenAIDriver, transport: FakeTransport, case: str
+async def test_empty_input_is_invalid_request_before_provider_io(
+    driver: OpenAIDriver, transport: FakeTransport
 ) -> None:
     with pytest.raises(ProviderError) as error:
-        if case == "empty_input":
-            await driver.events.send(SCOPE, REF, (), key="empty")
-        else:
-            await driver.agents.list(SCOPE, filters=AgentFilter(), page=PageRequest(limit=101))
+        await driver.events.send(SCOPE, REF, (), key="empty")
     assert error.value.category == "invalid_request"
-    assert error.value.native_code == case
+    assert error.value.native_code == "empty_input"
     assert not transport.calls
+
+
+@pytest.mark.asyncio
+async def test_agents_list_caps_the_provider_page_size(
+    driver: OpenAIDriver, transport: FakeTransport
+) -> None:
+    transport.responses["GET", "/agents"] = page()
+    await driver.agents.list(SCOPE, filters=AgentFilter(), page=PageRequest(limit=101))
+    assert transport.calls == [("GET", "/agents", None, {"limit": 100})]
 
 
 @pytest.mark.parametrize(

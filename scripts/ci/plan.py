@@ -38,7 +38,19 @@ FILES: dict[str, str] = {
     ".pre-commit-config.yaml": "tooling",
     "azure.yaml": "repo",
     "Makefile": "repo",
+    # The conventions tests check that each message names a section of these.
+    "AGENTS.md": "repo",
+    "CONTRIBUTING.md": "repo",
     "scripts/setup-test-db.sh": "repo",
+    "scripts/lint_anti_patterns.sh": "repo",
+    "scripts/check_test_patches.py": "repo",
+    "scripts/never_patch.txt": "repo",
+    "scripts/ci/tests_ran.py": "repo",
+    "scripts/ci/tests_changed.py": "repo",
+    "scripts/check_probe_line.py": "repo",
+    "scripts/ci/rules_check.py": "repo",
+    "scripts/nightly_probes.py": "repo",
+    "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
@@ -87,6 +99,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/simulated/", "simulated"),
     ("tests/", "tests"),
     ("qa/", "tests"),
+    # Live probes: no CI job runs them; their contract is a repo test.
+    ("probes/", "repo"),
     ("packages/mux/", "mux"),
     ("packages/door/daimon_door/", "door-runtime"),
     ("packages/door/", "door"),
@@ -115,7 +129,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("apps/eval-sandbox/", "eval-sandbox"),
     ("apps/notebook-host/", "notebook-host"),
     ("apps/report-host/", "report-host"),
-    ("scripts/check_report_host_lock.py", "report-host"),
+    ("scripts/check_report_host_lock.py", "host-lock-check"),
+    ("scripts/check_notebook_host_image.py", "notebook-host"),
     # The Discord card tests replay this model.
     ("formal/", "formal"),
 )
@@ -200,10 +215,17 @@ SUITES: dict[str, tuple[str, ...]] = {
     # Core's tests and daimon.testing import both hosts.
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
+    "host-lock-check": (
+        *DAIMON,
+        "notebook-host",
+        "report-host",
+        "image-notebook-host",
+        "image-report-host",
+    ),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
     "door": _DOOR,
     # Core settings import the receiver package when the image starts.
-    "door-runtime": (*_DOOR, "image-daimon"),
+    "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
@@ -222,7 +244,7 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 _CORE = (
     "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
     " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
-    " tests/test_*.py tests/performance tests/write_workflows"
+    " tests/test_*.py tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
 #: the legs of its selected suites, so an unselected leg never starts. Add a shard here.
@@ -308,6 +330,7 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "eval-sandbox-runtime": ("daimon", "workers:all"),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
+    "host-lock-check": ("notebook", "report"),
     "harness": ("harness",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")

@@ -1,5 +1,5 @@
 import pytest
-from daimon.core.mcp_server_url import same_receiver_endpoint, valid_door_url
+from daimon.core.mcp_server_url import same_mcp_url, same_receiver_endpoint, valid_door_url
 
 _MCP = "https://example.com/mcp"
 _IDN = "https://xn--bcher-kva.example/mcp"
@@ -58,3 +58,16 @@ def test_receiver_comparison_distinguishes_destinations(
     left: str, right: str, expected: bool
 ) -> None:
     assert same_receiver_endpoint(left, right) is expected
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        ("https://MCP.Example.com:443/mcp/", "https://mcp.example.com/mcp", True),
+        ("http://mcp.example.com:80/mcp#frag", "http://mcp.example.com/mcp", True),
+        ("https://mcp.example.com:8443/mcp", "https://mcp.example.com/mcp", False),
+        ("https://mcp.example.com/MCP", "https://mcp.example.com/mcp", False),
+    ],
+)
+def test_one_canonical_url_form(left: str, right: str, same: bool) -> None:
+    assert same_mcp_url(left, right) is same

@@ -1,0 +1,39 @@
+{
+  "initialize content type": "text/event-stream",
+  "initialize status": 200,
+  "initialized status": 202,
+  "list result keys": [
+    "tools"
+  ],
+  "protocol version": "2025-06-18",
+  "read tool needs": [
+    "repoName"
+  ],
+  "server capabilities": [
+    "logging",
+    "prompts",
+    "resources",
+    "tools"
+  ],
+  "server info keys": [
+    "name",
+    "version"
+  ],
+  "session id sent": false,
+  "tool has annotations": false,
+  "tool keys": [
+    "_meta",
+    "description",
+    "inputSchema",
+    "name",
+    "outputSchema",
+    "title"
+  ],
+  "tool result is an error": false,
+  "tool result keys": [
+    "_meta",
+    "content",
+    "isError",
+    "structuredContent"
+  ]
+}

@@ -212,22 +212,6 @@ async def put_sim(
     )  # fmt: skip
 
 
-async def list_sims(
-    session: AsyncSession, *, tenant_id: uuid.UUID, case_sha256: str
-) -> list[Document]:
-    """A case revision's cached answers, to export with the case (`world.sim_cache`)."""
-    rows = await session.scalars(
-        select(EvalSimCache.document)
-        .where(
-            EvalSimCache.tenant_id == tenant_id,
-            EvalSimCache.case_sha256 == case_sha256,
-            ~EvalSimCache.key.startswith(VERDICT_PREFIX),
-        )
-        .order_by(EvalSimCache.created_at, EvalSimCache.key)
-    )
-    return list(rows)
-
-
 async def first_listings(
     session: AsyncSession, *, run_id: uuid.UUID, removed: Collection[tuple[str, str]] = ()
 ) -> dict[str, Document]:

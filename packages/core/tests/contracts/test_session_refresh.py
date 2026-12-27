@@ -481,9 +481,12 @@ async def test_output_tarball_round_trips_into_a_new_session(
         "the tarball written to /mnt/session/outputs/ must be indexed by files.list"
     )
 
-    downloaded = await (
-        await anthropic_client.beta.files.download(written.id, betas=[_MA_BETA])
-    ).read()
+    try:
+        downloaded = await (
+            await anthropic_client.beta.files.download(written.id, betas=[_MA_BETA])
+        ).read()
+    finally:
+        await anthropic_client.beta.files.delete(written.id, betas=[_MA_BETA])
     reuploaded = await anthropic_client.beta.files.upload(
         file=("daimon-handoff.tar.gz", io.BytesIO(downloaded), "application/gzip")
     )

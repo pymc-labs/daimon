@@ -8,6 +8,8 @@ it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 
 from mux.contracts.extensions import ExtensionRef
@@ -29,6 +31,9 @@ OPT_IN_MODELS: Final = (
     "gemini-4-hydrogen",
     "gemini-4-neon",
 )
+#: Opt-in models Google retired, each with the model it now answers with. An agent or
+#: thread already on one keeps running; it is not offered, and its name picks the other.
+RETIRED_MODELS: Final[Mapping[str, str]] = MappingProxyType({"gemini-4-argon": "gemini-4-carbon"})
 
 # A model interaction's thinking level (agent interactions take none); names match.
 _EFFORT: dict[Effort, str] = {"low": "low", "medium": "medium", "high": "high"}
@@ -40,6 +45,9 @@ INLINE_REUSE = Profile(
     carries_caller_resources=True,
     schema_version="1",
     accounting_mode=AccountingMode.NATIVE_TOTALS,
+    # Google bills Gemini 4 cache writes from 2027-01-12, but an interaction's usage
+    # has no count of them (google-genai 3.12.0 `Usage`).
+    meters_cache_writes=False,
     sdk_pin="google-genai>=2.7.0,<3",
     core=False,
     effort_map=_EFFORT,

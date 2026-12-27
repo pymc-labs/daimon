@@ -138,7 +138,8 @@ If the account you confirm differs from the current account when the server rece
 The preview explains connected-server deletion when it applies. After deletion,
 **Signed out** confirms that your account was deleted from this workspace. If
 connected-server requests were saved, the receipt says they were saved and
-confirms local deletion.
+confirms local deletion. The page also says what Daimon is still deleting from
+Anthropic. The response lists the same lines in `warnings`.
 
 A successful deletion response includes `receiver_cleanup_queued`. It is true
 when the deletion has saved requests, including requests preserved earlier.
@@ -197,7 +198,8 @@ On an agent's canvas, its owners and admins also see:
   channel's memory.
 - **People**: owners and co-owners. Admins change them.
 - **Tools**: admins set the agent's own tool rules, including for Daimon's own
-  tools and for routines. They need tool safety and `agent_rules` on. A
+  tools and for routines. They need tool safety and `agent_rules` on, except
+  for a connection's tools, whose rules always count. A
   channel's rules are in that channel's settings.
 - **Google Workspace**: the identity an operator bound to the agent, read-only.
 

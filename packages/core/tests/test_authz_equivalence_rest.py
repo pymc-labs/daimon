@@ -86,7 +86,7 @@ def _old_delivery_refusal(
 
 
 _OLD_SPEC: frozenset[str] = frozenset({"agent_spec_edit", "skill_add", "skill_remove"})
-_OLD_POSTED_TOKEN: frozenset[str] = frozenset({"key_add", "keys_import", "mcp_connect"})
+_OLD_POSTED_TOKEN: frozenset[str] = frozenset({"key_add", "keys_import"})
 _NEW_ADMIN_ONLY: frozenset[str] = frozenset({"github_connect", "github_grant"})
 
 
@@ -208,8 +208,6 @@ def test_every_operation_kind_is_in_one_old_family() -> None:
     attachment = {
         "key_replace",
         "key_remove",
-        "mcp_replace",
-        "mcp_remove",
         "repo_bind",
         "skill_repo_connect",
     }

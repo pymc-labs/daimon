@@ -40,6 +40,7 @@ from daimon.core.continuity.messages import (
     render_wake_target_changed,
 )
 from daimon.core.errors import DaimonError
+from daimon.core.session_compat import work_may_enter
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
 from daimon.core.stores.domain import (
@@ -204,6 +205,19 @@ class ContinuationDecision(BaseModel):
     seed_user_message: str | None = None
 
 
+#: What the agent is asked instead of queued words that may not enter the room, and the
+#: loss its turn controls name.
+HANDOFF_WORK_LEFT_OUT: Final = (
+    "Ask the person what they wanted to continue; earlier details were left out."
+)
+HANDOFF_WORK_LOSS: Final = "earlier hand-off details"
+
+
+def handoff_work_may_cross(row: TaskContinuationRow, *, destination: str | None) -> bool:
+    """Whether queued hand-off words belong to the Space of the room they would enter."""
+    return row.reason != "task_handoff" or work_may_enter(row.source_space_binding, destination)
+
+
 #: A watch's wake: `watch_fired` reports in its bound thread; `watch_report` in the
 #: owner's DM or a new thread, and is never listed by the thread wake path.
 WATCH_REASONS: tuple[ContinuationReason, ...] = ("watch_fired", "watch_report")
@@ -300,7 +314,7 @@ async def load_asking_agent_id(
 
 
 def build_input_continuation(
-    row: CredentialRequestRow, *, platform: ChatPlatform
+    row: CredentialRequestRow, *, platform: ChatPlatform | Literal["web"]
 ) -> ContinuationRequest | None:
     """The continuation a consumed private-input request owes, or None.
 
@@ -372,8 +386,9 @@ async def record_input_continuation(
     session: AsyncSession,
     row: CredentialRequestRow,
     *,
-    platform: ChatPlatform,
+    platform: ChatPlatform | Literal["web"],
     carries_work: bool = True,
+    available_at: datetime | None = None,
 ) -> bool:
     """Queue the turn a spent private-input request owes, in the caller's transaction.
 
@@ -382,6 +397,8 @@ async def record_input_continuation(
     the row can address no continuation (`build_input_continuation` is None).
     `carries_work=False` records the row for the trail alone: a partial write
     must not resume work, and `decide_continuation` skips a row with no work.
+    `available_at` lets the wake poller start it, for a caller that may be in another
+    process than the conversation.
     """
     request = build_input_continuation(row, platform=platform)
     if request is None:
@@ -400,6 +417,7 @@ async def record_input_continuation(
         attended=request.attended,
         idempotency_key=request.idempotency_key,
         requested_work=request.requested_work if carries_work else None,
+        available_at=available_at,
     )
     return True
 
@@ -589,11 +607,11 @@ async def decide_continuation(
     return ContinuationDecision(action="dispatch", seed_user_message=request.requested_work)
 
 
+def reason_attended(reason: ContinuationReason) -> bool:
+    """Whether a person can be there for a turn queued for `reason`."""
+    return reason not in ("timer", "watch_fired", "watch_report", "job_finished")
+
+
 def continuation_attended(row: TaskContinuationRow) -> bool:
     """Retain trusted initiation across handoffs; a wake never grants attendance."""
-    return row.attended and row.reason not in (
-        "timer",
-        "watch_fired",
-        "watch_report",
-        "job_finished",
-    )
+    return row.attended and reason_attended(row.reason)

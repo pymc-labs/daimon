@@ -57,6 +57,10 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("coding_key_claims", "agent_id"),
         ("coding_key_claims", "ma_agent_id"),
         ("compute_sessions", "agent_id"),
+        ("connection_consents", "agent_id"),
+        ("connection_moves", "agent_id"),
+        ("connection_run_asks", "agent_id"),
+        ("connection_shares", "agent_id"),
         ("connector_tokens", "agent_id"),
         ("context_provider_bindings", "agent_id"),
         ("credential_requests", "agent_id"),
@@ -118,12 +122,14 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 
 KEPT: Final[dict[tuple[str, str], str]] = {
     ("write_proofs", "agent_id"): "the agent that presented the original signed decision",
-    ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
     ("agent_chat_conversation", "agent_revision"): (
         "what a conversation started on; a continue after the move answers that it changed"
     ),
     ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
-    ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
+    ("door_offers", "agent_id"): "lives 30 minutes; the new agent asks the server again",
+    ("file_grants", "agent_id"): "the person allowed the old agent; the new one asks again",
+    ("company_data_calls", "agent_id"): "history",
+    ("company_data_changes", "agent_id"): "a change that waits is refused; ask again",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
@@ -174,6 +180,7 @@ _NOT_ID_COLUMNS: Final = frozenset(
         ("usage_reconcile_progress", "agent_chat_grant"),
         ("usage_reconcile_progress", "agent_chat_channel"),
         ("usage_reconcile_progress", "agent_chat_account_id"),
+        ("usage_reconcile_progress", "agent_chat_company_data_read_at"),
     }
 )
 

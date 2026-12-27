@@ -67,7 +67,7 @@ from daimon.core.turn.approvals import (
     channel_for_tool_rules,
     unattended_decider,
 )
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -77,6 +77,7 @@ from daimon.core.turn.unattended_capabilities import (
     capability_posture,
     constrain_capabilities,
     protected_tools,
+    session_reads_windows,
 )
 from mux.contracts.ids import Scope
 from mux.contracts.resources import AgentSpec
@@ -148,10 +149,6 @@ def without_builtins(spec: AgentSpec) -> AgentSpec:
     return spec.model_copy(update={"tools": tuple(t for t in spec.tools if t.kind != "builtin")})
 
 
-#: Why a provider whose shell is always on can't run unattended without a built-ins grant.
-SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
-
-
 def shell_always_on(profile_id: str) -> bool:
     """A provider whose hosted shell runs whatever the agent lists (OpenAI).
 
@@ -165,7 +162,7 @@ def shell_always_on(profile_id: str) -> bool:
 
 
 def runs_scope_timers(profile_id: str) -> bool:
-    """Whether a DM or channel timer can fire on `profile_id`: any provider whose shell can be
+    """Whether a timer can fire on `profile_id`: any provider whose shell can be
     left out of a turn nobody waits on (Managed Agents, Gemini, a self-hosted harness)."""
     return not shell_always_on(profile_id)
 
@@ -208,7 +205,10 @@ def require_native_unattended_capabilities(
         )
         for tool in spec.tools or ()
     ):
-        raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            detail="Automatic sandbox or custom tools cannot run without someone watching.",
+        )
     if profile.undeclared_model_options(spec.model.options) or (
         not gated
         and (
@@ -234,7 +234,7 @@ async def refuse_ungated_confirmation(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(
         allow=False,
         deny_message=(
-            f"Refused {call.key}: this model provider cannot refresh the conversation's "
+            f"Refused {call.label}: this model provider cannot refresh the conversation's "
             "tool safety "
             "gate before unattended confirmations. The tool call did not run."
         ),
@@ -301,6 +301,7 @@ async def gate_session_snapshot(
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
     step_tools: StepTools | None = None,
+    reads_windows: bool = False,
 ) -> None:
     """Make `session`'s gated calls pause under `policy`, before anything is sent.
 
@@ -317,6 +318,7 @@ async def gate_session_snapshot(
     ungated session. An `entry_point` of None gets no built-ins and no skills.
     A role-gated agent is refused unless `principal_check` confirms the runs-as
     owner still holds its roles; without one (the CLI, a transfer) it is refused.
+    `reads_windows` lets a routine's run read a room's whole window (`session_reads_windows`).
     """
     # Attended turns are admitted and reauthorized by the turn driver. Of the
     # unattended entry points, only MCP chat has proved a principal.
@@ -350,6 +352,7 @@ async def gate_session_snapshot(
         allow_skills=allowed.allow_skills,
         tool_allowlist=frozenset() if entry_point == "long_job" else None,
         step_tools=step_tools,
+        reads_windows=reads_windows,
     )
     await apply_capabilities(
         client, session, constrained, scope=scope, session_factory=session_factory
@@ -478,6 +481,7 @@ def session_gate(
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
     step_tools: StepTools | None = None,
+    reads_windows: bool = False,
 ) -> Callable[[], Awaitable[None]]:
     """The gate a driven unattended turn runs before each send (`unattended_sends`).
 
@@ -505,6 +509,7 @@ def session_gate(
             routine_sandbox_tools=routine_sandbox_tools,
             principal_check=principal_check,
             step_tools=step_tools,
+            reads_windows=reads_windows,
         )
 
     return gate
@@ -646,6 +651,7 @@ async def dm_session_authority(
             sessionmaker=deps.sessionmaker,
             tenant_id=tenant_id,
             agent_name=actual.agent.name,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=actual.agent.id),
         )
         if deps.settings is not None
         else None,
@@ -682,6 +688,9 @@ async def dm_session_authority(
             entry_point=entry_point,
             routine_sandbox_tools=builtins,
             principal_check=grant_owner_check(deps, admission, tenant_id),
+            reads_windows=session_reads_windows(
+                entry_point, platform="discord", hold=admission.hold
+            ),
         )
 
     return posture, gate, builtins

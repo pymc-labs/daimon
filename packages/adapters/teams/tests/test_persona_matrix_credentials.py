@@ -12,7 +12,6 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.teams.credential_requests import SUBMIT
-from daimon.core.config import McpSettings
 from daimon.core.credential_requests import CredentialRequestKind, build_skill_repo_target
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet
@@ -25,7 +24,6 @@ from daimon.core.stores.credential_requests import (
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -44,8 +42,7 @@ from .personas import PERSONAS, OwnerGraphFake, Persona, PersonaTeamsApiFake
 pytestmark = pytest.mark.usefixtures("entra_env", "stub_bot_token")
 TENANT = derive_tenant_uuid(platform="teams", workspace_id=ENTRA_TENANT_ID)
 AGENT = "agt_persona"
-MCP_URL = "https://mcp.example.com/mcp"
-Kind = Literal["env_member", "env_admin", "repo", "mcp_oauth"]
+Kind = Literal["env_member", "env_admin", "repo"]
 
 
 def _invoke(
@@ -80,7 +77,7 @@ def _invoke(
     [
         pytest.param(requester, kind, False, id=f"{requester.name}-{kind}")
         for requester in PERSONAS
-        for kind in ("env_member", "env_admin", "repo", "mcp_oauth")
+        for kind in ("env_member", "env_admin", "repo")
     ]
     + [pytest.param(PERSONAS[1], "repo", True, id="member-own-repo")],
 )
@@ -100,11 +97,8 @@ async def test_credential_request_persona_matrix(
         "env_member": "API_KEY",
         "env_admin": "APP_MODE",
         "repo": build_skill_repo_target("https://github.com/o/r", "main", ""),
-        "mcp_oauth": "linear",
     }[kind]
-    request_kind: CredentialRequestKind = (
-        "env" if kind.startswith("env_") else "repo" if kind == "repo" else "mcp_oauth"
-    )
+    request_kind: CredentialRequestKind = "env" if kind.startswith("env_") else "repo"
     async with db_session_factory.begin() as session:
         principal = await get_or_create_platform_principal(
             session, tenant_id=TENANT, platform="teams", external_id=requester.user_id
@@ -117,7 +111,7 @@ async def test_credential_request_persona_matrix(
             agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=agent_id),
             account_id=principal.account_id,
             target=target,
-            mcp_server_url=MCP_URL if kind == "mcp_oauth" else None,
+            mcp_server_url=None,
             requester_platform_user_id=requester.user_id,
             channel_id=conversation,
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
@@ -144,9 +138,6 @@ async def test_credential_request_persona_matrix(
         anthropic=build_fake_anthropic(router.dispatch),
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(graph)),
     )
-    runtime.settings.mcp = McpSettings(
-        public_url=HttpUrl("https://daimon.example.com/mcp"), jwt_secret=SecretStr("j" * 32)
-    )
     runtime = dataclasses.replace(
         runtime,
         turn_deps=dataclasses.replace(
@@ -159,35 +150,29 @@ async def test_credential_request_persona_matrix(
         opened = await post_activity(
             service, _invoke("open", row.token, requester, channel=channel)
         )
-        if kind != "mcp_oauth":
-            submitted = await post_activity(
-                service, _invoke("submit", row.token, requester, channel=channel)
-            )
-        else:
-            submitted = None
+        submitted = await post_activity(
+            service, _invoke("submit", row.token, requester, channel=channel)
+        )
         await service.turns.drain(5)
     async with db_session_factory() as session:
         stored = await peek_credential_request(session, token=row.token)
     assert stored is not None
     assert wrong["task"]["type"] == "continue", wrong
     assert "someone else" in json.dumps(wrong).lower(), wrong
-    if kind == "mcp_oauth":
-        assert opened["task"]["type"] == "continue", opened
-        assert "https://daimon.example.com/" in json.dumps(opened), opened
-        assert stored.used_at is not None
-        return
     permitted = kind == "env_member" or requester.name == "admin"
     if kind == "repo":
         permitted = requester.name == "admin"
     if permitted:
         assert opened["task"]["type"] == "continue", opened
-        assert submitted is not None and "cannot be empty" not in json.dumps(submitted), submitted
+        assert "cannot be empty" not in json.dumps(submitted), submitted
         if kind.startswith("env_"):
             assert stored.used_at is not None and stored.outcome == "applied", stored
         else:
             assert stored.used_at is None and stored.outcome == "token_rejected", stored
+            card = json.dumps(fake.requests[-1].body, ensure_ascii=False)
+            assert "it cannot read the requested repo. Try again." in card, card
     else:
-        assert submitted is not None and "cannot be empty" not in json.dumps(submitted), submitted
+        assert "cannot be empty" not in json.dumps(submitted), submitted
         assert submitted["task"]["type"] == "message", submitted
         if kind == "repo":
             assert "needs an admin" in json.dumps(opened), opened

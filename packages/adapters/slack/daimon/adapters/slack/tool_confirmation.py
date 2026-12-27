@@ -22,7 +22,6 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_attachments, notice_fields
-from daimon.adapters.slack.external_access import host_only_notice
 from daimon.adapters.slack.gating import is_external_interactive
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.authz import Subject, origin_ids
@@ -140,7 +139,7 @@ class SlackConfirmationCards:
         client: AsyncWebClient,
         *,
         channel: str,
-        thread_ts: str,
+        thread_ts: str | None,
         team_id: str | None = None,
         identity: AgentIdentity | None = None,
         record_post: Callable[[str], Awaitable[None]] | None = None,
@@ -151,7 +150,8 @@ class SlackConfirmationCards:
         prepare_admin: Callable[[ConfirmationPrompt], Awaitable[ConfirmationPrompt]] | None = None,
         check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None,
     ) -> ConfirmationHook:
-        """A hook that posts each prompt's card into `channel`/`thread_ts`.
+        """A hook that posts each prompt's card into `channel`/`thread_ts`, or where a private
+        chat has no thread, into the chat itself.
 
         `team_id` is the workspace hosting the app, which an admin re-check requires;
         without it nobody counts as an admin (a card that needs one is never settled).
@@ -250,8 +250,6 @@ class SlackConfirmationCards:
                     parse="none",
                 )
                 ts = str(response.get("ts") or "")  # pyright: ignore[reportUnknownMemberType]
-                if record_post is not None and ts:
-                    await record_post(ts)
                 parent_thread_ts = (
                     thread_ts
                     if thread_ts and thread_ts != ts and not channel.startswith("D")
@@ -292,8 +290,13 @@ class SlackConfirmationCards:
                     attachments=notice_attachments(STILL_WAITING_MESSAGE, neutral=True),
                 )
 
+            async def note_post(posted: _PostedCard) -> None:
+                # Our own record of the post: the card can already be pressed.
+                if record_post is not None and posted.ts:
+                    await record_post(posted.ts)
+
             result = await self._controls.confirm(
-                prompt, post=post, retire=retire, post_errors=(SlackApiError,), remind=remind
+                prompt, post=post, retire=retire, remind=remind, after_post=note_post
             )
             if result == "approved" and posted_cards:
                 answered_posted = posted_cards[0]
@@ -315,7 +318,7 @@ class SlackConfirmationCards:
         actions: list[dict[str, Any]] = payload.get("actions") or []
         action_id = str(actions[0].get("action_id") or "") if actions else ""
         if details_token := parse_details_custom_id(action_id):
-            posted = self._controls.cards.get(details_token)
+            posted = await self._controls.card(details_token)
             if posted is not None:
                 details_user: dict[str, Any] = payload.get("user") or {}
                 details_clicker = str(details_user.get("id") or "")
@@ -348,7 +351,7 @@ class SlackConfirmationCards:
         token, answer = parsed
         user: dict[str, Any] = payload.get("user") or {}
         clicker = str(user.get("id") or "")
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             await _ephemeral_from_payload(payload, clicker, self._controls.missing_message(token))
             return
@@ -369,13 +372,16 @@ class SlackConfirmationCards:
     async def _handle_always(self, payload: dict[str, Any], token: str) -> None:
         user: dict[str, Any] = payload.get("user") or {}
         clicker = str(user.get("id") or "")
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             await _ephemeral_from_payload(payload, clicker, self._controls.missing_message(token))
             return
         if is_external_interactive(payload):
             # "Always allow" writes a standing rule: admin only, and a member of
             # another workspace is never one.
+            # external_access imports the runtime, and the runtime holds these cards.
+            from daimon.adapters.slack.external_access import host_only_notice
+
             await _ephemeral(posted, clicker, host_only_notice(None))
             return
         reference = posted.prompt.tool_rule

@@ -44,13 +44,12 @@ from daimon.adapters.teams.attachments import (
     PreparedAttachments,
     prepare_attachments,
 )
-from daimon.adapters.teams.billing_panel import TeamChannels
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
 from daimon.adapters.teams.card import CANCELLED_NOTICE, notice_card
 from daimon.adapters.teams.card_actions import replace_card, toast
 from daimon.adapters.teams.channel_files import ChannelFiles
-from daimon.adapters.teams.channel_listing import list_all_once
+from daimon.adapters.teams.channel_listing import TeamListing, learn_channel, list_all_once
 from daimon.adapters.teams.channel_subscriptions import ChannelSubscriptions, SeenChannel
 from daimon.adapters.teams.commands import CommandHandler
 from daimon.adapters.teams.context import (
@@ -91,6 +90,7 @@ from daimon.adapters.teams.lifecycle import (
     retry_hint,
     send_error_details,
 )
+from daimon.adapters.teams.member_sync import TeamMembers
 from daimon.adapters.teams.names import remember_inbound
 from daimon.adapters.teams.output_delivery import TeamsOutputDelivery
 from daimon.adapters.teams.participation import TeamsParticipation
@@ -128,6 +128,7 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
+from daimon.core.dm_access import private_chat_over
 from daimon.core.dm_debounce import DmBursts, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
@@ -218,6 +219,7 @@ from daimon.core.turn_origin import (
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue, TurnTicket
+from daimon.core.workspace_admission import AllowedWorkspaces
 from microsoft_teams.api import (
     Account,
     AdaptiveCardInvokeActivity,
@@ -227,7 +229,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
-from mux.errors import ProviderError, ScopeViolation
+from mux.errors import MuxError, ProviderError, ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -254,8 +256,13 @@ def failure_notice(exc: BaseException) -> str:
     from daimon.core.errors import TurnError
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
+    from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy
 
+    if (service := ai_service_copy(exc)) is not None:
+        return "\n\n".join(service)
     cause = exc.cause if isinstance(exc, TurnError) else exc
+    if isinstance(cause, AdmissionDenied) and cause.cause == "publishing_hold_unavailable":
+        return "\n\n".join(PUBLISHING_HOLD_LINES)
     return _DAIMON_BUSY if isinstance(cause, (PolicyBusyError, FenceUnavailable)) else _FAILED
 
 
@@ -274,7 +281,7 @@ class _CancelEntry(NamedTuple):
 
 
 # Everything a turn can raise that is not a bug in this adapter.
-_TURN_ERRORS = (DaimonError, anthropic.APIError, SQLAlchemyError, *TEAMS_SEND_ERRORS)
+_TURN_ERRORS = (DaimonError, MuxError, anthropic.APIError, SQLAlchemyError, *TEAMS_SEND_ERRORS)
 _DB_ERRORS = (SQLAlchemyError, OSError)
 _BIND_REFUSALS = (SessionPreparationFailed, SessionBusyError, SessionAgentMismatch)
 TEAMS_REFUSAL_NOUNS = RefusalNouns.for_platform("teams")
@@ -406,7 +413,13 @@ def _admission_refusal(
     if isinstance(err, MAResolverMissError):
         log.warning("teams.resolver.miss", kind=err.kind, daimon_tag=err.daimon_tag)
         return _resolver_miss(nouns)
-    log.info(_DENIALS[err.reason], tenant_id=str(tenant_id))
+    log.info(
+        _DENIALS[err.reason],
+        tenant_id=str(tenant_id),
+        cause=err.cause,
+        provider=err.provider,
+        site=err.site,
+    )
     # A protected channel hears nothing, a refusal included.
     if err.reason == "writers_none":
         return None
@@ -457,7 +470,8 @@ class TeamsApp:
         catch_up: RestartCatchUp | None = None,
         react: React | None = None,
         feed: ActivityFeed | None = None,
-        team_channels: TeamChannels | None = None,
+        team_listing: TeamListing | None = None,
+        members: TeamMembers | None = None,
     ) -> None:
         teams = runtime.settings.teams
         if teams is None:
@@ -500,8 +514,12 @@ class TeamsApp:
         self._catch_up = catch_up
         self._renewals: asyncio.Task[None] | None = None
         # Lists each team's channels under it every few hours; None lists nothing.
-        self._team_channels = team_channels
+        self._team_listing = team_listing
+        self._asked_channels: set[str] = set()
         self._channel_listing: asyncio.Task[None] | None = None
+        # Reads who is in each team, and who is a guest; None leaves it unrecorded.
+        self._members = members
+        self._member_rounds: asyncio.Task[None] | None = None
         self.outputs = TeamsOutputDelivery(
             runtime=runtime, sender=self._sender, spawn=self.spawn, files=channel_files
         )
@@ -615,16 +633,20 @@ class TeamsApp:
                     self._budget_alert_poller = asyncio.create_task(
                         alerts, name="teams.budget-alerts"
                     )
-                if self._team_channels is not None:
+                if self._team_listing is not None:
                     listing = run_channel_listing(
                         functools.partial(
-                            list_all_once, self.runtime.sessionmaker, self._team_channels
+                            list_all_once, self.runtime.sessionmaker, self._team_listing
                         ),
                         platform="teams",
                         should_stop=lambda: self.draining,
                     )
                     self._channel_listing = asyncio.create_task(
                         listing, name="teams.channel-listing"
+                    )
+                if self._members is not None:
+                    self._member_rounds = asyncio.create_task(
+                        self._members.run(should_stop=lambda: self.draining), name="teams.members"
                     )
                 if self._subscriptions is not None:
                     self._renewals = asyncio.create_task(
@@ -681,9 +703,14 @@ class TeamsApp:
                 delay = min(delay * 2, _RECOVERY_MAX_RETRY_DELAY_S)
         if self._teams.enabled:
             await self._reclaim()
-            if self._catch_up is not None:
+            if self._catch_up is not None and not await self._refused_now():
                 # After the reclaim, so a row a predecessor held is replayed, not claimed anew.
                 self.spawn(self._catch_up.run(), name="teams.restart-catch-up")
+
+    async def _refused_now(self) -> bool:
+        """The one check for anything handled without an inbound activity of its own: a
+        restart's replays, a reclaim, Graph's notices. See `TeamInstalls.refused_now`."""
+        return self._installs is not None and await self._installs.refused_now()
 
     async def _reclaim(self) -> None:
         """Replay what an exited process admitted but never handled, oldest first per chat.
@@ -692,6 +719,8 @@ class TeamsApp:
         keep their order, but a message sent since may still run before them.
         A failed pass leaves the rows for the next one.
         """
+        if await self._refused_now():
+            return
         try:
             reclaimed = await self._admissions.reclaim(now=datetime.now(UTC))
         except _DB_ERRORS as exc:
@@ -751,6 +780,8 @@ class TeamsApp:
 
         A message the fence did hold (its turn started) stays done, never rerun.
         """
+        if await self._refused_now():
+            return
         unfenced, self._unfenced = self._unfenced, []
         if not unfenced:
             return
@@ -912,10 +943,11 @@ class TeamsApp:
             defaults_root=settings.defaults_root,
             deployment_default=self.runtime.deployment_default,
             public_url=public_url,
-            door_names=settings.mcp_identity.door_names,
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
+            settings=settings,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
+            allowed=AllowedWorkspaces.of(settings),
         )
 
     async def drain(self, timeout: float) -> None:
@@ -939,6 +971,7 @@ class TeamsApp:
             self._reclaimer,
             self._renewals,
             self._channel_listing,
+            self._member_rounds,
         )
         for poller in pollers:
             if poller is not None:
@@ -1037,6 +1070,8 @@ class TeamsApp:
         notice answered 202, and the caller moves its watermark past it, so the
         next boot's reclaim runs it.
         """
+        if await self._refused_now():
+            return  # the list refuses this organisation: Graph's notices are not handled either
         source = GraphSource.of_subscription(channel)
         parsed = self._parse_graph(message, source, mentions=mentions)
         if self.draining:
@@ -1058,6 +1093,8 @@ class TeamsApp:
         run in order, as a predecessor's reclaimed ones do. Nothing is read once
         draining; the next boot reads again.
         """
+        if await self._refused_now():
+            return  # the list refuses this organisation: a restart replays nothing for it
         fresh: list[TeamsInbound] = []
         try:
             for message in messages:
@@ -1369,6 +1406,17 @@ class TeamsApp:
             return
         # For the billing card's names; in the background, never failing the turn.
         remember_inbound(self.runtime.sessionmaker, self._tenant_id, inbound)
+        if self._team_listing is not None:
+            self.spawn(
+                learn_channel(
+                    self.runtime.sessionmaker,
+                    self._team_listing,
+                    inbound,
+                    tenant_id=self._tenant_id,
+                    asked=self._asked_channels,
+                ),
+                name="teams.learn-channel",
+            )
         try:
             await self._route(inbound)
         except _TURN_ERRORS as exc:
@@ -1691,7 +1739,7 @@ class TeamsApp:
             )
             capture_exception_with_scope(exc)
             with contextlib.suppress(*TEAMS_SEND_ERRORS):
-                await self._say(inbound, _FAILED)
+                await self._say(inbound, failure_notice(exc))
 
     async def _run_turn(
         self,
@@ -1766,7 +1814,9 @@ class TeamsApp:
         deps, role = self.runtime.turn_deps, await self._role(inbound)
         org, home_id = _requester_org(inbound)
         # Routed by its burst (`_answer_burst`); the pinned agent's grant is rechecked below.
-        personal = inbound.kind == "dm" and continuation is None and not inbound.setup_thread_id
+        # An answered request card goes on as the person's own next message would.
+        own = continuation is None or continuation.reason == "private_input_applied"
+        personal = inbound.kind == "dm" and own and not inbound.setup_thread_id
         try:
             admission = await admit(
                 deps,
@@ -1795,6 +1845,8 @@ class TeamsApp:
                 raise
             return
         if personal and not await self._personal_grant(inbound, tenant_id, admission):
+            if reraise:
+                raise AdmissionDenied(reason="invoker_not_allowed")
             return
         if continuation is not None:
             # A wake runs only as the agent it was queued for: refused before any card.
@@ -1960,14 +2012,17 @@ class TeamsApp:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if reraise and isinstance(exc, (*_BIND_REFUSALS, TurnNotStarted, AdmissionDenied)):
-                    raise  # Already told the person; the dispatcher settles it.
-                # The card exists: collapse it rather than post a second message.
-                log.error(
-                    "teams.turn.failed", conversation_id=inbound.conversation_id, exc_info=exc
-                )
-                capture_exception_with_scope(exc)
-                finish_with_error(exc)
+                # A refusal the dispatcher settles is no failure of ours.
+                if not reraise or not isinstance(
+                    exc, (*_BIND_REFUSALS, TurnNotStarted, AdmissionDenied)
+                ):
+                    log.error(
+                        "teams.turn.failed", conversation_id=inbound.conversation_id, exc_info=exc
+                    )
+                    capture_exception_with_scope(exc)
+                    finish_with_error(exc)
+                # The card exists: collapse it rather than post a second message. A no-op on
+                # one that already told the person.
                 await holder[-1].close_with_notice(failure_notice(exc))
                 await holder[-1].release_controls()  # An answer that landed keeps its own.
                 if reraise:
@@ -2458,6 +2513,18 @@ class TeamsApp:
             # Native current owner membership has no complete proof on this path.
             # Cancel before preparation or output; never redirect to another destination.
             raise AdmissionDenied(reason="invoker_not_allowed")
+
+        if row.reason == "private_input_applied":
+            async with self.runtime.sessionmaker() as session:
+                over = await private_chat_over(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=row.requester_account_id,
+                    platform="teams",
+                    scope_id=row.thread_id,
+                )
+            if over is not None:
+                raise AdmissionDenied(reason="invoker_not_allowed")
 
         handoff: HandoffFactory | None = None
         if row.reason == "task_handoff":

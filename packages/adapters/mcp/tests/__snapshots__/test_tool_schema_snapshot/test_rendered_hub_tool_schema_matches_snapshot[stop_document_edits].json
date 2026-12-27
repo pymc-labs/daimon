@@ -1,0 +1,11 @@
+{
+  "description": [
+    "Stop every edit to files the person opened from their apps, and drop requests to open",
+    "one. Takes effect at once."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

@@ -20,7 +20,7 @@ from daimon.adapters.cli.commands import defaults as defaults_cmd
 from daimon.adapters.cli.commands import environments as environments_cmd
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import Settings
-from daimon.core.ma import delete_entire_workspace_for_testing
+from daimon.testing.anthropic_ledger import recording_client
 from daimon.testing.factories import make_tenant
 from daimon.testing.workspace_sentinel import require_disposable_workspace
 from sqlalchemy.ext.asyncio import (
@@ -52,9 +52,15 @@ def require_flow_prerequisites() -> tuple[str, str]:
 
 
 @pytest_asyncio.fixture(scope="module")
-async def anthropic_client() -> AsyncAnthropic:
+async def anthropic_client() -> AsyncIterator[AsyncAnthropic]:
+    """What the module's tests create is deleted after the module, and nothing else is.
+
+    `defaults apply` also updates agents and environments it finds, so these tests still
+    need a workspace marked disposable."""
     api_key, _url = require_flow_prerequisites()
-    return AsyncAnthropic(api_key=api_key)
+    async with recording_client(api_key) as client:
+        await require_disposable_workspace(client)
+        yield client
 
 
 # ---- DB fixtures (worker schema, NullPool for multi-loop safety) ----
@@ -80,19 +86,6 @@ async def seed_tenant(db_session_factory: async_sessionmaker[AsyncSession]) -> N
     async with db_session_factory() as session:
         await make_tenant(session, platform="cli", workspace_id="local")
         await session.commit()
-
-
-@pytest_asyncio.fixture(scope="module", autouse=True)
-async def _cleanup(anthropic_client: AsyncAnthropic) -> AsyncIterator[None]:  # pyright: ignore[reportUnusedFunction]
-    """Nuke all MA resources before and after each test module."""
-    await require_disposable_workspace(anthropic_client)
-    await delete_entire_workspace_for_testing(
-        anthropic_client, i_understand_this_destroys_all_tenants=True
-    )
-    yield
-    await delete_entire_workspace_for_testing(
-        anthropic_client, i_understand_this_destroys_all_tenants=True
-    )
 
 
 # ---- Runtime injection helper ----

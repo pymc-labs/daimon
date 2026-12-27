@@ -10,7 +10,7 @@ in one conversation.
 | | Anthropic (default) | OpenAI | Gemini | Self-hosted harness |
 | --- | --- | --- | --- | --- |
 | Needs | Anthropic API key | OpenAI key and project | Gemini key | A harness you run and a model gateway key |
-| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` | Any model the harness lists, as `<provider>/<model>` |
+| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` | Any model the harness lists, as `<provider>/<model>` |
 | Set as an agent's model or a thread's | Yes | Yes | Yes | Yes |
 | Shared threads | Yes | Yes, without Daimon's tools unless the agent itself picks OpenAI | Yes, without Daimon's tools | Yes |
 | Tools that need a confirmation | Yes | Daimon's Approve card | Daimon's Approve card | Daimon's Approve card |
@@ -51,8 +51,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
-  OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
-  is off there, as is a web search that must ask first. They lack
+  OpenAI's size limit cannot hold (said once), or whose tool names clash with
+  Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
 - **Without an Anthropic key:** memory, except on self-hosted.
 
@@ -150,13 +150,12 @@ OpenAI and Gemini memory shows as needing setup.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
-- **Connectors.** The agent's own connectors run through Daimon with a
-  credential for that reply only, and the provider never sees a sign-in. Each tool keeps the
-  agent's permission. Sign-ins and pasted tokens keep working after a switch,
-  except one made before this release for an agent on Claude, which needs one
-  last Reconnect. `github` reaches the agent's repositories with App tokens for
+- **Servers.** [Connections](connections.md) work as on Claude, except that company data is only read. A server in the
+  agent's definition, such as `github` or an operator's, runs through Daimon with a
+  credential for that reply only; the provider never sees a sign-in. Each tool keeps the
+  agent's permission. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too.
-  The provider receives what the connectors return, their briefing included;
+  The provider receives what the servers return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
@@ -165,9 +164,9 @@ OpenAI and Gemini memory shows as needing setup.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved
   call runs once. An unattended reply runs only what its rules allow. An agent's
-  `ask` and channel tool rules use the same card, and a built-in tool a channel
-  or thread switches off leaves the reply. Turn the card off with the
-  `host_call_gate` feature; OpenAI and Gemini then refuse an `ask` rule's call.
+  `ask` and channel tool rules, and its [connections'](connections.md) first
+  question and changes, use the same card, and a built-in tool a channel or thread switches off
+  leaves the reply. Turn the card off with the `host_call_gate` feature; OpenAI and Gemini then refuse those calls.
   Self-hosted still asks.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).
@@ -277,30 +276,33 @@ for OpenAI:
 ]
 ```
 
-`platform`, `channel_id` and `account_id` accept `"*"`. A row with `"*"` on all
-three covers every channel and account in its tenant, which is what
-`daimon openai init` writes. `tenant_id` and `profile` never accept `"*"`, so a
-row can never serve another tenant. A narrower row wins over a wildcard row.
-Two equally specific rows, or rows naming different fields, are refused as
-ambiguous. Unknown fields, a stale digest or a missing resource are refused too.
+`platform`, `channel_id` and `account_id` accept `"*"`; `daimon openai init`
+writes a wildcard row for one tenant. `tenant_id` and `profile` require exact
+values. A narrower row wins. Equally specific rows, or rows naming different
+fields, are refused as ambiguous. So are unknown fields, stale digests and
+missing resources.
 
 An optional `spend_limit_usd_cents` caps each reply, not the whole session. OpenAI
 refuses a native session spend limit, so the host enforces it: it prices the reply's
-usage while it runs (container time not counted), stops it once the limit is passed
-and tells the agent next time. A reply sums its requests, so it counts at the base
+usage while it runs (container time not counted), stops it past the limit and tells
+the person, then the agent. A reply sums its requests, so it counts at the base
 rates past 272k input tokens; only one request known to pass that takes the model's
 long-context rates. The host refuses `OPENAI_CUSTOM_HEADERS` for configured OpenAI
 runtimes so ambient headers cannot replace the channel's key or project.
 
 ## Run on Gemini
 
-Gemini has no provisioning command. The published image includes the
-`daimon-mux[gemini]` extra.
-With `DAIMON_CHANNEL_GEMINI_KEY` set, Gemini runs with no runtime file row.
+Gemini needs no provisioning command or runtime file row when
+`DAIMON_CHANNEL_GEMINI_KEY` is set. The image includes `daimon-mux[gemini]`.
 Google keeps agents and conversations per Google project. After a key from
 another project replaces it, Daimon makes each template agent again on its next
 message. Each conversation continues in a fresh session that starts from Daimon's
 transcript.
+
+Gemini sends a run's new files under `outputs/`, or else new visible
+work files outside dependency, build and cloned repository folders. A chat reply
+sends at most ten. Other work files never follow: ask for them in `outputs/`.
+
 Add a row to the runtime file, which can hold both providers, only to override
 project, spend holds or storage:
 

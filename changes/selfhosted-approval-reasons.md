@@ -1,0 +1,1 @@
+- **A self-hosted agent knows why an approval did not go through.** It is told that the person denied the step or that nobody answered in time, and not to try it again. It used to read only that the step was denied, so it asked a second time or said a tool was turned off.

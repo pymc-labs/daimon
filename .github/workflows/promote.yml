@@ -155,6 +155,7 @@ jobs:
     needs: deploy
     if: vars.PRODUCTION_CANARY == 'true'
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/canary.yml

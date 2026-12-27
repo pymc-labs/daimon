@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import subprocess
 import sys
@@ -109,6 +110,63 @@ def test_rechain_renumbers_the_branch_migrations_after_main_and_is_idempotent(
     before = _working_files(forked_repo)
     assert rechain_migrations.rechain(forked_repo, "main") == {}, "a second run changes nothing"
     assert _working_files(forked_repo) == before, "the second run preserves file contents"
+
+
+def test_rechain_pins_renamed_branch_migrations_and_preserves_base_pins(forked_repo: Path) -> None:
+    pins = forked_repo / rechain_migrations.HASH_FILE
+    versions = forked_repo / rechain_migrations.VERSIONS
+    base = versions / "0002_base_file.py"
+    other = versions / "0003_other.py"
+    _git(forked_repo, "checkout", "main")
+    base_pins = "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in (other, base)
+    )
+    pins.write_text(base_pins, encoding="utf-8")
+    _commit(forked_repo, "pin base migrations")
+    _git(forked_repo, "checkout", "feature")
+    edited = base.read_bytes() + b"# edited after pinning\n"
+    base.write_bytes(edited)
+    pins.write_text("<<<<<<< conflict\nstale  0003_first.py\n", encoding="utf-8")
+
+    rechain_migrations.rechain(forked_repo, "main")
+
+    branch_pins = "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+        for path in (versions / "0004_first.py", versions / "0005_second.py")
+    )
+    assert pins.read_text(encoding="utf-8") == base_pins + branch_pins
+    assert base.read_bytes() == edited
+    errors = rechain_migrations.check(forked_repo)
+    assert any("Changed or missing: ['0002_base_file.py']" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("manifest", "reason"),
+    [
+        pytest.param("\n", "expected a SHA-256 digest", id="blank-line"),
+        pytest.param(
+            "stale  0002_base_file.py\n", "expected a SHA-256 digest", id="invalid-digest"
+        ),
+        pytest.param(
+            ("0" * 64 + "  0002_base_file.py\n") * 2,
+            "duplicate migration 0002_base_file.py",
+            id="duplicate",
+        ),
+    ],
+)
+def test_rechain_refuses_invalid_base_hashes_before_writing(
+    forked_repo: Path, manifest: str, reason: str
+) -> None:
+    _git(forked_repo, "checkout", "main")
+    (forked_repo / rechain_migrations.HASH_FILE).write_text(manifest, encoding="utf-8")
+    _commit(forked_repo, "invalid base pins")
+    _git(forked_repo, "checkout", "feature")
+    before = _working_files(forked_repo)
+
+    with pytest.raises(SystemExit, match=f"main:.*hashes.txt:.*{reason}"):
+        rechain_migrations.rechain(forked_repo, "main")
+
+    assert _working_files(forked_repo) == before
 
 
 def test_check_reports_a_second_head_and_a_stale_head_file(forked_repo: Path) -> None:

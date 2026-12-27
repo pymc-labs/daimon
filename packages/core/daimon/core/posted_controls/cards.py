@@ -30,14 +30,14 @@ imports an adapter or a platform SDK.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal, Self, cast
+from typing import Any, Final, Literal, Self, cast
 
+from daimon.core.connections import connect_card
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.credential_requests import (
     build_custom_id,
-    mcp_permission_message,
     split_skill_repo_target,
 )
 from daimon.core.env_file import env_shadow_phrase
@@ -47,6 +47,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 __all__ = [
     "ALREADY_USED_MESSAGE",
+    "CHOICE_FOOTER_TEMPLATE",
     "CardButton",
     "CardKind",
     "CardState",
@@ -76,16 +77,20 @@ CardState = Literal[
     "superseded",
     "replaced",
 ]
-#: `env_file` is a bulk upload of one .env file; the other four match the
+#: `env_file` is a bulk upload of one .env file; the next two match the
 #: single-value request kinds in `daimon.core.credential_requests`.
 CardKind = Literal[
     "env",
     "env_file",
-    "mcp",
-    "mcp_oauth",
     "repo",
     "skill_repo",
+    #: No longer asked for (`credential_requests.RETIRED_KINDS`): an older card may still expire.
+    "mcp",
+    "mcp_oauth",
     "watch_credential",
+    #: A connection's own cards; `connections.connect_card` words them.
+    "connect",
+    "connection_sign_in",
     "switch",
     "call",
     #: A workflow's draft, run or panel card: answered in place, its buttons live in any state.
@@ -94,29 +99,33 @@ CardKind = Literal[
 RefusalReason = Literal[
     "admin_required",
     "replacement_admin_required",
-    "mcp_permission_required",
     "env_file_invalid",
     #: Nothing was saved because the thing being configured is gone or
     #: misconfigured — the agent no longer resolves, or the request row lost
     #: the server it named. Deliberately not an error string: the person who
     #: filled in the form did nothing wrong, and asking again is the way out.
     "target_unavailable",
-    #: The server answered the token with 401/403 before anything was stored.
-    #: The way out is a different credential — or, for a server that signs
-    #: people in through a browser, the OAuth card.
-    "token_rejected",
     #: The person cancelled at the OAuth provider; nothing was connected.
     "sign_in_declined",
+    #: The person pressed Cancel on the card that connects a server.
+    "connect_cancelled",
+    #: A connection's key or sign-in was refused when the form came back; the reason is
+    #: told to the person who pressed, never put on the card.
+    "connection_refused",
 ]
 
 #: `requested` footer, with the two placeholders each renderer fills from
 #: `requester_platform_user_id` and `expires_at_unix`.
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
+#: The footer of a card that asks which way to connect a server.
+CHOICE_FOOTER_TEMPLATE: Final[str] = "Only {requester} can answer this. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
 ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
 #: The longest text a card's `box` takes.
 BOX_LIMIT: Final[int] = 500
 RECEIVED_FOOTER: Final[str] = "Received. Saving…"
+#: A connection's card once its person has their sign-in link.
+SIGNING_IN_FOOTER: Final[str] = "Waiting for the sign-in."
 EXPIRED_HEADLINE: Final[str] = "⌛ This form expired."
 #: `replaced` is the one state nobody asked for: the requester asked again in
 #: the same thread, so this form was retired unclicked. Its copy names no
@@ -136,11 +145,8 @@ ALREADY_USED_MESSAGE: Final[str] = "This request was already used — ask again.
 _BUTTON_LABEL: Final[dict[CardKind, str]] = {
     "env": "🔐 Enter it privately",
     "env_file": "🔐 Upload it privately",
-    "mcp": "🔐 Enter the token privately",
-    "mcp_oauth": "🔗 Connect my account",
     "repo": "🔐 Use my GitHub token",
     "skill_repo": "🔐 Use my GitHub token",
-    "watch_credential": "🔐 Enter it privately",
 }
 
 # Leading emoji → state, for a reader (parity driver, QA script) holding only
@@ -169,7 +175,8 @@ class CardButton(BaseModel):
     A `primary` button opens the private form and carries the request token in
     its `custom_id`; a `link` button just sends the person to a URL. On a card
     answered in place (a call or switch), `primary` is its one filled action and
-    `secondary` the plain one beside it.
+    `secondary` the plain one beside it. `in_place` marks a button that answers in place on a
+    card whose other buttons may open a form.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -178,6 +185,7 @@ class CardButton(BaseModel):
     style: Literal["primary", "secondary", "link"]
     custom_id: str | None = None
     url: str | None = None
+    in_place: bool = False
 
     @model_validator(mode="after")
     def _check_style_matches_target(self) -> Self:
@@ -258,7 +266,6 @@ def _requested_content(
     target: str,
     repo_display: str,
     branch: str | None,
-    mcp_server_url: str | None,
     skill_repo_isolated: bool,
 ) -> tuple[str, tuple[str, ...]]:
     if kind == "env":
@@ -270,30 +277,6 @@ def _requested_content(
         return (
             f"🔑 {agent_name} needs keys from a .env file",
             (f"{ENV_FILE_KEPT_LINE} Anyone using {agent_name} can use them.",),
-        )
-    if kind == "mcp":
-        if mcp_server_url is None:
-            raise ValueError("kind='mcp' requires mcp_server_url")
-        return (
-            f"🔌 Connect {agent_name} to {target}",
-            (f"{mcp_server_url} needs a token. Anyone using {agent_name} can use it.",),
-        )
-    if kind == "watch_credential":
-        if mcp_server_url is None:
-            raise ValueError("kind='watch_credential' requires mcp_server_url")
-        return (
-            f"🔑 Your read-only key for {target}",
-            (
-                f"Only your own watches use it, to check {mcp_server_url}. "
-                "It is never shown in chat.",
-            ),
-        )
-    if kind == "mcp_oauth":
-        if mcp_server_url is None:
-            raise ValueError("kind='mcp_oauth' requires mcp_server_url")
-        return (
-            f"🔌 Connect {agent_name} to {target}",
-            (f"Sign in through {mcp_server_url}. Only you can use this connection.",),
         )
     if branch is None:
         raise ValueError(f"kind={kind!r} requires branch")
@@ -340,8 +323,10 @@ def _expired_fact(
         phrase = f"add keys to {agent_name} from a file"
     elif kind in ("mcp", "mcp_oauth"):
         phrase = f"connect {agent_name} to {target}"
-    elif kind == "watch_credential":
-        phrase = f"set up your watch key for {target}"
+    elif kind in ("connect", "watch_credential"):
+        phrase = f"connect {target}"
+    elif kind == "connection_sign_in":
+        phrase = f"sign you in to {target}"
     elif kind == "repo":
         phrase = f"give {agent_name} access to {repo_display}"
     else:
@@ -386,12 +371,6 @@ def _refusal_content(
     refusal_lines: Sequence[str],
     replaces: str | None = None,
 ) -> tuple[str, ...]:
-    if refusal == "mcp_permission_required":
-        return (
-            f"🛡️ {target} was not connected to {agent_name}.",
-            mcp_permission_message(agent_name),
-            "Nothing was saved.",
-        )
     if refusal == "admin_required":
         return (
             f"🛡️ {agent_name}'s working repo was not changed.",
@@ -422,12 +401,15 @@ def _refusal_content(
             f"Sign-in was cancelled. Ask {responder_name} to connect {target} again "
             "whenever you want to.",
         )
-    if refusal == "token_rejected":
+    if refusal == "connect_cancelled":
         return (
-            f"🛡️ {target} did not accept that token for {agent_name}.",
-            "Nothing was saved.",
-            f"If {target} signs people in through a browser, ask {responder_name} to "
-            "connect it with your account instead.",
+            f"🛡️ {target} is not connected.",
+            f"Ask {responder_name} to connect it whenever you want to.",
+        )
+    if refusal == "connection_refused":
+        return (
+            f"🛡️ Nothing was changed for {target}.",
+            f"Ask {responder_name} to try again.",
         )
     if not refusal_lines:
         raise ValueError("refusal='env_file_invalid' requires refusal_lines")
@@ -453,7 +435,6 @@ def build_posted_card(
     requester_platform_user_id: str,
     expires_at: datetime,
     token: str,
-    mcp_server_url: str | None = None,
     repo: str | None = None,
     branch: str | None = None,
     skill_repo_isolated: bool = False,
@@ -463,21 +444,26 @@ def build_posted_card(
     replaces: str | None = None,
     retry_reason: str | None = None,
     saving_notice: str | None = None,
+    shown: Mapping[str, Any] | None = None,
 ) -> PostedCard:
     """Build the card for one posted control in one state.
 
     `target` is the per-kind subject the request row already carries: the key
-    name for `env`, the server name for `mcp`, `owner/repo` for the two repo
+    name for `env`, `owner/repo` for the two repo
     kinds (`repo` overrides it for display when the row holds a full URL), and
     nothing meaningful for `env_file`. `replaces` names the held key an `env`
-    alias would have retargeted, for a `replacement_admin_required` refusal.
+    alias would have retargeted, for a `replacement_admin_required` refusal. `shown` is what a
+    connection's card says (`connections.connect_card`); such a card needs no `outcome` and no
+    `refusal`.
 
     Raises `ValueError` for a combination that cannot exist: an outcome state
-    without an `outcome`, a `refused` state without a `refusal`, an `mcp`
-    request without its URL, a repo request without a branch, or an outcome
-    whose availability is `ready_now`.
+    without an `outcome`, a `refused` state without a `refusal`, a repo request
+    without a branch, or an outcome whose availability is `ready_now`.
     """
-    if (outcome is not None) != (state in ("applied", "partial")):
+    of_connection = kind in connect_card.CONNECT_KINDS
+    if of_connection and state == "refused":
+        refusal = refusal or "connection_refused"
+    if (outcome is not None) != (state in ("applied", "partial")) and not of_connection:
         raise ValueError("outcome belongs to state='applied' or state='partial' only")
     if (refusal is not None) != (state == "refused"):
         raise ValueError("refusal belongs to state='refused' only")
@@ -491,40 +477,53 @@ def build_posted_card(
     repo_display = repo or target
 
     if state in ("requested", "received"):
-        headline, facts = _requested_content(
-            kind,
-            agent_name=agent_name,
-            target=target,
-            repo_display=repo_display,
-            branch=branch,
-            mcp_server_url=mcp_server_url,
-            skill_repo_isolated=skill_repo_isolated,
-        )
+        if of_connection:
+            headline, facts, actions = connect_card.requested(
+                kind, shown, name=target, agent=agent_name
+            )
+        else:
+            actions = (connect_card.CardAction(_BUTTON_LABEL[kind]),)
+            headline, facts = _requested_content(
+                kind,
+                agent_name=agent_name,
+                target=target,
+                repo_display=repo_display,
+                branch=branch,
+                skill_repo_isolated=skill_repo_isolated,
+            )
         if state == "received":
             return PostedCard(
                 kind=kind,
                 state=state,
                 headline=headline,
                 facts=facts,
-                footer=saving_notice or RECEIVED_FOOTER,
+                footer=saving_notice or (SIGNING_IN_FOOTER if of_connection else RECEIVED_FOOTER),
             )
         if expires_at.tzinfo is None:
             raise ValueError("expires_at must be timezone-aware")
-        button = CardButton(
-            label=_BUTTON_LABEL[kind], style="primary", custom_id=build_custom_id(token)
+        buttons = tuple(
+            CardButton(
+                label=action.label,
+                style="secondary" if at else "primary",
+                custom_id=build_custom_id(token, action.choice),
+                in_place=action.in_place,
+            )
+            for at, action in enumerate(actions)
         )
         return PostedCard(
             kind=kind,
             state=state,
             headline=f"⚠️ {retry_reason.splitlines()[0]}" if retry_reason else headline,
             facts=(*retry_reason.splitlines()[1:], *facts) if retry_reason else facts,
-            buttons=(button,),
-            footer=FOOTER_TEMPLATE,
+            buttons=buttons,
+            footer=CHOICE_FOOTER_TEMPLATE if len(buttons) > 1 else FOOTER_TEMPLATE,
             requester_platform_user_id=requester_platform_user_id,
             expires_at_unix=int(expires_at.timestamp()),
         )
 
-    if state in ("applied", "partial"):
+    if of_connection and state == "applied":
+        lines = connect_card.applied(kind, shown, name=target, agent=agent_name)
+    elif state in ("applied", "partial"):
         lines = _outcome_content(state, outcome)
     elif state == "expired":
         lines = (
@@ -573,8 +572,11 @@ def card_for_request(
     """The card for one request row in `state`, rebuilt from the row alone.
 
     Edits run in another process long after the post, so the durable row is
-    the only input. The repo kinds pack the branch into `target`.
+    the only input. The repo kinds pack the branch into `target`. A connection's row says
+    itself whether its person cancelled: before the server was saved, or at its own sign-in.
     """
+    if row.kind in connect_card.CONNECT_KINDS and state == "refused" and row.outcome == "declined":
+        refusal = "connect_cancelled" if row.connection_id is None else "sign_in_declined"
     repo = branch = None
     if row.kind in ("repo", "skill_repo"):
         repo_url, branch, _path = split_skill_repo_target(row.target)
@@ -588,7 +590,6 @@ def card_for_request(
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
-        mcp_server_url=row.mcp_server_url,
         repo=repo,
         branch=branch,
         outcome=outcome,
@@ -597,4 +598,5 @@ def card_for_request(
         replaces=replaces,
         retry_reason=retry_reason,
         saving_notice=saving_notice,
+        shown=row.shown,
     )

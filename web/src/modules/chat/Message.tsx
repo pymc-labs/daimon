@@ -150,6 +150,7 @@ export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwit
       )}
       {m.streaming && m.content && <span className="mt-2 inline-block size-1.5 animate-pulse rounded-full bg-foreground/60" />}
       {!m.streaming && m.files?.map((f) => <FileCard key={f.id} f={f} />)}
+      {!m.streaming && m.notices?.map((n, i) => <div key={`${i}-${n}`} className="mt-3 text-sm text-muted-foreground"><Markdown text={n} /></div>)}
       {!m.streaming && m.artifacts?.map((a) => <ArtifactCard key={a.id} a={a} />)}
       {m.card && (
         <div className={m.content ? "mt-3" : ""}>

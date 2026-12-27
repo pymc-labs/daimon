@@ -1,0 +1,1 @@
+- **Opening a web page works when the model leaves out the conversation id.** Some models call `web_fetch` with only the address and were told it needs a conversation. The call now uses the conversation of the reply it is in.

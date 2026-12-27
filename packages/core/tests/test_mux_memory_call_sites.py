@@ -7,9 +7,9 @@ from typing import Any, Literal, cast
 
 import httpx
 import pytest
-from anthropic import AsyncAnthropic, ConflictError
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsMemoryStore
-from daimon.core import mcp_attach, memory_view
+from daimon.core import memory_view
 from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store
@@ -327,63 +327,6 @@ async def test_reader_variant_keeps_create_update_payloads_and_warm_no_io(
         assert actual.id == "reader"
         if operation == "warm":
             assert actual is existing
-    equal_requests(old, new)
-
-
-@pytest.mark.parametrize("conflict", [False, True])
-async def test_mcp_attachment_recomputes_version_and_access_check_after_conflict(
-    conflict: bool,
-) -> None:
-    first = ma_agent(id="agent", name="test", tenant_id=TENANT, version=1)
-    second = first.model_copy(update={"version": 2})
-    replies = [("GET", "/v1/agents/agent", 200, first.model_dump(mode="json"))]
-    if conflict:
-        replies.extend(
-            [
-                (
-                    "POST",
-                    "/v1/agents/agent",
-                    409,
-                    {
-                        "type": "error",
-                        "error": {"type": "conflict_error", "message": "version changed"},
-                    },
-                ),
-                ("GET", "/v1/agents/agent", 200, second.model_dump(mode="json")),
-            ]
-        )
-    replies.append(("POST", "/v1/agents/agent", 200, second.model_dump(mode="json")))
-    old, new = script(replies), script(replies)
-    checks: list[str] = []
-
-    async def authorize() -> None:
-        checks.append("allowed")
-
-    async with old.client() as before, new.client() as after:
-        current = await before.beta.agents.retrieve("agent")
-        for attempt in range(2):
-            servers, tools = mcp_attach.build_attached_spec(
-                current, server_name="external", url="https://example.test/mcp"
-            )
-            try:
-                await before.beta.agents.update(
-                    "agent", version=current.version, mcp_servers=servers, tools=tools
-                )
-                break
-            except ConflictError:
-                assert attempt == 0
-                current = await before.beta.agents.retrieve("agent")
-        await mcp_attach.attach_mcp_server_to_agent(
-            after,
-            "agent",
-            server_name="external",
-            door_names=frozenset(),
-            url="https://example.test/mcp",
-            replace_allowed=True,
-            before_update=authorize,
-            scope=SCOPE,
-        )
-    assert checks == ["allowed"] * (2 if conflict else 1)
     equal_requests(old, new)
 
 

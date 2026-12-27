@@ -1,0 +1,1 @@
+- **Private Discord replies close when Daimon restarts.** The progress message loses its Stop button and asks you to check what was done before trying again. If a reply is still waiting or its progress message hasn't appeared, Daimon asks you to send your message again.

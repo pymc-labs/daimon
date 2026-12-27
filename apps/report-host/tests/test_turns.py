@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
 from report_host import reports_store, threads_store, turns
 from report_host.config import Settings, load_settings
@@ -227,11 +228,12 @@ def _scripted(
 
 
 def _seam_client(app: FakeASGIApp) -> SeamClient:
-    transport = httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
     return SeamClient(
         mcp_url="http://testserver/mcp",
-        http_client=httpx.AsyncClient(transport=transport),
-        transport=transport,
+        http_client=httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app)  # pyright: ignore[reportArgumentType]
+        ),
+        transport=httpx2.ASGITransport(app=app),  # pyright: ignore[reportArgumentType]
     )
 
 

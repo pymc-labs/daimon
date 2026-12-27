@@ -25,11 +25,14 @@ from daimon.core.access_policy import (
     DM_SCOPE_PREFIX,
     TenantAccessPolicy,
 )
-from daimon.core.authz import Action, Place, Subject, Surface, authorize, build_subject
-from daimon.core.channel_audience import requester_standing
+from daimon.core.authz import build_subject
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
-from daimon.core.dm_access import DmAgent, dm_agent_of, permits_dm
+from daimon.core.continuity.continuation import check_wake_responder
+from daimon.core.dm_access import DMS_OFF, dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.dm_access import SEALED_SINCE_MESSAGE as SEALED_SINCE_MESSAGE
+from daimon.core.dm_access import source_is_sealed as _source_is_sealed
+from daimon.core.dm_access import tenant_ready as tenant_ready
 from daimon.core.errors import UserFacingError
 from daimon.core.features.model_input import DEFAULT_DM_HISTORY, DmHistoryCap
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
@@ -42,7 +45,7 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.permissions import dm_source_limited, limited_among, limited_ids
+from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
@@ -69,14 +72,14 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.dm_carry_overs import take_carry_over
-from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow, TenantRow
+from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
     delete_slack_turn_context,
 )
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
+from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     mark_dead,
@@ -88,15 +91,16 @@ from daimon.core.turn.admission import (
     AdmissionGrant,
     DmSource,
     admit,
-    dm_agent_subject,
     reauthorize,
 )
+from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, TURN_CEILING_S, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
@@ -167,16 +171,6 @@ async def load_dm_access_policy(
         raise DirectMessageAccessRevoked("policy_unreadable", message=str(error)) from error
 
 
-def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:
-    """A provisioned, unarchived tenant, on `platform` when one is named."""
-    return (
-        tenant is not None
-        and (platform is None or tenant.platform == platform)
-        and tenant.archived_at is None
-        and tenant.provision_status == "ready"
-    )
-
-
 async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
@@ -195,31 +189,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         user_id=conversation.external_user_id,
         require_fresh=True,
     )
-    async with deps.sessionmaker() as session:
-        policy = await load_dm_access_policy(session, tenant_id=conversation.tenant_id)
-        tenant = await get_tenant(session, conversation.tenant_id)
-        enabled = await dm_enabled(session, tenant_id=conversation.tenant_id)
-        current = await get_conversation(
-            session,
-            platform=conversation.platform,
-            route_key=conversation.route_key,
-            external_user_id=conversation.external_user_id,
-        )
-    if (
-        not enabled
-        or not tenant_ready(tenant)
-        or current is None
-        or current.scope_id != conversation.scope_id
-        or current.account_id != conversation.account_id
-        or subject.verified_membership is False
-    ):
-        raise DirectMessageAccessRevoked(
-            "delivery_access_revoked", message="Private access revoked."
-        )
-    if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
-        raise DirectMessageAccessRevoked("claim_superseded", message="This reply was replaced.")
     membership_unknown = subject.verified_membership is None
-    # What the lookup just proved; an unknown lookup proves no role (`on` then refuses).
     resolved_roles = subject.role_ids
     if membership_unknown:
         admitted = reply.grant.subject
@@ -229,101 +199,40 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
             role_ids=admitted.role_ids,
             verified_membership=True,
         )
-    if not authorize(policy, subject=subject, action=Action.START_TURN):
-        raise DirectMessageAccessRevoked(
-            "delivery_access_revoked", message="Private access revoked."
-        )
-    if conversation.platform == "discord" and await _recipient_is_outsider(
-        deps, conversation, resolved_roles
-    ):
-        raise DirectMessageAccessRevoked("delivery_outsider", message="Private access revoked.")
-    if _source_is_sealed(policy, conversation):
-        await _quarantine(deps, conversation)
-    agent_subject = dm_agent_subject(
-        subject,
-        cold_dm=conversation.is_cold or reply.grant.cold_dm,
-        unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
-    )
-    for action in (Action.DIRECT_MESSAGE, Action.RUN_AGENT):
-        decision = authorize(
+    async with deps.sessionmaker() as session:
+        policy = await load_dm_access_policy(session, tenant_id=conversation.tenant_id)
+        reason = await private_chat_refusal(
+            session,
+            deps.settings,
             policy,
-            subject=agent_subject,
-            action=action,
-            surface=Surface.DM,
+            conversation=conversation,
+            subject=subject,
+            resolved_roles=resolved_roles,
             agent=reply.grant.agent,
-            place=Place(),
-            recipient_id=conversation.external_user_id,
+            cold_dm=reply.grant.cold_dm,
+            unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
+            check_claim=True,
         )
-        if not decision:
-            raise DirectMessageAccessRevoked(
-                f"delivery_{decision.reason}", message="Private agent access revoked."
-            )
-    await _require_dm_grant(deps, reply, subject=agent_subject, policy=policy)
+    if reason == "source_sealed":
+        await _quarantine(deps, conversation)
+    if reason == "delivery_outsider":
+        _log.info(
+            "audience.private_delivery_refused",
+            tenant_id=str(conversation.tenant_id),
+            scope_id=conversation.scope_id,
+        )
+    if reason is not None:
+        raise DirectMessageAccessRevoked(reason, message=private_delivery_refusal_message(reason))
     if membership_unknown:
         raise DirectMessageMembershipUnknown()
 
 
-async def _recipient_is_outsider(
-    deps: TurnDeps, conversation: DirectMessageRow, role_ids: tuple[str, ...]
-) -> bool:
-    """Whether `audience_hold` is `on` and the recipient holds no internal role now.
-
-    The roles are the ones just resolved for this delivery; none when the lookup failed, so
-    an unknown standing refuses in `on`. Mode `shadow` logs and allows."""
-    async with deps.sessionmaker() as session:
-        standing = await requester_standing(
-            session,
-            tenant_id=conversation.tenant_id,
-            user_id=conversation.external_user_id,
-            is_dm=True,
-            event_role_ids=role_ids,
-        )
-    if standing is not RequesterOrg.OUTSIDER:
-        return False
-    _log.info(
-        "audience.private_delivery_refused",
-        tenant_id=str(conversation.tenant_id),
-        scope_id=conversation.scope_id,
-    )
-    return True
-
-
-async def _require_dm_grant(
-    deps: TurnDeps, reply: DirectMessageReply, *, subject: Subject, policy: TenantAccessPolicy
-) -> None:
-    """The bound agent must still admit this person: DMs on for it, its grant, and any lock.
-
-    The roles are the ones the rest of the check used, so a refusal here is proved revocation.
-    """
-    conversation = reply.conversation
-    names = reply.grant.agent.names
-    async with deps.sessionmaker() as session:
-        binding = await get_binding(
-            session,
-            tenant_id=conversation.tenant_id,
-            platform=conversation.platform,
-            parent_channel_id=conversation.channel_id,
-            thread_id=conversation.scope_id,
-        )
-        if binding is None or not names or names[0] is None:
-            raise DirectMessageAccessRevoked(
-                "delivery_agent_unbound", message="Private agent access revoked."
-            )
-        permitted = await permits_dm(
-            session,
-            deps.settings,
-            policy,
-            tenant_id=conversation.tenant_id,
-            platform=conversation.platform,
-            agent=DmAgent(names[0], binding.responder_ma_agent_id, reply.grant.agent),
-            subject=subject,
-            groups=frozenset(subject.role_ids),  # a Discord member's roles are their groups
-            admin_exempt=True,  # The caller already applied the chat's admin rule.
-        )
-    if not permitted:
-        raise DirectMessageAccessRevoked(
-            "delivery_dm_grant", message="Private agent access revoked."
-        )
+def private_delivery_refusal_message(reason: str) -> str:
+    return {
+        "delivery_access_revoked": "Private access revoked.",
+        "delivery_outsider": "Private access revoked.",
+        "claim_superseded": "This reply was replaced.",
+    }.get(reason, "Private agent access revoked.")
 
 
 async def require_dm_turn_grant(
@@ -448,12 +357,6 @@ SHARED_SOURCE_MESSAGE = (
 )
 
 
-SEALED_SINCE_MESSAGE = (
-    "This DM was closed because its channel no longer lets its conversation move to a DM."
-    "\n\nKeep working in that channel."
-)
-
-
 async def sealed_channel_ids(deps: TurnDeps, *, tenant_id: uuid.UUID) -> frozenset[str]:
     """The tenant's current seal list, for filtering history a /dm-me move copies. It lists
     known rooms only (Slack keys and Discord rooms with facts); see `sealed_among`."""
@@ -481,16 +384,6 @@ def is_sealed_slack_message(
     """
     thread_ts = message.get("thread_ts") or message.get("ts")
     return f"{channel_id}:{thread_ts}" in sealed
-
-
-def _source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow) -> bool:
-    """Whether any recorded source of this conversation is sealed now (fails closed)."""
-    return not conversation.is_cold and dm_source_limited(
-        policy,
-        source_channel_id=conversation.source_channel_id,
-        source_thread_id=conversation.source_thread_id,
-        source_thread_keys=tuple(conversation.source_thread_keys or ()),
-    )
 
 
 def dm_source_of(conversation: DirectMessageRow) -> DmSource | None:
@@ -907,7 +800,9 @@ async def _run_admitted_dm_turn(
     destination: AbstractAsyncContextManager[None] | None = None,
     origin: TurnContext = "chat",
     watch_row: TaskContinuationRow | None = None,
+    continues: TaskContinuationRow | None = None,
     confirm_write: ConfirmationHook | None = None,
+    approval_host: RoomWriteHost | None = None,
     card_for: DmTurnCard | None = None,
     request_text: str | None = None,
     request_ref: str | None = None,
@@ -927,7 +822,8 @@ async def _run_admitted_dm_turn(
     sealed during the turn (it may raise its own refusal). Without `card_for`
     nothing is rendered while the turn runs and the caller delivers the answer;
     with it, the adapter's lifecycle shows progress and may deliver the answer
-    itself. A recovery after a dead session renders nothing either way. Without
+    itself. A recovery after a dead session renders nothing either way. `continues` is the
+    queued work of the person's own that the turn carries on. Without
     `confirm_write` a write that needs approval is refused, as on any surface with
     no card. `request_text` is the person's own words, for the turn's MCP context, and
     `request_ref` their message's id; `platform_channel_id` and `platform_message_id`
@@ -984,7 +880,7 @@ async def _run_admitted_dm_turn(
                 user_message=user_message,
                 request_text=None if watch_row is not None else request_text,
                 request_ref=request_ref,
-                continues=watch_row,
+                continues=watch_row or continues,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
                 workspace_files=workspace_files,
@@ -997,6 +893,7 @@ async def _run_admitted_dm_turn(
                 attended=False if watch_row is not None else None,
                 watch_row=watch_row,
                 confirm_write=confirm_write,
+                room_write=approval_host,
             )
         except DmSourceSealedError:
             # Decided again during a dead-session recovery.
@@ -1011,6 +908,9 @@ async def _run_admitted_dm_turn(
             "execution_incomplete", message="The run did not complete."
         )
     answer = extract_final_response(outcome.state.content)
+    if not (origin == "routine" and own_dm_reach):
+        # Owner routines go to the routine outbox, which formats them on delivery.
+        answer = display_reply_links(answer)
     if not answer and not may_end_empty:
         answer = "The reply finished without text."
     return _DmTurn(
@@ -1078,10 +978,12 @@ async def reply_to_dm_result(
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
     confirmation_for: Callable[[Admission], ConfirmationHook] | None = None,
+    approval_host_for: Callable[[DirectMessageRow], RoomWriteHost] | None = None,
     card_for: Callable[[DirectMessageRow], DmTurnCard] | None = None,
     platform_channel_id: str | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
+    continues: TaskContinuationRow | None = None,
 ) -> DirectMessageReply | None:
     """Admit every DM, serialize its scope, run a billed turn, retain bounded history.
 
@@ -1107,6 +1009,11 @@ async def reply_to_dm_result(
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
+
+    `continues` is the queued work this turn carries on after a request card
+    (`continuity.private_chats`), with `text` its seed and `message_id` its key. The person
+    wrote nothing, so the turn has no message to act for them by, and it runs only as the
+    agent that asked.
     """
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
@@ -1130,7 +1037,7 @@ async def reply_to_dm_result(
                 if not await dm_enabled(session, tenant_id=conversation.tenant_id):
                     raise DirectMessageAccessRevoked(
                         "dm_disabled",
-                        message="Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable.",
+                        message=DMS_OFF,
                     )
             async with deps.sessionmaker() as session:
                 tenant = await get_tenant(session, conversation.tenant_id)
@@ -1177,6 +1084,14 @@ async def reply_to_dm_result(
                     platform=conversation.platform,
                     user_id=conversation.external_user_id,
                     groups=groups,
+                )
+            if continues is not None:
+                check_wake_responder(
+                    reason=continues.reason,
+                    target_ma_agent_id=continues.target_ma_agent_id,
+                    target_name=continues.target_name,
+                    admitted_ma_agent_id=admission.agent.id,
+                    admitted_name=admission.agent.name,
                 )
             if on_agent is not None:
                 await on_agent(admission.agent.name)
@@ -1257,11 +1172,17 @@ async def reply_to_dm_result(
                 confirm_write=(
                     confirmation_for(prepared.admission) if confirmation_for is not None else None
                 ),
+                approval_host=(
+                    approval_host_for(conversation) if approval_host_for is not None else None
+                ),
                 card_for=card_for(conversation) if card_for is not None else None,
-                request_text=text,
+                continues=continues,
+                request_text=text if continues is None else None,
                 request_ref=message_id,
                 platform_channel_id=platform_channel_id,
-                platform_message_id=message_id if platform_channel_id is not None else None,
+                platform_message_id=(
+                    message_id if platform_channel_id is not None and continues is None else None
+                ),
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
                 workspace_files=workspace_files,
@@ -1270,7 +1191,7 @@ async def reply_to_dm_result(
                     if reseed_prefix is None
                     else lambda: _reseed_prompt(context, reseed_prefix, text)
                 ),
-                own_dm_reach=platform == "discord",
+                own_dm_reach=platform == "discord" and continues is None,
             )
             turns = bounded_turns(
                 [
@@ -1483,7 +1404,8 @@ async def run_channel_timer(
         # A timer is a standing task, and a person with no internal role has room turns only.
         raise DirectMessageAccessRevoked("client_requester", message="Timers are for the team.")
     channel_id = row.parent_channel_id
-    scope_id = f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"
+    # Its own per timer: one that is offered again finds the session its last try never used.
+    scope_id = f"{CHANNEL_SCOPE_PREFIX}{row.idempotency_key}"
     owner = row.requester_external_user_id
     now = datetime.now(UTC)
     async with deps.sessionmaker() as session:
@@ -1535,7 +1457,7 @@ async def run_channel_timer(
             external_user_id=owner,
             thread_id=scope_id,
             session_account_id=admission.account_id,
-            reuse_existing=False,
+            reuse_existing=True,
             deadline=deadline,
         )
     except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
@@ -1582,7 +1504,9 @@ async def _run_dm_fire(
             raise DirectMessageAccessRevoked(
                 "tenant_unavailable", message="This workspace is not available."
             )
-        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+        # A wake that is offered again finds the session its last try made and never used.
+        wake = watch_row or timer_row
+        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4() if wake is None else wake.idempotency_key}"
         try:
             admission = await admit(
                 deps,
@@ -1669,7 +1593,7 @@ async def _run_dm_fire(
                 external_user_id=owner_user_id,
                 thread_id=scope_id,
                 session_account_id=admission.account_id,
-                reuse_existing=False,
+                reuse_existing=wake is not None,
                 deadline=deadline,
             )
         except DmSourceSealedError as error:
@@ -1908,7 +1832,7 @@ async def require_dm_enabled(deps: TurnDeps, *, tenant_id: uuid.UUID) -> None:
     async with deps.sessionmaker() as session:
         enabled = await dm_enabled(session, tenant_id=tenant_id)
     if not enabled:
-        raise UserFacingError("Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable.")
+        raise UserFacingError(DMS_OFF)
 
 
 #: How often a held owner fence is checked: a turn whose fence dropped stops within it.

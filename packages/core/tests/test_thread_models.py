@@ -44,9 +44,12 @@ _AGENT = ma_agent(id="ag_1", name="daimon", model="claude-sonnet-5-5")
     ("choice", "expected"),
     [
         ("haiku", "claude-haiku-5-5"),
-        ("Sonnet", "claude-sonnet-5-5"),
-        (" opus ", "claude-opus-5-5"),
+        ("Sonnet", "claude-sonnet-5-6"),
+        (" opus ", "claude-opus-5-6"),
         ("fable", "claude-fable-5-2"),
+        ("Opus 5.5", "claude-opus-5-5"),
+        ("claude sonnet 5.5", "claude-sonnet-5-5"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
         ("default", None),
     ],
 )
@@ -82,8 +85,8 @@ async def test_a_choice_is_kept_for_its_thread_alone_until_set_back_to_default(
         thread_id="T1",
         choice="opus",
     )
-    assert change.model_id == "claude-opus-5-5"
-    assert change.note == "This conversation runs on Opus 5.5 from the next reply."
+    assert change.model_id == "claude-opus-5-6"
+    assert change.note == "This conversation runs on Opus 5.6 from the next reply."
 
     for _turn in range(2):
         # Each turn reads the row afresh, so a restart in between changes nothing.
@@ -104,8 +107,8 @@ async def test_a_choice_is_kept_for_its_thread_alone_until_set_back_to_default(
                 conversation_id="T2",
                 anthropic_backend=True,
             )
-        assert chosen.agent.model.id == "claude-opus-5-5", "the thread keeps its choice"
-        assert chosen.model_override == "claude-opus-5-5"
+        assert chosen.agent.model.id == "claude-opus-5-6", "the thread keeps its choice"
+        assert chosen.model_override == "claude-opus-5-6"
         assert chosen.agent.id == _AGENT.id and chosen.agent.system == _AGENT.system
         assert _AGENT.model.id == "claude-sonnet-5-5", "the stored agent never changes"
         assert other.agent is _AGENT and other.model_override is None, (
@@ -117,7 +120,7 @@ async def test_a_choice_is_kept_for_its_thread_alone_until_set_back_to_default(
         await describe_thread_model(
             db_session_factory, tenant_id=tenant.id, platform="discord", thread_id="T1"
         )
-        == "This conversation runs on Opus 5.5."
+        == "This conversation runs on Opus 5.6."
     )
     async with db_session_factory() as session:
         assert (
@@ -277,16 +280,16 @@ async def test_a_model_pick_keeps_the_agents_effort_and_the_chosen_one_survives_
 
     await choose_thread_model(db_session_factory, choice="opus", **pick)
     kept = await _applied(db_session_factory, tenant.id)
-    assert kept.model_override == "claude-opus-5-5"
+    assert kept.model_override == "claude-opus-5-6"
     assert kept.model_effort is None, "the agent's own effort is sent, not recorded as a choice"
     assert (kept.agent.model.model_extra or {}).get("effort") == "high"
-    assert sent_effort(_EFFORT_AGENT, "claude-opus-5-5", kept.model_effort) == "high"
+    assert sent_effort(_EFFORT_AGENT, "claude-opus-5-6", kept.model_effort) == "high"
     assert sent_effort(_EFFORT_AGENT, "claude-haiku-5-5", None) == "high"
     assert sent_effort(_EFFORT_AGENT, "claude-haiku-4-5", None) is None
 
     change = await choose_thread_model(db_session_factory, effort="low", **pick)
-    assert (change.model_id, change.effort) == ("claude-opus-5-5", "low")
-    assert change.note == "This conversation runs on Opus 5.5 at low effort from the next reply."
+    assert (change.model_id, change.effort) == ("claude-opus-5-6", "low")
+    assert change.note == "This conversation runs on Opus 5.6 at low effort from the next reply."
 
     await choose_thread_model(db_session_factory, choice="haiku", **pick)
     swapped = await _applied(db_session_factory, tenant.id)

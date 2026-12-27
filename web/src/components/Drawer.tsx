@@ -7,8 +7,10 @@ import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/she
 import { cn } from "@/lib/utils"
 
 /** Right drawer bound to a URL param. `ids` enables J/K stepping. */
-export function Drawer({ param, title, children, ids, wide }: {
+export function Drawer({ param, title, children, ids, wide, unlinked }: {
   param: string; title: string; children: (id: string) => React.ReactNode; ids?: string[]; wide?: boolean
+  /** An id that names nothing yet (a new-item form), so it has no link to copy. */
+  unlinked?: string
 }) {
   const [id, setId] = useParam(param)
   const i = id && ids ? ids.indexOf(id) : -1
@@ -33,7 +35,7 @@ export function Drawer({ param, title, children, ids, wide }: {
               <Button variant="ghost" size="icon-sm" aria-label="Next" disabled={i >= ids.length - 1} onClick={() => step(1)}><ChevronDown /></Button>
             </>
           )}
-          <Button variant="ghost" size="icon-sm" aria-label="Copy link" onClick={() => { void copy(location.href, "Link copied") }}><Link2 /></Button>
+          {id !== unlinked && <Button variant="ghost" size="icon-sm" aria-label="Copy link" onClick={() => { void copy(location.href, "Link copied") }}><Link2 /></Button>}
           <SheetClose asChild><Button variant="ghost" size="icon-sm" aria-label="Close"><X /></Button></SheetClose>
         </div>
         {id && children(id)}

@@ -22,7 +22,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import staged, workflows
+from daimon.adapters.scheduler import server_move, staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -40,6 +40,7 @@ from daimon.core.config import (
     env_admits,
     load_settings,
 )
+from daimon.core.connections.deps import build as build_connections
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -117,17 +118,25 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
-from daimon.core.stores import erasure_work, write_proofs
+from daimon.core.stores import (
+    company_data_calls,
+    company_data_changes,
+    erasure_work,
+    file_grants,
+    write_proofs,
+)
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
 from daimon.core.stores.github_connect import delete_expired_flows
 from daimon.core.stores.github_issued_tokens import (
     LiveMcpAppSession,
+    close_expired_tokens,
     closed_app_session_for_id,
     decrypt_issued_token,
     finish_headless_app_session,
     list_closed_app_sessions,
+    list_live_app_session_ids,
     list_live_app_sessions,
     list_live_mcp_app_sessions,
     list_session_tokens,
@@ -651,7 +660,12 @@ async def _sweep_privacy_deletes(
 ) -> None:
     """Retry failed account erasures and retired tenants' upstream cleanup."""
     try:
-        await sweep_privacy_session_deletes(client, sm, legacy_anthropic=legacy_anthropic)
+        await sweep_privacy_session_deletes(
+            client,
+            sm,
+            legacy_anthropic=legacy_anthropic,
+            openai_project=settings.channel_openai_project,
+        )
     except Exception:
         log.exception("scheduler.privacy_delete_sweep.failed")
     try:
@@ -747,6 +761,31 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         await sweep_stale_pending_carry_overs(sm, now=datetime.now(UTC))
     except SQLAlchemyError:
         log.exception("scheduler.pending_carry_over_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_company_data_changes(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Count changes that ended as calls, then drop their values; errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await company_data_calls.add_confirmed_changes(
+                session, keep_days=settings.retention.company_data_calls_days
+            )
+            await company_data_changes.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.company_data_change_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_file_grants(sm: async_sessionmaker[AsyncSession]) -> None:
+    """End permissions to edit a file that ran out; database errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await file_grants.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.file_grant_sweep.failed")
 
 
 async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
@@ -945,6 +984,10 @@ def _never_stopping() -> bool:
     return False
 
 
+#: One statement a tick; a backlog drains over the next ticks.
+_EXPIRED_TOKEN_BATCH = 2000
+
+
 # The three GitHub session steps end between two sessions once `stopping` is true:
 # a token swap cut in the middle can leave a session without its GitHub access.
 @scheduler_step
@@ -956,6 +999,12 @@ async def _sweep_github_app_tokens(
 ) -> None:
     if fernet is None:
         return
+    async with sm.begin() as session:
+        closed = await close_expired_tokens(
+            session, now=datetime.now(UTC), batch=_EXPIRED_TOKEN_BATCH
+        )
+    if closed:
+        log.info("scheduler.github_tokens_expired.closed", count=closed)
     async with sm() as session:
         stale = await select_stale_tokens(session)
         stale.extend(await select_abandoned_pending_tokens(session))
@@ -1182,7 +1231,7 @@ async def _refresh_github_app_sessions(
     if fernet is None:
         return
     async with sm() as session:
-        live = await list_live_app_sessions(session)
+        live = await list_live_app_sessions(session, refresh_at=datetime.now(UTC))
     for candidate in live:
         if stopping():
             return
@@ -1460,7 +1509,7 @@ async def _refresh_github_app_sessions(
             )
     # Drop state for sessions that died or closed since the last sweep.
     async with sm() as session:
-        tracked = {item.mapping.ma_session_id for item in await list_live_app_sessions(session)}
+        tracked = await list_live_app_session_ids(session)
         tracked.update(
             item.session_id
             for item in await list_live_mcp_app_sessions(
@@ -1757,7 +1806,7 @@ async def _run_loops(
     `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
     delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
-    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
+    (`staged.LOOPS`, and the move of agents' servers) runs on its own loop and is cancelled on stop.
     """
     async with (
         _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
@@ -1834,8 +1883,12 @@ async def _run_loops(
         await _repeat_until_stopped(
             _tick_progress(tick), interval_s=interval_s, stop_event=stop_event
         )
-        for task in background:
-            task.cancel()
+        # After a lost lock `_watch_lock_loss` ends the group, and that cancels each of them. A
+        # second cancel here would stop a cancelled query while it closes its connection, and
+        # the pool would never get the connection back.
+        if lock_loss_event is None or not lock_loss_event.is_set():
+            for task in background:
+                task.cancel()
 
 
 async def run(
@@ -2143,7 +2196,11 @@ async def run(
             else None,
             workflows.ProviderLaneTurn(dm_turn_deps),
         )
-        tool_client = McpToolClient(client, sm, settings, lane_turn.targets)
+        given = build_connections(
+            sessions=sm, client=client, fernet=push_resync_fernet, settings=settings
+        )
+        tool_client = McpToolClient(client, sm, settings, lane_turn.targets, given)
+        servers = server_move.ServerMove(given, due=datetime.now(UTC))
         workflow_engine = workflows.WorkflowEngine(
             sm,
             settings,
@@ -2155,6 +2212,7 @@ async def run(
                     tool_client,
                     collect_files=functools.partial(session_files, client),
                     skill_text=functools.partial(skill_text, client),
+                    targets=lane_turn.targets,
                 ),
                 "action": ActionStepExecutor(
                     sm,
@@ -2178,7 +2236,7 @@ async def run(
                 ),
                 **workflow_waits.executors(sm),
             },
-            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id),
+            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id, given),
             max_age=timedelta(seconds=scheduler_settings.max_age_s),
         )
 
@@ -2236,6 +2294,8 @@ async def run(
                     await _sweep_retired_turn_card_intents(sm)
                     approval_recovery_complete = await _sweep_write_proofs(sm)
                     await _sweep_pending_carry_overs(sm)
+                    await _sweep_company_data_changes(sm, settings)
+                    await _sweep_file_grants(sm)
                     await _sweep_hub_oauth_kv(sm)
                     await _sweep_mcp_tokens(sm)
                     await _sweep_lead_intake(sm)
@@ -2307,6 +2367,8 @@ async def run(
             await _sweep_retired_turn_card_intents(sm)
             await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
+            await _sweep_company_data_changes(sm, settings)
+            await _sweep_file_grants(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
             await _sweep_lead_intake(sm)
@@ -2377,7 +2439,8 @@ async def run(
                     staged_loops=[
                         functools.partial(staged.run_staged_loop, loop, sm, settings)
                         for loop in staged.LOOPS
-                    ],
+                    ]
+                    + [functools.partial(server_move.move_servers, servers)],
                 )
             except _SchedulerLockLost:
                 return 1

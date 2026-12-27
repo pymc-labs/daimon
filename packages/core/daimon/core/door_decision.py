@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 from weakref import WeakKeyDictionary
@@ -22,14 +22,18 @@ from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import CallPlace
-from daimon.core.caller_proof import REFUSE_PERSONAL_GOOGLE_IN_ROOM
+from daimon.core.caller_proof import (
+    REFUSE_PERSONAL_GOOGLE_IN_ROOM,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
+)
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
+    called_door_registration,
     effective_session_matches,
-    installed_door_registration,
     installed_read_present,
     installed_write_present,
     memory_access_permitted,
@@ -43,6 +47,7 @@ from daimon.core.door_comparison import (
 )
 from daimon.core.door_execution import (
     ExecutionFacts,
+    ExecutionPin,
     ExecutionRefused,
     Phase,
     ReadPin,
@@ -50,14 +55,15 @@ from daimon.core.door_execution import (
     identify_read,
     locked_read,
 )
+from daimon.core.door_private import has_verified_company_email
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import (
-    PERSONAL_GOOGLE_TOOLS,
     DoorConnections,
     declared_door_choice,
     door_connections,
     door_declaration,
     operator_permits_door_read,
+    personal_google,
     saved_agent_matches,
 )
 from daimon.core.mcp_auth import (
@@ -81,7 +87,7 @@ from daimon.core.stores import UnflushedReadState
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import Document, JsonValue, document_text, read_document, strict_json
+from daimon_door import Document, JsonValue, LiveCaller, document_text, read_document, strict_json
 from mux.errors import ProviderError, ScopeViolation
 from mux.state.lease import Lease
 from pydantic import ValidationError
@@ -130,6 +136,7 @@ class _Decision:
     lease: Lease
     checked_at: datetime
     sampled_at: float
+    confirm_release: Callable[[float], Awaitable[float]] | None = None
 
     def execution(self) -> ExecutionFacts:
         return ExecutionFacts(
@@ -202,6 +209,10 @@ class ReadDecision:
     def deadline(self) -> float:
         return _issued[self].deadline
 
+    @property
+    def confirm_release(self) -> Callable[[float], Awaitable[float]] | None:
+        return _issued[self].confirm_release
+
 
 _issued: WeakKeyDictionary[ReadDecision, _Decision] = WeakKeyDictionary()
 
@@ -264,6 +275,7 @@ async def fetch_provider_records(
     original: ExecutionFacts,
     *,
     write: bool = False,
+    connection: bool = False,
 ) -> tuple[BetaManagedAgentsAgent, BetaManagedAgentsSession]:
     execution = pin.execution
     if execution.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
@@ -297,7 +309,7 @@ async def fetch_provider_records(
         raise ReadRefused("unavailable") from None
 
     installed = installed_write_present if write else installed_read_present
-    if not installed(session, declaration, registration, tool_name):
+    if not (connection or installed(session, declaration, registration, tool_name)):
         raise ReadRefused("access")
     if not effective_session_matches(session, original):
         raise ReadRefused("changed")
@@ -399,6 +411,7 @@ async def decide_read(
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
+    utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> ReadDecision | PrivateReadDecision:
     """Check current permission for a signed read.
 
@@ -409,11 +422,17 @@ async def decide_read(
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
     arguments_json, admitted_arguments = freeze_read_arguments(arguments)
+    declared = door_declaration(settings, registration)
+    app_use = declared.door.from_apps.get(tool_name) if declared is not None else None
+    if app_use == "facts":
+        raise ReadRefused("access")
+    if app_use == "file" and token.routine_execution is not None:
+        raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     if token.routine_execution is not None or token.session_kind == "private":
         from daimon.core.door_routine import decide_private_read
 
         async with read_readiness(ready_by), read_decision_io():
-            return await decide_private_read(
+            dispatch = await decide_private_read(
                 sessions,
                 settings=settings,
                 discord=discord,
@@ -424,8 +443,16 @@ async def decide_read(
                 arguments=admitted_arguments,
                 arguments_json=arguments_json,
                 ready_by=ready_by,
+                utc_now=utc_now,
             )
-    if tool_name in PERSONAL_GOOGLE_TOOLS:
+            if app_use == "file":
+                caller = dispatch.document.caller
+                if not isinstance(caller, LiveCaller) or not has_verified_company_email(
+                    caller.person
+                ):
+                    raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
+            return dispatch
+    if declared is not None and personal_google(declared.door, tool_name):
         raise ReadRefused("access", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
     if settings.mcp.jwt_secret is None:
         raise ReadRefused("unavailable")
@@ -469,11 +496,7 @@ async def decide_read(
                     tool=tool_name,
                 )
             declaration = door_declaration(settings, registration)
-            if (
-                declaration is None
-                or declaration.channel_scoped is not False
-                or execution.agent_name not in declaration.agents
-            ):
+            if declaration is None or declaration.channel_scoped is not False:
                 raise ReadRefused("access")
             choice = declared_door_choice(registration, declaration)
             if tool_name not in choice.reads:
@@ -484,14 +507,20 @@ async def decide_read(
             # installed server and connector conflicts use the session's live address.
             recorded = original.mapping.effective_config
             assert recorded is not None
-            if not recorded.declared_receivers:
+            if not (token.connection or recorded.declared_receivers):
                 raise ReadRefused("incapable")
-            installed = installed_door_registration(settings, recorded, registration)
+            installed = called_door_registration(settings, recorded, registration, token)
             if installed is None:
                 raise ReadRefused("access")
             choice = replace(choice, registration=installed)
             saved, session = await fetch_provider_records(
-                client, pin, declaration, installed, tool_name, original
+                client,
+                pin,
+                declaration,
+                installed,
+                tool_name,
+                original,
+                connection=token.connection,
             )
 
             workspaces = declaration.workspaces
@@ -553,7 +582,9 @@ async def decide_read(
                 snapshot = current.mapping.effective_config
                 if snapshot is None:
                     raise ReadRefused("invalid")
-                if not ordinary_connections_clear(session, saved, choice, tool_name, connections):
+                if not ordinary_connections_clear(
+                    session, saved, choice, tool_name, connections, installed=not token.connection
+                ):
                     raise ReadRefused("access")
                 if isinstance(evidence, SignedEvidence):
                     require_current_permission(current.origin, evidence, saved)
@@ -612,8 +643,70 @@ async def decide_read(
 
             if decision is not None:
                 _check_deadline(loop.time(), ready_by, decision.deadline)
+
+                async def confirm_release(
+                    by: float,
+                    *,
+                    decision: _Decision = decision,
+                    execution: ExecutionPin = execution,
+                    guild_id: str = guild_id,
+                    pin: ReadPin = pin,
+                    original_facts: DoorTokenFacts = original_facts,
+                    original: ExecutionFacts = original,
+                    operation: Operation = operation,
+                    saved: BetaManagedAgentsAgent = saved,
+                ) -> float:
+                    # Nothing from the dispatch is trusted here: the turn, its credential and the
+                    # room's readers are all read again under the lock, so its deadline is over.
+                    deadline = by
+                    fresh_live = await discord.read_for_room(
+                        tenant_id=execution.tenant_id,
+                        guild_id=guild_id,
+                        parent_id=execution.parent_id,
+                        thread_id=execution.thread_id,
+                        ready_by=deadline,
+                    )
+                    if isinstance(fresh_live, str):
+                        raise ReadRefused(
+                            "unavailable" if fresh_live == "unavailable" else "access"
+                        )
+                    async with locked_read(
+                        sessions,
+                        pin=pin,
+                        phase="release",
+                        deadline=deadline,
+                        verified_hold=original_facts.authority.hold,
+                        read_snapshot=partial(
+                            _read_snapshot,
+                            pin=pin,
+                            original=original,
+                            operation=operation,
+                            live=fresh_live,
+                        ),
+                    ) as (locked, (candidate, _connections)):
+                        token_deadline = await confirm_door_token_in(
+                            locked.outer, settings=settings, facts=original_facts
+                        )
+                        if token_deadline is None:
+                            raise ReadRefused("access")
+                        evidence = (
+                            candidate
+                            if isinstance(candidate, EvidenceRefused)
+                            else await confirm_signed_evidence(locked.outer, candidate=candidate)
+                        )
+                        if isinstance(evidence, EvidenceRefused):
+                            raise ReadRefused(
+                                "unavailable" if evidence.reason == "unavailable" else "access"
+                            )
+                        if _document_bytes(evidence) != decision.document_bytes:
+                            raise ReadRefused("changed")
+                        require_current_permission(locked.facts.origin, evidence, saved)
+                        deadline = min(deadline, token_deadline, evidence.deadline)
+                        _check_deadline(loop.time(), by, deadline)
+                        return deadline
+
                 issued = object.__new__(ReadDecision)
-                _issued[issued] = decision
+                _issued[issued] = replace(decision, confirm_release=confirm_release)
                 return issued
 
             if loop.time() + FACTS_WAIT_POLL_S >= ready_by:

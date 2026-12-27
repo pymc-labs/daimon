@@ -299,6 +299,6 @@ async def test_a_card_that_cannot_be_shown_is_not_reported_as_a_refusal() -> Non
     result = await posture.decide(_call())
     assert result.allow is False, "a send must never run because its card failed"
     message = result.deny_message or ""
-    assert "approval card" in message and "could not be shown" in message
+    assert 'The approval card for "Send from Microsoft 365" could not be shown' in message
     assert "did not run" in message and "denied" not in message
     assert "did not refuse" in message, "the person must not be blamed for the failure"

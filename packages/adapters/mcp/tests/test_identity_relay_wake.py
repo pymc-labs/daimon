@@ -18,6 +18,7 @@ from daimon.core.stores import watches
 from daimon.core.stores.domain import ContinuationReason, Role, WatchDelivery
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
+from daimon.core.turn.invocation import human_invocation
 from daimon.testing.factories import make_task_continuation, make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
 from sqlalchemy import text
@@ -364,6 +365,57 @@ async def test_a_run_signs_a_routine_or_a_wake_never_both(
     assert (turn_claims.get("wake"), wake_claims.get("wake")) == ("turn", "timer")
     assert "routine" in routine_claims and "wake" not in routine_claims
     assert "routine" not in turn_claims and "routine" not in wake_claims
+
+
+# The turn after Approve or a saved key
+
+
+@pytest.mark.parametrize("started_by", ["chat", "confirmed_call", "private_input_applied"])
+@pytest.mark.parametrize("platform", ["discord", "web"])
+async def test_a_web_turn_signs_no_person_whoever_started_it(
+    db_session_factory: async_sessionmaker[AsyncSession], platform: str, started_by: str
+) -> None:
+    """The web app queues no row for the turn after a press, and needs none: a web turn signs
+    its agent and workspace alone, the person's own message included. In Discord the same turn
+    runs a queued row, and signs its thread and why it runs."""
+    person = await _person(db_session_factory)
+    await _facts(db_session_factory, person, {"chan-1": TEAM})
+    if platform == "discord" and started_by != "chat":
+        token = await _continuation(db_session_factory, person, reason=started_by)
+        assert await _claims(db_session_factory, token) == _signed(
+            person, wake=started_by, channel="thr-1", room="narrow"
+        )
+        return
+    if platform == "discord":
+        token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
+        assert (await _claims(db_session_factory, token))["sub"] == "discord:user-1"
+        return
+    now, mapping, place = dt.datetime.now(dt.UTC), uuid.uuid4(), f"web:{person.account_id}"
+    async with db_session_factory() as db, db.begin():
+        await create_thread_session(
+            db, id=mapping, tenant_id=person.tenant_id, platform="web", thread_id="web:t",
+            channel_id=place, account_id=person.account_id, ma_session_id="sess_web",
+            ma_agent_id="agent_a",
+        )  # fmt: skip
+        origin = await create_origin(
+            db, tenant_id=person.tenant_id, account_id=person.account_id, platform="web",
+            parent_channel_id=place, thread_id="web:t", responder_ma_agent_id="agent_a",
+            responder_name="Helper", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER,
+            expires_at=now + dt.timedelta(hours=1), now=now, sender_foreign=False,
+            shared_channel=False, platform_channel_id="web:t",
+            platform_message_id=str(uuid.uuid4()),
+        )  # fmt: skip
+        await bind_origin_session(
+            db,
+            origin_id=origin.id,
+            chat_session_id="g-web",
+            human_invocation=human_invocation(started_by, True),
+        )
+    token = await _token(
+        db_session_factory, person, RelayBinding("Agent A", mapping, grant="g-web")
+    )
+    assert await _claims(db_session_factory, token) == _signed(person, agent_name="Agent A")
 
 
 # A watch report, where it is posted

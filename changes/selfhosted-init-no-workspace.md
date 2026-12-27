@@ -1,0 +1,1 @@
+- **`daimon selfhosted init` works on an install with no chat workspace.** With no team yet it makes the local team the CLI uses and seeds its default agents, so `daimon sessions create` works next. Naming a team that does not exist now says so.

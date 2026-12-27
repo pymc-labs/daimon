@@ -447,7 +447,7 @@ async def test_load_agent_view_lists_the_servers_tools_for_the_agent_credential(
     assert requests == [], "no credential, no call"
 
 
-def test_a_server_not_listed_or_not_signed_in_says_so_instead_of_no_tools() -> None:
+def test_a_server_not_listed_says_so_instead_of_no_tools() -> None:
     sign_in = {"name": "crm", "type": "url", "url": "https://crm.example.com/mcp"}
     facts = AgentFacts(
         agent=ma_agent(
@@ -456,15 +456,12 @@ def test_a_server_not_listed_or_not_signed_in_says_so_instead_of_no_tools() -> N
         owner_account_id=_OWNER,
         tools_read=True,
         mcp_tools={"crm": [ListedTool(name="find")]},
-        sign_ins={"docs": False, "crm": True},
     )
     view = agent_view.build_agent_view(
         facts, AgentViewer(account_id=_OWNER, is_admin=False, may_edit=True)
     )
-    shown = {s.key: (s.listed, s.credential, len(s.tools)) for s in view.mcp_servers}
-    assert shown == {"docs": (False, "missing", 0), "crm": (True, "connected", 1)}, (
-        "an unread list is marked not listed; sign-in state is the viewer's own"
-    )
+    shown = {s.key: (s.listed, len(s.tools)) for s in view.mcp_servers}
+    assert shown == {"docs": (False, 0), "crm": (True, 1)}, "an unread list is marked not listed"
 
 
 _OWN = "https://daimon.example.com/mcp"

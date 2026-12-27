@@ -915,9 +915,8 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
     async with reader.open() as locked:
         public = {name for name in dir(locked) if not name.startswith("_")}
         assert public == {
-            "lock_key",
-            "lock_cli",
             "lock_hub",
+            "record",
             "lock_identity",
             "snapshot",
             "evidence",

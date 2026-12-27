@@ -258,13 +258,13 @@ async def test_a_direct_message_switches_its_own_conversation_and_keeps_the_effo
         "This conversation runs on Fable 5.2 at high effort from the next reply."
     )
     assert await _run(_dm_interaction(runtime), "opus") == (
-        "This conversation runs on Opus 5.5 at high effort from the next reply."
+        "This conversation runs on Opus 5.6 at high effort from the next reply."
     )
     assert await _run(_dm_interaction(runtime), None, "low") == (
-        "This conversation runs on Opus 5.5 at low effort from the next reply."
+        "This conversation runs on Opus 5.6 at low effort from the next reply."
     )
     async with db_session_factory() as session:
-        assert await get_thread_model(session, **key) == "claude-opus-5-5"
+        assert await get_thread_model(session, **key) == "claude-opus-5-6"
         assert await get_thread_effort(session, **key) == "low"
 
 

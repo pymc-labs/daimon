@@ -115,7 +115,7 @@ def panel_edit_deps(
         client=client,
         session_factory=session_factory,
         public_url=str(public_url) if public_url is not None else None,
-        door_names=settings.mcp_identity.door_names,
+        settings=settings,
         denied_tools=settings.tool_safety.denied,
         resolver_cache=resolver_cache,
         deployment_default=deployment_default,

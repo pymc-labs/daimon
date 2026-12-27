@@ -2,7 +2,7 @@
   "description": [
     "Delete an agent, for example churn-explorer, by archiving it. Admin-only.",
     "",
-    "This removes the agent from the tenant pool and clears its channel/workspace",
+    "The agent leaves the tenant pool, which clears its channel/workspace",
     "defaults so those channels fall back to the next routing tier."
   ],
   "parameters": {

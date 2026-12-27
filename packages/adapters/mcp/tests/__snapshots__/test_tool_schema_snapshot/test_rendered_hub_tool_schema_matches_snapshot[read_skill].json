@@ -1,0 +1,35 @@
+{
+  "description": [
+    "Read a skill of a connection: its main file, or another file by its path."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection, as what_can_i_use shows it",
+        "type": "string"
+      },
+      "path": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A file of the skill; its main file if empty"
+      },
+      "skill": {
+        "description": "The skill's name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection",
+      "skill"
+    ],
+    "type": "object"
+  }
+}

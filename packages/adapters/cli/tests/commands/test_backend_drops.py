@@ -969,24 +969,25 @@ async def test_revert_restores_the_previous_model(operator):
         )
         return json.loads(output.getvalue())
 
-    argon = await change(backend="gemini", model="gemini-4-argon")
-    assert argon["model"] == "gemini-4-argon"
-    assert argon["preview"]["target_model"] == "gemini-4-argon"
+    carbon = await change(backend="gemini", model="gemini-4-carbon")
+    assert carbon["model"] == "gemini-4-carbon"
+    assert carbon["preview"]["target_model"] == "gemini-4-carbon"
     await change(backend="openai")
     reverted = await change(backend=None, revert=True)
     # The revert's preview is the previous model's.
-    assert reverted["preview"]["target_model"] == "gemini-4-argon"
+    assert reverted["preview"]["target_model"] == "gemini-4-carbon"
     restored = await revisions(operator)
-    assert (restored.backend, restored.model) == ("gemini", "gemini-4-argon")
+    assert (restored.backend, restored.model) == ("gemini", "gemini-4-carbon")
 
 
 @pytest.mark.parametrize(
     "options",
     [
-        {"backend": None, "model": "gemini-4-argon"},
-        {"backend": None, "model": "gemini-4-argon", "revert": True},
+        {"backend": None, "model": "gemini-4-carbon"},
+        {"backend": None, "model": "gemini-4-carbon", "revert": True},
         {"backend": "gemini", "model": "gemini-3.5-flash-lite"},
-        {"backend": "openai", "model": "gemini-4-argon"},
+        {"backend": "gemini", "model": "gemini-4-argon"},  # retired
+        {"backend": "openai", "model": "gemini-4-carbon"},
     ],
 )
 async def test_model_is_refused_where_it_does_not_apply(operator, options):
@@ -1091,6 +1092,33 @@ async def test_the_operator_assigns_shows_and_clears_an_owner(operator):
     async with rt.sessionmaker() as db:
         rows = await security_audit.list_events(db, tenant_id=tenant.id, tool_name="agent_owner")
     assert sorted(row.operation for row in rows) == ["assign", "clear"]
+
+
+async def test_an_agent_whose_owner_left_does_not_read_as_one_that_never_had_an_owner(operator):
+    from daimon.adapters.cli.commands.agents import agents_owner
+    from daimon.core.agent_ownership import assign_agent_owner
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.accounts import delete_account
+    from daimon.testing.factories import make_account
+
+    rt, tenant, agent, *_ = operator
+    async with rt.sessionmaker.begin() as db:
+        person = await make_account(db, tenant=tenant)
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+    await assign_agent_owner(
+        rt.sessionmaker,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        owner_account_id=person.id,
+        by_account_id=None,
+    )
+    async with rt.sessionmaker.begin() as db:
+        await delete_account(db, account_id=person.id)
+    output = StringIO()
+    await agents_owner(rt=rt, console=Console(file=output, width=240), name="Research")
+    shown = output.getvalue()
+    assert "its owner's account is gone. Set a new owner." in shown, shown
+    assert "admins only" not in shown, "an agent whose owner left is not the admins' own"
 
 
 async def test_the_operator_adds_shows_and_removes_a_co_owner(operator):

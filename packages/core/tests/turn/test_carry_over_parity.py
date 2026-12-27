@@ -93,6 +93,7 @@ async def _request(
     rows: list[SimpleNamespace],
     runtimes: dict[str, object] | None = None,
     backend: object | None = None,
+    space_binding: str | None = None,
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
     backend = backend if backend is not None else _Backend()
@@ -138,13 +139,20 @@ async def _request(
         thread_id="x",
         session_account_id=uuid.uuid4(),
         reuse_existing=True,
+        space_binding=space_binding,
         now=lambda: RELEASED_AT + timedelta(minutes=1),
     )
     return cast(ProviderPreparationRequest, request)
 
 
-def _row(at: datetime, session_id: str = "old-session") -> SimpleNamespace:
-    return SimpleNamespace(ma_session_id=session_id, created_at=at)
+def _row(
+    at: datetime, session_id: str = "old-session", space_binding: str | None = None
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        ma_session_id=session_id,
+        created_at=at,
+        effective_config=SimpleNamespace(space_binding=space_binding),
+    )
 
 
 async def _move(
@@ -155,9 +163,18 @@ async def _move(
     target: str,
     ma_row_at: datetime | None,
     runtimes: dict[str, object] | None = None,
+    space_binding: str | None = None,
+    predecessor_space: str | None = None,
 ) -> CarriedOver | None:
-    rows = [_row(ma_row_at)] if ma_row_at is not None else []
-    request = await _request(monkeypatch, store, target=target, rows=rows, runtimes=runtimes)
+    rows = [_row(ma_row_at, space_binding=predecessor_space)] if ma_row_at is not None else []
+    request = await _request(
+        monkeypatch,
+        store,
+        target=target,
+        rows=rows,
+        runtimes=runtimes,
+        space_binding=space_binding,
+    )
     return await carry_on_adoption(
         request,
         store=store,
@@ -167,10 +184,18 @@ async def _move(
     )
 
 
-async def _released(store: MemoryStateStore, profile: str) -> None:
+async def _released(
+    store: MemoryStateStore, profile: str, *, space_binding: str | None = None
+) -> None:
     revision = await store.put_config_revision(_revision(profile, 1))
     old = _old_binding(
-        profile, revision.local, {"session": "old-session", "account_scope": "scope-1"}
+        profile,
+        revision.local,
+        {
+            "session": "old-session",
+            "account_scope": "scope-1",
+            **({"space_binding": space_binding} if space_binding is not None else {}),
+        },
     )
     await store.put_binding(old, expected_generation=0)
     await store.put_binding(released_successor(old, released_at=RELEASED_AT), expected_generation=1)
@@ -194,6 +219,48 @@ async def test_provider_move_when_confirmed_then_carries_the_excerpt(
     continuity = carried.continuity
     assert continuity.state == "replaced", f"{source} -> {target}: {continuity.state}"
     assert "What is the answer?" in continuity.user_prefix, "excerpt missing"
+
+
+@pytest.mark.parametrize("source", ["openai.persistent_workspace", MA])
+@pytest.mark.parametrize(
+    ("predecessor_space", "current_space", "carries"),
+    [
+        ("north", "north", True),
+        (None, "north", True),
+        ("north", None, True),
+        ("north", "south", False),
+    ],
+)
+async def test_provider_move_respects_the_recorded_room_space(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    predecessor_space: str | None,
+    current_space: str | None,
+    carries: bool,
+) -> None:
+    """Both directions carry legacy or matching work, and refuse a known boundary."""
+    store = MemoryStateStore()
+    if source != MA:
+        await _released(store, source, space_binding=predecessor_space)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target=MA if source != MA else "openai.persistent_workspace",
+        ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
+        space_binding=current_space,
+        predecessor_space=predecessor_space,
+    )
+    assert carried is not None
+    if carries:
+        assert "What is the answer?" in carried.continuity.user_prefix
+        assert carried.space_binding == (
+            predecessor_space if current_space is None else current_space
+        )
+    else:
+        assert carried.continuity.crossed_space
+        assert carried.continuity.session_state().lost
+        assert not carried.continuity.user_prefix and not carried.mounts
 
 
 @pytest.mark.parametrize("target", [p for p in PROFILES if p != "openai.persistent_workspace"])
@@ -240,10 +307,10 @@ async def test_managed_agents_target_when_found_before_the_create_then_carries_o
     await _released(store, "openai.persistent_workspace")
     rows: list[SimpleNamespace] = []
     request = await _request(monkeypatch, store, target=MA, rows=rows)
-    found = await carry_over.adoption_predecessor(request, store, SLOT)
+    found = await carry_over.thread_predecessor(request, store, SLOT)
     rows.append(_row(RELEASED_AT + timedelta(seconds=1), "new-session"))
     assert found is not None and found.provider == "openai", f"nothing found: {found}"
-    again = await carry_over.adoption_predecessor(request, store, SLOT)
+    again = await carry_over.thread_predecessor(request, store, SLOT)
     assert again is None, "a session started after the move carries nothing again"
 
 
@@ -277,14 +344,15 @@ class _FilesBackend(_Backend):
 
 
 @pytest.mark.parametrize("readable", [True, False])
+@pytest.mark.parametrize("recorded_space", [None, "north"])
 async def test_openai_to_claude_default_when_created_then_carries_transcript_and_files(
-    monkeypatch: pytest.MonkeyPatch, readable: bool
+    monkeypatch: pytest.MonkeyPatch, readable: bool, recorded_space: str | None
 ) -> None:
     """Found before the new session exists, the OpenAI session's conversation and file
     reach the new Claude session; unreadable, it starts with the loss framing, whose
     `replaced_after_loss` state is what the adapters tell the person."""
     store = MemoryStateStore()
-    await _released(store, "openai.persistent_workspace")
+    await _released(store, "openai.persistent_workspace", space_binding=recorded_space)
     backend = _FilesBackend()
     rows: list[SimpleNamespace] = []
     request = await _request(
@@ -294,8 +362,9 @@ async def test_openai_to_claude_default_when_created_then_carries_transcript_and
         rows=rows,
         runtimes=None if readable else {},
         backend=backend,
+        space_binding="north",
     )
-    predecessor = await carry_over.adoption_predecessor(request, store, SLOT)
+    predecessor = await carry_over.thread_predecessor(request, store, SLOT)
     assert predecessor is not None, "the released OpenAI session is the predecessor"
     rows.append(_row(RELEASED_AT + timedelta(seconds=1), "new-session"))
     carried = await carry_over.carry_into_managed_agents(
@@ -328,6 +397,61 @@ class _StreamingFilesBackend(_FilesBackend):
     async def _download(self, *_: object) -> AsyncIterator[bytes]:
         yield b"a"
         yield b"bc"
+
+
+async def test_claude_to_hosted_carries_files_only_within_the_same_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _StreamingFilesBackend()
+    store = MemoryStateStore()
+    rows = [_row(RELEASED_AT - timedelta(hours=1), space_binding="north")]
+    request = await _request(
+        monkeypatch,
+        store,
+        target="gemini.inline_reuse",
+        rows=rows,
+        backend=backend,
+        space_binding="north",
+    )
+    carried = await carry_on_adoption(
+        request,
+        store=store,
+        slot=SLOT,
+        model_id="model-1",
+        agent_name="Daimon",
+        target_artifacts=HeldFiles(),
+        files_dir=UPLOADS_DIR,
+    )
+    assert carried is not None
+    assert "What is the answer?" in carried.continuity.user_prefix
+    [block] = await workspace_file_blocks("selfhosted.loop", carried.continuity.files)
+    assert block["filename"] == "notes.txt"
+
+    changed = await _request(
+        monkeypatch,
+        store,
+        target="gemini.inline_reuse",
+        rows=rows,
+        backend=backend,
+        space_binding="south",
+    )
+    crossed = await carry_on_adoption(
+        changed,
+        store=store,
+        slot=SLOT,
+        model_id="model-1",
+        agent_name="Daimon",
+        target_artifacts=HeldFiles(),
+        files_dir=UPLOADS_DIR,
+    )
+    assert crossed is not None and crossed.space_binding == "south"
+    assert (crossed.mounts, crossed.continuity.user_prefix, crossed.continuity.files) == (
+        (),
+        "",
+        (),
+    )
+    state = crossed.continuity.session_state()
+    assert state.state == "replaced" and "earlier conversation" in state.lost
 
 
 async def test_a_move_to_a_selfhosted_agent_brings_the_files_as_file_parts(

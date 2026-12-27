@@ -15,17 +15,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from daimon.core._models import Account, McpToken, Tenant
+from daimon.core._models import Account, Tenant
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores import UnflushedReadState
 from daimon.core.stores import mcp_tokens as store
 from daimon.core.stores.domain import McpTokenRow
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy import func, select, text, update
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-
-from ..conftest import wait_for_origin_lock
 
 
 async def _seed_tenant_and_account(session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
@@ -430,7 +427,6 @@ async def test_agent_kind_row_requires_an_agent_id(db_session: AsyncSession) -> 
 async def test_ephemeral_token_retention_preserves_grace_and_external_history(
     db_session: AsyncSession,
 ) -> None:
-    from datetime import timedelta
 
     from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
     from daimon.core.mcp_auth import (
@@ -630,147 +626,3 @@ async def test_a_renewal_and_a_revoke_at_once_leave_no_live_token(
 
     async with sessions() as session:
         assert await _live(session, root, renewed) == set(), "the revoke reached the new token"
-
-
-@pytest.mark.parametrize(
-    ("offset_us", "expected"),
-    [(-1, False), (0, True), (2591999999999, True), (2592000000000, False), (2592000000001, False)],
-)
-async def test_personal_registry_validity_is_half_open(
-    db_session, monkeypatch, offset_us, expected
-):
-    from datetime import UTC, datetime, timedelta
-
-    from daimon.testing.factories import make_account, make_tenant
-    from sqlalchemy import literal
-
-    tenant = await make_tenant(db_session, workspace_id="123")
-    account = await make_account(db_session, tenant=tenant)
-    jti = uuid.uuid4()
-    await store.create_mcp_token_row(
-        db_session,
-        jti=jti,
-        account_id=account.id,
-        tenant_id=tenant.id,
-        kind="cli",
-        purpose="internal",
-        label="company-data-read",
-        agent_id=None,
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-        expires_at=datetime(2026, 1, 31, tzinfo=UTC),
-    )
-    now = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=offset_us)
-    monkeypatch.setattr(store.func, "clock_timestamp", lambda: literal(now))
-    assert ((await store.read_personal_key(db_session, jti=jti)) is not None) is expected
-    locked = await store.lock_personal_key(db_session, jti=jti)
-    assert (locked is not None) is expected
-    if locked is not None:
-        assert locked[0].jti == jti and locked[1] == now
-
-
-@pytest.mark.parametrize(
-    ("read", "lock", "purpose", "label"),
-    [
-        (store.read_personal_key, store.lock_personal_key, "internal", "company-data-read"),
-        (store.read_personal_cli_key, store.lock_personal_cli_key, None, None),
-    ],
-    ids=["dedicated", "ordinary"],
-)
-async def test_personal_registry_ignores_cached_rows_and_rejects_pending_writes(
-    db_clean, db_committing_engine, read, lock, purpose, label
-):
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    jti = uuid.uuid4()
-    async with sessions.begin() as db:
-        tenant_id, account_id = await _seed_tenant_and_account(db)
-        now = await store.personal_key_time(db)
-        await store.create_mcp_token_row(
-            db,
-            jti=jti,
-            tenant_id=tenant_id,
-            account_id=account_id,
-            agent_id=None,
-            kind="cli",
-            purpose=purpose,
-            label=label,
-            created_at=now,
-            expires_at=now + timedelta(days=30),
-        )
-    assert now.tzinfo == UTC and now.microsecond == 0, "the mint timestamp is a UTC second"
-    async with sessions() as reader:
-        cached = await reader.get(McpToken, jti)
-        assert cached is not None and cached.revoked_at is None, "cache the originally live row"
-        assert await read(reader, jti=jti) is not None, "the stored row starts live"
-        async with sessions.begin() as writer:
-            if purpose == "internal":
-                assert await store.revoke_account_personal_key(
-                    writer, tenant_id=tenant_id, account_id=account_id, jti=jti
-                ), "the independent transaction must revoke the dedicated registration"
-            else:
-                assert await store.revoke_mcp_token(writer, jti=jti, now=now) is not None, (
-                    "the independent transaction must revoke the ordinary registration"
-                )
-        assert cached.revoked_at is None, "the reader still has a stale ORM result"
-        assert await read(reader, jti=jti) is None, "a fresh projection sees the revocation"
-        assert await lock(reader, jti=jti) is None, "a locked projection sees the revocation"
-        cached.label = "changed"
-        with pytest.raises(UnflushedReadState, match="unflushed update on mcp_tokens"):
-            await read(reader, jti=jti)
-        await reader.rollback()
-        reader.add(McpToken(jti=uuid.uuid4(), tenant_id=tenant_id, account_id=account_id))
-        with pytest.raises(UnflushedReadState, match="unflushed insert on mcp_tokens"):
-            await lock(reader, jti=jti)
-    async with sessions() as db:
-        kept = await store.get_mcp_token(db, jti=jti)
-        assert kept is not None and kept.label == label and kept.revoked_at is not None, (
-            "neither reader flushes the caller's pending writes"
-        )
-
-
-@pytest.mark.parametrize("commit", [True, False], ids=["commit-expiry", "rollback-expiry"])
-async def test_personal_cli_registry_uses_the_locked_database_clock(
-    db_clean, db_committing_engine: AsyncEngine, commit: bool
-) -> None:
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    jti = uuid.uuid4()
-    async with sessions.begin() as session:
-        tenant_id, account_id = await _seed_tenant_and_account(session)
-        now = await store.personal_key_time(session)
-        await store.create_mcp_token_row(
-            session,
-            jti=jti,
-            tenant_id=tenant_id,
-            account_id=account_id,
-            agent_id=None,
-            kind="cli",
-            label=None,
-            created_at=now - timedelta(minutes=1),
-            expires_at=now + timedelta(days=1),
-        )
-        original = await store.get_mcp_token(session, jti=jti)
-    assert original is not None, "there must be a live row to lock"
-
-    async with sessions() as writer, sessions() as reader:
-        pid = select(func.pg_backend_pid())
-        writer_pid = await writer.scalar(pid)
-        reader_pid = await reader.scalar(pid)
-        await writer.execute(update(McpToken).where(McpToken.jti == jti).values(expires_at=now))
-        async with asyncio.TaskGroup() as tasks:
-            reading = tasks.create_task(store.lock_personal_cli_key(reader, jti=jti))
-            try:
-                await wait_for_origin_lock(sessions, blocker=writer_pid, waiter=reader_pid)
-                before_release = await writer.scalar(select(func.clock_timestamp()))
-            finally:
-                if commit:
-                    await writer.commit()
-                else:
-                    await writer.rollback()
-
-    locked = reading.result()
-    if commit:
-        assert locked is None, "the locked read must refuse the newly expired row"
-    else:
-        assert locked is not None, "rolling back leaves the original registration live"
-        row, checked_at = locked
-        assert row == original, "the rollback must expose the original row"
-        assert before_release <= checked_at, "the database clocks the row after the lock clears"

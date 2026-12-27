@@ -1,0 +1,1 @@
+- **A self-hosted agent is told its own folder for files.** The guidance named a folder that only managed agents have, so some models spent several steps looking for it. The folder is there from the first reply, and a link to a file in it shows as the file's name.

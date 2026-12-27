@@ -14,6 +14,8 @@ no successor are facts of one deployment, so they come from a JSON file (`load_t
   on its own is an old name too.
 - `renames`: a pure rename, old name to new. The step applies it in place.
 - `gone`: a name with no successor, with what to use instead. It is listed for a person.
+- `off_to`: optional. Maps a name from `gone` to a tool on the new server. An agent that had
+  the old tool switched off by name gets a deny on its replacement.
 - `after_server`: names from `renames` or `gone` that count only after a server's name,
   because on their own they are ordinary words or another tool's name. A name without `_`
   or `-` is an ordinary word: the file must list it here, or it is refused.
@@ -26,8 +28,8 @@ anything other than a server's name (`other.acme_send`, `my-acme_send`, `acme_se
 is someone else's and stays as it is.
 
 A replacement may not hold an old name or a server's name, so a second run changes nothing.
-Every key must be present, and nothing else may be. A bad entry fails with a message that
-names it. A run records its names table (`Table.document`) so it can resume without
+Every key but `off_to` must be present, and nothing else may be. A bad entry fails with a
+message that names it. A run records its names table (`Table.document`) so it can resume without
 rereading the file.
 """
 
@@ -58,6 +60,7 @@ def tool_name(value: object) -> bool:
 
 
 KEYS: Final = ("servers", "renames", "gone", "after_server")
+OPTIONAL: Final = ("off_to",)
 
 _BEFORE: Final = r"(?<![\w./:@#?=&%~+\-])"
 """Not part of a longer name, a qualified name or a web address."""
@@ -110,6 +113,7 @@ class Table:
         renames: Mapping[str, str],
         gone: Mapping[str, str],
         after_server: frozenset[str] = frozenset(),
+        off_to: Mapping[str, str] | None = None,
         qualifiers: Iterable[str] = (),
         qualified_tools: Iterable[str] | None = None,
     ) -> None:
@@ -117,6 +121,7 @@ class Table:
         self.renames = dict(renames)
         self.gone = dict(gone)
         self.after_server = frozenset(after_server)
+        self.off_to = dict(off_to or {})
         self._tools: dict[str, Name] = {
             **{old: Name(new) for old, new in self.renames.items()},
             **{old: Name(None, say) for old, say in self.gone.items()},
@@ -146,6 +151,7 @@ class Table:
             "renames": dict(sorted(self.renames.items())),
             "gone": dict(sorted(self.gone.items())),
             "after_server": sorted(self.after_server),
+            **({"off_to": dict(sorted(self.off_to.items()))} if self.off_to else {}),
         }
 
     def renamed(self, tool: str) -> Name:
@@ -226,8 +232,9 @@ def parse_table(doc: object) -> Table:
         raise NamesFileError(f"give a JSON object with the keys {', '.join(KEYS)}.")
     fields = cast(dict[object, object], doc)
     for i, key in enumerate(fields):
-        if key not in KEYS:
-            raise NamesFileError(f"key {i + 1}: not a key of the names file ({', '.join(KEYS)}).")
+        if key not in (*KEYS, *OPTIONAL):
+            known = ", ".join((*KEYS, *OPTIONAL))
+            raise NamesFileError(f"key {i + 1}: not a key of the names file ({known}).")
     for key in KEYS:
         if key not in fields:
             raise NamesFileError(f"{key}: missing.")
@@ -243,6 +250,12 @@ def parse_table(doc: object) -> Table:
                     f"{_at(key, names, name)}: also in {seen[name]}; list it once."
                 )
             seen[name] = key
+    off_to = _texts("off_to", fields.get("off_to", {}), values_are_names=True)
+    for old, new in off_to.items():
+        if old not in gone:
+            raise NamesFileError(f"{_at('off_to', off_to, old)}: not a name in gone.")
+        if new in seen:
+            raise NamesFileError(f"{_at('off_to', off_to, old)}: the new name is an old name.")
     after = fields["after_server"]
     if not isinstance(after, list):
         raise NamesFileError("after_server: give a JSON list of names from renames or gone.")
@@ -269,7 +282,9 @@ def parse_table(doc: object) -> Table:
                 f"{_at('renames', renames, old)}: the new name holds an old name or a server's "
                 "name, so a second run would change it again."
             )
-    return Table(servers=servers, renames=renames, gone=gone, after_server=after_server)
+    return Table(
+        servers=servers, renames=renames, gone=gone, after_server=after_server, off_to=off_to
+    )
 
 
 def load_table(path: Path) -> Table:

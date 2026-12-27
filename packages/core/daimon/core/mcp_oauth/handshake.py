@@ -21,7 +21,11 @@ import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpOAuthClientSettings
 from daimon.core.github_credentials import encrypt_token
-from daimon.core.mcp_oauth.discovery import discover_authorization_server, probe_mcp_server
+from daimon.core.mcp_oauth.discovery import (
+    OAuthDiscovery,
+    discover_authorization_server,
+    probe_mcp_server,
+)
 from daimon.core.mcp_oauth.flow import (
     McpOAuthFlowError,
     build_authorization_url,
@@ -38,15 +42,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: A person has this long between clicking the card and finishing sign-in.
 FLOW_TTL: Final[timedelta] = timedelta(minutes=10)
 CLIENT_NAME: Final[str] = "daimon"
-
-
-def invite_copy(*, server_name: str, agent_name: str) -> str:
-    """The ephemeral text next to the sign-in button, identical on every platform."""
-    return (
-        f"Sign in to connect {server_name} to {agent_name} with your account. "
-        "This link is yours alone and works for ten minutes; nobody else can use "
-        "the connection it creates."
-    )
 
 
 INVITE_BUTTON_LABEL: Final[str] = "Open sign-in"
@@ -69,16 +64,17 @@ async def begin_mcp_oauth_flow(
     state: str | None = None,
     code_verifier: str | None = None,
 ) -> McpOAuthFlowRow:
-    """Mint the flow row for a consumed `mcp_oauth` request; return it.
+    """Mint the flow row for a consumed sign-in request; return it.
 
     The caller has already spent the request row for its requester, so the
     identity on the flow (tenant, account, agent) is the requester's and the
-    credential the callback writes lands in that person's vault only.
+    credential the callback writes lands in that person's vault only. A request for a
+    connection holds the grant under the connection, not the agent.
     """
-    if request.kind != "mcp_oauth":
+    if request.kind not in ("mcp_oauth", "connect", "connection_sign_in"):
         raise ValueError(f"kind={request.kind!r} does not start an OAuth flow")
     if request.mcp_server_url is None:
-        raise ValueError("an mcp_oauth request must name its server URL")
+        raise ValueError("a sign-in request must name its server URL")
     pkce = generate_pkce(verifier=code_verifier)
     return await flows_store.create_flow(
         session,
@@ -86,7 +82,7 @@ async def begin_mcp_oauth_flow(
         request_token=request.token,
         tenant_id=request.tenant_id,
         account_id=request.account_id,
-        agent_id=request.agent_id,
+        agent_id=request.connection_id or request.agent_id,
         server_name=request.target,
         mcp_server_url=request.mcp_server_url,
         redirect_uri=callback_url(app_root_url),
@@ -193,6 +189,46 @@ def _reuse_registered(flow: McpOAuthFlowRow) -> PreparedAuthorization:
     )
 
 
+async def _discover(
+    http: httpx.AsyncClient, *, flow: McpOAuthFlowRow, clients: Sequence[McpOAuthClientSettings]
+) -> tuple[OAuthDiscovery, McpOAuthClientSettings | None, AuthorizationServerMetadata]:
+    """What the flow's server publishes, the configured client for it if any, and the endpoints
+    the person will use: the published ones, with that client's overrides."""
+    probe = await probe_mcp_server(http, mcp_server_url=flow.mcp_server_url)
+    discovery = await discover_authorization_server(
+        http,
+        mcp_server_url=flow.mcp_server_url,
+        resource_metadata_url=probe.resource_metadata_url,
+    )
+    preregistered = match_preregistered_client(
+        clients,
+        mcp_server_url=flow.mcp_server_url,
+        authorization_server_url=discovery.authorization_server_url,
+    )
+    metadata = discovery.authorization_server
+    if preregistered is not None:
+        metadata = _client_endpoints(preregistered, metadata)
+    return discovery, preregistered, metadata
+
+
+async def sign_in_host(
+    http: httpx.AsyncClient, *, flow: McpOAuthFlowRow, clients: Sequence[McpOAuthClientSettings]
+) -> str:
+    """The host the person is sent to to sign in. Reads only; registers and saves nothing."""
+    url = flow.authorization_endpoint
+    if url is None:
+        url = (await _discover(http, flow=flow, clients=clients))[2].authorization_endpoint
+    return urlparse(url).netloc
+
+
+async def discovered_issuer(
+    http: httpx.AsyncClient, *, flow: McpOAuthFlowRow, clients: Sequence[McpOAuthClientSettings]
+) -> str:
+    """The issuer of the authorization server the flow signs in at, which a sign-in answer
+    that names its sender (RFC 9207 `iss`) has to equal."""
+    return (await _discover(http, flow=flow, clients=clients))[0].authorization_server.issuer
+
+
 async def prepare_authorization(
     session: AsyncSession,
     http: httpx.AsyncClient,
@@ -215,20 +251,9 @@ async def prepare_authorization(
     """
     if flow.client_id is not None:
         return _reuse_registered(flow)
-    probe = await probe_mcp_server(http, mcp_server_url=flow.mcp_server_url)
-    discovery = await discover_authorization_server(
-        http,
-        mcp_server_url=flow.mcp_server_url,
-        resource_metadata_url=probe.resource_metadata_url,
-    )
-    metadata = discovery.authorization_server
+    discovery, preregistered, metadata = await _discover(http, flow=flow, clients=clients)
     resource_scopes = discovery.resource.scopes_supported if discovery.resource else None
     resource = discovery.resource.resource if discovery.resource else None
-    preregistered = match_preregistered_client(
-        clients,
-        mcp_server_url=flow.mcp_server_url,
-        authorization_server_url=discovery.authorization_server_url,
-    )
     if preregistered is None:
         scope = " ".join(resource_scopes) if resource_scopes else None
         client = await register_client(
@@ -244,7 +269,6 @@ async def prepare_authorization(
             client_secret=preregistered.client_secret.get_secret_value(),
             token_endpoint_auth_method=preregistered.token_endpoint_auth_method,
         )
-        metadata = _client_endpoints(preregistered, metadata)
         if not preregistered.send_resource:
             resource = None
     saved = await flows_store.save_flow_client(

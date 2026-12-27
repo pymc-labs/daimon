@@ -31,10 +31,12 @@ from daimon.adapters.slack import app as slack_app
 from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.continuity.continuation import ContinuationRequest, record_continuation
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import tenant_ledger
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import ContinuationReason, Role, TaskContinuationRow
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -42,6 +44,7 @@ from daimon.core.stores.task_continuations import get_continuation, list_pending
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.turn.admission import AdmissionDenied
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.errors import SHELL_UNATTENDED
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
@@ -49,10 +52,12 @@ from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .conftest import shown_text
 from .harness import register_conversations_info
 
 _get_or_create_platform_principal = partial(
@@ -145,6 +150,8 @@ async def _seed_pending_row(
     *,
     workspace_id: str,
     requested_work: str | None,
+    channel: str = _CHANNEL,
+    thread_id: str = _THREAD_ID,
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     """Seed one pending continuation; return (tenant_id, account_id, key)."""
     tenant = await make_tenant(db_session, platform="slack", workspace_id=workspace_id)
@@ -157,8 +164,8 @@ async def _seed_pending_row(
         ContinuationRequest(
             tenant_id=tenant.id,
             platform="slack",
-            parent_channel_id=_CHANNEL,
-            thread_id=_THREAD_ID,
+            parent_channel_id=channel,
+            thread_id=thread_id,
             requester_account_id=requester.account_id,
             requester_external_user_id="U_REQUESTER",
             target_ma_agent_id=_AGENT_ID,
@@ -761,6 +768,82 @@ async def test_continuation_runs_with_the_requesters_organisation_from_users_inf
     assert kwargs["channel_shared"] is True
 
 
+@pytest.mark.parametrize(
+    ("place", "protect", "posts"),
+    [("channel", False, 1), ("channel", True, 0), ("dm", False, 1)],
+    ids=["thread", "protected-during-the-bind", "direct-message"],
+)
+async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    place: str,
+    protect: bool,
+    posts: int,
+) -> None:
+    """A follow-up binds before it has a card, so its notice is a post: in the thread, or in a
+    direct message with no thread. The bind can be slow, so a channel protected meanwhile hears
+    nothing."""
+    channel, thread_id = (
+        ("D_DM", "dm:3f1c0a52-0000-4000-8000-000000000000")
+        if place == "dm"
+        else (_CHANNEL, _THREAD_ID)
+    )
+    tenant_id, account_id, key = await _seed_pending_row(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_ENTRY",
+        requested_work="pick up the report",
+        channel=channel,
+        thread_id=thread_id,
+    )
+    app = _make_app(db_session_factory, tenant_id_str=str(tenant_id))
+
+    async def _busy(*_args: Any, **_kwargs: Any) -> None:
+        if protect:
+            async with db_session_factory.begin() as session:
+                await set_access_policy(
+                    session,
+                    tenant_id=tenant_id,
+                    policy=TenantAccessPolicy(protected_channel_ids=(channel,)),
+                )
+        raise ProviderError("overloaded", retryable=True)
+
+    with (
+        patch("daimon.adapters.slack.app.resolve_requester", AsyncMock(return_value=_requester())),
+        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value=_AGENT_ID)),
+        patch("daimon.core.turn.admission.resolve_environment", AsyncMock(return_value=_ENV_ID)),
+        patch("daimon.core.spend_gate.is_over_balance", AsyncMock(return_value=False)),
+        patch("daimon.adapters.slack.app.bind_session", _busy),
+    ):
+        await app.dispatch_continuations_in_thread(
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant_id,
+            channel=channel,
+            thread_id=thread_id,
+            account_id=account_id,
+            team_id="T_CONT_ENTRY",
+        )
+
+    async with db_session_factory() as session:
+        row = await get_continuation(session, idempotency_key=key)
+    assert row is not None
+    assert (row.status, row.skip_reason) == ("skipped", "dispatch_failed")
+    notices = [
+        request.kwargs["json"]
+        for (_, url), requests in fake_slack_web_client.mock.requests.items()
+        if url.path == "/api/chat.postMessage"
+        for request in requests
+    ]
+    assert len(notices) == posts
+    for notice in notices:
+        assert notice["channel"] == channel
+        assert notice.get("thread_ts") == (None if place == "dm" else thread_id)
+        assert shown_text(notice).startswith(
+            "Daimon's AI service is busy.\n\nTry again in a minute."
+        )
+
+
 async def test_a_failed_requester_lookup_settles_the_queued_follow_up_as_admission_denied(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -968,6 +1051,49 @@ async def test_continuation_preterminal_failure_keeps_posted_intent_recoverable(
         intents = await list_recoverable_turn_card_intents(session, platform="slack")
     assert len(intents) == 1 and intents[0].id == intent_id
     assert intents[0].status == "posted" and intents[0].message_id is not None
+
+
+@pytest.mark.parametrize(
+    ("denied", "words"),
+    [
+        (
+            AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED),
+            "This agent's model can't start a reply by itself.  Ask for it here,",
+        ),
+        (AdmissionDenied(reason="writers_none"), "Something went wrong on our side."),
+    ],
+    ids=["timer_on_openai", "any_other_refusal"],
+)
+async def test_queued_work_refused_after_its_card_ends_that_card(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    denied: AdmissionDenied,
+    words: str,
+) -> None:
+    """A turn refused once its card is up replaces "Working on it…" with the error, in the
+    same message, and still raises so the work is settled."""
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> RunOutcome:
+        raise denied
+
+    _, intent_id, error = await _run_continuation_with_card_intent(
+        db_session,
+        db_session_factory,
+        fake_slack_web_client,
+        workspace_id="T_CONT_CARD_REFUSED",
+        run_action=refuse,
+    )
+    assert error is denied
+    sent = [
+        (url.path, request.kwargs["json"])
+        for (_, url), requests in fake_slack_web_client.mock.requests.items()
+        if url.path in ("/api/chat.postMessage", "/api/chat.update")
+        for request in requests
+    ]
+    assert [path for path, _ in sent] == ["/api/chat.postMessage", "/api/chat.update"], sent
+    assert shown_text(sent[-1][1]).startswith(words)
+    assert intent_id is None, "a card that shows its ending is not swept at the next start"
 
 
 async def test_continuation_terminal_render_then_raise_retires_intent(

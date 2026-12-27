@@ -13,10 +13,25 @@ if TYPE_CHECKING:
     from daimon.core.channel_audience import ChannelAudience
 
 AUDIENCE_CONTAINED: Final = "audience_contained"
+ROOM_ACCESS_CHANGED: Final = "room_access_changed"
+AUDIENCE_STOPPED: Final = "Answer stopped: people outside the team can see this room now."
+ROOM_ACCESS_STOPPED: Final = (
+    "Answer stopped: this room's data access changed while I was answering. Ask again to continue."
+)
 #: The room's facts stayed unknown past the output gate's wait for an answer's write:
 #: refused like a contained room, but nobody knows outsiders can read it.
 AUDIENCE_UNCONFIRMED: Final = "audience_unconfirmed"
 AudienceRefusal = Literal["audience_contained"]
+
+
+def room_stop_words(reason: str | None) -> str | None:
+    """The same stop notice for every delivery path, without naming the room or Space."""
+    if reason is None:
+        return None
+    return {
+        AUDIENCE_CONTAINED: AUDIENCE_STOPPED,
+        ROOM_ACCESS_CHANGED: ROOM_ACCESS_STOPPED,
+    }.get(reason)
 
 
 def audience_refusal(
@@ -34,4 +49,13 @@ def audience_refusal(
     return AUDIENCE_CONTAINED
 
 
-__all__ = ["AUDIENCE_CONTAINED", "AUDIENCE_UNCONFIRMED", "AudienceRefusal", "audience_refusal"]
+__all__ = [
+    "AUDIENCE_CONTAINED",
+    "AUDIENCE_UNCONFIRMED",
+    "ROOM_ACCESS_CHANGED",
+    "AUDIENCE_STOPPED",
+    "ROOM_ACCESS_STOPPED",
+    "AudienceRefusal",
+    "audience_refusal",
+    "room_stop_words",
+]

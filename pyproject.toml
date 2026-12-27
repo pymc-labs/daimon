@@ -276,8 +276,8 @@ dev = [
     "pytest-xdist>=3.6",
     "import-linter>=2.0",
     "pre-commit>=4.0",
-    "fastmcp>=3.2.4",
-    "pyjwt>=2.12.1",
+    "fastmcp>=4,<5",
+    "pyjwt>=2.15.0",
     # The checks package, which the example servers' test replays the contract's examples through.
     "daimon-door",
     "msal>=1.39.0",

@@ -115,18 +115,25 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
 def without_removed_server_fields(servers: object) -> object:
     """A server list minus removed entry fields, logged once for the list by server name.
 
-    Their values are never read: true and false behave the same."""
+    Their values are never read: true and false behave the same. `agents` beside `connection` or
+    `door` is logged and kept: `connections.move` reads it once, to keep the server for who could
+    ask those agents, and nothing decides by it after that."""
     if not isinstance(servers, list):
         return servers
     kept: list[object] = []
     found: dict[str, list[str]] = {}
+    shared: list[str] = []
     for raw in cast("list[object]", servers):
         entry: object = raw
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
             if "door" in fields:
+                if fields.get("agents"):
+                    shared.append(str(fields.get("name")))
                 kept.append(entry)
                 continue
+            if fields.get("connection") and fields.get("agents"):
+                shared.append(str(fields.get("name")))
             if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
                 found[str(fields.get("name"))] = names
                 entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}
@@ -139,6 +146,14 @@ def without_removed_server_fields(servers: object) -> object:
             hint="These keys have no effect: every signed server gets these claims. "
             "Delete them; Daimon 0.5.0 refuses them.",
         )
+    if shared:
+        log.warning(
+            "settings.removed_variable_ignored",
+            variable="DAIMON_MCP_IDENTITY__SERVERS",
+            fields=dict.fromkeys(shared, ["agents"]),
+            hint="People reach a connection by its shares, not by these agents. Keep the list "
+            "until `daimon connections move` has run.",
+        )
     return kept
 
 
@@ -146,10 +161,12 @@ def without_removed_blocks(
     values: Mapping[str, object], environ: Mapping[str, str]
 ) -> dict[str, object]:
     """Raw settings input minus removed blocks, each variable of one logged by its name: from
-    `environ`, from a `.env` file (which passes it on flat, as `daimon_<block>__<field>`) and
-    from a block passed in directly."""
+    `environ`, from a `.env` file (which passes it on flat, as `<block>__<field>`, and before
+    pydantic-settings 2.16 as `daimon_<block>__<field>`) and from a block passed in directly."""
     prefixes = tuple(f"DAIMON_{block.upper()}__" for block in REMOVED_BLOCKS)
-    found = {name.upper() for name in (*environ, *values) if name.upper().startswith(prefixes)}
+    flat = {name: f"DAIMON_{name.upper().removeprefix('DAIMON_')}" for name in values}
+    found = {name.upper() for name in environ if name.upper().startswith(prefixes)}
+    found |= {variable for variable in flat.values() if variable.startswith(prefixes)}
     for block in REMOVED_BLOCKS:
         passed = values.get(block)
         if isinstance(passed, dict):
@@ -161,5 +178,5 @@ def without_removed_blocks(
     return {
         key: value
         for key, value in values.items()
-        if key not in REMOVED_BLOCKS and not key.upper().startswith(prefixes)
+        if key not in REMOVED_BLOCKS and not flat[key].startswith(prefixes)
     }

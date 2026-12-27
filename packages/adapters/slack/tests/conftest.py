@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import functools
 import re
@@ -9,9 +10,11 @@ from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
+import yarl
 from aioresponses import CallbackResult
 from aioresponses import aioresponses as AioResponsesMock
 from daimon.adapters.slack.app import SlackApp
+from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
@@ -84,6 +87,25 @@ class FakeSlackWebClient:
 
     client: AsyncWebClient
     mock: AioResponsesMock  # aioresponses.core.aioresponses — ships py.typed
+
+    def hold_post_answers(self) -> asyncio.Event:
+        """Answer `chat.postMessage` only once the returned event is set.
+
+        synthetic: Slack shows a posted message at once and a person can press its buttons
+        while the poster still waits for the answer to the post call. This is the only
+        delay the stand-in invents; the hang it exposes was never seen outside CI."""
+        url = yarl.URL(f"{_SLACK_API_BASE}/chat.postMessage")
+        for key, found in list(self.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+            if getattr(found, "url_or_pattern", None) == url:
+                del self.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+        release = asyncio.Event()
+
+        async def late(_url: object, **_: object) -> CallbackResult:
+            await release.wait()
+            return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+        self.mock.post(url, callback=late, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+        return release
 
 
 def _register_slack_defaults(mock: AioResponsesMock) -> None:

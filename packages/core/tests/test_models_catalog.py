@@ -20,6 +20,7 @@ from daimon.core.models_catalog import (
     list_model_choices,
     option_value,
     other_provider_value,
+    priced_label,
 )
 from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice, WebSearchPrice
 from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
@@ -168,6 +169,34 @@ def test_catalog_model_reads_provider_and_id() -> None:
     assert catalog_model("GPT-6 Luna", offer=offer) == luna, "display name"
 
 
+def test_a_menu_posted_before_a_model_was_retired_picks_its_replacement() -> None:
+    offer = _offer("gemini")
+    carbon = ModelRef(provider="gemini", id="gemini-4-carbon")
+    assert catalog_model("gemini:gemini-4-argon", offer=offer) == carbon
+    ids = {choice.id for choice in list_model_choices(offer=offer, default=None)}
+    assert "gemini-4-argon" not in ids and "gemini-4-carbon" in ids
+
+
+@pytest.mark.parametrize("model_id", ["gemini-4-argon", "gw/google:gemini-4-argon"])
+@pytest.mark.parametrize("include_carbon", [False, True])
+def test_a_selfhosted_argon_pick_keeps_its_exact_model(model_id: str, include_carbon: bool) -> None:
+    models = (model_id, "gemini-4-carbon") if include_carbon else (model_id,)
+    offer = _offer(models=models)
+    argon = ModelRef(provider="selfhosted", id=model_id)
+    choice = next(c for c in list_model_choices(offer=offer, default=None) if c.model == argon)
+    assert catalog_model(choice.value, offer=offer) == argon
+
+
+def test_a_saved_selfhosted_argon_agent_keeps_its_exact_model() -> None:
+    offer = _offer(models=("gemini-4-argon", "gemini-4-carbon"))
+    saved = "selfhosted:gemini-4-argon"
+    argon = ModelRef(provider="selfhosted", id="gemini-4-argon")
+    flagged = [c.model for c in list_model_choices(offer=offer, default=argon) if c.is_default]
+    assert flagged == [argon]
+    assert other_provider_value(saved) == saved
+    assert catalog_model(saved, offer=offer) == argon
+
+
 @pytest.mark.parametrize("value", ["openai:gpt-6-luna", "gemini:gemini-4-argon", "nope"])
 def test_catalog_model_refuses_what_the_tenant_cannot_run(value: str) -> None:
     """A model outside this tenant's catalog is refused as not selectable."""
@@ -261,4 +290,13 @@ def test_the_editor_lists_only_the_offered_selfhosted_models_with_their_group() 
 def test_a_create_names_another_providers_model_only_by_its_own_id() -> None:
     assert other_provider_value("selfhosted:gateway/a") == "selfhosted:gateway/a"
     assert other_provider_value("claude-sonnet-4-6") is None
+    for posted in ("gemini:gemini-4-argon", "gemini-4-argon"):  # a page opened before it retired
+        assert other_provider_value(posted) == "gemini:gemini-4-carbon"
     assert other_provider_value(None) is None
+
+
+def test_a_long_name_is_shortened_before_its_price_is_cut():
+    price = "~$3 input / $15 output per million tokens, with web search"
+    assert priced_label("Flash", price) == f"Flash ({price})"
+    label = priced_label("Mistral: " + "Very Long Name " * 8, price)
+    assert len(label) == 100 and label.endswith(f"… ({price})")

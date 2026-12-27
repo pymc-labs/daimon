@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal, cast
 
-from daimon.core._models import PlatformPrincipal, TurnOrigin
+from daimon.core._models import DirectMessageConversation, PlatformPrincipal, TurnOrigin
 from daimon.core.session_fence_retry import try_fence
 from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import HostedReceiverOriginRow, ReadStamp, Role, TurnOriginRow
@@ -370,13 +370,13 @@ def _eligible_principal(
     attended: ColumnElement[bool],
     human: ColumnElement[bool],
     private_owner_id: str | None = None,
-    private_user_id: str | None = None,
+    private_user: ColumnElement[str] | None = None,
 ) -> ScalarSelect[uuid.UUID]:
     origin = TurnOrigin
     principal = PlatformPrincipal
     slot = active.slot
     assert slot.account_id is not None
-    if private_user_id is not None:
+    if private_user is not None:
         place = (
             origin.thread_id.startswith("dm:"),
             origin.own_dm_reach.is_(True),
@@ -387,7 +387,7 @@ def _eligible_principal(
             origin.direct_mention_message_id.is_(None),
             origin.direct_mention_user_id.is_(None),
         )
-        user = literal(private_user_id)
+        user = private_user
     elif private_owner_id is not None:
         place = (
             origin.parent_channel_id == origin.thread_id,
@@ -438,6 +438,29 @@ def _eligible_principal(
     )
 
 
+def _private_asker() -> ScalarSelect[str]:
+    """The one person of the private chat that is answering this origin's message now.
+
+    A mention writes its author on the origin. A private message has no mention, so the
+    author comes from the conversation row that claimed it. Two such rows name nobody.
+    """
+    chat = DirectMessageConversation
+    return (
+        select(case((func.count() == 1, func.min(chat.external_user_id))))
+        .where(
+            chat.platform == "discord",
+            chat.tenant_id == TurnOrigin.tenant_id,
+            chat.account_id == TurnOrigin.account_id,
+            chat.scope_id == TurnOrigin.thread_id,
+            chat.channel_id == TurnOrigin.parent_channel_id,
+            chat.claimed_at.is_not(None),
+            TurnOrigin.platform_message_id == func.any(chat.recent_message_ids),
+        )
+        .correlate(TurnOrigin)
+        .scalar_subquery()
+    )
+
+
 async def read_stamp_in(
     session: AsyncSession,
     *,
@@ -465,18 +488,22 @@ async def read_stamp_in(
     if isinstance(current, str):
         return None
     active, _ = current
+    asker = _private_asker() if slot.thread.thread_id.startswith("dm:") else None
     principal = _eligible_principal(
         active=active,
         now=_stamp_clock(),
         attended=TurnOrigin.attended.is_(True),
         human=TurnOrigin.human_invocation.is_(True),
+        private_user=asker,
     )
     selected = await read_persisted_columns(
         session,
         select(
             TurnOrigin.id,
-            TurnOrigin.direct_mention_message_id,
-            TurnOrigin.direct_mention_user_id,
+            TurnOrigin.direct_mention_message_id
+            if asker is None
+            else TurnOrigin.platform_message_id,
+            TurnOrigin.direct_mention_user_id if asker is None else asker,
             principal,
             TurnOrigin.chat_session_id,
             TurnOrigin.lease_holder,
@@ -658,7 +685,7 @@ async def bind_origin_session(
                 active=active,
                 now=_stamp_clock(),
                 private_owner_id=private_owner_id,
-                private_user_id=private_user_id,
+                private_user=literal(private_user_id) if private_user_id is not None else None,
                 attended=TurnOrigin.attended.is_(private_live),
                 human=literal(True) if private_live else TurnOrigin.human_invocation.is_not(True),
             ).is_not(None)

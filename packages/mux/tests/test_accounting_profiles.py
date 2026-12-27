@@ -80,10 +80,11 @@ def test_custom_profile_default_and_closed_serialized_modes():
         Profile.model_validate({**base, "accounting_mode": "unreviewed"})
 
 
-def test_only_openai_declares_a_meter_without_cache_write_counts():
-    """OpenAI bills cache writes but its Agents API usage has no write count."""
-    assert not meters_cache_writes_for("openai")
-    for provider in ("anthropic", "gemini", "selfhosted"):
+def test_openai_and_gemini_declare_a_meter_without_cache_write_counts():
+    """Both bill cache writes, and neither one's agent usage has a write count."""
+    for provider in ("openai", "gemini"):
+        assert not meters_cache_writes_for(cast(Provider, provider))
+    for provider in ("anthropic", "selfhosted"):
         assert meters_cache_writes_for(cast(Provider, provider))
     assert meters_cache_writes_for(cast(Provider, "missing"))  # declares nothing
 

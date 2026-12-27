@@ -13,6 +13,7 @@ from daimon.core.routine_files import (
     collect_routine_files,
     decode_payload,
     deliver_routine_files,
+    skipped_entries_notice,
     stage_routine_files,
 )
 from daimon.core.stores.file_uploads import get_upload
@@ -54,15 +55,26 @@ async def no_sleep(_: float) -> None:
     pass
 
 
+def test_skipped_output_notice_names_three_links_and_counts_the_rest() -> None:
+    notice = skipped_entries_notice([(f"outputs/file-{n}.csv", "link") for n in range(5)])
+    assert notice == (
+        "`file-0.csv`, `file-1.csv`, `file-2.csv` and 2 more "
+        "could not be sent because they were links. Ask me to save them as regular files."
+    )
+    assert skipped_entries_notice([("outputs/@everyone`\n.csv", "link")]) == (
+        "`everyone_.csv` could not be sent because it was a link. Ask me to save it as a regular file."
+    )
+
+
 @pytest.mark.parametrize("text", ["Result", ""], ids=["result", "quiet"])
 async def test_collection_bounds_and_references(text: str):
     """A run with no final text still sends its files and the notices about them."""
-    client = file_client([MAX_BYTES_CEILING + 1, *([4] * 11)])
+    client = file_client([MAX_BYTES_CEILING + 1, *([4] * 11), MAX_BYTES_CEILING + 1])
     payload = await collect_routine_files(client, session_id="ses_1", text=text, sleep=no_sleep)
     decoded = decode_payload(payload)
     assert len(decoded.files) == 10
-    assert "upload limit" in decoded.text
-    assert "at most 10" in decoded.text
+    assert decoded.text.count("upload limit") == 2, "one of them listed behind the ten"
+    assert decoded.text.count("at most 10") == 1
     assert "content" not in payload
 
 
@@ -229,6 +241,7 @@ class _Outputs:
 
     session_id = "ses_provider"
     settles = False
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, files: dict[SessionOutput, bytes]) -> None:
         self.files = files

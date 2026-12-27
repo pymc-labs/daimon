@@ -1,0 +1,23 @@
+{
+  "description": [
+    "Read a piece of a connection's knowledge by its address."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection, as what_can_i_use shows it",
+        "type": "string"
+      },
+      "uri": {
+        "description": "The address of the knowledge, as listed",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection",
+      "uri"
+    ],
+    "type": "object"
+  }
+}

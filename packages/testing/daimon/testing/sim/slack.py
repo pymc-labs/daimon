@@ -68,6 +68,8 @@ class SlackAPI(StrictFake):
     ) -> None:
         super().__init__(host=HOST)
         self.team, self.bot = team, bot
+        #: The workspace's people as `users.list` returns them: Slack's own user objects.
+        self.members: list[Args] = []
         #: Each post, edit and ephemeral as (method, arguments with the message's `ts`).
         self.posts: list[tuple[str, Args]] = []
         self._ts = 1_700_000_000
@@ -75,6 +77,7 @@ class SlackAPI(StrictFake):
             "oauth.v2.access": self._install,
             "auth.test": lambda a: {"user_id": bot, "team_id": team, "team": "Sim"},
             "users.info": self._user,
+            "users.list": lambda a: {"members": self.members, "response_metadata": {}},
             "conversations.info": lambda a: {
                 "channel": {"id": a["channel"], "is_ext_shared": False}
             },

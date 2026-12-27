@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
 
 import pytest
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN as CREDENTIAL_CUSTOM_ID_PATTERN
@@ -135,10 +134,7 @@ def test_credential_request_grammar_disjoint_from_wizard_custom_id(action: str) 
     )
 
 
-def test_wizard_grammars_disjoint_from_message_feedback_grammar_when_present() -> None:
-    if importlib.util.find_spec("daimon.core.message_feedback") is None:
-        pytest.skip("message_feedback module has not landed in this tree yet")
-
+def test_wizard_grammars_disjoint_from_message_feedback_grammar() -> None:
     from daimon.core.message_feedback import CUSTOM_ID_PATTERN as FEEDBACK_CUSTOM_ID_PATTERN
 
     for action in _ALL_ACTIONS:

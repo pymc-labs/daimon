@@ -8,15 +8,15 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import structlog.testing
 from anthropic import AsyncAnthropic
-from daimon.core import channel_rules
+from daimon.core import agent_fork, agent_lifecycle, channel_rules
 from daimon.core.access_policy import AgentRule, ChannelReaders, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_fork import AgentCopy, fork_agent
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.authz import Subject
 from daimon.core.channel_environments import LIMITED_OPEN_NETWORK_WARNING
 from daimon.core.channel_rules import (
@@ -37,7 +37,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_SOURCE,
     tenant_scoped_display_title,
 )
-from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
+from daimon.core.errors import AgentNameCollision, DaimonError, StaleChannelValue, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import RuleRefused, runs_only_in, thread_rule_key
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
@@ -47,7 +47,7 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.testing.builders import skill_listed
-from daimon.testing.crypto import make_fernet
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
@@ -59,6 +59,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 ADMIN = Subject(
     is_admin=True, operator=True
@@ -74,7 +75,7 @@ RULES = {"roamer": AgentRule(runs_in=("c6", "c7")), "homebody": AgentRule(runs_i
         (ChannelRule(), "Open: this channel adds no limits."),
         (
             ChannelRule(readers="inside"),
-            "Private: agents read it only while answering here.",
+            "Private: Daimon repeats this channel only inside it, and in a private chat to a person who can open it.",
         ),
         (OWN, "Own agents only: only this channel's agents read and post here."),
         (ChannelRule(writers="none"), "No replies: agents can't post here."),
@@ -368,13 +369,14 @@ async def test_own_readers_looks_agents_up_before_taking_the_policy_lock(
     assert lookups_under_lock == [], "no lookup ran while the policy lock was held"
 
 
+@pytest.mark.parametrize("stale", [False, True], ids=["refused", "stale"])
 async def test_a_copy_refused_after_the_fork_is_archived(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    stale: bool,
 ) -> None:
-    """The copy starting to answer elsewhere while it is made refuses under the
-    lock, and the copy no channel got is archived."""
+    """A competing change can make the channel save fail before commit."""
     tenant = await make_tenant(db_session)
     state = FakeMAState()
     shared = ma_agent(id="agent_0", name="shared", tenant_id=tenant.id)
@@ -393,28 +395,39 @@ async def test_a_copy_refused_after_the_fork_is_archived(
     await _bind(db_session, tenant.id, "c2", "shared")
     await db_session.commit()
 
-    async def fork_then_route(*args: Any, **kwargs: Any) -> AgentCopy:
+    async def fork_then_change_policy(*args: Any, **kwargs: Any) -> AgentCopy:
         copy = await fork_agent(*args, **kwargs)
         async with db_session_factory.begin() as session:
-            await _bind(session, tenant.id, "c9", kwargs["new_name"])
+            if stale:
+                await set_access_policy(
+                    session,
+                    tenant_id=tenant.id,
+                    policy=TenantAccessPolicy(channel_rules={"c1": OWN}),
+                )
+            else:
+                await _bind(session, tenant.id, "c9", kwargs["new_name"])
         return copy
 
-    monkeypatch.setattr(channel_rules, "fork_agent", fork_then_route)
-    with pytest.raises(ChannelRuleRefused) as refused:
+    monkeypatch.setattr(channel_rules, "fork_agent", fork_then_change_policy)
+    with pytest.raises(StaleChannelValue if stale else ChannelRuleRefused) as refused:
         await _set_rule(client, db_session_factory, tenant.id, "c1", copy=True)
 
-    assert refused.value.reason == "shared_channel_agent"
+    if not stale:
+        assert isinstance(refused.value, ChannelRuleRefused)
+        assert refused.value.reason == "shared_channel_agent"
     assert len(archived) == 1, "the copy no channel got is archived"
     scope = await get_scope(db_session, scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="c1"))
     assert scope is not None and scope.agent_name == "shared", "the channel keeps its agent"
     policy = await load_access_policy(db_session, tenant_id=tenant.id)
-    assert policy.channel_rules == {}
+    assert policy.channel_rules == ({"c1": OWN} if stale else {})
 
 
+@pytest.mark.parametrize("failure", [RuntimeError("write failed"), asyncio.CancelledError()])
 async def test_a_copy_whose_rule_write_fails_is_archived(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
 ) -> None:
     """Any failure after the fork, not only a refusal, archives the copy and re-raises."""
     tenant = await make_tenant(db_session)
@@ -436,12 +449,13 @@ async def test_a_copy_whose_rule_write_fails_is_archived(
     await db_session.commit()
 
     async def broken_write(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("write failed")
+        raise failure
 
     monkeypatch.setattr(channel_rules, "write_channel_default", broken_write)
-    with pytest.raises(RuntimeError, match="write failed"):
+    with pytest.raises(type(failure)) as caught:
         await _set_rule(client, db_session_factory, tenant.id, "c1", copy=True)
 
+    assert caught.value is failure
     assert len(archived) == 1 and archived[0] != shared.id, "the orphan copy is archived"
     policy = await load_access_policy(db_session, tenant_id=tenant.id)
     assert policy.channel_rules == {}, "no rule was set"
@@ -474,57 +488,132 @@ async def _shared_in_two_channels(db_session: AsyncSession) -> tuple[uuid.UUID, 
 
 
 class _LostCommit:
-    """A sessionmaker whose transaction, once armed, commits and then reports a
-    dropped connection: the ambiguous commit a caller cannot tell from a failure."""
+    """Inject a failure on exit from the channel save transaction."""
 
-    def __init__(self, inner: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(self, inner: async_sessionmaker[AsyncSession], fault: str) -> None:
         self.inner = inner
+        self.fault = fault
         self.armed = False
+        self.commit_entered = False
+        self.reads_after_commit = 0
 
     def __call__(self) -> AsyncSession:
+        if self.commit_entered:
+            self.reads_after_commit += 1
         return self.inner()
 
     @asynccontextmanager
     async def begin(self) -> AsyncIterator[AsyncSession]:
+        armed = self.armed
+        if armed:
+            self.armed = False
         async with self.inner.begin() as session:
             yield session
-        if self.armed:
-            self.armed = False
-            raise OSError("connection lost after commit")
+            if armed:
+                self.commit_entered = True
+                if self.fault == "cancelled":
+                    task = asyncio.current_task()
+                    assert task is not None
+                    task.cancel()
+                    await asyncio.sleep(0)
+                if self.fault == "unapplied":
+                    raise OSError("connection lost before commit applied")
+        if armed:
+            raise OSError("connection lost after commit applied")
 
 
-async def test_a_copy_the_channel_already_names_is_kept_when_its_commit_errors(
+@pytest.mark.parametrize("fault", ["unapplied", "applied", "cancelled"])
+async def test_a_copy_is_kept_when_its_channel_save_commit_is_unconfirmed(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    fault: str,
 ) -> None:
-    """A commit the database applied before the error surfaced leaves the channel
-    naming the copy: it is kept and logged, never archived under the channel."""
     tenant_id, state = await _shared_in_two_channels(db_session)
     archived: list[str] = []
     client = _archive_recorder(state, archived)
-    sessionmaker = _LostCommit(async_sessionmaker(db_committing_engine, expire_on_commit=False))
+    sessions = _LostCommit(async_sessionmaker(db_committing_engine, expire_on_commit=False), fault)
 
     async def fork_then_arm(*args: Any, **kwargs: Any) -> AgentCopy:
         copy = await fork_agent(*args, **kwargs)
-        sessionmaker.armed = True
+        sessions.armed = True
         return copy
 
     monkeypatch.setattr(channel_rules, "fork_agent", fork_then_arm)
     with (
         structlog.testing.capture_logs() as logs,
-        pytest.raises(OSError, match="connection lost after commit"),
+        pytest.raises(asyncio.CancelledError if fault == "cancelled" else DaimonError) as failed,
     ):
-        await _set_rule(client, cast(Any, sessionmaker), tenant_id, "c1", copy=True)
+        await asyncio.create_task(
+            _set_rule(client, cast(Any, sessions), tenant_id, "c1", copy=True)
+        )
 
-    assert archived == [], "the copy the channel names is never archived"
-    kept = [log.get("reason") for log in logs if log["event"] == "channel_rules.copy_kept"]
-    assert kept == ["channel_points_at_it"], logs
+    assert sessions.commit_entered
+    assert archived == []
+    assert sessions.reads_after_commit == 0
+    [copy_id] = state.agents.keys() - {"agent_0"}
+    [kept] = [log for log in logs if log["event"] == "create_agent.kept"]
+    assert kept["agent_name"] == "channel-c1"
+    assert kept["agent_id"] == copy_id
+    if fault != "cancelled":
+        error = failed.value
+        assert isinstance(error, agent_lifecycle.ChannelCopyUnconfirmed)
+        assert isinstance(error.__cause__, OSError)
+        assert channel_rules.rule_failure_message(error) == (
+            "I couldn't confirm that channel-c1 was saved for this channel. "
+            "Check which agent answers there. If it isn't channel-c1, "
+            "ask an admin to archive channel-c1."
+        )
     policy = await load_access_policy(db_session, tenant_id=tenant_id)
-    assert policy.channel_rules == {"c1": OWN}, "the commit did apply"
+    assert policy.channel_rules == ({"c1": OWN} if fault == "applied" else {})
+    scope = await get_scope(db_session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id="c1"))
+    assert scope is not None and scope.agent_name == (
+        "channel-c1" if fault == "applied" else "shared"
+    )
 
 
-async def test_a_failed_archive_never_hides_the_write_error(
+@pytest.mark.parametrize("cancelled", [True, False], ids=["cancelled", "refused"])
+async def test_copy_create_without_an_id_logs_only_an_unknown_outcome(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    tenant_id, state = await _shared_in_two_channels(db_session)
+    archived: list[str] = []
+    client = _archive_recorder(state, archived)
+    creating = asyncio.Event()
+    refusal = UserFacingError("Agent creation was refused.")
+
+    async def create(*args: object, **kwargs: object) -> None:
+        if not cancelled:
+            raise refusal
+        creating.set()
+        await asyncio.Future[None]()
+
+    monkeypatch.setattr(agent_fork, "create_agent", create)
+    expected = asyncio.CancelledError if cancelled else UserFacingError
+    with structlog.testing.capture_logs() as logs, pytest.raises(expected) as failed:
+        task = asyncio.create_task(
+            _set_rule(client, db_session_factory, tenant_id, "c1", copy=True)
+        )
+        if cancelled:
+            await asyncio.wait_for(creating.wait(), timeout=2)
+            task.cancel()
+        await task
+
+    assert not archived
+    unknown = [log for log in logs if log["event"] == "create_agent.outcome_unknown"]
+    if cancelled:
+        [entry] = unknown
+        assert entry["agent_name"] == "channel-c1"
+        assert entry["error_type"] == "CancelledError"
+    else:
+        assert failed.value is refusal
+        assert not unknown
+
+
+async def test_a_failed_archive_names_the_copy_that_remains(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -539,18 +628,20 @@ async def test_a_failed_archive_never_hides_the_write_error(
     monkeypatch.setattr(channel_rules, "write_channel_default", broken_write)
     with (
         structlog.testing.capture_logs() as logs,
-        pytest.raises(RuntimeError, match="write failed"),
+        pytest.raises(UserFacingError, match="Ask an admin to archive channel-c1") as failed,
     ):
         await _set_rule(client, db_session_factory, tenant_id, "c1", copy=True)
 
+    assert isinstance(failed.value.__cause__, RuntimeError)
     assert archived, "the archive was tried"
-    assert any(log["event"] == "channel_rules.copy_archive_failed" for log in logs), logs
+    assert any(log["event"] == "create_agent.discard_failed" for log in logs), logs
 
 
 async def test_fork_agent_copies_the_source_under_a_new_name(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session)
+    await db_session.commit()
     client, _ = _client(tenant.id, ("shared", False))
 
     async def fork(new_name: str) -> None:
@@ -560,7 +651,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
             tenant_id=tenant.id,
             source_name="shared",
             new_name=new_name,
-            public_url=None,
+            settings=None,
             subject=ADMIN,
             default_agent_name=None,
         )
@@ -572,7 +663,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
             tenant_id=tenant.id,
             source_name="shared",
             new_name="nope",
-            public_url=None,
+            settings=None,
             subject=Subject(),
             default_agent_name=None,
         )
@@ -592,7 +683,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
         await fork("team-beta")
 
 
-async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_skills(
+async def test_fork_agent_leaves_off_outside_servers_and_copies_its_own_skills(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """The copy a channel gets holds no token, gets the source's own
@@ -606,7 +697,7 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         tenant_id=tenant.id,
         mcp_servers=[
             {"type": "url", "name": "crm", "url": "https://crm.example.com/mcp"},
-            {"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"},
+            {"type": "url", "name": "github", "url": "https://api.githubcopilot.com/mcp"},
         ],
         tools=[
             {
@@ -618,7 +709,7 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
                 },
                 "configs": [],
             }
-            for name in ("crm", "docs")
+            for name in ("crm", "github")
         ],
         skills=[
             {"type": "custom", "skill_id": skill_id, "version": "1"}
@@ -679,14 +770,6 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         raise NotHandled
 
     client = build_fake_anthropic(combine_handlers(skills_handler, make_fake_ma_handler(state)))
-    await save_agent_mcp_credential(
-        sessionmaker=db_session_factory,
-        fernet=make_fernet(),
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_src"),
-        mcp_server_url="https://crm.example.com/mcp",
-        plaintext_token="tok",
-    )
     await upsert_user_skill(
         db_session,
         tenant_id=tenant.id,
@@ -710,14 +793,16 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         tenant_id=tenant.id,
         source_name="shared",
         new_name="team-alpha",
-        public_url=None,
+        settings=None,
         subject=ADMIN,
         default_agent_name=None,
     )
 
-    assert [server.name for server in copy.agent.mcp_servers] == ["docs"], (
-        "a server backed by the source's stored token is left off the copy"
+    assert [server.name for server in copy.agent.mcp_servers] == ["github"], (
+        "a server that belongs to a connection is left off the copy"
     )
+    toolsets = [t.mcp_server_name for t in copy.agent.tools if t.type == "mcp_toolset"]
+    assert toolsets == ["github"], "its toolset goes with it"
     new_id = skills[-1]["id"]
     assert skills[-1]["display_title"] == tenant_scoped_display_title(
         tenant_id=tenant.id, name="notes", agent_name="team-alpha"
@@ -726,7 +811,7 @@ async def test_fork_agent_leaves_off_credentialed_servers_and_copies_its_own_ski
         "the copy keeps library skills and gets a new id for its own; it never shares skill_own"
     )
     assert copy.copied_skills == ("team-alpha/notes",), copy.copied_skills
-    assert copy.dropped_skills == ("other/tips", "shared/broken"), (
+    assert copy.dropped_skills == ("other/tips", "shared/broken (couldn't be copied)"), (
         "another agent's skill and the one that failed to download are named, not copied"
     )
     assert len(downloads) == 2, "only the source's own skills are downloaded"
@@ -814,7 +899,7 @@ async def test_fork_agent_returns_the_copy_when_its_final_reread_fails(
         tenant_id=tenant.id,
         source_name="shared",
         new_name="team-alpha",
-        public_url=None,
+        settings=None,
         subject=ADMIN,
         default_agent_name=None,
     )
@@ -1131,7 +1216,7 @@ async def test_a_panel_copy_of_an_agent_on_gpt_is_refused_before_anything_is_mad
 
 async def test_a_chat_copy_of_an_agent_on_gpt_is_started_there_before_the_channel_names_it(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -1142,18 +1227,38 @@ async def test_a_chat_copy_of_an_agent_on_gpt_is_started_there_before_the_channe
     _on_gpt(monkeypatch, "agent_0")
     started: list[tuple[str, str, str, str]] = []
 
+    class OneConnection(AsyncAdaptedQueuePool):
+        def _do_get(self):
+            assert self.checkedout() == 0, "a second connection was opened during the copy"
+            return super()._do_get()
+
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    engine = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=OneConnection,
+        pool_size=1,
+        max_overflow=0,
+    )
+    records = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(channel_rules, "queue_agent_face", lambda *a, **k: None)
+
     async def start_copy(source: str, source_id: str, copy: str, copy_id: str) -> None:
         started.append((source, source_id, copy, copy_id))
 
-    change = await _set_rule(
-        client,
-        db_session_factory,
-        tenant.id,
-        "c1",
-        channel_label="Team Alpha",
-        copy=True,
-        start_copy=start_copy,
-    )
+    try:
+        change = await _set_rule(
+            client,
+            records,
+            tenant.id,
+            "c1",
+            channel_label="Team Alpha",
+            copy=True,
+            start_copy=start_copy,
+        )
+    finally:
+        await engine.dispose()
     # The source by the id core already holds, never looked up again by name.
     assert started and started[0][:3] == ("shared", "agent_0", change.agent_name)
 
@@ -1192,6 +1297,48 @@ async def test_a_chat_copy_that_cant_start_on_its_sources_provider_is_archived(
     assert scope is not None and scope.agent_name == "shared", "the channel keeps its agent"
 
 
+@pytest.mark.parametrize("failed_step", ["rules", "startup"])
+@pytest.mark.parametrize("archive_fails", [False, True])
+async def test_failure_before_channel_write_removes_copy(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    failed_step: str,
+    archive_fails: bool,
+) -> None:
+    tenant_id, state = await _shared_in_two_channels(db_session)
+    archived: list[str] = []
+    client = _archive_recorder(state, archived, status=400 if archive_fails else 200)
+    create = AsyncMock(wraps=agent_fork.create_agent)
+    archive = AsyncMock(wraps=agent_lifecycle.archive_agent)
+    failure = UserFacingError(f"{failed_step} failed")
+    write = AsyncMock(side_effect=AssertionError("channel write must not start"))
+    monkeypatch.setattr(agent_fork, "create_agent", create)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    monkeypatch.setattr(channel_rules, "write_channel_default", write)
+    if failed_step == "rules":
+        monkeypatch.setattr(agent_fork, "_copy_rules", AsyncMock(side_effect=failure))
+
+    async def start_copy(*args: object) -> None:
+        raise failure
+
+    with pytest.raises(UserFacingError) as raised:
+        await _set_rule(
+            client, db_session_factory, tenant_id, "c1", copy=True, start_copy=start_copy
+        )
+
+    if archive_fails:
+        assert isinstance(raised.value, agent_lifecycle.AgentDiscardFailedError)
+        assert "Ask an admin to archive channel-c1" in str(raised.value)
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure
+    write.assert_not_awaited()
+    assert len(archived) == 1
+    assert (archived[0] in state.agents) is archive_fails
+    assert archive.await_args.kwargs["scope"] == create.await_args.kwargs["scope"]
+
+
 @pytest.mark.parametrize("failure", ("archive_fails", "archive_raises", "cancelled"))
 async def test_a_chat_copy_whose_start_and_archive_go_wrong_is_never_silent(
     db_session: AsyncSession,
@@ -1224,15 +1371,15 @@ async def test_a_chat_copy_whose_start_and_archive_go_wrong_is_never_silent(
     await _bind(db_session, tenant.id, "c2", "shared")
     await db_session.commit()
     _on_gpt(monkeypatch, "agent_0")
-    real_archive = channel_rules.archive_agent
+    real_archive = agent_lifecycle.archive_agent
 
     async def archive_over_the_network(*args: Any, **kwargs: Any) -> Any:
-        await anyio.sleep(0.01)  # a real archive yields, so a cancelled scope reaches it
+        await anyio.lowlevel.checkpoint()
         if failure == "archive_raises":
             raise RuntimeError("an error that isn't the provider's")
         return await real_archive(*args, **kwargs)
 
-    monkeypatch.setattr(channel_rules, "archive_agent", archive_over_the_network)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive_over_the_network)
     shields: list[object] = []
     real_shield = asyncio.shield
 
@@ -1246,7 +1393,7 @@ async def test_a_chat_copy_whose_start_and_archive_go_wrong_is_never_silent(
     async def start_copy(source: str, source_id: str, copy: str, copy_id: str) -> None:
         if failure == "cancelled":
             scope.cancel()
-            await anyio.sleep(1)
+            await anyio.lowlevel.checkpoint()
         raise DaimonError("OpenAI isn't turned on here. Nothing was created.")
 
     if failure == "cancelled":
@@ -1260,11 +1407,11 @@ async def test_a_chat_copy_whose_start_and_archive_go_wrong_is_never_silent(
             task
             for task in shields
             if getattr(getattr(task, "get_coro", lambda: None)(), "__name__", "")
-            == "_archive_unused_copy"
+            == "_discard_created"
         ]
         assert len(ours) == 1, "one shielded wait, not one per event-loop tick"
     else:
-        with pytest.raises(DaimonError, match="may still exist on Claude"):
+        with pytest.raises(DaimonError, match="Ask an admin to archive channel-c1"):
             await _set_rule(
                 client, db_session_factory, tenant.id, "c1", copy=True, start_copy=start_copy
             )
@@ -1320,14 +1467,15 @@ async def test_a_native_one_shot_cancel_during_the_archive_is_re_raised_after_it
     await db_session.commit()
     _on_gpt(monkeypatch, "agent_0")
     archiving = asyncio.Event()
-    real_archive = channel_rules.archive_agent
+    resume_archive = asyncio.Event()
+    real_archive = agent_lifecycle.archive_agent
 
     async def slow_archive(*args: Any, **kwargs: Any) -> Any:
         archiving.set()
-        await asyncio.sleep(0.05)  # the cancel lands here, mid-archive
+        await resume_archive.wait()
         return await real_archive(*args, **kwargs)
 
-    monkeypatch.setattr(channel_rules, "archive_agent", slow_archive)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", slow_archive)
 
     async def refused(source: str, source_id: str, copy: str, copy_id: str) -> None:
         raise DaimonError("OpenAI isn't turned on here. Nothing was created.")
@@ -1337,6 +1485,7 @@ async def test_a_native_one_shot_cancel_during_the_archive_is_re_raised_after_it
     )
     await asyncio.wait_for(archiving.wait(), timeout=5)
     task.cancel()  # once, natively
+    resume_archive.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(archived) == 1, "the archive finished before the cancellation went on"

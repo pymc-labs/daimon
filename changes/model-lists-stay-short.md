@@ -1,0 +1,1 @@
+- **Long model lists are easier to use.** The `list_models` tool takes a `query` and a `limit`, and says how many more models match. A team's own default self-hosted model comes first in every list, Slack and Teams pickers that search say "type to narrow", and a long model name is shortened in Discord's `/model` suggestions so the price is always shown.

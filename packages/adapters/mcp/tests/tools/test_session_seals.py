@@ -35,7 +35,7 @@ from daimon.adapters.mcp.tools.sessions import (
     _list_session_events_impl,  # pyright: ignore[reportPrivateUsage]
     _list_sessions_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
@@ -46,6 +46,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -78,6 +79,7 @@ class _World:
         self.platform = platform
         self.sessions: dict[str, dict[str, Any]] = {}
         self.sent: list[str] = []
+        self.agent_status = 200
 
     def add_session(self, session_id: str, **stamps: str) -> None:
         self.sessions[session_id] = ma_session(
@@ -146,8 +148,23 @@ class _World:
     def runtime(self) -> McpRuntime:
         router = MARouter()
         agent = ma_agent(id=_AGENT, name="acme-project", tenant_id=self.tenant_id)
-        router.add_agent(agent)
-        router.add_agent_list(agent)
+        router.add(
+            "GET",
+            rf"/v1/agents/{_AGENT}",
+            lambda _r, _m: httpx.Response(
+                self.agent_status,
+                json=agent.model_dump(mode="json")
+                if self.agent_status == 200
+                else {"error": {"message": "agent not found", "type": "not_found_error"}},
+            ),
+        )
+        router.add(
+            "GET",
+            r"/v1/agents",
+            lambda _r, _m: list_response(
+                [agent.model_dump(mode="json")] if self.agent_status == 200 else []
+            ),
+        )
         router.add(
             "GET",
             r"/v1/sessions",
@@ -472,6 +489,32 @@ async def test_agent_key_cannot_read_or_continue_a_sealed_conversation(world: _W
     assert [s.id for s in await _list_my_sessions_impl(runtime, auth)] == ["ses_mine"]
 
 
+async def test_an_unfound_agents_session_reads_and_follow_up_name_the_missing_agent(
+    world: _World,
+) -> None:
+    await set_access_policy(
+        world.db,
+        tenant_id=world.tenant_id,
+        policy=TenantAccessPolicy(agent_rules={"acme-project": AgentRule(runs_in=(_OPEN,))}),
+    )
+    await world.db.commit()
+    world.add_session("ses_mine")
+    runtime = world.runtime()
+    auth = world.agent_key_auth()
+    await _list_events_impl(runtime, auth, "ses_mine", None, None, None)
+    world.agent_status = 404
+
+    for read in (
+        lambda: _list_events_impl(runtime, auth, "ses_mine", None, None, None),
+        lambda: _continue_turn_impl(runtime, auth, "ses_mine", "continue"),
+    ):
+        with pytest.raises(ToolError, match="this conversation's agent could not be found") as exc:
+            await read()
+        assert "channel read only from inside" not in str(exc.value)
+    assert await _list_sessions_impl(runtime, auth, None, None) == []
+    assert world.sent == []
+
+
 async def test_an_agent_key_minted_in_a_sealed_channel_reads_and_continues_it(
     world: _World,
 ) -> None:
@@ -578,6 +621,7 @@ async def test_a_chat_turn_token_does_not_reach_the_agent_chat_turn_tools(
 ) -> None:
     """The token a sealed channel turn holds: account + chat_agent_id."""
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),

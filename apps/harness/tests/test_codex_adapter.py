@@ -6,12 +6,13 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
-from daimon_harness.codex_adapter import CodexConnection, CodexModelAdapter
+from daimon_harness.codex_adapter import CODEX_VERSION, CodexConnection, CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
 from daimon_harness.tools import HarnessTool, ToolOutput
@@ -113,9 +114,15 @@ class OfflineCodex:
 
 @pytest.fixture
 def codex_binary():
-    binary = os.environ.get("HARNESS_CODEX_BINARY", "codex")
+    chosen = os.environ.get("HARNESS_CODEX_BINARY")
+    # A binary chosen on purpose, as CI does, must work. One found on PATH may be another version.
+    unusable = pytest.fail if chosen else pytest.skip
+    binary = chosen or "codex"
     if shutil.which(binary) is None:
-        pytest.skip("install codex-cli 0.162.1 to run real binary tests")
+        unusable(f"install codex-cli {CODEX_VERSION} to run real binary tests")
+    found = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+    if CODEX_VERSION not in found.stdout.split():
+        unusable(f"install codex-cli {CODEX_VERSION} (found {found.stdout.strip() or 'none'})")
     return binary
 
 

@@ -25,14 +25,20 @@ from daimon.core.output_delivery import (
     SkippedFile,
     download_output_file,
     file_label,
+    listing_limit_notice,
     poll_output_files,
     render_oversize_notice,
+    skipped_entries_notice,
 )
-from daimon.core.output_runtime import OutputRuntime
+from daimon.core.output_runtime import (
+    ArtifactOutputRuntime,
+    OutputRuntime,
+    SessionOutput,
+    choose_new_work,
+)
 from daimon.core.stores.file_uploads import (
     MAX_UPLOAD_BYTES,
     ROUTINE_OUTPUT_TITLE,
-    UploadTooLargeError,
     delete_uploads,
     get_upload,
     is_staged_output,
@@ -50,8 +56,17 @@ log = structlog.get_logger(__name__)
 PREFIX = "\x1eroutine-files-v1\n"
 MAX_FILES = 10
 OUTBOX_FILES = "generated_files"
-#: A workflow step's files could not be listed or read: the run's warning.
-STEP_FILES_FAILED = "This step's files could not be read, so it went without them."
+#: A workflow step's files could not be listed: the run's warning.
+STEP_FILES_FAILED = "I couldn't check whether this step made files."
+ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
+MORE_FILES = (
+    "More generated files remain with the agent: this delivery can attach at most 10 files."
+)
+STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
+ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
+#: Among a step's `earlier` keys: what its lane held before the step is not known in full.
+LANE_UNLISTED = "unlisted"
+STEP_FILE_COLLECTION_FAILURES = frozenset({STEP_FILES_FAILED, STEP_FILES_UNREADABLE})
 
 
 def too_large_to_keep(filename: str, size_bytes: int) -> str:
@@ -117,14 +132,10 @@ async def collect_routine_files(
             session_id=session_id,
             causes=backend_refusal_causes(error),
         )
-        return (
-            plain_payload(
-                "\n\n".join(filter(None, [text, "Generated files could not be attached."]))
-            )
-            or ""
-        )
+        return plain_payload("\n\n".join(filter(None, [text, ROUTINE_FILES_FAILED]))) or ""
     files: list[RoutineFile] = []
     notices: list[str] = []
+    more = False
     for meta in listed.values():
         if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
             continue
@@ -138,11 +149,7 @@ async def collect_routine_files(
                 )
             )
         elif len(files) == MAX_FILES:
-            notices.append(
-                "More generated files remain with the agent: "
-                "this delivery can attach at most 10 files."
-            )
-            break
+            more = True
         else:
             files.append(
                 RoutineFile(
@@ -152,7 +159,7 @@ async def collect_routine_files(
                     size_bytes=meta.size_bytes,
                 )
             )
-    return _envelope(text, files, notices)
+    return _envelope(text, files, [*notices, MORE_FILES] if more else notices)
 
 
 def _envelope(text: str, files: Sequence[RoutineFile], notices: Sequence[str]) -> str:
@@ -183,6 +190,15 @@ def file_key(file_id: str) -> str:
     return hashlib.sha256(file_id.encode()).hexdigest()[:16]
 
 
+def skipped_entry_key(path: str, kind: str) -> str:
+    """Use the existing hash-key shape so saved lane snapshots stay a list of strings."""
+    return file_key(f"skipped:{kind}:{path}")
+
+
+def _keep_limit(meta: SessionOutput) -> int:
+    return min(MAX_UPLOAD_BYTES, meta.max_read_bytes or MAX_UPLOAD_BYTES)
+
+
 async def stage_files(
     sessions: async_sessionmaker[AsyncSession],
     outputs: OutputRuntime | None,
@@ -194,34 +210,56 @@ async def stage_files(
 ) -> tuple[list[RoutineFile], list[str]]:
     """Read a provider turn's files while its runtime is live and stage them for delivery: a
     routine fire's, or a workflow step's `steps.<id>.files` (`title` is then the run's),
-    less those whose `file_key` is in `earlier`, which its lane held before the step.
+    less those whose `file_key` is in `earlier`, which its lane held before the step. All
+    that is left is this delivery's own, however many turns it took, unless `earlier` says
+    the lane could not be listed.
 
     At most ten files; a file over what a staged row holds stays in the workspace and is
     named in a notice, a chat line, or with `step` the run's warning.
     """
     files: list[RoutineFile] = []
     notices: list[str] = []
-    failed = STEP_FILES_FAILED if step else "Generated files could not be attached."
+    failed = STEP_FILES_FAILED if step else ROUTINE_FILES_FAILED
     more = 0
     if outputs is None:
         return files, notices
     try:
         listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
+        work = choose_new_work(
+            outputs,
+            listed,
+            [
+                (path, kind)
+                for path, kind in outputs.skipped_output_entries
+                if skipped_entry_key(path, kind) not in earlier
+            ],
+            can_send=lambda meta: 0 < meta.size_bytes <= _keep_limit(meta),
+            made_now=lambda meta: LANE_UNLISTED not in earlier or not meta.carried_over,
+            exclude_prefixes=(HANDOFF_FILENAME_PREFIX,),
+        )
+        listed = work.files
+        if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
+            notices.append(
+                listing_limit_notice(outputs.listing_limit, lists_workspace=outputs.lists_workspace)
+            )
+        if work.skipped:
+            notices.append(skipped_entries_notice(work.skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
         return files, notices
-    except MuxError as error:
-        listed = []
+    except Exception as error:
+        listed = ()
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
-            causes=backend_refusal_causes(error),
+            causes=backend_refusal_causes(error) if isinstance(error, MuxError) else (),
+            error_type=type(error).__name__,
         )
         notices.append(failed)
     try:
         for meta in listed:
-            if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
+            if meta.size_bytes == 0:
                 continue
-            limit = min(MAX_UPLOAD_BYTES, meta.max_read_bytes or MAX_UPLOAD_BYTES)
+            limit = _keep_limit(meta)
             if meta.size_bytes > limit:
                 skipped = SkippedFile(
                     file_id=meta.id, filename=meta.filename, size_bytes=meta.size_bytes
@@ -233,14 +271,8 @@ async def stage_files(
                 )
                 continue
             if len(files) == MAX_FILES:
-                if step:  # counted for the run's warning, never read
-                    more += 1
-                    continue
-                notices.append(
-                    "More generated files remain with the agent: "
-                    "this delivery can attach at most 10 files."
-                )
-                break
+                more += 1  # counted for the notice, never read
+                continue
             content = await outputs.read_output(meta.id)
             if not content:
                 continue
@@ -263,16 +295,17 @@ async def stage_files(
                     staged=True,
                 )
             )
-    except (MuxError, UploadTooLargeError) as error:
+    except Exception as error:
         # File collection must not discard a routine's completed reply.
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
-            causes=backend_refusal_causes(error),
+            causes=backend_refusal_causes(error) if isinstance(error, MuxError) else (),
+            error_type=type(error).__name__,
         )
-        notices.append(failed)
+        notices.append(STEP_FILES_UNREADABLE if step else ROUTINE_FILES_UNREADABLE)
     if more:
-        notices.append(files_cut_note(len(files) + more, len(files)))
+        notices.append(files_cut_note(len(files) + more, len(files)) if step else MORE_FILES)
     return files, notices
 
 

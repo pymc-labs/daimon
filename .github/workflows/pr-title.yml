@@ -1,0 +1,28 @@
+name: PR title
+
+# A squash merge makes the pull request's title the commit on main, and the commit-msg hook
+# never sees it. Same types as that hook: Conventional Commits.
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          if [[ "$TITLE" =~ ^($types)(\([^()]+\))?!?:\ [^\ ] ]]; then exit 0; fi
+          echo "::error::The PR title must look like 'fix: what changed' or 'feat(core): what changed'. Types: ${types//|/, }."
+          exit 1

@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import cache
+from importlib.util import find_spec
 from itertools import count
 from typing import cast
 
-import httpx
+import httpx2
 from agents.mcp import MCPServerStreamableHttp
-from mux.drivers.selfhosted.wire import CALL_META, CallRef
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, CallToolResult
+from mcp.types import Tool as MCPTool
+from mux.drivers.selfhosted.wire import CALL_META, DAIMON_UNREACHABLE, CallRef
 from pydantic import JsonValue, TypeAdapter
 
-from .credentials import mcp_headers
+from .credentials import RESERVED_SERVER, mcp_headers
 from .errors import HarnessError, ToolErrorResult
+from .outputs import outputs_note, own_paths
 from .relay import settle
-from .runtime import TurnContext, current_thread
+from .runtime import COMMAND_S, TurnContext, current_thread
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+logger = logging.getLogger("daimon_harness.tools")
 # Names a host tool may not take; `delegate` is reserved for the workers capability.
 RESERVED_TOOL_NAMES = frozenset({"bash", "read", "write", "edit", "glob", "grep", "delegate"})
+MCP_OPEN_S = 30.0  # for a server to connect and list its tools, all at once
+MCP_CLOSE_S = 5.0
 
 Args = Mapping[str, JsonValue]
 
@@ -52,16 +62,45 @@ class HarnessTool:
 
 def bound_mcp_http_client(
     headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
-) -> httpx.AsyncClient:
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+) -> httpx2.AsyncClient:
     # Redirects must never forward operator headers to an unbound origin.
-    return httpx.AsyncClient(
+    # The MCP SDK 2 client speaks httpx2 and refuses a client of any other kind.
+    return httpx2.AsyncClient(
         headers=headers,
-        timeout=timeout or httpx.Timeout(30, read=300),
+        timeout=timeout or httpx2.Timeout(30, read=300),
         auth=auth,
         follow_redirects=False,
     )
+
+
+def noting_refusals(refused: list[int]) -> Callable[..., httpx2.AsyncClient]:
+    """`bound_mcp_http_client`, plus each error status the server answers a tool call with
+    added to `refused`. Only a POST of a `tools/call` counts: the probes at connect time, a
+    stream the server will not open (405 to a GET) and a close (DELETE) say nothing about a call."""
+
+    async def note(response: httpx2.Response) -> None:
+        request = response.request
+        if response.status_code < 400 or request.method != "POST":
+            return
+        try:
+            message = json.loads(request.content)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get("method") == "tools/call":  # pyright: ignore[reportUnknownMemberType]
+            refused.append(response.status_code)
+
+    def make(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        client = bound_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+        client.event_hooks["response"].append(note)
+        return client
+
+    return make
 
 
 async def gated(
@@ -84,6 +123,24 @@ async def gated(
 
 def properties(**fields: str) -> dict[str, JsonValue]:
     return {name: {"type": kind} for name, kind in fields.items()}
+
+
+@cache
+def libraries() -> str:
+    """The image's document and data libraries, which a model otherwise does not look for."""
+    names = {
+        "pandas": "pandas",
+        "matplotlib": "matplotlib",
+        "pymc": "PyMC",
+        "openpyxl": "openpyxl",
+        "pypdf": "pypdf",
+        "pdfplumber": "pdfplumber",
+        "docx": "python-docx",
+        "pptx": "python-pptx",
+        "reportlab": "reportlab",
+    }
+    found = [label for name, label in names.items() if find_spec(name)]
+    return f" Its Python has {', '.join(found)}; `pip install` adds more." if found else ""
 
 
 def builtin_tools(context: TurnContext) -> list[HarnessTool]:
@@ -156,8 +213,16 @@ def builtin_tools(context: TurnContext) -> list[HarnessTool]:
         return await search("grep", args)
 
     text = "in the persistent workspace"
+    seconds = context.request.limits.command_s or COMMAND_S
     return [
-        tool("bash", f"bash {text}", properties(command="string"), ["command"], bash),
+        tool(
+            "bash",
+            f"Run a shell command {text}, for at most {seconds:g} seconds. Anything it leaves "
+            f"running, in the background too, is stopped when it returns.{libraries()}",
+            properties(command="string"),
+            ["command"],
+            bash,
+        ),
         tool("read", f"read {text}", properties(path="string"), ["path"], read),
         tool(
             "write",
@@ -268,6 +333,75 @@ def delegate_tool(
     )
 
 
+class Mounted:
+    """One MCP server, held open in a task of its own: its client cancels the task that opened it
+    when the server refuses or drops a request, which must not read as someone stopping the turn."""
+
+    def __init__(self, server: MCPServerStreamableHttp, refused: list[int] | None = None) -> None:
+        self.server = server
+        # The error statuses the server's address answered a tool call with, for the call
+        # that is running: it is emptied as each call starts.
+        self.refused = refused if refused is not None else []
+        self.name = server.name
+        self.listed: asyncio.Future[list[MCPTool]] = asyncio.get_running_loop().create_future()
+        self.closing = asyncio.Event()
+        self.error = "refused"
+        self.task = asyncio.create_task(self.hold())
+
+    async def hold(self) -> None:
+        try:
+            async with self.server:
+                self.listed.set_result(await self.server.list_tools())
+                await self.closing.wait()
+        except (Exception, BaseExceptionGroup) as error:
+            self.error = type(error).__name__
+
+    async def tools(self) -> list[MCPTool] | None:
+        """The server's tools, or None when it gave none within `MCP_OPEN_S`."""
+        await asyncio.wait(
+            {self.listed, self.task}, timeout=MCP_OPEN_S, return_when=asyncio.FIRST_COMPLETED
+        )
+        if self.listed.done():
+            return self.listed.result()
+        if not self.task.done():
+            self.error = "timeout"
+            self.task.cancel()
+        return None
+
+    async def call(self, work: Coroutine[None, None, CallToolResult]) -> CallToolResult:
+        """`work`, a call to this server, unless the server is lost first."""
+        self.refused.clear()
+        calling = asyncio.create_task(work)
+        try:
+            await asyncio.wait({calling, self.task}, return_when=asyncio.FIRST_COMPLETED)
+            lost = not calling.done() or calling.cancelled()
+            # The MCP client reports an error status as a bare protocol error and keeps the
+            # connection, so the status is read off the response as it passes.
+            failed = calling.done() and not calling.cancelled() and calling.exception()
+            # The client closes its connection on some error statuses: later calls fail at once.
+            closed = isinstance(failed, MCPError) and failed.code == CONNECTION_CLOSED
+            if lost or (failed and (self.task.done() or closed)):
+                raise ToolErrorResult(
+                    f"{self.name} stopped answering. This call may still have happened. "
+                    "Its tools cannot be used for the rest of this reply."
+                )
+            if failed and self.refused:
+                raise ToolErrorResult(
+                    f"{self.name} refused this call (HTTP {self.refused[-1]}); it may still "
+                    "have happened. Its other calls may still work."
+                )
+            return calling.result()
+        finally:
+            calling.cancel()
+
+    async def close(self) -> None:
+        self.closing.set()
+        try:
+            await asyncio.wait({self.task}, timeout=MCP_CLOSE_S)
+        finally:
+            self.task.cancel()
+
+
 async def harness_tools(
     context: TurnContext, stack: AsyncExitStack, *, include_denied: bool = False
 ) -> list[HarnessTool]:
@@ -296,35 +430,79 @@ async def harness_tools(
     names = {tool.name for tool in tools}
     if len(names) != len(tools):
         raise HarnessError("ambiguous_tool_name", "Host tool names collide")
+    mounts: list[Mounted] = []
     for config in context.request.mcp_servers:
-        headers = mcp_headers(config, context.credentials, context.credential_bindings)
-        server = await stack.enter_async_context(
-            MCPServerStreamableHttp(
-                name=config.name,
-                params={
-                    "url": config.url,
-                    "headers": headers,
-                    "httpx_client_factory": bound_mcp_http_client,
-                },
-                cache_tools_list=True,
+        headers = mcp_headers(
+            config,
+            context.credentials,
+            context.credential_bindings,
+            servers=context.request.mcp_servers,
+        )
+        # A call has no limit but the turn's: one cut short still happens on its server.
+        limit = context.request.limits.deadline_s
+        refused: list[int] = []
+        mounts.append(
+            Mounted(
+                MCPServerStreamableHttp(
+                    name=config.name,
+                    params={
+                        "url": config.url,
+                        "headers": headers,
+                        "timeout": 30,
+                        "sse_read_timeout": limit,
+                        "httpx_client_factory": noting_refusals(refused),
+                    },
+                    cache_tools_list=True,
+                    client_session_timeout_seconds=limit,
+                ),
+                refused,
             )
         )
-        for remote in await server.list_tools():
-            alias = f"{config.name}__{remote.name}"
+        stack.push_async_callback(mounts[-1].close)
+    listings = await asyncio.gather(*(mount.tools() for mount in mounts))
+    for mount, listed in zip(mounts, listings, strict=True):
+        if listed is None:
+            logger.warning("mcp.unavailable server=%s error=%s", mount.name, mount.error)
+            if mount.name == RESERVED_SERVER:
+                raise HarnessError(DAIMON_UNREACHABLE, "Daimon's own tools did not answer")
+            # A connector down or signed out takes its own tools away, never the reply.
+            context.unavailable.append(mount.name)
+            continue
+        for remote in listed:
+            alias = f"{mount.name}__{remote.name}"
             if alias in names:
                 raise HarnessError("ambiguous_tool_name", "MCP function aliases collide")
             names.add(alias)
             tools.append(
-                mcp_tool(context, server, remote.name, remote.description, remote.inputSchema)
+                mcp_tool(
+                    context,
+                    mount,
+                    remote.name,
+                    own_paths(remote.description or "", context.work),
+                    remote.input_schema,
+                )
             )
     return [
         tool for tool in tools if include_denied or context.permission(tool.policy_name) != "deny"
     ]
 
 
+async def system_prompt(context: TurnContext) -> str:
+    """The turn's instructions with what this computer adds; `harness_tools` comes first."""
+    instructions = own_paths(context.request.instructions, context.work)
+    parts = [instructions, outputs_note(context.work), await context.skills()]
+    if context.unavailable:
+        parts.append(
+            "These connectors could not be used for this reply, so their tools are missing: "
+            f"{', '.join(context.unavailable)}. If the request needs one, say it did not answer "
+            "and may need signing in again."
+        )
+    return "\n\n".join(parts)
+
+
 def mcp_tool(
     context: TurnContext,
-    server: MCPServerStreamableHttp,
+    mount: Mounted,
     name: str,
     description: str | None,
     schema: dict[str, object],
@@ -336,20 +514,28 @@ def mcp_tool(
             # The call it runs, named the way its `tool_use` event names it, so Daimon checks
             # an approval against exactly this call.
             ref = CallRef(call_id=call_id, thread_id=current_thread.get())
-            result = await server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
-            content = without_images(JSON.validate_python(result.model_dump(mode="json")), images)
-            if result.isError:
+            result = await mount.call(
+                mount.server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
+            )
+            # Its content blocks repeat `structuredContent`; the model reads the result once.
+            # Dumped by alias: the model reads the wire's names (`isError`, `mimeType`).
+            kept = {"content" if result.content else "structured_content"}
+            if result.is_error:
+                kept.add("is_error")
+            shown = result.model_dump(mode="json", include=kept, exclude_none=True, by_alias=True)
+            content = without_images(JSON.validate_python(shown), images)
+            if result.is_error:
                 # The server's error text tells the model how to recover.
                 raise ToolErrorResult(content)
             return content
 
         return await gated(
-            context, call_id, f"{server.name}/{name}", args, execute, images=images, mcp=True
+            context, call_id, f"{mount.name}/{name}", args, execute, images=images, mcp=True
         )
 
     return HarnessTool(
-        name=f"{server.name}__{name}",
-        policy_name=f"{server.name}/{name}",
+        name=f"{mount.name}__{name}",
+        policy_name=f"{mount.name}/{name}",
         description=description or "MCP tool",
         input_schema=cast(Mapping[str, JsonValue], schema),
         invoke=invoke,

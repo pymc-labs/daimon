@@ -41,8 +41,6 @@ def _config(**update: object) -> AgentConfigDoc:
                 key="docs",
                 name="docs",
                 url="https://docs.example.com/mcp",
-                auth="none",
-                credential=None,
                 tools=[McpTool(name="search", description="", effect="read", rule="allow")],
             )
         ],

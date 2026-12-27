@@ -34,6 +34,7 @@ from daimon.core.channel_rules import (
     as_readers,
     as_writers,
     channel_rule_status,
+    rule_failure_message,
     set_channel_rule,
 )
 from daimon.core.errors import DaimonError
@@ -41,6 +42,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.outsiders import INTERNAL_ROLES_HINT, OutsiderVisibility
 from daimon.core.panel_audit import record_panel_write
 from daimon.core.permissions import is_team_room
+from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -65,8 +67,8 @@ TEAM_CHANNEL_NOTE: Final = (
     "this channel: not in their DMs, in other channels or in a private thread."
 )
 EXPLAINER: Final = (
-    "-# **Who can read it**: anyone; only this channel, so only conversations here "
-    "can read it; or only its own agents, so also only agents kept here "
+    f"-# **Who can read it**: anyone; only this channel ({inside_meaning('discord')}); "
+    "or only its own agents, so also only agents kept here "
     "run and show here, and nowhere else. Its default agent becomes one; "
     f"**{COPY_LABEL}** makes one from the agent answering now.\n"
     "-# **Who can post**: anyone; only its own agents; or nobody, daimon included."
@@ -240,7 +242,6 @@ class PermissionsView(PanelViewBase):
             await audit(outcome="denied", reason="needs_admin")
             return
         await interaction.response.defer()
-        public_url = self.runtime.settings.mcp.public_url
         try:
             change = await set_channel_rule(
                 self.runtime.anthropic,
@@ -261,15 +262,15 @@ class PermissionsView(PanelViewBase):
                 actor_account_id=state.account_id,
                 copy=copy,
                 channel_label=state.channel_name,
-                public_url=str(public_url) if public_url is not None else None,
+                settings=self.runtime.settings,
                 release_agents=release,
             )
         except ChannelRuleRefused as exc:
             await audit(outcome="denied", reason=f"rule:{exc.reason}")
-            notice = f"-# {exc} Nothing was changed."
+            notice = f"-# {rule_failure_message(exc)}"
         except DaimonError as exc:  # a copy that can't be made
             await audit(outcome="error", reason="failed")
-            notice = f"-# {exc} Nothing was changed."
+            notice = f"-# {rule_failure_message(exc)}"
         else:
             await audit(outcome="allowed", reason="completed")
             log.info(
