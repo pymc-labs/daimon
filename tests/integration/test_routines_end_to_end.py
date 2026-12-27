@@ -497,7 +497,10 @@ async def test_advisory_lock_blocks_second_run(
 
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", record_acquisition)
     monkeypatch.setattr(scheduler_main, "_run_one_tick_step", observe_tick)
-    async with hang_limit("the routine owner to release its work"), asyncio.TaskGroup() as runs:
+    async with (
+        hang_limit("the routine owner and replacement process to finish"),
+        asyncio.TaskGroup() as runs,
+    ):
         with monkeypatch.context() as first:
             first.setattr(scheduler_main, "_send_held_owner_notices", parked("housekeeping"))
             first.setattr(scheduler_main, "sweep_erasure", parked("erasure"))
@@ -545,8 +548,7 @@ async def test_advisory_lock_blocks_second_run(
                     str(tenant_id),
                 )
                 try:
-                    async with hang_limit("the replacement routine process to finish"):
-                        assert await child.wait() == 0
+                    assert await child.wait() == 0
                 finally:
                     if child.returncode is None:
                         child.kill()
