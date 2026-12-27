@@ -841,6 +841,8 @@ class ReviewRunner:
                 await store.clear_create_sent(db, order.ask_id, owner=self.owner)
             self._spending.discard(order.ask_id)
             raise
+        if not answer.cost.native_id:
+            return answer
         async with self.sm.begin() as db:
             owned = await store.record_run(
                 db,

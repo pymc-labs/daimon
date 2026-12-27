@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -709,6 +709,50 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
     row = await world.row(ask_id)
     assert row.cost_usd == Decimal("0.005") and not row.cost_estimated
     assert row.state == "failed"
+
+
+@pytest.mark.parametrize("reason", ["stop", "deadline"])
+async def test_plain_call_ended_before_send_records_no_model_run(
+    world: World, reason: str
+) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+
+    class EndsBeforeCall(NeonWorker):
+        async def run(self, order: Order) -> Answer:
+            if reason == "stop":
+                order.stop.set()
+            else:
+                order = replace(order, deadline=datetime.now(UTC) - timedelta(seconds=1))
+            return await super().run(order)
+
+    runner.worker = EndsBeforeCall(FakeTransport(), FakeCompletions([]))
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db, ask_id, owner=runner.owner, now=world.now,
+                max_usd=Decimal(5), monthly_usd=Decimal(150), max_running=6,
+            ),
+            GithubAskRow,
+        )
+    answer = await runner._run(
+        Order(
+            ask_id=ask_id, tenant_id=world.tenant_id, step="review", prompt="Read it",
+            files=None, max_usd=Decimal(5),
+            deadline=datetime.now(UTC) + timedelta(minutes=1), stop=asyncio.Event(),
+        )
+    )
+    assert answer.outcome == ("stopped" if reason == "stop" else "timed_out")
+    async with world.sm() as db:
+        runs = (await db.scalars(select(GithubAskRun).where(GithubAskRun.ask_id == ask_id))).all()
+        usage = (
+            await db.scalars(select(UsageEvent).where(UsageEvent.tenant_id == world.tenant_id))
+        ).all()
+        spend = await store.spend(
+            db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
+        )
+    assert runs == [] and usage == []
+    assert all(row.name != "" for row in spend)
 
 
 @pytest.mark.parametrize(
