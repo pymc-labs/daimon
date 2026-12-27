@@ -1,7 +1,8 @@
 """Advise on new real sleeps and short wait limits in test code. Stdlib only.
 
-Compare resolved calls in changed test files at two commits. A call may move or
-be rewrapped without becoming new. On a push, omit --base to skip this advice.
+Compare resolved calls in changed test files at two commits. Match a wait by its
+resolved name and delay or limit; changes to other arguments keep the old wait.
+A call may move or be rewrapped without becoming new. On a push, omit --base to skip this advice.
 Pass --blocking when the rule is ready to fail pull requests.
 """
 
@@ -48,6 +49,7 @@ class Finding:
     end_line: int
     source: str
     kind: str
+    match: str
 
 
 def git(root: Path, *args: str) -> str:
@@ -104,7 +106,8 @@ def scan(path: str, source: str) -> list[Finding]:
         return []  # Python syntax is checked separately by ruff.
     lines = source.splitlines()
     bindings = imports(tree, "", False)
-    found: list[Finding] = []
+    owned: list[tuple[Finding, str | None]] = []
+    usages: dict[str, list[tuple[str | None, bool]]] = {}
 
     def resolved(node: ast.expr) -> str:
         raw = dotted(node)
@@ -112,9 +115,69 @@ def scan(path: str, source: str) -> list[Finding]:
         bound = bindings.get(first, "")
         return f"{bound}.{rest}" if bound and rest else bound
 
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    def clock_context(node: ast.With | ast.AsyncWith) -> bool:
+        return any(
+            isinstance(item.context_expr, ast.Call)
+            and resolved(item.context_expr.func) in _STOPPED_CLOCK
+            for item in node.items
+        )
+
+    def stopped_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        if not any(
+            resolved(decorator.func if isinstance(decorator, ast.Call) else decorator)
+            in {"pytest.fixture", "pytest_asyncio.fixture"}
+            for decorator in node.decorator_list
+        ):
+            return False
+
+        class YieldsUnderClock(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.stopped = False
+                self.found = False
+
+            def visit_With(self, context: ast.With | ast.AsyncWith) -> None:
+                before = self.stopped
+                self.stopped |= clock_context(context)
+                for statement in context.body:
+                    self.visit(statement)
+                self.stopped = before
+
+            visit_AsyncWith = visit_With
+
+            def visit_Yield(self, value: ast.Yield | ast.YieldFrom) -> None:
+                self.found |= self.stopped
+
+            visit_YieldFrom = visit_Yield
+
+        visitor = YieldsUnderClock()
+        for statement in node.body:
+            visitor.visit(statement)
+        return visitor.found
+
+    clock_fixtures = {name for name, node in functions.items() if stopped_fixture(node)}
+
     class Calls(ast.NodeVisitor):
         def __init__(self) -> None:
             self.clock_stopped = False
+            self.owner: str | None = None
+
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            before_owner, before_clock = self.owner, self.clock_stopped
+            self.owner = node.name
+            self.clock_stopped = node.name.startswith("test_") and bool(
+                {arg.arg for arg in node.args.args} & clock_fixtures
+            )
+            for statement in node.body:
+                self.visit(statement)
+            self.owner, self.clock_stopped = before_owner, before_clock
+
+        visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
@@ -122,11 +185,7 @@ def scan(path: str, source: str) -> list[Finding]:
                 if item.optional_vars:
                     self.visit(item.optional_vars)
             before = self.clock_stopped
-            self.clock_stopped |= any(
-                isinstance(item.context_expr, ast.Call)
-                and resolved(item.context_expr.func) in _STOPPED_CLOCK
-                for item in node.items
-            )
+            self.clock_stopped |= clock_context(node)
             for statement in node.body:
                 self.visit(statement)
             self.clock_stopped = before
@@ -135,6 +194,8 @@ def scan(path: str, source: str) -> list[Finding]:
 
         def visit_Call(self, call: ast.Call) -> None:
             name = resolved(call.func)
+            if isinstance(call.func, ast.Name) and call.func.id in functions:
+                usages.setdefault(call.func.id, []).append((self.owner, self.clock_stopped))
             if (not self.clock_stopped or name == "time.sleep") and name in _SLEEPS:
                 delay = argument(call, 0, ("delay", "seconds"))
                 if delay is not None and not (
@@ -142,22 +203,45 @@ def scan(path: str, source: str) -> list[Finding]:
                     and type(delay.value) in (int, float)
                     and delay.value == 0
                 ):
-                    self.add(call, name)
+                    self.add(call, name, delay)
             elif not self.clock_stopped and name in _LIMITS:
                 position, keywords = _LIMITS[name]
                 limit = argument(call, position, keywords)
                 value = number(limit) if limit is not None else None
                 if value is not None and 0 < value < 10:
-                    self.add(call, name)
+                    self.add(call, name, limit)
             self.generic_visit(call)
 
-        @staticmethod
-        def add(call: ast.Call, name: str) -> None:
+        def add(self, call: ast.Call, name: str, timing: ast.expr) -> None:
             if not any(_OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]):
-                found.append(Finding(path, call.lineno, call.end_lineno, ast.unparse(call), name))
+                owned.append(
+                    (
+                        Finding(
+                            path,
+                            call.lineno,
+                            call.end_lineno,
+                            ast.unparse(call),
+                            name,
+                            ast.unparse(timing),
+                        ),
+                        self.owner,
+                    )
+                )
 
     Calls().visit(tree)
-    return found
+    exempt_helpers: set[str] = set()
+    while True:
+        newly_exempt = {
+            name
+            for name, sites in usages.items()
+            if sites and all(stopped or owner in exempt_helpers for owner, stopped in sites)
+        } - exempt_helpers
+        if not newly_exempt:
+            break
+        exempt_helpers.update(newly_exempt)
+    return [
+        item for item, owner in owned if item.kind == "time.sleep" or owner not in exempt_helpers
+    ]
 
 
 def read(root: Path, rev: str, path: str) -> str:
@@ -216,7 +300,7 @@ def added(root: Path, base: str, head: str) -> list[Finding]:
         if is_test(path)
     ]
     old = Counter(
-        (item.source, item.kind) for path in paths for item in scan(path, read(root, base, path))
+        (item.match, item.kind) for path in paths for item in scan(path, read(root, base, path))
     )
     ranges = added_ranges(root, base, head, paths)
     changed: list[tuple[Finding, int]] = []
@@ -224,13 +308,13 @@ def added(root: Path, base: str, head: str) -> list[Finding]:
         for item in scan(path, read(root, head, path)):
             line = added_line(item, ranges.get(path, []))
             if line is None:
-                if old[(item.source, item.kind)] > 0:
-                    old[(item.source, item.kind)] -= 1
+                if old[(item.match, item.kind)] > 0:
+                    old[(item.match, item.kind)] -= 1
             else:
                 changed.append((item, line))
     found: list[Finding] = []
     for item, line in changed:
-        key = (item.source, item.kind)
+        key = (item.match, item.kind)
         if old[key] > 0:
             old[key] -= 1
         else:

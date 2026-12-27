@@ -147,6 +147,34 @@ def test_changed_call_is_new(repo: Path) -> None:
     assert "1 finding(s)" in result.stdout
 
 
+def test_changed_work_argument_keeps_existing_wait(repo: Path) -> None:
+    commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(a=1), 3)\n"})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(b=1), 3)\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_changed_wait_limit_is_new(repo: Path) -> None:
+    commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(a=1), 3)\n"})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(b=1), 4)\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
+def test_reindented_existing_wait_is_not_blamed_for_duplicate(repo: Path) -> None:
+    old = HEADER + "    if True:\n        time.sleep(1)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = HEADER + "    time.sleep(1)\n    if True:\n        time.sleep(1)\n"
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:5:" in result.stdout
+    assert f"{TEST}:7:" not in result.stdout
+
+
 def test_duplicate_inserted_above_existing_call_reports_added_line(repo: Path) -> None:
     commit(repo, {TEST: HEADER + "    work()\n    time.sleep(1)\n"})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
@@ -227,6 +255,74 @@ def test_stopped_clock_body_is_exempt(repo: Path) -> None:
         "from daimon.testing.stopped_clock import stopped_clock\n"
         + HEADER
         + "    with stopped_clock():\n        await asyncio.sleep(0.05)\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_helper_called_only_inside_stopped_clock_is_exempt(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "import asyncio\n"
+        "async def wait_for_work():\n"
+        "    await asyncio.sleep(0.05)\n"
+        "async def test_clock():\n"
+        "    with stopped_clock():\n"
+        "        await wait_for_work()\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nested_helper_called_inside_stopped_clock_is_exempt(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "import asyncio\n"
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "async def test_clock():\n"
+        "    async def blocked():\n"
+        "        async with asyncio.timeout(1):\n"
+        "            await asyncio.Event().wait()\n"
+        "    with stopped_clock():\n"
+        "        await blocked()\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_helper_called_outside_stopped_clock_is_reported(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "import asyncio\n"
+        "async def wait_for_work():\n"
+        "    await asyncio.sleep(0.05)\n"
+        "async def test_clock():\n"
+        "    with stopped_clock():\n"
+        "        await wait_for_work()\n"
+        "    await wait_for_work()\n"
+    )
+    commit(repo, {TEST: body})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
+def test_stopped_clock_fixture_exempts_test_body(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    body = (
+        "import asyncio\n"
+        "import pytest\n"
+        "from daimon.testing.stopped_clock import stopped_clock\n"
+        "@pytest.fixture\n"
+        "def clock():\n"
+        "    with stopped_clock():\n"
+        "        yield\n"
+        "async def test_clock(clock):\n"
+        "    await asyncio.sleep(0.05)\n"
     )
     commit(repo, {TEST: body})
     result = check(repo, base, blocking=True)
