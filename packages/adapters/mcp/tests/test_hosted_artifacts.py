@@ -19,8 +19,14 @@ from daimon.core.artifacts import StoredArtifact
 from daimon.core.config import ArtifactsSettings
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from PIL import Image
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 _NOW = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
+
+
+def _warnings(logs: list[EventDict]) -> list[EventDict]:
+    return [event for event in logs if event["log_level"] == "warning"]
 
 
 def _png(*, width: int = 40, height: int = 20) -> bytes:
@@ -275,7 +281,7 @@ async def test_unbounded_embed_logs_the_byte_cap_drop() -> None:
             "daimon.adapters.mcp.hosted_artifacts._bounded_image_block",
             return_value=None,
         ),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         result = await deliver_hosted_charts(
             client,
@@ -288,11 +294,14 @@ async def test_unbounded_embed_logs_the_byte_cap_drop() -> None:
         )
 
     assert result == HostedChartDelivery(message="Answer survives")
-    warning.assert_called_once_with(
-        "mcp.hosted_artifact.image_too_large",
-        filename="dense.png",
-        encoded_byte_cap=400 * 1024,
-    )
+    assert _warnings(logs) == [
+        {
+            "event": "mcp.hosted_artifact.image_too_large",
+            "filename": "dense.png",
+            "encoded_byte_cap": 400 * 1024,
+            "log_level": "warning",
+        }
+    ]
 
 
 async def test_invalid_outputs_fail_open_to_unchanged_text() -> None:
@@ -304,7 +313,7 @@ async def test_invalid_outputs_fail_open_to_unchanged_text() -> None:
         ),
     )
 
-    with patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning:
+    with capture_logs() as logs:
         result = await deliver_hosted_charts(
             client,
             settings=None,
@@ -317,8 +326,8 @@ async def test_invalid_outputs_fail_open_to_unchanged_text() -> None:
 
     assert result == HostedChartDelivery(message="Answer survives")
     assert transport.downloaded_ids == ["mismatch"]
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["failure_count"] == 2
+    [warning] = _warnings(logs)
+    assert warning["failure_count"] == 2
 
 
 async def test_storage_failure_keeps_embed_only_result() -> None:
@@ -331,7 +340,7 @@ async def test_storage_failure_keeps_embed_only_result() -> None:
             "daimon.adapters.mcp.hosted_artifacts._discover_chart_outputs",
             new=AsyncMock(return_value=(output,)),
         ),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         result = await deliver_hosted_charts(
             client,
@@ -347,9 +356,9 @@ async def test_storage_failure_keeps_embed_only_result() -> None:
     assert result.message == "Answer still returned"
     assert result.chart_urls == ()
     assert len(result.image_blocks) == 1
-    warning.assert_called_once()
-    assert "https://" not in repr(warning.call_args)
-    assert warning.call_args.kwargs["failure_count"] == 1
+    [warning] = _warnings(logs)
+    assert "https://" not in repr(warning)
+    assert warning["failure_count"] == 1
 
 
 async def test_delivery_timeout_returns_text_unchanged() -> None:
@@ -363,7 +372,7 @@ async def test_delivery_timeout_returns_text_unchanged() -> None:
     with (
         patch("daimon.adapters.mcp.hosted_artifacts._discover_chart_outputs", new=hang),
         patch("daimon.adapters.mcp.hosted_artifacts._HOSTED_DELIVERY_TIMEOUT_SECONDS", 0.001),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         result = await deliver_hosted_charts(
             client,
@@ -376,9 +385,9 @@ async def test_delivery_timeout_returns_text_unchanged() -> None:
         )
 
     assert result == HostedChartDelivery(message="Analysis survives")
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["error_type"] == "TimeoutError"
-    assert warning.call_args.kwargs["failure_count"] == 1
+    [warning] = _warnings(logs)
+    assert warning["error_type"] == "TimeoutError"
+    assert warning["failure_count"] == 1
 
 
 async def test_delivery_caps_each_turn_and_embeds_at_most_three_images() -> None:
@@ -472,7 +481,7 @@ async def test_oversized_pixel_raster_is_dropped_not_decoded() -> None:
             new=AsyncMock(return_value=(output,)),
         ),
         patch("daimon.adapters.mcp.hosted_artifacts._MAX_IMAGE_PIXELS", 10_000),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         result = await deliver_hosted_charts(
             client,
@@ -485,9 +494,9 @@ async def test_oversized_pixel_raster_is_dropped_not_decoded() -> None:
         )
 
     assert result == HostedChartDelivery(message="Answer survives")
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["stage"] == "embed"
-    assert warning.call_args.kwargs["error_type"] == "ValueError"
+    [warning] = _warnings(logs)
+    assert warning["stage"] == "embed"
+    assert warning["error_type"] == "ValueError"
 
 
 async def test_same_filename_across_files_gets_distinct_object_keys() -> None:
@@ -532,7 +541,7 @@ async def test_upload_is_skipped_when_the_delivery_deadline_is_near() -> None:
         ),
         patch("daimon.adapters.mcp.hosted_artifacts._HOSTED_DELIVERY_TIMEOUT_SECONDS", 5.0),
         patch("daimon.adapters.mcp.hosted_artifacts._UPLOAD_DEADLINE_MARGIN_SECONDS", 10.0),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         result = await deliver_hosted_charts(
             client,
@@ -548,9 +557,9 @@ async def test_upload_is_skipped_when_the_delivery_deadline_is_near() -> None:
     assert store.calls == []
     assert result.chart_urls == ()
     assert len(result.image_blocks) == 1
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["stage"] == "storage"
-    assert warning.call_args.kwargs["error_type"] == "TimeoutError"
+    [warning] = _warnings(logs)
+    assert warning["stage"] == "storage"
+    assert warning["error_type"] == "TimeoutError"
 
 
 async def test_discovery_requests_full_pages_and_logs_scan_truncation() -> None:
@@ -561,7 +570,7 @@ async def test_discovery_requests_full_pages_and_logs_scan_truncation() -> None:
 
     with (
         patch("daimon.adapters.mcp.hosted_artifacts._MAX_SCANNED", 3),
-        patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning,
+        capture_logs() as logs,
     ):
         await deliver_hosted_charts(
             client,
@@ -575,12 +584,10 @@ async def test_discovery_requests_full_pages_and_logs_scan_truncation() -> None:
 
     assert transport.list_params[0]["limit"] == "3"
     truncation_calls = [
-        call
-        for call in warning.call_args_list
-        if call.args and call.args[0] == "mcp.hosted_artifact.scan_truncated"
+        event for event in _warnings(logs) if event["event"] == "mcp.hosted_artifact.scan_truncated"
     ]
     assert len(truncation_calls) == 1
-    assert truncation_calls[0].kwargs["scanned"] == 3
+    assert truncation_calls[0]["scanned"] == 3
 
 
 async def test_configured_settings_without_store_logs_once_and_still_embeds() -> None:
@@ -588,7 +595,7 @@ async def test_configured_settings_without_store_logs_once_and_still_embeds() ->
         files=(_file("current", "current.png", created_at=_NOW),),
     )
 
-    with patch("daimon.adapters.mcp.hosted_artifacts._log.warning") as warning:
+    with capture_logs() as logs:
         result = await deliver_hosted_charts(
             client,
             settings=_settings(),
@@ -602,4 +609,6 @@ async def test_configured_settings_without_store_logs_once_and_still_embeds() ->
 
     assert result.chart_urls == ()
     assert len(result.image_blocks) == 1
-    warning.assert_called_once_with("mcp.hosted_artifact.store_unconfigured")
+    assert _warnings(logs) == [
+        {"event": "mcp.hosted_artifact.store_unconfigured", "log_level": "warning"}
+    ]
