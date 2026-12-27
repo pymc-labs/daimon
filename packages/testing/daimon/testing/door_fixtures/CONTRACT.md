@@ -287,7 +287,7 @@ server already authorized to receive it may use an active, unambiguous account t
 
 **The operation.** `read` and `owner_read` authorize a tool the server lists as a read. Only an
 unattended `routine` with a person in their `private` place may carry `owner_read`; the server
-may give that read its owner's scope. Every other tool treats it as `read`. A write is authorized in
+may give that read its owner's scope. A tool that does not widen it treats it as `read`. A write is authorized in
 one of three ways, each bound to exactly this call by `op` (section 5):
 
 - `card_write`: the caller was authorized for exactly this write, `id` naming the approval. From
@@ -669,8 +669,8 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   - One decision per call, in this order: an explicit denial or disabled tool stops it; a write
     that needs a person needs a live person's fresh card, and every other caller is refused; an
     explicit `ask` needs approval (an unattended run stops, unless a workflow's exact approved
-    proposal satisfies it); an admitted read is `read`, except a proven private routine's private
-    read is `owner_read`; a live person's write under a permission
+    proposal satisfies it); an admitted read is `read`, except a read by an unattended `routine`
+    with a person in their `private` place is `owner_read`; a live person's write under a permission
     is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted unattended write
     is `gate_off` by `routine`. After a card press, check denial and disabled status again before
     execution. The card belongs to the run that asked for it, is consumed once in that run, and

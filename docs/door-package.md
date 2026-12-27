@@ -30,7 +30,8 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
 - **The operation.** A read runs only a tool you list as a read. A write runs only when it was
   approved for exactly this call, on a card a person pressed or by Daimon without one. It then
   runs on the approved arguments, never on the call's own. A write you list as needing a person runs
-  only on a card.
+  only on a card. `OwnerRead` is an unattended routine's read for its person in their private
+  place; treat it as `Read` unless your tool widens that read.
 - **The erasure request**, with `door.erasure` alone. Its token, its body and its operation must
   agree.
 
