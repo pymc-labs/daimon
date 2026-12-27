@@ -20,6 +20,7 @@ from daimon.core._models import (
     WorkflowWaitPost,
 )
 from daimon.core.cursor import Cursor
+from daimon.core.stores.tenants import live_tenant_ids
 from daimon.core.stores.workflow_reads import RunScope
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, delete, func, or_, select, update
@@ -321,7 +322,11 @@ async def inbox_waits(
 async def open_event_waits(session: AsyncSession, *, limit: int) -> list[Wait]:
     rows = await session.scalars(
         select(WorkflowWait)
-        .where(WorkflowWait.status == "waiting", WorkflowWait.kind == "event")
+        .where(
+            WorkflowWait.status == "waiting",
+            WorkflowWait.kind == "event",
+            WorkflowWait.tenant_id.in_(live_tenant_ids()),
+        )
         .order_by(WorkflowWait.opened_at)
         .limit(limit)
     )

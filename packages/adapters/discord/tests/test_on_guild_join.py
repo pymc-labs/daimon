@@ -35,6 +35,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import get_tenant, get_tenant_liveness, set_provision_status
+from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
@@ -122,6 +123,7 @@ def _make_runtime(
     mcp_public_url: str | None = None,
 ) -> DiscordRuntime:
     settings = MagicMock()
+    with_open_workspace_list(settings)
     settings.mcp.public_url = mcp_public_url
     settings.defaults_root = MagicMock()
     settings.billing.signup_credit = Decimal("0")

@@ -29,6 +29,11 @@ from an environment variable, and Slack will not redirect to `localhost`.
 After install, invite Daimon to a channel with `/invite @daimon` and mention
 it. On a first install the installer also gets a short welcome DM.
 
+Two deployments must not share one Slack app when an allowed list is set
+([allowed workspaces](allowed-workspaces.md)). A refused install revokes the bot token
+that Slack just issued, and a token belongs to the app and the workspace, so the
+revoke would cut off the other deployment's install.
+
 ### Update an existing app
 
 New features need new scopes, events or commands. Apply the current manifest,

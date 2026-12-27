@@ -37,7 +37,7 @@ from daimon.core.stores.domain import (
     RoutineRow,
 )
 from daimon.core.stores.security_audit import append_event
-from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.stores.tenants import background_tenant_ids, live_tenant_ids
 from sqlalchemy import and_, case, delete, false, func, or_, select, text, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -1217,7 +1217,7 @@ async def claim_routine_deliveries(
     """
     # Archived tenants are left alone: their rows stay pending and post if
     # the workspace comes back.
-    tenant_ids = select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    tenant_ids = live_tenant_ids(platform)
     await session.execute(
         update(Routine)
         .where(
@@ -1346,7 +1346,7 @@ async def take_owner_notices(
     session: AsyncSession, *, platform: str, limit: int = 20
 ) -> list[tuple[RoutineRow, dict[str, Any]]]:
     """Take the held owner notices of `platform`'s live tenants, clearing each: at most once."""
-    tenant_ids = select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    tenant_ids = live_tenant_ids(platform)
     held = (
         await session.scalars(
             select(Routine)

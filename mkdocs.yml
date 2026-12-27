@@ -22,6 +22,7 @@ nav:
       - Operations: operations.md
       - Switch day: switch-day.md
       - Operator tokens: operator-tokens.md
+      - Allowed workspaces: allowed-workspaces.md
       - Compute sessions: compute.md
   - Connect:
       - Slack: slack.md

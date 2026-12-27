@@ -20,6 +20,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
 )
+from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
@@ -102,7 +103,7 @@ class Organisation:
 
         installs = TeamInstalls(
             self.sessions, cast(Any, None), tenant_id=self.tenant_id,
-            entra_tenant_id=ENTRA_TENANT_ID, teams_changed=woken,
+            entra_tenant_id=ENTRA_TENANT_ID, teams_changed=woken, allowed=AllowedWorkspaces(),
         )  # fmt: skip
         payload = {
             "type": "installationUpdate", "action": "remove", "id": "a1", "channelId": "msteams",

@@ -2343,7 +2343,11 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
     async def start_card_recovery() -> None:
         pass
 
+    async def remember_served_channels() -> None:
+        pass
+
     bot._audience_sync.run = run
+    bot._remember_served_channels = remember_served_channels
     bot._start_room_write_card_recovery = start_card_recovery
     bot._retire_orphaned_turns = retire_orphaned_turns
     with pytest.raises(Reached):
