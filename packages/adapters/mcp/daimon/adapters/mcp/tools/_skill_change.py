@@ -54,10 +54,15 @@ def refuse_if_changed(
 ) -> None:
     """Raise unless `plan` is exactly the one the person was shown and approved."""
     if plan.hash != content_hash or plan.text != preview:
-        raise ToolError(
-            f"This changed since it was shown, so nothing was changed. Call {tool} "
-            "without content_hash to see it again."
-        )
+        raise ToolError(changed_message(tool))
+
+
+def changed_message(tool: str) -> str:
+    """One refusal for a change that went stale before it was written."""
+    return (
+        f"This changed since it was shown, so nothing was changed. Call {tool} "
+        "without content_hash to see it again."
+    )
 
 
 def next_step(tool: str, plan: Plan) -> str:

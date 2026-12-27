@@ -16,6 +16,7 @@ from daimon.adapters.mcp.tools._ctx import (
 )
 from daimon.adapters.mcp.tools._skill_change import (
     Plan,
+    changed_message,
     files_hash,
     files_text,
     is_confirmed_write,
@@ -280,15 +281,12 @@ async def _save_skill_impl(
             )
             applied = True
         except AgentEditError as err:
-            if err.kind != "conflict":
+            if err.kind not in ("conflict", "stale"):
                 raise
             applied = False
     except AgentEditError as err:
         if err.kind == "stale":
-            raise ToolError(
-                f"{err} Nothing was changed. Call save_agent_skill_files without "
-                "content_hash to see it again."
-            ) from err
+            raise ToolError(changed_message("save_agent_skill_files")) from err
         raise ToolError(str(err)) from err
     links = await tenant_links(runtime, auth)
     return AgentSkillSaved(

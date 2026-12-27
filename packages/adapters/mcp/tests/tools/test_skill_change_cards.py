@@ -778,8 +778,10 @@ async def test_two_confirmed_skill_saves_from_one_version_publish_once(world: Wo
         first_result, second_result = await asyncio.gather(first, second)
     assert not first_result.is_error, first_result.content
     assert second_result.is_error
-    assert "skill changed since you opened it" in str(second_result.content)
-    assert "without content_hash" in str(second_result.content)
+    assert (
+        "This changed since it was shown, so nothing was changed. Call "
+        "save_agent_skill_files without content_hash to see it again."
+    ) in str(second_result.content)
     assert len(written) == 1, "the stale confirmation must not publish"
 
 
@@ -918,6 +920,47 @@ async def test_agent_skill_save_when_the_agent_changed_meanwhile_says_saved_but_
     assert saved["applied"] is False and len(written) == 1
     assert "saved as version 9" in saved["note"] and "does not use it yet" in saved["note"]
     assert "without content_hash" in saved["note"], "it says what to do"
+
+
+async def test_agent_skill_save_published_before_a_stale_pin_says_saved_not_used(
+    world: World,
+) -> None:
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": "sk_h", "files": _JOURNAL}
+    async with _versions(world) as written:
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+        agent_path = f"/v1/agents/{_AGENT}"
+        original = next(
+            handler
+            for method, pattern, handler in world.router.routes
+            if method == "GET" and pattern.fullmatch(agent_path)
+        )
+        reads_after_publish = 0
+
+        def moved_agent(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            nonlocal reads_after_publish
+            body = original(request, match).json()
+            if written:
+                reads_after_publish += 1
+                if reads_after_publish > 1:
+                    body["version"] = 102
+            return httpx.Response(200, json=body)
+
+        world.router.routes.insert(0, ("GET", re.compile(rf"{agent_path}$"), moved_agent))
+        with world.pressed() as pressed:
+            out = await world.call(
+                pressed,
+                "save_agent_skill_files",
+                **arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]},
+            )
+    assert reads_after_publish > 1 and len(written) == 1
+    assert not out.is_error, out.content
+    saved = out.structured_content
+    assert saved["applied"] is False
+    assert "saved as version 9" in saved["note"]
+    assert "does not use it yet" in saved["note"]
+    assert "Nothing was changed" not in str(out.content)
 
 
 # --- resync_agent_skills ------------------------------------------------------------------
