@@ -10,7 +10,7 @@ from typing import cast
 
 import pytest
 from daimon.core.connections.decide import (
-    NOT_IN_WRITES_TO,
+    NOT_APPROVED,
     Rule,
     Via,
     decide_call,
@@ -87,10 +87,10 @@ def test_a_live_step_hears_that_its_scope_does_not_allow_a_change_to_company_dat
         at, asks = reach(kept_to_spaces=company), Offered("set", "", {}, "change", "ask")
         return decide_call(at, asks, "run", app=False, rule=rule, attended=False, step=step).text
 
-    assert text() == NOT_IN_WRITES_TO
+    assert text() == NOT_APPROVED
     assert text("alone") == "", "a scoped change runs"
     others = {text("ask"), text(company=False), text(step=False)}
-    assert NOT_IN_WRITES_TO not in others, "every other refusal keeps its words"
+    assert NOT_APPROVED not in others, "every other refusal keeps its words"
 
 
 @pytest.mark.parametrize(

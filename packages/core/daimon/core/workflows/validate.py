@@ -109,7 +109,7 @@ from daimon.core.workflows.taint import (
     tool_writes,
     waiver_of,
 )
-from daimon.core.workflows.unattended import bound_by
+from daimon.core.workflows.unattended import bound_by, other_tools_of, preapproved, unset_rule
 from pydantic import BaseModel, JsonValue, ValidationError
 
 DEFAULT_RUN_BUDGET_USD: Final = 5.0
@@ -1111,36 +1111,32 @@ def _check_data_tools(
     spec: Spec, catalog: Catalog | None, platform: str | None, report: _Report
 ) -> None:
     """A company data tool an agent step names, held to what its runs may do with it: read it
-    in a Discord channel or thread, and change data only as the step's `writes_to` allows. The
-    step lists it, so the publisher says yes to the connection."""
+    on Discord, and change data only as publishing the step approves (`writes: allow`, or
+    `writes_to`). The step lists it, so the publisher says yes to the connection."""
     known = data_tools(catalog)
     for node_id, outer in spec.nodes.items():
         node = outer.do if isinstance(outer, ForEachNode) else outer
         if not isinstance(node, AgentNode):
             continue
-        rules = node.writes if isinstance(node.writes, dict) else {}
         scoped = {s.tool for s in node.writes_to or []}
+        other = other_tools_of(spec, node)
         agent = agent_of(spec, node) or ""
         for tool in named_tools(node):
             if (use := known.get(tool)) is None:
                 continue
             label = tool_label(tool)
-            problem = None
+            approved, problem = preapproved(node, tool), None
+            asked = other != "refuse" and unset_rule(node.writes, tool)
+            rule = (catalog.rules if catalog else {}).get(agent, {}).get(tool)
             if platform not in (None, "discord"):
                 problem = f"{label} uses company data, which workflows can't use in this chat app"
-            elif node.at is None:
-                problem = (
-                    f"{label} uses company data, so choose the channel or thread this step works in"
-                )
             elif not isinstance(node.tools, list):
                 problem = f"{label} uses company data, so list each tool this step may use"
             elif use == "unusable":
                 problem = f"A workflow can't use {label}: it needs a person or is turned off here"
-            elif use == "write" and tool in rules:
-                problem = f"{label} changes company data, so limit it with a scoped write instead"
-            elif use == "write" and tool not in scoped:
-                problem = f"{label} changes company data, so it needs a scoped write"
-            elif rule := (catalog.rules if catalog else {}).get(agent, {}).get(tool):
+            elif use == "write" and not (approved or tool in scoped or asked):
+                problem = f"{label} changes company data, so allow it for this step"
+            elif rule == "deny" or (rule == "ask" and not approved):
                 verb = "is refused" if rule == "deny" else "asks a person first"
                 problem = f"{label} {verb} here, so a workflow can't use it. Ask an admin"
             if problem is not None:
@@ -1171,6 +1167,7 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
         or bool(node.can_finish_early)
         or bool(node.output)
         or bool(node.writes_to)
+        or node.other_tools not in (None, "refuse")
         or node.session != FRESH
     )
     if extras:
@@ -1217,6 +1214,7 @@ def research_step_problems(spec: Spec, node_id: str) -> list[str]:
         or bool(node.can_finish_early)
         or bool(node.output)
         or bool(node.writes_to)
+        or node.other_tools not in (None, "refuse")
         or node.session != FRESH
     )
     if extras:
@@ -1256,13 +1254,15 @@ def _check_rules(
 ) -> None:
     """A tool the step counts on that its agent's own tool rules refuse or ask about (a company
     data tool's is `_check_data_tools`'s). An
-    agent step may ask, so it only warns. An Action cannot ask: a refused tool never runs
-    (even after an approval that binds it), and an ask only an approval that binds it
-    answers, so those are errors."""
+    agent step may ask, and publishing answers for its approved tools, so it only warns. An
+    Action cannot ask: a refused tool never runs (even after an approval that binds it), and
+    an ask only an approval that binds it answers, so those are errors."""
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
         if rule is None or tool in data_tools(catalog):
+            continue
+        if rule == "ask" and isinstance(node, AgentNode) and preapproved(node, tool):
             continue
         verb = "refuse" if rule == "deny" else "ask before"
         message = f"The agent's tool rules {verb} {tool_label(tool)}"

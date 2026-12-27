@@ -7,7 +7,8 @@ in the lane now is read again for every call.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from daimon.core.config import Settings
@@ -23,7 +24,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.turn.unattended_capabilities import ServerTool
-from daimon.core.workflows.action_step import created_so_far, step_scopes
+from daimon.core.workflows.action_step import created_so_far, exposed, step_scopes, waived
 from daimon.core.workflows.agent_step import tools_of
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import bound_step
@@ -38,9 +39,11 @@ from daimon.core.workflows.runs import (
 )
 from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.taint import data_tools
-from daimon.core.workflows.unattended import scope_allows
+from daimon.core.workflows.unattended import Call, decide_unattended_call, write_rule
+from daimon.core.workflows.waits import Yeses, yeses
 from daimon_door import strict_json
 from mux.profiles.anthropic import MANAGED_AGENTS
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -58,6 +61,8 @@ class RunningStep:
     #: run tests. Their account and member id, None when gone or unknown.
     author: uuid.UUID | None = None
     author_id: str | None = None
+    #: What its publisher allowed while it ran.
+    yeses: Yeses = field(default_factory=lambda: Yeses({}, {}))
 
     @property
     def test(self) -> bool:
@@ -74,8 +79,11 @@ class RunningStep:
         run, step = self.work.run, self.work.step
         return StepChange(run.id, step.id, key_of(step), self.attempt_id, tool, digest)
 
-    def lists(self, server: str, tool: str) -> bool:
-        """Whether the step's own `tools` list this one, and it was published with it."""
+    def lists(self, server: str, tool: str, arguments: Mapping[str, JsonValue]) -> bool:
+        """Whether the step's own `tools` list this one, and it was published with it, or its
+        publisher allowed this call while it ran."""
+        if self.yeses.of(f"{server}/{tool}", arguments) is not None:
+            return True
         listed = tools_of(self.node).tool_allowlist or frozenset()
         return ServerTool(server, tool) in listed and published_with(self.work, server, tool)
 
@@ -107,12 +115,7 @@ async def running_step(
         return None
     work, attempt_id = found
     attempt = await workflow_runs.get_attempt(db, attempt_id)
-    if (
-        attempt is None
-        or attempt.session_id is None
-        or not isinstance(work.node, AgentNode)
-        or bound.at is None
-    ):
+    if attempt is None or attempt.session_id is None or not isinstance(work.node, AgentNode):
         return None
     if credential.provider != MANAGED_AGENTS.provider:
         scope_id = workflow_scope_thread(work.run.id, lane_of(work))
@@ -130,6 +133,7 @@ async def running_step(
         expires_at,
         author,
         author_id,
+        await yeses(db, work.step.id),
     )
 
 
@@ -183,10 +187,11 @@ async def step_may_write(
     arguments: str,
     now: datetime,
 ) -> bool:
-    """Whether the step's published `writes_to` allows this exact call, `arguments` being the
-    text that is signed. Its `writes` never does: only a scope says what may change unasked. The
-    tool must be a write as its server declares it, denied under none of its names, whatever the
-    operator's `effects` call it, and a test run changes nothing."""
+    """Whether publishing the step approved this exact call (`writes: allow`, within its
+    `writes_to` if that names the tool), or its publisher did while it ran, `arguments` being
+    the text that is signed. The tool must be a write as its server declares it, denied under
+    none of its names, whatever the operator's `effects` call it, and a test run changes
+    nothing."""
     key = f"{server}/{tool}"
     if step.test or data_tools(step.work.catalog).get(key) != "write":
         return False
@@ -197,5 +202,20 @@ async def step_may_write(
     cleared = await check(sessions, settings, place, now=now, node_id=node_id, spend=False)
     if not isinstance(cleared, Cleared):
         return False
-    scopes = await step_scopes(sessions, settings, step.work, step.node)
-    return scope_allows(scopes, key, args, await created_so_far(sessions, step.work.run.id))
+    work, node = step.work, step.node
+    if step.yeses.of(key, args) is not None:
+        return True
+    policy = settings.tool_safety
+    policy = policy.model_copy(update={"effects": {**policy.effects, key: "write"}})
+    call = Call(
+        server,
+        tool,
+        "allow" if write_rule(node.writes, key) == "allow" else "refuse",
+        exposed=exposed(work),
+        waived=waived(work) is not None,
+        args=args,
+        scopes=await step_scopes(sessions, settings, work, node),
+        created=await created_so_far(sessions, work.run.id),
+        limited=key in {s.tool for s in node.writes_to or []},
+    )
+    return decide_unattended_call(policy, call).verdict == "allow"

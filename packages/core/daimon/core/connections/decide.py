@@ -54,9 +54,7 @@ class Decision:
 RUN: Final = Decision("run", "ran", "")
 
 _HELP: Final = "Ask an admin."
-NOT_IN_WRITES_TO: Final = (
-    "This step's `writes_to` doesn't allow this change, so nothing was changed."
-)
+NOT_APPROVED: Final = "This step isn't approved to make this change, so nothing was changed."
 
 
 def _refuse(code: Code, text: str) -> Decision:
@@ -173,7 +171,7 @@ def decide_call(
     decided = decide_level(tool.level, rule, read=tool.reads, via=via, app=app, attended=attended)
     company_change = reach.connection.kept_to_spaces and not tool.reads
     if step and company_change and rule == "allow" and decided.code == "nobody_here":
-        return _refuse("nobody_here", NOT_IN_WRITES_TO)
+        return _refuse("nobody_here", NOT_APPROVED)
     return decided
 
 
@@ -183,7 +181,7 @@ def decide_read(reach: Reach | None) -> Decision:
 
 
 __all__ = [
-    "NOT_IN_WRITES_TO",
+    "NOT_APPROVED",
     "RUN",
     "Code",
     "Decision",

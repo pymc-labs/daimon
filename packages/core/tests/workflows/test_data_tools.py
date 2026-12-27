@@ -142,10 +142,15 @@ def _codes(result: Validation) -> list[str]:
     [
         _agent(tools=["records/get_item", "records/fetch_and_store"]),
         _agent(tools=["records/get_item", "records/move_item"], writes_to=[_SCOPE]),
+        _agent(tools=["records/get_item"], at=None),
+        _agent(tools=["records/move_item"], writes="allow", at=None),
+        _agent(tools=["records/move_item"], writes={"records/move_item": "allow"}),
+        _agent(tools=["records/move_item"], writes="allow", writes_to=[_SCOPE]),
+        _agent(tools=["records/move_item"], other_tools="ask"),
     ],
-    ids=["reads", "scoped write"],
+    ids=["reads", "scoped", "no place", "allowed", "allowed by name", "limited", "asks"],
 )
-async def test_a_step_in_a_room_may_name_its_data_tools(
+async def test_a_step_may_name_the_data_tools_it_may_use(
     db_session: AsyncSession, step: dict[str, Any]
 ) -> None:
     world, env = await _world(db_session, step)
@@ -161,35 +166,19 @@ _CHANGE = {"tools": ["records/move_item"], "writes_to": [_SCOPE]}
     ("step", "message"),
     [
         pytest.param(
-            _agent(tools=["records/get_item"], at=None),
-            f"{_GET}, so choose the channel or thread this step works in",
-            id="no place",
+            _agent(tools=["records/move_item"]),
+            "Move item changes company data, so allow it for this step",
+            id="write not allowed",
         ),
         pytest.param(
-            _agent(tools=["records/move_item"]),
-            "Move item changes company data, so it needs a scoped write",
-            id="write with no scope",
-        ),
-        *(
-            pytest.param(
-                _agent(tools=["records/move_item"], writes=writes, review=review),
-                "Move item changes company data, so it needs a scoped write",
-                id=f"{writes} with no scope",
-            )
-            for writes, review in (("propose", ["owner"]), ("allow", None))
+            _agent(tools=["records/move_item"], writes="propose", review=["owner"]),
+            "Move item changes company data, so allow it for this step",
+            id="write to propose",
         ),
         pytest.param(
             _agent(tools=["records/list_and_close"]),
-            "List and close changes company data, so it needs a scoped write",
+            "List and close changes company data, so allow it for this step",
             id="write by its declared kind",
-        ),
-        *(
-            pytest.param(
-                _agent(writes={"records/move_item": rule}, **_CHANGE),
-                "Move item changes company data, so limit it with a scoped write instead",
-                id=f"{rule} rule",
-            )
-            for rule in ("ask", "allow")
         ),
         pytest.param(
             _agent(writes_to=[_SCOPE]),
@@ -354,7 +343,7 @@ async def test_an_older_name_of_the_data_server_is_held_to_the_same_rules(
                 connection_id=conn.id, own_connection_id=None, moved_at=NOW,
             ),
         )  # fmt: skip
-    message = "Move item changes company data, so it needs a scoped write"
+    message = "Move item changes company data, so allow it for this step"
     assert _codes(await _validated(env, world)) == [message], "the read passes"
 
 

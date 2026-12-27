@@ -35,7 +35,12 @@ _OPEN_ASKS: Final = 1000
 #: workflow's default agent, by key; the web shows the agent's name.
 ASKED_BY: Final = "Daimon"
 _NOTE: Final = {"type": "string", "title": "Note"}
-_VERB: Final = {"approve": "Approved", "reject": "Rejected", "answer": "Answered"}
+_VERB: Final = {
+    "approve": "Approved",
+    "always": "Always allowed",
+    "reject": "Rejected",
+    "answer": "Answered",
+}
 _PROPOSAL_ROUTES: Final = {waits.REJECT: "Reject all", waits.APPROVE: "Send selected"}
 
 Kind = Literal["approval", "question", "publish", "proposals"]
@@ -110,7 +115,7 @@ def routes(node: AnyNode | None, kind: str) -> list[Route]:
             if n == waits.ANSWER
             else _PROPOSAL_ROUTES[n]
             if kind == waits.PROPOSALS
-            else asks.route_label(n),
+            else waits.route_words(kind, n),
             primary=i == len(names) - 1,
             comment=waits.needs_comment(node, kind, n),
         )
@@ -257,7 +262,7 @@ async def _wait_detail(
     node = runs.node_of(spec, step)
     key = runs.key_of(step)
     kind = waits.kind_of(wait)
-    typed = kind != waits.PROPOSALS and _typed(node, wait)
+    typed = kind not in waits.REVIEWS and _typed(node, wait)
     decision = None
     shown = wait.shown or {}
     # A For each item's ask is titled by its For each, never by its key (`releases[0]`).
@@ -275,7 +280,7 @@ async def _wait_detail(
         )
     return InboxDetail(
         id=str(wait.id),
-        kind="question" if typed else "proposals" if kind == waits.PROPOSALS else "approval",
+        kind="question" if typed else "proposals" if kind in waits.REVIEWS else "approval",
         title=_question(node, wait, key if step.item_index is None else step.node_id)[:120],
         workflow={"id": str(run.workflow_id), "name": workflow.name if workflow else ""},
         run={"id": str(run.id), "number": run.number},
@@ -287,13 +292,13 @@ async def _wait_detail(
         decision=decision,
         show=shown.get("show"),
         bound=[_bound(b, shown.get("binds") or {}, spec) for b in _previews(shown)],
-        proposals=await _proposals(seen.session, wait) if kind == waits.PROPOSALS else [],
+        proposals=await _proposals(seen.session, wait) if kind in waits.REVIEWS else [],
         question=_question(node, wait, key) if typed else None,
         form=_form(node, wait),
         values=dict(shown.get("values") or {})
         or ({"text": shown["options"][0]} if typed and shown.get("options") else {})
         | {f.name: f.choices[0] for f in waits.question_fields(wait) if f.required and f.choices},
-        routes=routes(node, kind),
+        routes=[r for r in routes(node, kind) if r.name != waits.ALWAYS or shown.get("always")],
         reply=waits.replies(node, kind),
         attachments=[
             run_views.file_view(run.id, f)

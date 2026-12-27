@@ -1,0 +1,233 @@
+"""`other_tools`: a call outside a step's approved tools is refused, stops the step, or is asked
+of whoever published it."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+from anthropic import AsyncAnthropic
+from daimon.core.stores import workflow_runs, workflow_waits, workflows
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import Role
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolVerdict
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.workflows import always_allow, inbox, runs, waits
+from daimon.core.workflows.access import Who
+from daimon.core.workflows.agent_step import AgentStepExecutor
+from daimon.core.workflows.runs import StepWork
+from daimon.core.workflows.service import Env
+from daimon.testing.factories import make_account
+from daimon.testing.workflows import NOW, World, agents_with, make_world
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .test_agent_step import Lane, completes
+
+_WRITE = "crm/update_deal"
+
+
+def _call(tool: str = "update_deal", server: str = "crm", **args: Any) -> ToolCall:
+    return ToolCall(tool_use_id="t", server_name=server, tool_name=tool, input=args)
+
+
+def _nodes(**step: Any) -> dict[str, Any]:
+    a = {"kind": "agent", "agent": "helper", "instructions": "Tidy up", "tools": ["crm/search"]}
+    waiver = {"untrusted_waiver": "The deals are our own."}
+    return {"a": a | waiver | {"next": "f"} | step, "f": {"kind": "finish"}}
+
+
+async def _allowed(call: ToolCall) -> ToolConfirmationResult:
+    effect = "read" if call.tool_name == "search" else "write"
+    verdict = ToolVerdict(outcome="allow", effect=effect, reason="agent_rule_allow")
+    return ToolConfirmationResult(allow=True, verdict=verdict)
+
+
+async def _tries(lane: Lane, *calls: ToolCall) -> list[ToolConfirmationResult]:
+    """The step's agent makes the calls, which every other rule allows."""
+    assert lane.step is not None, "the step's turn runs"
+    decide = lane.step.decide(PolicyApproval(decide=_allowed)).decide
+    return [await decide(call) for call in calls]
+
+
+async def _drive(
+    world: World, run_id: uuid.UUID, lane: Lane, *, at: datetime = NOW, node: str = "a", **kw: Any
+) -> None:
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: at, **kw)
+    claimed = await world.claim(run_id, node, at)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: at)
+
+
+@pytest.mark.parametrize("other", ["refuse", "stop"])
+@pytest.mark.parametrize(
+    ("call", "step"),
+    [
+        (_call(), {}),
+        (_call("send_message", DAIMON_SERVER_NAME), {}),
+        (_call(), {"tools": [_WRITE]}),
+    ],
+    ids=["unlisted", "daimon's own", "listed change with no rule"],
+)
+async def test_a_call_outside_the_approved_tools_is_refused_or_stops_the_step(
+    db_session: AsyncSession, call: ToolCall, step: dict[str, Any], other: str
+) -> None:
+    world = await make_world(
+        db_session, _nodes(**step), "a", spec_fields={"defaults": {"other_tools": other}}
+    )
+    await world.grant_all()
+    run = await world.run()
+    got: list[bool] = []
+
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        got.extend(r.allow for r in await _tries(lane, call, _call("search")))
+        await completes(None)(lane, work, message)
+
+    await _drive(world, run.id, Lane(world, [agent]))
+    ran, after = await world.get(run.id), (await world.steps(run.id))["a"]
+    if other == "refuse":
+        assert got == [False, not step], "told no, and it goes on"
+        assert after.status == "succeeded", after
+        return
+    assert got == [False, False], "nothing more runs in a step that has stopped"
+    assert (ran.status, after.status) == ("failed", "failed"), "with no other try"
+    assert call.key in (after.error_message or ""), f"it names the tool: {after.error_message}"
+
+
+async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any, list[Any]]:
+    """A live step whose agent asked to update one deal, waiting for the answer."""
+    world = await make_world(db, _nodes(other_tools="ask", timeout="1m", **step), "a")
+    await set_role(db, world.owner, Role.ADMIN)
+    tenant = await get_tenant(db, world.tenant_id)
+    assert tenant is not None, "the workflow's workspace exists"
+    starter = await make_account(db, tenant=tenant)
+    await set_role(db, starter.id, Role.ADMIN)
+    await db.commit()
+    await world.grant_all()
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(starter.id)})
+    got: list[ToolConfirmationResult] = []
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        got.extend(await _tries(lane, _call(id=1)))
+
+    async def again(lane: Lane, work: StepWork, message: str) -> None:
+        got.append(ToolConfirmationResult(allow=False, deny_message=message))
+        got.extend(await _tries(lane, _call(id=1), _call(id=1), _call(id=2)))
+        await completes(None)(lane, work, message)
+
+    lane = Lane(world, [asks, again])
+    await _drive(world, run.id, lane)
+    step_row = (await world.steps(run.id))["a"]
+    assert (step_row.status, step_row.waiting_reason) == ("waiting", "approval"), step_row
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step_row.id))[-1]
+    assert (wait.addressees, wait.deliver) == ([str(world.owner)], "dm"), "only its publisher"
+    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    (shown,) = (await inbox.item(env, wait.id)).proposals
+    assert (shown["tool"], shown["detail"]) == (_WRITE, "id: 1"), "the exact call"
+    admin = Who(world.tenant_id, starter.id, admin=True)
+    with pytest.raises(waits.NotYours):
+        await waits.decide_wait(
+            world.sm, world.settings, admin, wait.id, waits.Answer(route=waits.APPROVE),
+            via="web", now=NOW,
+        )  # fmt: skip
+    return world, run, lane, wait, got
+
+
+async def _answers(world: World, wait: Any, route: str) -> None:
+    who = Who(world.tenant_id, world.owner)
+    answer = waits.Answer(route=route)
+    await waits.decide_wait(world.sm, world.settings, who, wait.id, answer, via="web", now=NOW)
+
+
+async def test_an_allowed_call_goes_out_once_exactly_as_it_was_shown(
+    db_session: AsyncSession,
+) -> None:
+    world, run, lane, wait, got = await _parked(db_session)
+    await _answers(world, wait, waits.APPROVE)
+    # An hour is far past the step's one-minute timeout, which waiting never uses up.
+    await _drive(world, run.id, lane, at=NOW + timedelta(hours=1))
+    assert '{"id": 1}' in (got[1].deny_message or ""), "its session hears what it may do"
+    assert [r.allow for r in got] == [False, False, True, False, False], "that call, one time"
+    assert lane.sessions == [None, "ses_1"], "in the session that asked"
+
+
+@pytest.mark.parametrize("answer", [waits.REJECT, None], ids=["refused", "no answer"])
+async def test_a_call_nobody_allowed_never_goes_out_and_the_step_goes_on(
+    db_session: AsyncSession, answer: str | None
+) -> None:
+    world, run, lane, wait, got = await _parked(db_session)
+    if answer is None:
+        assert wait.expires_at == NOW + timedelta(days=1)
+        async with world.sm() as s:
+            [due] = await workflow_runs.due_waits(s, kind="approval", now=wait.expires_at, limit=5)
+        await waits.on_due(world.sm, world.settings, due, now=wait.expires_at)
+    else:
+        await _answers(world, wait, answer)
+    await _drive(world, run.id, lane, at=NOW + timedelta(days=1))
+    assert not any(r.allow for r in got), "nothing goes out"
+    told = "No one answered in time" if answer is None else "Refused."
+    assert told in (got[1].deny_message or ""), f"its session hears why, and goes on: {got[1]}"
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["same step", "step changed since"])
+async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, edited: bool
+) -> None:
+    world, run, lane, wait, got = await _parked(db_session)
+    listed = agents_with({"helper": ["crm/search", _WRITE]})
+    monkeypatch.setattr(always_allow, "tenant_agents", lambda *_: listed)
+
+    async def always(work: StepWork, tools: Any, by: uuid.UUID) -> str:
+        client = AsyncAnthropic(api_key="test")
+        return await always_allow.always_allow(world.sm, world.settings, client, work, tools, by)
+
+    async def flow(s: AsyncSession) -> workflows.WorkflowRow:
+        found = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert found is not None, "the workflow exists"
+        return found
+
+    async def version(s: AsyncSession) -> workflows.VersionRow:
+        found = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+            number=(await flow(s)).live_version or 0,
+        )  # fmt: skip
+        assert found is not None, "it has a live version"
+        return found
+
+    async with world.sm.begin() as s:
+        kept = await flow(s)
+        draft = kept.draft_spec | {"name": "Edited", "nodes": _nodes(instructions="New words")}
+        await workflows.save_draft(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+            base_revision=kept.draft_revision, spec=draft, account_id=world.owner,
+        )  # fmt: skip
+        if edited:
+            await workflows.publish_version(
+                s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, spec=draft,
+                spec_hash="h2", source="web", published_by=world.owner,
+            )  # fmt: skip
+        before = await version(s)
+    await _answers(world, wait, waits.ALWAYS)
+    await _drive(world, run.id, lane, always=always)
+    assert [r.allow for r in got][2:] == [True, True, True], "it runs from now on in this step"
+
+    async with world.sm() as s:
+        live, after = await version(s), await flow(s)
+    if edited:
+        assert live == before, "a step that changed since is left as it is"
+        return
+    step = {
+        **before.spec["nodes"]["a"],
+        "tools": ["crm/search", _WRITE],
+        "writes": {_WRITE: "allow"},
+    }
+    assert live.spec["nodes"] == before.spec["nodes"] | {"a": step}, "that tool, on that step"
+    assert live.spec["name"] == before.spec["name"], "no pending edit went live with it"
+    assert live.published_by_account_id == world.owner and _WRITE in (live.note or "")
+    edited_step = after.draft_spec["nodes"]["a"]
+    assert edited_step["tools"] == ["crm/search", _WRITE], "the draft has it too"
+    assert edited_step["instructions"] == "New words", "and keeps its own edits"

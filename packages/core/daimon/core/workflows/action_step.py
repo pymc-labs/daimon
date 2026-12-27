@@ -11,11 +11,12 @@ from datetime import UTC, datetime
 from typing import Any, Final, Protocol
 
 from daimon.core.config import Settings
-from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits
+from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.workflows import asks, engine, gate, people
+from daimon.core.workflows.access import Who, rights_of
 from daimon.core.workflows.expressions import ExpressionError, render
-from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of
+from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of, maker_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.taint import NOT_CONNECTED
 from daimon.core.workflows.unattended import (
@@ -33,6 +34,9 @@ from daimon.core.workflows.unattended import (
     waiver_at_run,
 )
 from daimon.core.workflows.waits import (
+    ALWAYS,
+    OTHER_EXPIRES,
+    OTHER_TOOLS,
     PROPOSALS,
     REVIEW_EXPIRES,
     REVIEW_REMIND,
@@ -315,7 +319,7 @@ async def review_proposals(
         pending = [
             p
             for p in await workflow_proposals.proposals_of(s, work.step.id)
-            if p.status == "proposed"
+            if p.status == "proposed" and not p.by_agent
         ]
     if not pending:
         return None
@@ -375,6 +379,57 @@ async def review_proposals(
         expires_at=now + REVIEW_EXPIRES,
         remind_at=now + REVIEW_REMIND,
         warnings=tuple(w for w in [people.dropped_warning(dropped)] if w),
+    )
+
+
+async def review_other(
+    sm: Sessions, work: StepWork, now: datetime, attempt_id: uuid.UUID
+) -> Park | None:
+    """Ask whoever published the version, by DM, about the calls outside the step's approved
+    tools (`other_tools: ask`): only they answer, since the calls use their access. No answer
+    in a day is a no, and the step goes on. None when there are none."""
+    node = work.node
+    assert isinstance(node, AgentNode)
+    async with sm() as s:
+        found = await workflow_proposals.proposals_of(s, work.step.id)
+        pending = [p for p in found if p.status == "proposed" and p.by_agent]
+        maker = await maker_of(s, work.run) if pending else None
+        workflow = await workflows.get_workflow(
+            s, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
+        )
+        if maker is None or workflow is None:
+            return None
+        access = await workflows.list_access(
+            s, tenant_id=workflow.tenant_id, workflow_id=workflow.id
+        )
+    always = rights_of(workflow, access, Who(workflow.tenant_id, maker)).edit
+    routes = [r for r in routes_of(node, OTHER_TOOLS) if always or r != ALWAYS]
+    calls: list[dict[str, JsonValue]] = [
+        {"tool": p.tool, "args": p.arguments, "reason": p.reason} for p in pending
+    ]
+    ask = asks.Ask(
+        deliver="dm",
+        workflow=workflow.name,
+        title=node.title or work.step.node_id,
+        text=bound_text(calls),
+        shape="approve",
+        routes=route_labels(routes, OTHER_TOOLS),
+        home=home_of(work.spec, workflow),
+        channel=None,
+    )
+    return Park(
+        "approval",
+        addressees=(str(maker),),
+        deliver="dm",
+        ask=ask,
+        shown={
+            "kind": OTHER_TOOLS,
+            "approvers": [],
+            "proposals": [str(p.id) for p in pending],
+            "always": always,
+            "attempt": str(attempt_id),
+        },
+        expires_at=now + OTHER_EXPIRES,
     )
 
 
@@ -450,7 +505,7 @@ async def send_approved(
         approved = [
             p
             for p in await workflow_proposals.proposals_of(s, work.step.id)
-            if p.status == "approved"
+            if p.status == "approved" and not p.by_agent
         ]
     sent = failed = lost = 0
     for proposal in approved:

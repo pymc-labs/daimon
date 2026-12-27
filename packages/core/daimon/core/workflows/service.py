@@ -7,8 +7,9 @@ and names who can help. Runs start, stop and move only through `runs`.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -1208,14 +1209,29 @@ def _refuse(workflow: WorkflowRow, validation: Validation, words: str) -> None:
     raise Invalid(f"Fix {len(codes)} problem(s) {words}: {validation.errors[0].message}")
 
 
+#: One change to a spec (the live one, or else the draft), as a new spec; a LookupError where
+#: the spec has no place for it.
+Change = Callable[[dict[str, Any], bool], dict[str, Any]]
+
+
 async def _probed(
-    env: Env, workflow_id: uuid.UUID, words: str
+    env: Env, workflow_id: uuid.UUID, words: str, change: Change | None = None
 ) -> tuple[WorkflowRow, Catalog, Validation]:
-    """The draft checked with its platform probes before any row is locked: a slow
-    platform holds no lock and no transaction."""
+    """The draft, or the live version with a `change`, checked with its platform probes before
+    any row is locked: a slow platform holds no lock and no transaction."""
     async with env.sm() as session:
         workflow, _, rights = await _load(session, env, workflow_id)
         await _need(session, workflow, rights.edit, "the owner or an editor")
+        if change is not None:
+            live = await store.get_version(
+                session,
+                tenant_id=workflow.tenant_id,
+                workflow_id=workflow.id,
+                number=workflow.live_version or 0,
+            )
+            if live is None:
+                raise Refused("This workflow has no live version.")
+            workflow = workflow.model_copy(update={"draft_spec": change(live.spec, True)})
     catalog = await _catalog(env, workflow.draft_spec)
     validation = await publish_checks(
         env, workflow, workflow.draft_spec, probe=True, catalog=catalog
@@ -1235,16 +1251,28 @@ async def _rechecked(
 
 
 async def publish(
-    env: Env, workflow_id: uuid.UUID, note: str, *, source: Literal["web", "chat"] = "web"
+    env: Env,
+    workflow_id: uuid.UUID,
+    note: str,
+    *,
+    source: Literal["web", "chat"] = "web",
+    change: Change | None = None,
 ) -> views.Workflow:
+    """Publish the draft or, with a `change`, the live version with only that change, which the
+    draft gets too and otherwise keeps its own edits."""
     budget = await _budget(env, workflow_id)
     env = listed_once(env)
     if env.who.external:
         raise Forbidden("Publishing needs a person. Ask the workflow's owner to publish.")
-    probed, catalog, validation = await _probed(env, workflow_id, "before publishing")
+    probed, catalog, validation = await _probed(env, workflow_id, "before publishing", change)
     async with env.sm.begin() as session:
         workflow, access, rights = await _load(session, env, workflow_id, lock=True)
         await _need(session, workflow, rights.edit, "the owner or an editor")
+        kept = workflow
+        if change is not None:
+            if kept.live_version != probed.live_version:
+                raise Stale(await _draft(env, kept))
+            workflow = probed
         await _rechecked(env, workflow, probed, catalog, "before publishing")
         parsed = parse_spec(workflow.draft_spec)
         carried, new = await _held_grants(session, workflow, parsed, validation.grants)
@@ -1294,7 +1322,7 @@ async def publish(
                 approved_by=approver or env.who.account_id,
                 now=env.now,
             )
-        changes = _sync(spec)
+        changes = _sync(spec) if change is None else store.Settings()
         if workflow.status == "needs_owner":
             changes["owner_account_id"] = env.who.account_id
             await store.set_status(
@@ -1303,6 +1331,16 @@ async def publish(
         await store.update_settings(
             session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, **changes
         )
+        if change is not None:
+            with contextlib.suppress(LookupError):  # the draft no longer has that step
+                await store.save_draft(
+                    session,
+                    tenant_id=kept.tenant_id,
+                    workflow_id=kept.id,
+                    base_revision=kept.draft_revision,
+                    spec=change(kept.draft_spec, False),
+                    account_id=env.who.account_id,
+                )
         fresh, access, _ = await _load(session, env, workflow_id)
         view = await _view(env, session, fresh, access=access, budget=budget)
         return view
