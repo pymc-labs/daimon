@@ -20,12 +20,16 @@ EXTRA_LEGS: tuple[dict[str, str | int], ...] = (
     {"suite": "notebook-host", "paths": "apps/notebook-host", "shard": 0, "shards": 1},
 )
 
-# Python issues a short-lived certificate under the shifted clock; a Git child checks it today.
+# Python issues a short-lived credential under the shifted clock; another process checks it today.
 NOT_JUDGED_MIXED_CLOCK: dict[str, str] = {
     (
         "apps.harness.tests.test_repository_git::"
         "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows"
     ): ("Git checks a Python-generated certificate against the real clock."),
+    (
+        "packages.core.tests.artifacts.test_azurite::"
+        "test_private_upload_sas_read_headers_and_tamper_rejection"
+    ): ("Azurite checks a Python-signed link's start time against the real clock."),
 }
 
 

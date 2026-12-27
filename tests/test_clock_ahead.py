@@ -189,6 +189,15 @@ def test_mixed_clock_table_matches_real_junit_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert NOT_JUDGED_MIXED_CLOCK
+    # Collect each real test and let pytest write its JUnit id without starting its external
+    # Git or storage service. The comparison below changes only the reported outcome.
+    (tmp_path / "clock_id_probe.py").write_text(
+        "import pytest\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    for item in items:\n"
+        "        item.add_marker(pytest.mark.skip(reason='JUnit ID contract only'))\n"
+    )
+    pythonpath = os.pathsep.join((str(tmp_path), str(_ROOT), os.environ.get("PYTHONPATH", "")))
     for index, (expected_id, reason) in enumerate(NOT_JUDGED_MIXED_CLOCK.items()):
         module, test = expected_id.split("::")
         path = _ROOT / (module.replace(".", "/") + ".py")
@@ -196,8 +205,18 @@ def test_mixed_clock_table_matches_real_junit_ids(
         assert reason and "\n" not in reason
         real = tmp_path / f"real-{index}.xml"
         result = subprocess.run(
-            [sys.executable, "-m", "pytest", f"{path}::{test}", f"--junitxml={real}", "-q"],
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "clock_id_probe",
+                f"{path}::{test}",
+                f"--junitxml={real}",
+                "-q",
+            ],
             cwd=_ROOT,
+            env={**os.environ, "PYTHONPATH": pythonpath},
             capture_output=True,
             text=True,
             check=False,
@@ -207,9 +226,11 @@ def test_mixed_clock_table_matches_real_junit_ids(
         cases = list(tree.getroot().iter("testcase"))
         assert len(cases) == 1, expected_id
         case = cases[0]
-        assert all(case.find(result) is None for result in ("failure", "error", "skipped"))
+        skipped = case.find("skipped")
+        assert skipped is not None, expected_id
         assert f"{case.get('classname')}::{case.get('name')}" == expected_id
 
+        case.remove(skipped)
         case.append(ElementTree.Element("failure"))
         ahead = tmp_path / f"ahead-{index}.xml"
         tree.write(ahead)
