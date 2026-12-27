@@ -30,7 +30,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import cast as cast_sql
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 LEASE = timedelta(minutes=3)
@@ -474,8 +474,13 @@ async def mark_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
             GithubAsk.lease_owner == owner,
             GithubAsk.environment_id.is_not(None),
             GithubAsk.run_id.is_(None),
+            GithubAsk.stop_requested.is_(False),
         )
-        .values(run_context=GithubAsk.run_context.op("||")({"create_sent": True}))
+        .values(
+            run_context=func.coalesce(GithubAsk.run_context, cast_sql(literal("{}"), JSONB)).op(
+                "||"
+            )({"create_sent": True})
+        )
     )
     return bool(cast(CursorResult[Any], updated).rowcount)
 
@@ -769,7 +774,13 @@ async def forget_person(session: AsyncSession, *, github_user_id: int) -> None:
             asker_id=0,
             asker_login="(deleted person)",
             question="",
-            run_context=None,
+            run_context=case(
+                (
+                    GithubAsk.run_context["create_sent"].as_boolean().is_(True),
+                    cast_sql(literal('{"create_sent":true}'), JSONB),
+                ),
+                else_=None,
+            ),
             stop_requested=True,
             state=case((GithubAsk.state == "delivering", "stopped"), else_=GithubAsk.state),
             finished_at=case(

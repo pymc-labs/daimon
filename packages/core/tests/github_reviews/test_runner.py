@@ -612,6 +612,45 @@ async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World
     assert "failed" in world.github.comments[100]
 
 
+@pytest.mark.parametrize(
+    "saved_context", [None, {"sha": SHA, "private": "private question sentinel"}]
+)
+async def test_create_mark_survives_empty_context_and_erasure(
+    world: World, saved_context: dict[str, object] | None
+) -> None:
+    ask_id = await world.ask(question="private question sentinel")
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(db, ask_id, owner=owner, environment_id="environment")
+        if saved_context is not None:
+            assert await store.note(db, ask_id, owner=owner, run_context=saved_context)
+        assert await store.mark_create_sent(db, ask_id, owner=owner)
+    assert (await world.row(ask_id)).run_context == {**(saved_context or {}), "create_sent": True}
+    async with world.sm.begin() as db:
+        await store.forget_person(db, github_user_id=5)
+        assert not await store.mark_create_sent(db, ask_id, owner=owner)
+    row = await world.row(ask_id)
+    assert row.run_context == {"create_sent": True}
+    assert row.stop_requested and "private question sentinel" not in row.model_dump_json()
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    row = await world.row(ask_id)
+    assert row.cost_usd == Decimal(5) and row.cost_estimated
+    assert row.cleanup_pending and row.run_context is None
+
+
 async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
