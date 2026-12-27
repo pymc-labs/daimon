@@ -15,12 +15,19 @@ from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core.delivery import not_posted, note_words
+from daimon.core.stores import workflow_proposals
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflow_waits as waits_store
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.workflow_run_events import EventRow, list_events
-from daimon.core.stores.workflow_runs import RunRow, StepRow
+from daimon.core.stores.workflow_runs import (
+    ActivityRow,
+    ApprovedHow,
+    CallOutcome,
+    RunRow,
+    StepRow,
+)
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.workflows import board, ledger
 from daimon.core.workflows.asks import route_label
@@ -33,6 +40,7 @@ from daimon.core.workflows.engine import (
 )
 from daimon.core.workflows.expressions import ExpressionError, Ref, render, template_refs
 from daimon.core.workflows.spec import ForEachNode, Spec, parse_spec, private_steps, reads_private
+from daimon.core.workflows.step_calls import call_text
 from daimon.core.workflows.views import Person, iso, obj, people_of, person, seq
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1077,6 +1085,11 @@ class ActivityLine(BaseModel):
     kind: str
     text: str
     tool: str | None = None
+    #: A tool call: what it sent, how it went (None while it runs), and who approved it, how.
+    arguments: str | None = None
+    outcome: CallOutcome | None = None
+    approved_by: Person | None = None
+    approved_how: ApprovedHow | None = None
 
 
 class StepDetail(BaseModel):
@@ -1186,8 +1199,9 @@ async def step_detail(
     agent = node.get("agent") or obj(spec.get("defaults")).get("agent")
     route = step.route
     way = obj(node.get("routes")).get(route) if route else None
-    activity = await runs_store.list_activity(session, step.id)
-    plans = [p for _, kind, text, _ in activity if kind == "note" and (p := _plan_of(text))]
+    activity = await _answered(session, step.id, await runs_store.list_activity(session, step.id))
+    plans = [p for a in activity if a.kind == "note" and (p := _plan_of(a.text))]
+    names = await people_of(session, run.tenant_id, [a.approved_by_account_id for a in activity])
     return StepDetail(
         key=key,
         attempt=chosen.number if chosen else 0,
@@ -1206,12 +1220,59 @@ async def step_detail(
         ],
         proposals=[],
         activity=[
-            ActivityLine(at=at.isoformat(), kind=kind, text=text, tool=tool)
-            for at, kind, text, tool in activity
-            if not (kind == "note" and _plan_of(text)) and not secret
+            ActivityLine(
+                at=a.at.isoformat(),
+                kind=a.kind,
+                text=a.text,
+                tool=a.tool,
+                arguments=a.arguments,
+                outcome=a.outcome,
+                approved_by=person(names, a.approved_by_account_id) if a.approved_how else None,
+                approved_how=a.approved_how,
+            )
+            for a in activity
+            if not (a.kind == "note" and _plan_of(a.text)) and not secret
         ],
         plan=plans[-1] if plans and not secret else [],
     )
+
+
+_SENT: Final[Mapping[str, CallOutcome]] = {
+    "rejected": "refused",
+    "sent": "done",
+    "failed": "failed",
+    # It may have gone out; the step says so.
+    "unknown": "failed",
+}
+
+
+async def _answered(
+    session: AsyncSession, step_id: uuid.UUID, rows: Sequence[ActivityRow]
+) -> list[ActivityRow]:
+    """The step's activity, where a call that waited for a person says what became of it. One
+    the agent made itself after a yes shows as that call alone."""
+    asked = {
+        (p.tool, call_text(p.arguments)): p
+        for p in await workflow_proposals.proposals_of(session, step_id)
+    }
+    out: list[ActivityRow] = []
+    for n, row in enumerate(rows):
+        call = row.tool or "", row.arguments or ""
+        proposal = asked.get(call) if row.outcome == "waiting" else None
+        if proposal is None:
+            out.append(row)
+        elif proposal.status in _SENT:
+            by = None if proposal.status == "rejected" else proposal.decided_by_account_id
+            how = None if by is None else "once"
+            settled = {"outcome": _SENT[proposal.status]}
+            out.append(
+                row.model_copy(update=settled | {"approved_by_account_id": by, "approved_how": how})
+            )
+        elif not any(
+            (r.tool, r.arguments) == call and r.outcome != "waiting" for r in rows[n + 1 :]
+        ):
+            out.append(row)
+    return out
 
 
 _PLAN_MARKS: Final = {"[x]": "done", "[>]": "active", "[ ]": "todo"}

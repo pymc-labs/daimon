@@ -51,13 +51,29 @@ from sqlalchemy.orm import aliased
 
 ACTIVE_RUN_STATES = ("queued", "running", "waiting")
 ACTIVITY_LIMIT = 200
+#: Tool calls are what a run is checked by, so far more of them are kept.
+CALL_LIMIT = 2000
 #: How deep workflows call (and chain) others; a called run's cost reaches each caller.
 MAX_CHAIN_DEPTH = 3
 AttemptStatus = Literal["running", "succeeded", "failed", "abandoned"]
+CallOutcome = Literal["done", "failed", "refused", "waiting"]
+#: How a tool call was approved: by publishing the workflow, or by an answer while it ran.
+ApprovedHow = Literal["publish", "once", "always"]
 
 
 class _Row(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
+
+
+class ActivityRow(_Row):
+    at: datetime
+    kind: str
+    text: str
+    tool: str | None
+    arguments: str | None
+    outcome: CallOutcome | None
+    approved_by_account_id: uuid.UUID | None
+    approved_how: ApprovedHow | None
 
 
 class RunRow(_Row):
@@ -905,7 +921,9 @@ async def add_activity(
 ) -> None:
     """One line on the step's activity, bounded per step (`ACTIVITY_LIMIT`)."""
     count = await session.scalar(
-        select(func.count()).where(WorkflowStepActivity.step_id == step_id)
+        select(func.count()).where(
+            WorkflowStepActivity.step_id == step_id, WorkflowStepActivity.call_id.is_(None)
+        )
     )
     if (count or 0) >= ACTIVITY_LIMIT:
         return
@@ -916,21 +934,53 @@ async def add_activity(
     )
 
 
-async def list_activity(
-    session: AsyncSession, step_id: uuid.UUID
-) -> list[tuple[datetime, str, str, str | None]]:
-    """The step's activity lines (at, kind, text, tool), oldest first."""
-    rows = await session.execute(
-        select(
-            WorkflowStepActivity.at,
-            WorkflowStepActivity.kind,
-            WorkflowStepActivity.text,
-            WorkflowStepActivity.tool,
+async def save_call(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    step_id: uuid.UUID,
+    call_id: str,
+    tool: str,
+    arguments: str,
+    outcome: CallOutcome | None,
+    approved: tuple[uuid.UUID | None, ApprovedHow] | None,
+    now: datetime,
+) -> None:
+    """A tool call of the step's agent: one row each, settled once when the call ends. A step
+    has one worker, which saves one at a time."""
+    mine = WorkflowStepActivity.step_id == step_id
+    by, how = approved or (None, None)
+    row = await session.scalar(
+        select(WorkflowStepActivity).where(mine, WorkflowStepActivity.call_id == call_id)
+    )
+    if row is None:
+        calls = select(func.count()).where(mine, WorkflowStepActivity.call_id.is_not(None))
+        if (await session.scalar(calls) or 0) >= CALL_LIMIT:
+            return
+        row = WorkflowStepActivity(
+            tenant_id=tenant_id,
+            step_id=step_id,
+            kind="tool",
+            text=tool.partition("/")[2],
+            tool=tool,
+            call_id=call_id,
+            arguments=arguments,
+            at=now,
         )
+        session.add(row)
+    if row.outcome is None:
+        row.outcome, row.approved_by_account_id, row.approved_how = outcome, by, how
+    await session.flush()
+
+
+async def list_activity(session: AsyncSession, step_id: uuid.UUID) -> list[ActivityRow]:
+    """The step's activity lines and tool calls, oldest first."""
+    rows = await session.scalars(
+        select(WorkflowStepActivity)
         .where(WorkflowStepActivity.step_id == step_id)
         .order_by(WorkflowStepActivity.id)
     )
-    return list(rows.tuples())
+    return [ActivityRow.model_validate(orm) for orm in rows]
 
 
 async def list_attempts(session: AsyncSession, step_id: uuid.UUID) -> list[AttemptRow]:

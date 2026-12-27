@@ -1,0 +1,63 @@
+"""What a workflow run keeps of each tool call a step's agent made: the tool, what it sent and
+how it went. The run page shows it, so anyone can check what a step did."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Final, cast
+
+from daimon.core.observability import redact_text
+from daimon.core.stores.workflow_runs import CallOutcome
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, unwrap_daimon_call
+from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn_origin import redact_turn_origin_ids
+from pydantic import JsonValue
+
+#: The most of a call's arguments the run keeps.
+MAX_ARGUMENTS: Final = 2000
+#: What the agent reads as the result of a call that a step's rules held back.
+NOT_RUN: Final = "The tool call did not run."
+ASKED: Final = (
+    "Asked for approval. Stop here; the answer and the result arrive as your next message."
+)
+RECORDED: Final = "Recorded as proposal"
+
+
+def call_text(arguments: Mapping[str, object]) -> str:
+    """The arguments as the run keeps them: the same call always reads the same."""
+    value = redact_turn_origin_ids(cast("JsonValue", dict(arguments)))
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    text = redact_text(text.encode(errors="replace").decode())
+    return text if len(text) <= MAX_ARGUMENTS else f"{text[: MAX_ARGUMENTS - 1]}…"
+
+
+def call_of(block: ToolUseBlock) -> ToolCall:
+    """The call a block made: behind Daimon's `call_tool` the tool it names, and behind
+    `use_tool` the connection's tool."""
+    call = ToolCall(
+        tool_use_id=block.id,
+        server_name=block.mcp_server_name,
+        tool_name=block.name,
+        input=block.input,
+    )
+    call = unwrap_daimon_call(call, frozenset({DAIMON_SERVER_NAME}))
+    server, tool = call.input.get("connection"), call.input.get("tool")
+    through = call.server_name == DAIMON_SERVER_NAME and call.tool_name == "use_tool"
+    if not through or not isinstance(server, str) or not isinstance(tool, str):
+        return call
+    sent = call.input.get("arguments")
+    arguments = cast("dict[str, object]", sent) if isinstance(sent, dict) else {}
+    return call.model_copy(update={"server_name": server, "tool_name": tool, "input": arguments})
+
+
+def outcome_of(block: ToolUseBlock) -> CallOutcome | None:
+    """How the call went; None while it runs."""
+    if block.status == "pending":
+        return None
+    said = "\n".join(c.text for c in block.result_content or () if c.type == "text")
+    if ASKED in said or RECORDED in said:
+        return "waiting"
+    if not block.is_error and block.status == "complete":
+        return "done"
+    return "refused" if NOT_RUN in said or "Refused: " in said else "failed"

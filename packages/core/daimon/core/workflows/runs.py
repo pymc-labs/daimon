@@ -452,8 +452,8 @@ async def running_agent_node(
     tenant_id: uuid.UUID,
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
-) -> AgentNode | None:
-    """The node of the agent step `running_agent_work` finds, read from the run, its spec, its
+) -> tuple[Spec, AgentNode] | None:
+    """The spec and node of the agent step `running_agent_work` finds, read from the run, its
     steps and items and the attempt only, without the workflow, facts, places and catalogue a
     step's decider needs. Daimon's server lists a step's tools by it on each `tools/list`."""
     run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
@@ -465,7 +465,18 @@ async def running_agent_node(
         return None
     node = node_of(spec, found[0])
     assert isinstance(node, AgentNode), "`lane_step` finds only agent steps"
-    return node
+    return spec, node
+
+
+async def maker_of(session: AsyncSession, run: RunRow) -> uuid.UUID | None:
+    """Who published the version the run runs, whose access its steps use; a test run's tester.
+    None when they left."""
+    if run.mode != "live":
+        return run.run_as_account_id
+    version = await workflows.get_version(
+        session, tenant_id=run.tenant_id, workflow_id=run.workflow_id, number=run.version
+    )
+    return None if version is None else version.maker_account_id
 
 
 async def running_action_tool(

@@ -48,6 +48,8 @@ ToolName = Annotated[str, StringConstraints(pattern=r"^[^/\s]+/[^/\s]+$")]
 OptionName = Annotated[str, StringConstraints(pattern=r"^[\w-]{1,64}$")]
 #: One write tool's rule in an agent step; `ask` waits for an approver's answer mid-step.
 WriteRule = Literal["allow", "ask", "refuse"]
+#: What a call outside a step's approved tools does: told no, ends the step, or asks a person.
+OtherTools = Literal["refuse", "stop", "ask"]
 _DURATION_PART = re.compile(r"(\d+)([smhd])")
 _BUSINESS_DAYS = re.compile(r"(\d+)bd")
 _UNITS: Final = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -183,6 +185,9 @@ class AgentNode(_Flow):
         | dict[Annotated[str, StringConstraints(pattern=r"^(\*|[^/\s]+/[^/\s]+)$")], WriteRule]
         | None
     ) = None
+    #: A call to a tool not in `tools`, or a change `writes` says nothing about; the workflow's
+    #: default else `refuse`.
+    other_tools: OtherTools | None = None
     #: Who answers its asks (default the owner), or `auto` to send proposals unreviewed.
     review: Literal["auto"] | list[str] | None = None
     #: Where asks and questions go: DM (default), the step's thread, or only the inbox.
@@ -502,6 +507,7 @@ class Concurrency(_Model):
 
 class Defaults(_Model):
     agent: str | None = None
+    other_tools: OtherTools | None = None
     budget_usd: float | None = Field(default=None, gt=0)
 
 

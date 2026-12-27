@@ -17,6 +17,7 @@ from typing import Final, Literal
 
 from daimon.core.continuity.watch_projection import project
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.lead_intake_execution import is_decide_step, is_research_step
 from daimon.core.tool_safety import (
     ToolAnnotations,
     ToolSafetyPolicy,
@@ -28,6 +29,7 @@ from daimon.core.workflows.spec import (
     AgentNode,
     ApprovalNode,
     ArgRule,
+    OtherTools,
     Spec,
     WriteRule,
     WriteScope,
@@ -76,6 +78,8 @@ class Call:
     args: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
     scopes: Sequence[WriteScope] = ()
     created: Mapping[str, Collection[str]] = field(default_factory=dict[str, Collection[str]])
+    #: The step's `writes_to` names this tool, so its rule lets out only what a scope covers.
+    limited: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,8 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     if call.approved or scope_allows(call.scopes, key, call.args, call.created):
         return Decision("allow")
     granted = call.writes in ("allow", "policy")
+    if granted and call.limited:
+        return Decision("refuse", "outside_limit", "This step's `writes_to` doesn't allow it.")
     if call.writes in ("propose", "ask") or (granted and call.exposed):
         reason = "untrusted" if call.exposed else None
         return Decision("propose", reason, "A person reviews this write before it is sent.")
@@ -117,6 +123,27 @@ def write_rule(writes: StepWrites, tool: str) -> Writes:
     if isinstance(writes, Mapping):
         return writes.get(tool) or writes.get("*") or "refuse"
     return writes or "refuse"
+
+
+def other_tools_of(spec: Spec, node: AgentNode) -> OtherTools:
+    """What a call outside the step's approved tools does: its own word, else the workflow's.
+    A lead intake step has only its own tools."""
+    if is_decide_step(node) or is_research_step(node):
+        return "refuse"
+    return node.other_tools or (spec.defaults and spec.defaults.other_tools) or "refuse"
+
+
+def unset_rule(writes: StepWrites, tool: str) -> bool:
+    """Whether the step's `writes` says nothing about this tool."""
+    if isinstance(writes, Mapping):
+        return tool not in writes and "*" not in writes
+    return writes is None
+
+
+def preapproved(node: AgentNode, tool: str) -> bool:
+    """Whether publishing approved this tool for the step: listed, with its writes allowed."""
+    listed = isinstance(node.tools, list) and tool in node.tools
+    return listed and write_rule(node.writes, tool) == "allow"
 
 
 def asks_now(node: AgentNode) -> bool:

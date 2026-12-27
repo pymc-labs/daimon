@@ -32,6 +32,7 @@ from daimon.core.workflows.ledger import verify
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Start, StepWork
 from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import grant_pins, validate_spec
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -259,7 +260,8 @@ class World:
             )
             assert live is not None
             spec = parse_spec(live.spec)
-            needed = validate_spec(spec).grants
+            catalog = catalog_of(self.settings.tool_safety, live.agent_tools or {})
+            needed = validate_spec(spec, catalog).grants
             rows = [
                 {
                     "kind": g.kind,

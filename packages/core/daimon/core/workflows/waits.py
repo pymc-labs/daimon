@@ -14,7 +14,7 @@ import hashlib
 import json
 import math
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
@@ -54,6 +54,12 @@ ANSWER: Final = "answer"
 #: A reply that starts with no option word, to an approval with `otherwise`.
 OTHERWISE: Final = "otherwise"
 PROPOSALS: Final = "proposals"
+#: Calls outside a step's approved tools, asked of whoever published it (`other_tools: ask`).
+OTHER_TOOLS: Final = "other_tools"
+REVIEWS: Final = (PROPOSALS, OTHER_TOOLS)
+#: The answer that also adds the tools to the step for good.
+ALWAYS: Final = "always"
+OTHER_EXPIRES: Final = timedelta(days=1)
 #: A proposals review has no spec fields of its own: it reminds daily and expires in a week.
 REVIEW_REMIND: Final = timedelta(days=1)
 REVIEW_EXPIRES: Final = timedelta(days=7)
@@ -124,7 +130,8 @@ def replies(node: AnyNode | None, kind: str) -> bool:
 
 def kind_of(wait: Wait) -> str:
     """A wait's kind for answering: `proposals` is an agent step's review of its writes."""
-    return PROPOSALS if (wait.shown or {}).get("kind") == PROPOSALS else wait.kind
+    kind = (wait.shown or {}).get("kind")
+    return str(kind) if kind in REVIEWS else wait.kind
 
 
 def step_title(node: AnyNode | None, key: str) -> str:
@@ -138,6 +145,8 @@ def routes_of(node: AnyNode | None, kind: str) -> list[str]:
     """The answers a wait takes, in button order (the primary last)."""
     if kind == PROPOSALS:
         return [REJECT, APPROVE]
+    if kind == OTHER_TOOLS:
+        return [REJECT, ALWAYS, APPROVE]
     if kind == "question" or not isinstance(node, ApprovalNode):
         return [ANSWER]
     if node.answer in ("text", "form"):
@@ -257,8 +266,15 @@ def _shape(node: ApprovalNode) -> asks.AskShape:
     return node.answer or "approve"
 
 
-def route_labels(names: Sequence[str]) -> tuple[tuple[str, str], ...]:
-    return tuple((n, "Answer" if n == ANSWER else asks.route_label(n)) for n in names)
+_OTHER_ROUTES: Final = {REJECT: "Refuse", ALWAYS: "Always allow", APPROVE: "Allow once"}
+
+
+def route_words(kind: str, name: str) -> str:
+    return _OTHER_ROUTES[name] if kind == OTHER_TOOLS else asks.route_label(name)
+
+
+def route_labels(names: Sequence[str], kind: str = "") -> tuple[tuple[str, str], ...]:
+    return tuple((n, "Answer" if n == ANSWER else route_words(kind, n)) for n in names)
 
 
 def home_of(spec: Spec, workflow: WorkflowRow) -> str | None:
@@ -624,7 +640,7 @@ async def pending_answer(
         (
             w
             for w in await workflow_waits.waits_of_step(session, step.id)
-            if (w.kind == "question" or kind_of(w) == PROPOSALS)
+            if (w.kind == "question" or kind_of(w) in REVIEWS)
             and (w.shown or {}).get("attempt") == str(attempt_id)
             and w.status in ("waiting", "completed", "timed_out")
             and str(w.id) not in sent
@@ -692,6 +708,29 @@ def calls_message(
 
 
 # ---------- deciding ----------
+
+
+def other_message(
+    wait: Wait, proposals: Sequence[workflow_proposals.Proposal], attempt_id: uuid.UUID
+) -> str:
+    """The session's next message once whoever published it answered about calls outside the
+    step's approved tools: the agent makes an allowed one itself, exactly as it was shown."""
+    asked = set((wait.shown or {}).get("proposals") or [])
+    late = wait.status == "timed_out"
+    lines: list[str] = []
+    for p in proposals:
+        if str(p.id) not in asked:
+            continue
+        if p.status == "approved":
+            args = json.dumps(p.arguments, ensure_ascii=False)
+            fate = f"Allowed, and not made yet. Make it once now, with exactly these: {args}"
+        else:
+            fate = "No one answered in time; not allowed." if late else "Refused."
+        lines.append(f'<call tool="{p.tool}">{fate}</call>')
+    return (
+        "Here is the answer about the calls you asked to make.\n" + "\n".join(lines) + "\n"
+        f"Then carry on with the step. Your step id is still {attempt_id}."
+    )
 
 
 def question_fields(wait: Wait) -> list[AskField]:
@@ -786,6 +825,42 @@ def _typed(field: SchemaField, value: JsonValue, label: str) -> JsonValue:
     return int(number)
 
 
+@dataclass(frozen=True)
+class Yeses:
+    """What whoever published a step allowed while it ran (`other_tools: ask`), each with who
+    said so: a tool from now on, or one exact call that the agent has started."""
+
+    always: Mapping[str, uuid.UUID]
+    once: Mapping[tuple[str, str], uuid.UUID]
+
+    @property
+    def tools(self) -> frozenset[str]:
+        return frozenset(self.always) | {tool for tool, _ in self.once}
+
+    def of(
+        self, tool: str, arguments: Mapping[str, Any]
+    ) -> tuple[uuid.UUID, Literal["once", "always"]] | None:
+        call = tool, workflow_proposals.arguments_hash(dict(arguments))
+        if (by := self.once.get(call)) is not None:
+            return by, "once"
+        return None if (by := self.always.get(tool)) is None else (by, "always")
+
+
+async def yeses(session: AsyncSession, step_id: uuid.UUID) -> Yeses:
+    asked = await workflow_proposals.proposals_of(session, step_id)
+    always: dict[str, uuid.UUID] = {}
+    for wait in await workflow_waits.waits_of_step(session, step_id):
+        if wait.decision == ALWAYS and wait.decided_by_account_id is not None:
+            picked = set((wait.shown or {}).get("selected") or [])
+            always |= {p.tool: wait.decided_by_account_id for p in asked if str(p.id) in picked}
+    once = {
+        (p.tool, p.arguments_hash): p.decided_by_account_id
+        for p in asked
+        if p.let_through and p.decided_by_account_id is not None and p.tool not in always
+    }
+    return Yeses(always, once)
+
+
 def _selected(wait: Wait, answer: Answer) -> list[uuid.UUID]:
     """The reviewed proposals the answer approves: those picked, or all shown."""
     shown = [str(i) for i in (wait.shown or {}).get("proposals", [])]
@@ -866,10 +941,12 @@ async def decide_wait(
         spec = await runs.spec_of(session, run)
         node = runs.node_of(spec, step)
         kind = kind_of(wait)
-        approval = node if isinstance(node, ApprovalNode) and kind != PROPOSALS else None
+        approval = node if isinstance(node, ApprovalNode) and kind not in REVIEWS else None
         other = answer.route == OTHERWISE and replies(node, kind)
         if answer.route not in routes_of(node, kind) and not other:
             raise BadAnswer(f"Unknown answer: {answer.route}")
+        if answer.route == ALWAYS and not (wait.shown or {}).get("always"):
+            raise BadAnswer("Only an editor can change the step. Allow it once instead.")
         if (
             approval is not None
             and not approval.allow_self_approval
@@ -887,7 +964,7 @@ async def decide_wait(
             if not isinstance(text, str) or not text.strip():
                 raise BadAnswer("Write a reply first.")
             values = {"text": text.strip()}
-        selected = _selected(wait, answer) if kind == PROPOSALS else None
+        selected = _selected(wait, answer) if kind in REVIEWS else None
         comment = (answer.comment or "").strip()[:2000] or None
         if comment is None and needs_comment(node, kind, answer.route):
             raise BadAnswer("Add a comment.")
@@ -933,10 +1010,15 @@ async def decide_wait(
             calls = await _bound_calls(session, settings, run, step, spec, outcome, now)
             shown = {**(wait.shown or {}), "binds": calls}
         if selected is not None:
-            approved = selected if answer.route == APPROVE else []
+            approved = selected if answer.route in (APPROVE, ALWAYS) else []
             shown = {**(wait.shown or {}), "selected": [str(i) for i in approved]}
             await workflow_proposals.decide_proposals(
-                session, step.id, approved=approved, by=who.account_id, now=now
+                session,
+                step.id,
+                approved=approved,
+                by=who.account_id,
+                now=now,
+                by_agent=kind == OTHER_TOOLS,
             )
         await workflow_waits.decide(
             session,
@@ -953,9 +1035,12 @@ async def decide_wait(
             shown_hash=call_hash("binds", shown["binds"]) if shown and "binds" in shown else None,
             now=now,
         )
-        label = {APPROVE: "Approved", REJECT: "Rejected", OTHERWISE: "Replied"}.get(
-            answer.route, "Answered"
-        )
+        label = {
+            APPROVE: "Approved",
+            ALWAYS: "Allowed",
+            REJECT: "Rejected",
+            OTHERWISE: "Replied",
+        }.get(answer.route, "Answered")
         await asks.queue_updates(
             session, wait, await asks.answered_status(session, wait, by=who.account_id, label=label)
         )
@@ -1068,7 +1153,7 @@ async def on_due(
                 "via": None,
             }
             outcome = engine.Succeeded(empty, _route(node, route))
-        elif kind_of(wait_) == PROPOSALS and "attempt" in (wait_.shown or {}):
+        elif kind_of(wait_) in REVIEWS and "attempt" in (wait_.shown or {}):
             # A mid-step review: the step goes on, told that nothing was sent.
             status, route, event = "timed_out", "timed_out", "wait.timed_out"
             outcome = None
@@ -1078,9 +1163,14 @@ async def on_due(
         await workflow_waits.decide(
             session, wait_.id, status=status, decision=route, by=None, via=None, now=now
         )
-        if kind_of(wait_) == PROPOSALS:
+        if kind_of(wait_) in REVIEWS:
             await workflow_proposals.decide_proposals(
-                session, step.id, approved=[], by=None, now=now
+                session,
+                step.id,
+                approved=[],
+                by=None,
+                now=now,
+                by_agent=kind_of(wait_) == OTHER_TOOLS,
             )
         if wait_.kind in ("approval", "question"):
             await asks.queue_updates(session, wait_, "Expired: no one answered in time.")

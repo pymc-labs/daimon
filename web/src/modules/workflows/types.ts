@@ -34,6 +34,8 @@ export type Node = {
   routes?: Record<string, string | Route>; tools?: "inherit" | string[]
   /** Agent: a rule per write tool (`*`: every other one; unlisted: refuse), or one word for all; who answers its asks and where. */
   writes?: "refuse" | "propose" | "allow" | "policy" | Record<string, WriteRule>; review?: "auto" | string[]; ask_in?: AskWhere
+  /** Agent: what a call to a tool outside `tools` does (the workflow's default, else `refuse`). */
+  other_tools?: OtherTools
   builtins?: "none" | "read" | "all"; session?: string; can_ask?: boolean; can_finish_early?: boolean; untrusted_waiver?: string
   /** Agent, action: writes that go out unattended. Agent: skills from the library. */
   writes_to?: WriteScope[]; skills?: string[]
@@ -74,6 +76,8 @@ export type Node = {
 export type AskWhere = "inbox" | "dm" | "thread"
 /** One write tool's rule in an agent step: send it, ask a person mid-step, or refuse it. */
 export type WriteRule = "allow" | "ask" | "refuse"
+/** What a call to a tool outside a step's approved tools does: told no, ends the step, or asks whoever published it. */
+export type OtherTools = "refuse" | "stop" | "ask"
 export type AnswerShape = "approve" | "choice" | "text" | "form"
 export type Platform = "discord" | "slack" | "teams"
 
@@ -97,7 +101,7 @@ export type Spec = {
   schema: "daimon.workflow/v1"; name: string; goal?: string; home?: { channel: string }; visibility?: "private" | "shared"; sealed?: boolean; retention_days?: number; label?: string
   inputs?: ObjectSchema; triggers?: Trigger[]
   concurrency?: { key?: string; limit?: number; on_conflict?: "queue" | "skip" | "replace" | "debounce"; debounce?: string }
-  defaults?: { agent?: string; budget_usd?: number }; limits?: { deadline?: string; max_steps?: number; budget_usd?: number }
+  defaults?: { agent?: string; budget_usd?: number; other_tools?: OtherTools }; limits?: { deadline?: string; max_steps?: number; budget_usd?: number }
   /** Channels and people templated targets may reach; the board card; business days count in `timezone`. */
   destinations?: string[]; card?: { fields: Record<string, string>; date?: string }; timezone?: string
   /** An admin's reason untrusted data may reach every step's writes unreviewed. */
@@ -249,7 +253,15 @@ export type RunEvent = {
 }
 
 export type Proposal = { id: string; tool: string; summary: string; status: "proposed" | "approved" | "rejected" | "sent" | "would_send" }
-export type ActivityLine = { at: string; kind: "message" | "tool" | "note"; text: string; tool?: string }
+/** How a tool call went: refused by the step's rules, or waiting for whoever published the workflow. */
+export type CallOutcome = "done" | "failed" | "refused" | "waiting"
+/** Who let a call through: the publish, one answer for this call, or an answer that added the tool. */
+export type ApprovedHow = "publish" | "once" | "always"
+/** A tool call carries what it sent as JSON text (bounded, so it may end cut off); `outcome` is null while it runs. */
+export type ActivityLine = {
+  at: string; kind: "message" | "tool" | "note"; text: string; tool?: string | null
+  arguments?: string | null; outcome?: CallOutcome | null; approved_by?: Person | null; approved_how?: ApprovedHow | null
+}
 export type StepDetail = {
   key: string; attempt: number; agent: string | null; model: string | null
   summary: string | null; route: { name: string; reason: string } | null; files: FileRef[]
@@ -294,7 +306,8 @@ export type PublishRequest = {
 }
 export type PublishBody = { note: string }
 
-export type InboxKind = "approval" | "question" | "proposals" | "publish"
+/** `other_tools` asks whoever published the workflow about calls outside a step's approved tools. */
+export type InboxKind = "approval" | "question" | "proposals" | "other_tools" | "publish"
 export type Decision = { route: string; label: string; by: Person; at: string; comment: string | null; selected: string[] | null }
 export type InboxItem = {
   id: string; kind: InboxKind; title: string; workflow: { id: string; name: string }; run: { id: string; number: number } | null

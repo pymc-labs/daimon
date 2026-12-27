@@ -7,8 +7,9 @@ and names who can help. Runs start, stop and move only through `runs`.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -120,6 +121,9 @@ class Invalid(WorkflowError): ...
 
 
 class Refused(WorkflowError): ...
+
+
+class NotMaker(WorkflowError): ...
 
 
 class Off(WorkflowError): ...
@@ -1253,10 +1257,33 @@ async def _probe(env: Env, workflow: WorkflowRow, document: dict[str, Any]) -> _
     return _Probed(workflow, maker, catalog, validation)
 
 
-async def _probed(env: Env, workflow_id: uuid.UUID, words: str) -> _Probed:
+#: One change to a spec (the live one, or else the draft), as a new spec; a LookupError where
+#: the spec has no place for it.
+Change = Callable[[dict[str, Any], bool], dict[str, Any]]
+
+
+async def _changed(
+    session: AsyncSession, env: Env, workflow: WorkflowRow, change: Change
+) -> WorkflowRow:
+    """`workflow` with the live version plus `change` as its draft, at the live version's number.
+    Only for whoever made that version: publishing a changed step makes its publisher the
+    maker of every step (`_maker`), and these are another person's."""
+    live = await _live_version(session, workflow)
+    if live is None or live.maker_account_id != env.who.account_id:
+        raise NotMaker("somebody else has published this workflow since.")
+    return workflow.model_copy(
+        update={"draft_spec": change(live.spec, True), "draft_revision": live.number}
+    )
+
+
+async def _probed(
+    env: Env, workflow_id: uuid.UUID, words: str, change: Change | None = None
+) -> _Probed:
     async with env.sm() as session:
         workflow, _, rights = await _load(session, env, workflow_id)
         await _need(session, workflow, rights.edit, "the owner or an editor")
+        if change is not None:
+            workflow = await _changed(session, env, workflow, change)
     probed = await _probe(env, workflow, workflow.draft_spec)
     _refuse(workflow, probed.validation, words)
     return probed
@@ -1288,17 +1315,25 @@ async def _still(
 
 
 async def publish(
-    env: Env, workflow_id: uuid.UUID, note: str, *, source: Literal["web", "chat"] = "web"
+    env: Env,
+    workflow_id: uuid.UUID,
+    note: str,
+    *,
+    source: Literal["web", "chat"] = "web",
+    change: Change | None = None,
 ) -> views.Workflow:
-    """Publish the draft as the caller, who approves what it needs (`_maker`)."""
+    """Publish the draft as the caller, who approves what it needs (`_maker`). With a `change`,
+    publish the live version with only that change instead; the draft gets it too, and keeps
+    its own edits."""
     budget = await _budget(env, workflow_id)
     env = listed_once(env)
     if env.who.external:
         raise Forbidden("Publishing needs a person. Ask the workflow's owner to publish.")
-    probed = await _probed(env, workflow_id, "before publishing")
+    probed = await _probed(env, workflow_id, "before publishing", change)
     async with env.sm.begin() as session:
-        workflow, access, rights = await _load(session, env, workflow_id, lock=True)
-        await _need(session, workflow, rights.edit, "the owner or an editor")
+        kept, access, rights = await _load(session, env, workflow_id, lock=True)
+        await _need(session, kept, rights.edit, "the owner or an editor")
+        workflow = kept if change is None else await _changed(session, env, kept, change)
         await _rechecked(env, workflow, probed, "before publishing")
         parsed = parse_spec(workflow.draft_spec)
         probed = await _still(session, env, workflow, parsed, probed, env.who.account_id)
@@ -1313,7 +1348,7 @@ async def publish(
                 spec=dump_spec(parsed),
                 now=env.now,
             )
-            return await _view(env, session, workflow, access=access, budget=budget)
+            return await _view(env, session, kept, access=access, budget=budget)
         await _go_live(
             session,
             env,
@@ -1323,7 +1358,18 @@ async def publish(
             published_by=env.who.account_id,
             note=note.strip()[:500],
             source=source,
+            settings=change is None,
         )
+        if change is not None:
+            with contextlib.suppress(LookupError):  # the draft no longer has that step
+                await store.save_draft(
+                    session,
+                    tenant_id=kept.tenant_id,
+                    workflow_id=kept.id,
+                    base_revision=kept.draft_revision,
+                    spec=change(kept.draft_spec, False),
+                    account_id=env.who.account_id,
+                )
         fresh, access, _ = await _load(session, env, workflow_id)
         return await _view(env, session, fresh, access=access, budget=budget)
 
@@ -1339,8 +1385,10 @@ async def _go_live(
     note: str,
     source: Literal["web", "chat"],
     approved_by: uuid.UUID | None = None,
+    settings: bool = True,
 ) -> int:
-    """Publish `parsed` for its maker, with their approvals and pins; the version's number."""
+    """Publish `parsed` for its maker, with their approvals and pins; the version's number.
+    Without `settings` the workflow keeps the name, visibility and home it has now."""
     maker, kept = probed.maker, probed.maker.kept
     spec = dump_spec(parsed)
     tools = tool_catalogs.spec_agent_tools(parsed, probed.catalog)
@@ -1374,7 +1422,7 @@ async def _go_live(
             approved_by=approver or maker.account_id,
             now=env.now,
         )
-    changes = _sync(spec)
+    changes = _sync(spec) if settings else store.Settings()
     if workflow.status == "needs_owner":
         changes["owner_account_id"] = maker.account_id
         await store.set_status(

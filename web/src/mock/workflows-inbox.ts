@@ -57,6 +57,10 @@ const RECS: Rec[] = [
       { id: "pr3", tool: "github/create_comment", title: "Support Python 3.14", detail: "Label enhancement and add: We test 3.13 today. A PR adding 3.14 to CI is welcome." },
       { id: "pr4", tool: "github/create_comment", title: "Prior predictive fails", detail: "Label question and add: Could you share the model and seed? It runs on our fixtures." },
     ] },
+  { id: "ib_other", kind: "other_tools", title: "List accounts", workflow: { id: "wf_access", name: "Fortnightly access review" }, run: run("wf_access", 122), step: "list", step_title: "List accounts", asked_by: "Daimon",
+    since: ago(0.6), expires_at: ago(-23), to: ["p_maya"], decision: null,
+    routes: [{ name: "reject", label: "Refuse", primary: false, comment: false }, { name: "always", label: "Always allow", primary: false, comment: false }, { name: "approve", label: "Allow once", primary: true, comment: false }],
+    proposals: [{ id: "oc1", tool: "calendar/list_members", title: "Check who is in the shared calendar before listing accounts", detail: 'calendar_id: team, include: ["members", "guests"]' }] },
   { id: "ib_onboard", kind: "question", title: "Which channel for the kickoff", workflow: { id: "wf_onboard", name: "Client onboarding" }, run: run("wf_onboard", 124), step: "welcome", step_title: "Welcome call", asked_by: "Sales Desk",
     since: ago(1.4), expires_at: null, to: ["p_maya", "p_jonas"], decision: null,
     routes: [{ name: "answer", label: "Send answer", primary: true, comment: false }], question: "Where should the Larkspur Retail kickoff notes go?",
@@ -79,7 +83,7 @@ const RECS: Rec[] = [
     sent: [{ platform: "discord", where: "Thread in #delivery", link: "https://discord.com/channels/000000000000000000/1/3", at: ago(52) }],
     answer: { by: P.jonas!, via: "discord", text: "#delivery, please. Maya and Priya join; I will send the agenda the day before.", values: {}, files: [], at: ago(50) } },
 ]
-const VERB: Record<string, string> = { approve: "Approved", reject: "Rejected", answer: "Answered" }
+const VERB: Record<string, string> = { approve: "Approved", always: "Always allowed", reject: "Rejected", answer: "Answered" }
 const live = new Map<string, Rec>(RECS.map((r) => [r.id, r]))
 
 function fromRequest(r: ReturnType<typeof requests.all>[number]): Rec {

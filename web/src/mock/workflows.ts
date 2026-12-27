@@ -207,7 +207,7 @@ export function runsOf(w: Stored): Run[] {
       delivery: trig.kind === "webhook" && code !== "T" ? `dlv_${chain("", w.id + number).slice(0, 10)}` : null, by: code === "T" ? P.maya! : null, owner: w.owner,
       test: code === "T" ? { live_writes: false, pinned: [], pinned_from: null } : null, parent: null, script: scriptFor(w, spec, code, i), events: [],
     }
-    const at = w.id === "wf_access" ? T0 - (i * 168 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
+    const at = w.id === "wf_access" ? T0 - (i * 336 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
     start(run, at)
     return run
   })

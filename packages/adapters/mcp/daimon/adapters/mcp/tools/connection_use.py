@@ -33,8 +33,8 @@ from daimon.core.connections.agent_use import (
     for_yes,
     named_for_yes,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result
-from daimon.core.connections.decide import Via
+from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
+from daimon.core.connections.decide import Rule, Via
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
@@ -96,6 +96,17 @@ async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
     return use
 
 
+def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
+    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
+
+    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
+        rule = await verdict(reach, tool, arguments)
+        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
+        return "alone" if yes else rule
+
+    return said
+
+
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
@@ -103,7 +114,10 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     policy, listed = runtime.settings.tool_safety, None
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    verdict = inner_verdict(deps.upstream.sessions, policy, asking.turn)
+    if asking.step is not None and asking.step.approved:
+        verdict = _said_yes(verdict, asking.step.approved)
+    caller = ByAgent(asking.turn, verdict)
 
     def using(reach: Reach) -> _Approved | None:
         only = None

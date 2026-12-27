@@ -146,6 +146,26 @@ daimon workflows state clear <workflow> --tenant <id>
 In the web app, viewers see the State tab and editors clear it.
 <!-- /knowledge -->
 
+## Tools a step may use
+
+An Agent step's `tools` lists the tools it may use, as `server/tool`, and its `writes` says
+which of them may change things. Publishing approves each listed tool that `writes` allows,
+so a call to it asks nobody, even at Ask first. It still does not
+run at No access, on a paused connection, or once whoever published lost access. A test run
+changes nothing.
+
+`other_tools` says what a call to any other tool does, Daimon's own tools included. Set it on
+a step, or for every step under `defaults`:
+
+- `refuse`, the default, tells the agent no, and the step goes on.
+- `stop` ends the step, which fails with the tool's name and is not tried again.
+- `ask` sends whoever published the version a direct message with the exact call.
+
+Allow once lets that call through one time. Always allow also adds the tool to the step and
+publishes only that. If the step has changed since, it allows the tool for this run. With no
+answer in a day the call is refused, and the step goes on.
+Waiting does not use up the step's `timeout`. A test run refuses the call instead of asking.
+
 ## Writes inside a scope
 
 `writes_to` on an Action or an agent step lists the writes it may make with nobody
@@ -165,31 +185,32 @@ A write goes out only when every argument fits. `created_by` allows only ids thi
 made. A write that fits goes out even when outside input steers the step. A scope
 needs `workflow_scoped_writes`. Publishing approves the scope.
 
+On an Agent step, `writes_to` also limits a tool that `writes` allows.
+
 ## Company data in a step
 
 An Agent step can use a company data server, a [connection](connections.md), when it works
-in a Discord channel or public thread. List each tool in the step's `tools`, as
-`server/tool`: publishing then gives your yes to use it. Its agent can run on Claude, OpenAI
-or Gemini. Self-hosted agents can't use company data. A step on OpenAI needs its built-in
+in a Discord channel or public thread, or with no place. List each tool in the step's
+`tools`: publishing then gives your yes to use it. Its agent can run on Claude, OpenAI or
+Gemini. Self-hosted agents can't use company data. A step on OpenAI needs its built-in
 tools approved, which gives it a shell, so what it reads can reach whatever that shell can.
 
 The agent must be allowed to use connections, and the
 [room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
 whoever published the step, whoever started the run. In a test run they hold for the tester
-and for whoever last edited the draft.
+and for whoever last edited the draft. A step with no place works as the publisher's own
+private chat would. In a test run it reads only when the tester last edited the draft.
 
 A step's output shows what it read. Everyone who can open the workflow can see it, and
 publish warns when the workflow is shared.
 
-The step changes company data only through `writes_to`, in a live run. A `writes` setting
-is not enough. The scope stands in for the server's card, so a tool admins set to Ask first
-can change data. A read needs Full access. The room must also be one that only the team can
-read. Actions that need a person, file edits and personal Google tools stay closed. A test
+The step changes company data only in a live run, with the tools that `writes` or `writes_to`
+allows. That stands in for the server's card. In a room, only the team may be able to read
+it. Actions that need a person, file edits and personal Google tools stay closed. A test
 run only reads. Publish again to let a step use tools added to the server since.
 
-Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
-with no place, off Discord or on a self-hosted agent, and one that admins turned off or did
-not review.
+Publish refuses a company data tool in an Action or a poll. It also refuses one
+off Discord or on a self-hosted agent, and one that admins turned off.
 
 In one try, a step cannot send the same change twice, unless the first one certainly
 changed nothing. If the answer is lost or unclear, the step is told the change may have
