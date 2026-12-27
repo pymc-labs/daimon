@@ -5,8 +5,9 @@ Every file under ``packages/core/alembic/versions/`` must declare a
 docstring, and the declared value is cross-checked by AST against the shape
 of the migration's ``downgrade()`` body. Migrations numbered ``_SCHEMA_FROM`` or
 above also declare ``schema: expand|contract``, checked against what ``upgrade()``
-does: ``expand`` only adds, so old and new code both run on it. ``--classify FILE...``
-prints each file's class. stdlib-only; CI-shaped (default path:
+does: ``expand`` only adds, so old and new code both run on it. One that drops what the move of
+agents' servers needs (``_SERVER_MOVE``) refuses first while a workspace waits for it.
+``--classify FILE...`` prints each file's class. stdlib-only; CI-shaped (default path:
 packages/core/alembic/versions).
 """
 
@@ -151,6 +152,13 @@ _READ_METHODS = {
     "scalars", "split", "strip", "upper", "values",
 }  # fmt: skip
 
+# What `connections/move.py` needs while a workspace is held or its days are open.
+_HELD = ("servers_held", "servers_open_until")
+_SERVER_MOVE = {*_HELD, "agent_mcp_credentials"}
+_DROP_SQL = re.compile(
+    r"\bDROP\s+(?:(?:TABLE|COLUMN)\s+)?(?:IF\s+EXISTS\s+)?(?:\w+\.)?\"?(\w+)", re.IGNORECASE
+)
+
 
 def _sql_statements(sql: str) -> list[str]:
     """Split a SQL literal into statements, ignoring quoted bodies and comments."""
@@ -194,6 +202,9 @@ class _Classifier:
         self.locked = False
         self.reasons: list[tuple[int, str]] = []
         self.active: list[str] = []
+        self.asked = False  # whether a workspace still waits for the move
+        self.refuses = False  # and raised if one does
+        self.unguarded: list[tuple[int, str]] = []  # drops of _SERVER_MOVE before that
 
     @staticmethod
     def _literal_strings(node: ast.expr) -> list[str] | None:
@@ -250,6 +261,8 @@ class _Classifier:
             return
         for child in ast.iter_child_nodes(node):
             self._visit(child, env)
+            if isinstance(node, ast.If) and child is node.test and self.asked:
+                self.refuses |= any(isinstance(stmt, ast.Raise) for stmt in node.body)
         if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
             target = node.targets[0] if isinstance(node, ast.Assign) else node.target
             if isinstance(target, ast.Name):
@@ -262,7 +275,23 @@ class _Classifier:
     def _bad(self, node: ast.AST, why: str) -> None:
         self.reasons.append((getattr(node, "lineno", 1), why))
 
+    def _guard(self, node: ast.Call, env: dict[str, list[str]]) -> None:
+        """Note a question whether a workspace waits for the move, and a drop before one."""
+        values = [v for arg in node.args for v in self._resolve(arg, env) or ()]
+        values += [v for kw in node.keywords for v in self._resolve(kw.value, env) or ()]
+        dropped: set[str] = set()
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"drop_table", "drop_column"}:
+            column = node.func.attr == "drop_column"
+            dropped = {v for v in values if (v in _HELD) == column}
+        for sql in values:
+            asks = sql.lstrip().upper().startswith("SELECT")
+            self.asked |= asks and all(name in sql for name in _HELD)
+            dropped |= {name.lower() for name in _DROP_SQL.findall(sql)}
+        if not self.refuses:
+            self.unguarded += [(node.lineno, name) for name in sorted(dropped & _SERVER_MOVE)]
+
     def _call(self, node: ast.Call, env: dict[str, list[str]]) -> None:
+        self._guard(node, env)
         func = node.func
         if isinstance(func, ast.Attribute):
             if func.attr in _EXECUTE_ATTRS:
@@ -420,6 +449,22 @@ def contract_reasons(tree: ast.Module) -> list[tuple[int, str]]:
 def schema_class(tree: ast.Module) -> str:
     """`expand` when upgrade() only adds (safe beside old and new code), else `contract`."""
     return "contract" if contract_reasons(tree) else "expand"
+
+
+def _server_move_findings(path: Path, tree: ast.Module) -> list[Finding]:
+    classifier = _Classifier(tree)
+    classifier.run(tree)
+    return [
+        Finding(
+            str(path),
+            line,
+            "migrations/drops-server-move",
+            f"drops `{name}`, which a workspace needs until its agents' servers moved: begin "
+            "upgrade() with a SELECT of tenants with `servers_held` or a `servers_open_until`, "
+            "and raise if there is one",
+        )
+        for line, name in dict.fromkeys(classifier.unguarded)
+    ]
 
 
 def _schema_findings(
@@ -586,6 +631,7 @@ def lint_file(path: Path) -> list[Finding]:
             )
 
     findings.extend(_schema_findings(path, tree, docstring_value, docstring))
+    findings.extend(_server_move_findings(path, tree))
     return findings
 
 

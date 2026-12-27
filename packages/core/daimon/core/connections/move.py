@@ -14,9 +14,10 @@ still holds a server when a turn begins, without asking the server anything. `un
 back and holds the workspace again. Neither messages anyone, then or in a later run: the dry run
 says who is affected, and the operator tells them.
 
-**Goes with the next release.** An install passes through this one and starts the move, so by then
-no definition holds an outside server and no agent waits (`tenants.servers_held` is false and
-`tenants.servers_open_until` empty everywhere):
+**Stays until no workspace needs it.** A held workspace goes on as before for as long as it is
+held. The release that deletes the parts below starts with the migration that drops
+`tenants.servers_held`, `tenants.servers_open_until` and `agent_mcp_credentials`, and that one
+first refuses while a workspace is held or its days are open (`scripts/lint_migrations.py`):
 
 - the move: this module, `move_sweep`, `could_ask` and `definitions`, the calls of
   `before_turn` (chat turns, runs with no chat, `agent_chat`, `daimon sessions`), the scheduler's

@@ -133,7 +133,8 @@ class Tenant(Base):
     retired_at: Mapped[datetime | None]
     # No server leaves an agent's definition until an operator starts the move
     # (`connections.move`). From then until `servers_open_until` one becomes a connection with its
-    # tools approved as they are; NULL or past, they wait for an admin.
+    # tools approved as they are; NULL or past, they wait for an admin. The migration that drops
+    # these first refuses while a workspace is held or its days are open.
     servers_held: Mapped[FalseFlag]
     servers_open_until: Mapped[datetime | None]
     registered_at: Mapped[TsNow]
@@ -1017,8 +1018,8 @@ class AgentGoogleBinding(Base):
 class AgentMcpCredential(Base):
     """Agent-scoped bearer token for an external MCP server still on an agent's definition.
 
-    Nothing new is stored: `connections/move.py` makes such a server a connection, and this
-    table goes the release after. Until then every
+    Nothing new is stored: `connections/move.py` makes such a server a connection. This table
+    stays until no workspace is held (`Tenant.servers_held`). Until then every
     caller who mentions the agent gets its toolset. MA resolves the credential
     from the vault mounted on the session, and that vault is per
     (account, agent) — so a token written into only the attacher's vault leaves
