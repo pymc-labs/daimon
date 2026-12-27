@@ -23,6 +23,7 @@ from daimon.adapters.mcp.door_sender import DoorSender, Routes
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.personal_decision import PersonalRefused
+from daimon.adapters.mcp.personal_relay import refusal_answer
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import agent_chat, agent_company_data
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
@@ -35,7 +36,6 @@ from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.company_data_calls import CallLog
 from daimon.core.connections import calls, declared, review
-from daimon.core.connections.agent_use import NOT_YOURS_ALONE
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
@@ -49,10 +49,9 @@ from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, connections
-from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.company_data_changes import set_switch
-from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.session_settle_state import has_read_company_data
@@ -161,10 +160,8 @@ class Setup:
         return bool(result.get("isError")), result["content"][0]["text"]
 
 
-async def _approve_listed(
-    room: Any, settings: Any, tools: list[dict[str, Any]], *, by: uuid.UUID
-) -> None:
-    """The data servers' connections, their tools approved as listed, in a workspace with
+async def _full_access(room: Any, settings: Any, tools: list[dict[str, Any]]) -> None:
+    """The data servers' connections, each listed tool at full access, in a workspace with
     connections on."""
     await declared.refresh(room.sessions, settings.mcp_identity)
     async with room.sessions.begin() as db:
@@ -175,9 +172,9 @@ async def _approve_listed(
         for conn in await connections.list_connections(db, tenant_id=room.tenant_id):
             await review.note_listing(db, conn, tools)
             for tool in tools:
-                await connections.set_tool(
+                await connections.set_level(
                     db, tenant_id=room.tenant_id, connection_id=conn.id, name=tool["name"],
-                    level="full", by=by, now=datetime.now(UTC),
+                    level="full",
                 )  # fmt: skip
 
 
@@ -363,7 +360,7 @@ async def chat(
             **desk,
         )
 
-    await _approve_listed(room, settings, tools, by=person.account_id)
+    await _full_access(room, settings, tools)
     hub = make_hub()
     agent = derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=AGENT_ID)
     stamp = {
@@ -515,69 +512,43 @@ async def test_the_declarations_list_of_agents_does_not_count(chat: Setup) -> No
         assert await chat.read(bearer, server=server) == (False, "9 clicks")
 
 
-async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat: Setup) -> None:
-    """No card asks the person in their own app, so a member who can change the agent must not
-    get their data by it. Their own agent, and one only admins change, read as before."""
+async def test_who_may_change_the_agent_makes_no_difference_but_the_private_stamp_does(
+    chat: Setup,
+) -> None:
+    """An agent a member can change, and one with no owner left, read as the person; a
+    conversation with no stamp that only they read it gives nothing."""
     bearer = await chat.token()
-    await _everyones_notes(chat)
-    ids = {"tenant_id": chat.room.tenant_id, "agent_id": chat.agent}
     async with chat.room.sessions.begin() as db:
         tenant = await get_tenant(db, chat.room.tenant_id)
         assert tenant is not None
-        principal = await make_platform_principal(
+        member = await make_platform_principal(
             db, platform="discord", external_id="730000000000005003", tenant=tenant
         )
-        member = principal.account_id
-        await agent_owners.record_creator(db, **ids, account_id=member)
-
-    async def refused_with_a_next_step() -> bool:
-        change = {"tool": "edit", "arguments": {"title": "Plan"}}
-        said = [
-            await chat.read(bearer),
-            await chat.call("prepare_company_data_change", bearer, **change),
-        ]
-        return all(refused and NOT_YOURS_ALONE in text for refused, text in said)
-
-    assert await refused_with_a_next_step(), "a member can change it"
-    stamp = chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM)
-    assert await refused_with_a_next_step(), "a conversation begun since has no stamp"
-    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
-
-    async def give_to(owner: uuid.UUID) -> None:
-        async with chat.room.sessions.begin() as db:
-            await agent_owners.set_owner(db, **ids, owner_account_id=owner, source="created")
-
+        await agent_owners.record_creator(
+            db, tenant_id=chat.room.tenant_id, agent_id=chat.agent, account_id=member.account_id
+        )
+    assert await chat.read(bearer) == (False, "9 clicks"), "a member can change it"
     async with chat.room.sessions.begin() as db:
         # What erasing the owner's account leaves.
         await db.execute(text("UPDATE agent_owner SET owner_account_id = NULL"))
-    assert await refused_with_a_next_step(), "nobody can say who can change it"
-
-    async def switch(value: str) -> None:
-        async with chat.room.sessions.begin() as db:
-            await set_feature_value(
-                db, tenant_id=chat.room.tenant_id, target=FeatureTarget("workspace"),
-                key="connections", value=value, set_by=None, surface="cli",
-            )  # fmt: skip
-
-    await switch("off")
-    for kept in ({MA_METADATA_KEY_PRIVATE_DM: stamp}, {}):
-        chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM, None)
+    assert await chat.read(bearer) == (False, "9 clicks"), "nobody owns it"
+    chat.seen.clear()
+    stamp = chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM)
+    refused, said = await chat.read(bearer)
+    assert refused and agent_company_data.NEW_CONVERSATION in said
+    async with chat.room.sessions.begin() as db:
+        await set_feature_value(
+            db, tenant_id=chat.room.tenant_id, target=FeatureTarget("workspace"),
+            key="connections", value="off", set_by=None, surface="cli",
+        )  # fmt: skip
+    for kept in ({}, {MA_METADATA_KEY_PRIVATE_DM: stamp}):
         chat.metadata.update(kept)
         refused, said = await chat.call(
             "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
         )
-        assert refused and NOT_YOURS_ALONE not in said, "an agent of their own would not help"
-        assert NEW_CONVERSATION not in said, "nor would a new conversation"
-    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
-    await switch("on")
+        assert refused and refusal_answer("connection")[1] in said
+        assert agent_company_data.NEW_CONVERSATION not in said, "a new one would not help"
     assert "tools/call" not in chat.seen
-
-    await give_to(chat.person.account_id)
-    assert await chat.read(bearer) == (False, "9 clicks"), "the person's own agent"
-    async with chat.room.sessions.begin() as db:
-        await set_role(db, member, Role.ADMIN)
-    await give_to(member)
-    assert await chat.read(bearer) == (False, "9 clicks"), "an admin's"
 
 
 async def test_listed_reads_include_inputs_and_a_change_waits_for_its_own_tools(
@@ -788,17 +759,17 @@ async def _everyones_notes(chat: Setup) -> None:
         notes = await connections.create_connection(
             db, tenant_id=chat.room.tenant_id, key="notes", name="Notes",
             url="https://notes.example/mcp", sign_in="none", signed_server=None, added_by=None,
+            preapproved=True,
         )  # fmt: skip
         await connections.add_share(
-            db, tenant_id=chat.room.tenant_id, connection_id=notes.id, state="approved",
+            db, tenant_id=chat.room.tenant_id, connection_id=notes.id,
             audience="everyone", requested_by=None,
         )  # fmt: skip
         for tool in ("find", "save"):
             await review.note_listing(db, notes, [{"name": tool, "inputSchema": {}}])
-            await connections.set_tool(
-                db, tenant_id=chat.room.tenant_id, connection_id=notes.id, name=tool,
-                level="full", by=chat.person.account_id, now=datetime.now(UTC),
-            )  # fmt: skip
+            await connections.set_level(
+                db, tenant_id=chat.room.tenant_id, connection_id=notes.id, name=tool, level="full"
+            )
 
 
 async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setup) -> None:

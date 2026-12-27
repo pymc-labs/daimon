@@ -46,10 +46,9 @@ from daimon.adapters.mcp.watch_polling import (
 from daimon.core import channel_backend
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.artifact_pages.events import describe_where
-from daimon.core.call_place import of_turn
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
-from daimon.core.connections import standing
+from daimon.core.connections.agent_use import ASK_THEM, WAITING
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.poll_tools import (
     PAGE_DATA_TOOL,
@@ -70,7 +69,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import (
     artifact_pages,
-    connection_consents,
     mux_state,
     turn_origins,
     watches,
@@ -658,7 +656,6 @@ async def create_watch_impl(
             delivery=delivery,
             max_turns_per_day=daily,
             permanent_approved_by=approved_by,
-            origin=origin,
         )
     try:
         async with runtime.session_factory.begin() as db:
@@ -776,26 +773,6 @@ async def create_callback_watch(
     return summary(watch)
 
 
-async def require_owner_asked(
-    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, *, now: datetime
-) -> None:
-    """The watch's yes is written only in a turn the owner began themselves."""
-    held = None if auth.hold is None else auth.hold.channel_id
-    shared = auth.requester_account_id is not None
-    place = of_turn(
-        origin,
-        person=auth.requester_account_id or origin.account_id,
-        asker_user_id=None if origin.platform == "web" else auth.platform_user_id,
-        held=held,
-    )
-    async with runtime.session_factory() as db:
-        mine = await standing.asked_by_owner(
-            db, origin, place, owner=auth.account_id, shared=shared, now=now
-        )
-    if not mine:
-        raise ValueError(standing.NOT_YOUR_OWN)
-
-
 async def create_mcp_watch(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -815,16 +792,14 @@ async def create_mcp_watch(
     delivery: WatchDelivery = "thread",
     max_turns_per_day: int = watches.DEFAULT_WATCH_CAP,
     permanent_approved_by: uuid.UUID | None = None,
-    origin: TurnOriginRow,
 ) -> WatchSummary:
     """A watch on a listed read tool of a server this agent attaches.
 
     `server` is the server's URL or its name on this agent; the canonical URL is
     what gets stored and checked, never the name. The tool's live listing is read
-    with the poll's own credential before anything is saved. Where the server is a connection,
-    making the watch in the owner's own turn is their yes to it for this watch alone.
+    with the poll's own credential before anything is saved. A connection the owner
+    has not allowed yet is refused, so they are asked in this conversation first.
     """
-    watch_id, yes, kept = uuid.uuid4(), False, False
     try:
         agent = await retrieve_agent(
             runtime.client,
@@ -847,6 +822,8 @@ async def create_mcp_watch(
             ]
         if len(named) != 1 or named[0].name == DAIMON_SERVER_NAME:
             raise ValueError("This agent has no such server. Ask me to list its servers.")
+        if named[0].needs_yes:
+            raise ValueError(f"{WAITING.format(names=named[0].name)} {ASK_THEM}")
         server_url = ascii_mcp_url(named[0].address)
         listed = require_listed(server_url, tool)
         args = TypeAdapter(dict[str, JsonValue]).validate_python(arguments)
@@ -873,25 +850,6 @@ async def create_mcp_watch(
             )
         if operator_denied(runtime.settings.tool_safety, server_name=server_name, tool=tool):
             raise ValueError("Whoever runs this Daimon has blocked that tool")
-        connection = source_server.connection
-        if connection is not None:
-            await require_owner_asked(runtime, auth, origin, now=now)
-            if server not in (connection.name, source_server.name):
-                raise ValueError(
-                    f"Name this connection by its name, {connection.name}, so its owner sees "
-                    "what they agree to."
-                )
-            async with runtime.session_factory.begin() as db:
-                await standing.allow(
-                    db,
-                    tenant_id=auth.tenant_id,
-                    account_id=auth.account_id,
-                    agent_id=binding.target_ma_agent_id,
-                    kind="watch",
-                    place_id=str(watch_id),
-                    connection_ids=[connection.id],
-                )
-            yes = True
         watching = polling.Watching(
             auth.tenant_id,
             binding.target_ma_agent_id,
@@ -900,7 +858,6 @@ async def create_mcp_watch(
             binding.parent_channel_id,
             binding.thread_id,
             delivery,
-            watch_id if yes else None,
         )
         try:
             # The same overall bound a poll has, so a slow server cannot hold the turn.
@@ -949,11 +906,9 @@ async def create_mcp_watch(
                 delivery=delivery,
                 max_turns_per_day=max_turns_per_day,
                 permanent_approved_by=permanent_approved_by,
-                watch_id=watch_id,
             )
             # Current owner/agent/seal policy, independently of the origin grant.
             await authorize_poll(runtime, watch)
-        kept = True
         return summary(watch)
     except PollAccessRevoked:
         raise ToolError(
@@ -961,10 +916,6 @@ async def create_mcp_watch(
         ) from None
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
-    finally:
-        if yes and not kept:  # no watch was made: its yes goes too
-            async with runtime.session_factory.begin() as db:
-                await connection_consents.end_for_place(db, kind="watch", place_id=str(watch_id))
 
 
 async def rotate_watch_impl(

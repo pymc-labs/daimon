@@ -36,9 +36,8 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_owners, connections
+from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
-from daimon.core.stores.connection_consents import allow, list_people, private_key
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_tenant
@@ -494,31 +493,6 @@ async def test_a_new_model_keeps_the_agents_effort(
         expected_version=3,
     )
     assert updates[0]["model"] == {"id": "claude-sonnet-5-6", "effort": "high"}
-
-
-async def test_an_owners_edit_ends_the_private_yes_others_gave_the_agent(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    """They said yes to the agent as it was; the owner's own yes stays."""
-    actor = await _actor(db_session, owner=True)
-    async with db_session_factory.begin() as session:
-        tenant = await get_tenant(session, actor.tenant_id)
-        other = await make_account(session, tenant=tenant)
-        docs = await connections.create_connection(
-            session, tenant_id=actor.tenant_id, key="docs", name="Docs", sign_in="none",
-            url="https://docs.example.com/mcp", signed_server=None, added_by=other.id,
-        )  # fmt: skip
-        for account_id in (actor.account_id, other.id):
-            key = private_key(tenant_id=actor.tenant_id, account_id=account_id, agent_id="ag_x")
-            await allow(session, key, docs.id)
-    deps = _deps(_router(actor.tenant_id, []), db_session_factory)
-    await agent_editing.update_agent(
-        deps, actor=actor, ma_agent_id="ag_x", patch=AgentPatch(system="Do more"),
-        expected_version=3,
-    )  # fmt: skip
-    async with db_session_factory() as session:
-        left = await list_people(session, tenant_id=actor.tenant_id)
-    assert left == {actor.account_id}, "whoever did not change it is asked again"
 
 
 async def test_update_agent_refuses_a_member_who_does_not_own_it(

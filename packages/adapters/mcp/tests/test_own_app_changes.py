@@ -200,9 +200,8 @@ async def test_a_server_that_refuses_says_that_nothing_happened(own: Own) -> Non
     assert await own.change() == (True, "Nothing changed.\nNot from an app yet.")
 
 
-@pytest.mark.parametrize("level", [None, "none"])
-async def test_a_tool_no_admin_opened_is_never_sent(own: Own, level: str | None) -> None:
-    await own.level("edit", level)
+async def test_a_tool_an_admin_gave_no_access_is_never_sent(own: Own) -> None:
+    await own.level("edit", "none")
     refused, said = await own.change()
     assert refused and "admin" in said and own.wire.sent == [] and await rows(own.on) == []
 

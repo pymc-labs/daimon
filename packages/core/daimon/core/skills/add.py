@@ -75,7 +75,6 @@ from daimon.core.skills.service import (
 )
 from daimon.core.skills.write_lock import skill_write_lock
 from daimon.core.specs import merge_default_agent_toolset
-from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.core.teams_graph import is_graph_url, is_sharepoint_host
 from mux.contracts.resources import Agent
@@ -327,11 +326,6 @@ async def _add_agent_skill_unlocked(
     attach: bool,
     dry: bool,
 ) -> SkillAddResult:
-    if not dry:
-        async with sessionmaker.begin() as session:
-            await end_for_change(
-                session, tenant_id=tenant_id, agent_id=agent.id, by=added_by_account_id
-            )
     if is_selfhosted_agent(agent.id):
         stored = await _add_selfhosted(
             sessionmaker,

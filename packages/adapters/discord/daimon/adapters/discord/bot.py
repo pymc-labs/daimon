@@ -1519,6 +1519,9 @@ class DaimonBot(commands.Bot):
                     post=self._post_github_request_expiry,
                     should_stop=lambda: self.draining or self.is_closed(),
                     retire_form=lambda row: edit_posted_card(self, row=row, state="expired"),
+                    retire_sign_ins=lambda: connection_cards.retire_lapsed_sign_ins(
+                        self, self.runtime
+                    ),
                 )
             )
             self._spawn(
@@ -4905,7 +4908,6 @@ class DaimonBot(commands.Bot):
             self.runtime.settings,
             platform="discord",
             send=send,
-            links=links,
             workflow_round=workflows,
         )
 

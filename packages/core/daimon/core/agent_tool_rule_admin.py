@@ -65,7 +65,7 @@ async def list_agent_rules(
 
 
 async def connection_choices(deps: AgentEditDeps, *, actor: AgentActor) -> list[RuleChoice]:
-    """The tools of the workspace's connections a rule can name: those an admin let run."""
+    """The tools of the workspace's connections a rule can name: those an admin did not turn off."""
     require_admin(actor, "Tool rules")
     async with deps.session_factory() as session:
         found: list[RuleChoice] = []
@@ -75,9 +75,7 @@ async def connection_choices(deps: AgentEditDeps, *, actor: AgentActor) -> list[
             tools = await connection_store.list_tools(
                 session, tenant_id=actor.tenant_id, connection_id=conn.id
             )
-            names = sorted(
-                {t.name for t in tools if t.level in ("ask", "full") and t.name != INSTRUCTIONS}
-            )
+            names = sorted({t.name for t in tools if t.level != "none" and t.name != INSTRUCTIONS})
             found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
         return found
 

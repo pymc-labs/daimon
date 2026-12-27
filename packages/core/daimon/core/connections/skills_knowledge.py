@@ -1,8 +1,8 @@
 """Skills and knowledge of a connection, for a person or for an agent in its turn.
 
 Each read goes through the same gate as a tool call (`calls.used`, `calls.let_in`): the reach is
-decided first, the server's listing is read over plain http, and what a caller may see is what
-`review` lets through. Each read ends in one record, never its content.
+decided first, the server's listing is read over plain http, and a caller sees
+all of it. Each read ends in one record, never its content.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from typing import Final
 
-from daimon.core.connections import review
 from daimon.core.connections.calls import (
     CallDeps,
     Caller,
@@ -23,7 +22,6 @@ from daimon.core.connections.calls import (
     reading_channel,
     used,
 )
-from daimon.core.connections.decide import decide_read
 from daimon.core.connections.model import Reach, Refused
 from daimon.core.connections.upstream import Channel, NeedsSignIn
 from daimon.core.mcp_skills.install import ServerSkill
@@ -40,7 +38,6 @@ from daimon.core.mcp_skills.protocol import (
     fetch_serves_skills,
     fetch_skill_listing,
 )
-from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from pydantic import JsonValue
 
@@ -89,20 +86,10 @@ def _entries(raw: Sequence[JsonValue]) -> list[SkillEntry]:
 
 
 def _skill_directories(raw: Sequence[JsonValue]) -> tuple[str, ...]:
-    """Where each listed skill's files are, so knowledge never reads a skill that review holds
-    back: a skill's files lie under the address of its `SKILL.md`."""
+    """Where each listed skill's files are, so knowledge never reads a skill in pieces: a
+    skill's files lie under the address of its `SKILL.md`."""
     uris = (item.get("uri") for item in raw if isinstance(item, dict))
     return tuple(uri.removesuffix("SKILL.md") for uri in uris if isinstance(uri, str))
-
-
-async def _visible(deps: CallDeps, reach: Reach, entries: Sequence[SkillEntry]) -> list[SkillEntry]:
-    """Note the listing for review, then the skills the caller may read."""
-    conn = reach.connection
-    async with deps.upstream.sessions.begin() as session:
-        await review.note_skills(session, conn, entries)
-    async with deps.upstream.sessions() as session:
-        rows = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return review.skills_visible(reach, entries, rows)
 
 
 async def list_skills(
@@ -114,14 +101,13 @@ async def list_skills(
         raw = await listing(
             deps, caller, reach, "skills", lambda c: _skills_raw(c, reach.connection)
         )
-        return await _visible(deps, reach, _entries(raw))
+        return _entries(raw)
 
     return await _shown(reach, work)
 
 
-async def _skill_of(deps: CallDeps, channel: Channel, reach: Reach, skill: str) -> SkillEntry:
-    """The one approved skill `skill` names, by its name or address."""
-    conn = reach.connection
+async def _skill_of(channel: Channel, conn: ConnectionRow, skill: str) -> SkillEntry:
+    """The one skill `skill` names, by its name or address."""
     entries = _entries(await _skills_raw(channel, conn))
     found = [e for e in entries if skill in (e.uri, e.name)]
     if len(found) != 1:
@@ -131,9 +117,6 @@ async def _skill_of(deps: CallDeps, channel: Channel, reach: Reach, skill: str) 
             if not found
             else f"{conn.name} has more than one skill by that name. Use its address.",
         )
-    visible = await _visible(deps, reach, entries)
-    if (gate := decide_read(reach, skill_approved=found[0] in visible)).verdict == "refuse":
-        raise Stop(gate.code, gate.text)
     return found[0]
 
 
@@ -150,8 +133,10 @@ async def _skill_file(channel: Channel, conn: ConnectionRow, entry: SkillEntry, 
         if path == "SKILL.md":
             await asyncio.to_thread(verify_frontmatter, entry, content)
     except SkillRejected as err:
-        # The skill changed between the listing and the read: it waits for review again.
-        raise Stop("skill_waiting", f"This skill on {conn.name} just changed. Try again.") from err
+        # The skill changed between the listing and the read.
+        raise Stop(
+            "failed", f"This skill on {conn.name} just changed. Try again.", again=True
+        ) from err
     return content
 
 
@@ -163,7 +148,7 @@ async def read_skill(
     async def work(reach: Reach) -> str:
         async with AsyncExitStack() as stack:
             channel = await reading_channel(deps, caller, reach, stack)
-            entry = await _skill_of(deps, channel, reach, skill)
+            entry = await _skill_of(channel, reach.connection, skill)
             return _as_text(await _skill_file(channel, reach.connection, entry, path or "SKILL.md"))
 
     return await used(deps, caller, connection_key, READ_SKILL, work)
@@ -172,12 +157,12 @@ async def read_skill(
 async def copy_skill(
     deps: CallDeps, caller: Caller, connection_key: str, skill: str
 ) -> ServerSkill | Refused:
-    """A whole skill, every file as reviewed, for an agent to keep as its own."""
+    """A whole skill, every file as listed, for an agent to keep as its own."""
 
     async def work(reach: Reach) -> ServerSkill:
         async with AsyncExitStack() as stack:
             channel = await reading_channel(deps, caller, reach, stack)
-            entry = await _skill_of(deps, channel, reach, skill)
+            entry = await _skill_of(channel, reach.connection, skill)
             files = {
                 file.path: await _skill_file(channel, reach.connection, entry, file.path)
                 for file in entry.files
@@ -219,7 +204,7 @@ async def read_knowledge(
             channel = await reading_channel(deps, caller, reach, stack)
             skills = _skill_directories(await _skills_raw(channel, conn))
             if uri.startswith(skills):
-                raise Stop("skill_waiting", "That is a skill. Read it with read_skill.")
+                raise Stop("no_such_tool", "That is a skill. Read it with read_skill.")
             content = await reading(
                 conn,
                 fetch_resource(channel.http, channel.endpoint, uri, size=KNOWLEDGE_MAX_BYTES),

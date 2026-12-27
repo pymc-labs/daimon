@@ -33,13 +33,13 @@ async def test_a_downgrade_drops_the_publish_choices_and_an_upgrade_takes_them_a
     connection = await db_session.connection()
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
-    for kind in ("share", "publish"):
+    for kind in ("ownerless", "publish"):
         await db_session.execute(
             text("INSERT INTO message_choices (account_id, kind, tenant_id) VALUES (:a, :k, :t)"),
             {"a": account.id, "k": kind, "t": tenant.id},
         )
     await connection.run_sync(_run("downgrade"))
-    assert await _kinds(db_session) == {"share"}
+    assert await _kinds(db_session) == {"ownerless"}
     with pytest.raises(Exception, match="ck_message_choices_kind"):
         async with db_session.begin_nested():
             await db_session.execute(
@@ -56,4 +56,4 @@ async def test_a_downgrade_drops_the_publish_choices_and_an_upgrade_takes_them_a
         ),
         {"a": account.id, "t": tenant.id},
     )
-    assert await _kinds(db_session) == {"share", "publish"}
+    assert await _kinds(db_session) == {"ownerless", "publish"}

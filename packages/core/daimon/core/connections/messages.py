@@ -1,8 +1,8 @@
 """Who gets the private messages about connections and workflow publish requests, and how anyone
 stops them.
 
-Six kinds of message exist. Admins pick who gets the first four, and until they do nobody does;
-the last two reach the person they are about. Everyone can turn any kind off for themselves: that
+Admins pick who gets the first two kinds, and until they do nobody does; the last reaches
+whoever a task runs for. Everyone can turn any kind off for themselves: that
 wins over being picked, and an admin cannot turn it back on for them. Whether a person is still here
 and an admin, and the workspace's and deployment's private-message policy, are checked at each
 send, so a message never goes to someone who left, was suspended or may not be messaged. Someone
@@ -50,6 +50,7 @@ NOT_AN_ADMIN: Final = (
 CANNOT_BE_MESSAGED: Final = (
     "{name} cannot get private messages from Daimon here. An admin can pick another."
 )
+CANNOT_BE_MESSAGED_YOU: Final = "You cannot get private messages from Daimon here."
 TURNED_OFF: Final = "{name} turned these off, so they get nothing until they turn them on."
 
 
@@ -143,13 +144,17 @@ async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
     return Overview(mine, rows)
 
 
-async def turn(session: AsyncSession, actor: Actor, kind: Kind, *, on: bool) -> Done | Refused:
+async def turn(
+    session: AsyncSession, settings: Settings, actor: Actor, kind: Kind, *, on: bool
+) -> Done | Refused:
     """Turn a kind off or on for the person themselves. An admin turning an admin kind on also
-    picks themselves; nobody else can get one."""
+    picks themselves, if they can be messaged; nobody else can get one."""
     person = actor.person
     pick = on and is_admin_kind(kind)
     if pick and not actor.admin:
         return Refused(ADMIN_ONLY)
+    if pick and await _reachable(session, settings, person.tenant_id, person.account_id) is None:
+        return Refused(CANNOT_BE_MESSAGED_YOU)
     await store.change(
         session,
         tenant_id=person.tenant_id,

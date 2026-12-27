@@ -100,6 +100,7 @@ class WebCards:
                     details=prompt.detail_lines,
                     fold_details=prompt.fold_details,
                     always_allowed=scope is not None,
+                    buttons=prompt.buttons,
                 )
                 row = await lifecycle().end_segment(card)
                 return _PostedCard(prompt, thread_id, card, row, scope)

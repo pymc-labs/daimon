@@ -20,20 +20,20 @@ from daimon.adapters.teams.connection_cards import BUSY, WORKING
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings
-from daimon.core.connections import connect, inbox, requests, run_cards
+from daimon.core.confirmation import ConfirmationPrompt
+from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.chat_cards import request_cards
-from daimon.core.connections.model import Actor, Deps, Person
+from daimon.core.connections.model import Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.posted_controls import card_for_request
+from daimon.core.posted_controls import PostedCard, card_for_request
+from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG, build_adaptive_card
-from daimon.core.stores import agent_owners, message_choices
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import agent_owners
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.credential_requests import peek_credential_request
@@ -42,6 +42,7 @@ from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.tool_safety import ToolCall
 from daimon.testing.connect_contract import (
     AGENT,
@@ -64,6 +65,7 @@ from daimon.testing.connection_server import (
     public_address,
     ready_turns,
 )
+from daimon.testing.first_use_contract import FIRST_USE, Press, Pressed
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.sim.teams import answered_in_time
 from daimon.testing.workflows import make_settings
@@ -81,6 +83,7 @@ from .conftest import (
     CHANNEL_ID,
     DIRECT_CHAT_ID,
     ENTRA_TENANT_ID,
+    SERVICE_URL,
     THREAD_ID,
     TeamsApiFake,
     assert_teams_accepts,
@@ -144,17 +147,16 @@ class Scene:
     def posted(row: CredentialRequestRow) -> dict[str, Any]:
         return build_adaptive_card(card_for_request(row, state="requested"), token=row.token)
 
-    def edits(self) -> list[dict[str, Any]]:
+    def edits(self, card_id: str = _CARD_ID) -> list[dict[str, Any]]:
         """Each new drawing of the card."""
         puts = [r for r in self.teams.activity_requests if r.method == "PUT"]
         for request in puts:
             assert_teams_accepts(request)
-            assert request.url.endswith(f"/activities/{_CARD_ID}"), "the pressed card itself"
+            assert request.url.endswith(f"/activities/{card_id}"), "the pressed card itself"
         return [_card_of(request.body) for request in puts]
 
     async def card(self, row: CredentialRequestRow) -> Card:
-        drawn = [self.posted(row), *self.edits()][-1]
-        return Card("\n".join(_words(drawn)), tuple(a["title"] for a in _actions(drawn)))
+        return _drawn([self.posted(row), *self.edits()][-1])
 
     async def send(self, name: str, value: dict[str, object], who: Who, chat: str) -> Any:
         user = ADMIN if who == "admin" else MEMBER
@@ -193,6 +195,47 @@ class Scene:
         link = next((t.link for t in told if t.link), None)
         return Told("" if link else "\n".join(t.words for t in told if t.words), link)
 
+    async def _pressed(self, posted: dict[str, Any], chat: str, *presses: Press) -> Pressed:
+        """The first card posted, pressed as it was posted."""
+        told, after = list[str](), posted
+        for press in presses:
+            if callable(press):
+                await press()
+                continue
+            who, title = press
+            [action] = [a for a in _actions(posted) if a["title"] == title]
+            value: dict[str, object] = {"action": action, "trigger": "manual"}
+            answer = await self.send("adaptiveCard/action", value, who, chat)
+            if answer["type"].endswith("card.adaptive"):
+                after = answer["value"]
+            told.append(answer["value"] if isinstance(answer["value"], str) else "")
+        await drain_card_edits(1)
+        return Pressed(_drawn(posted), tuple(told), _drawn([after, *self.edits("m-1")][-1]))
+
+    def _posts(self) -> list[Any]:
+        return [r for r in self.teams.activity_requests if r.method == "POST"]
+
+    async def ask(self, prompt: ConfirmationPrompt, *presses: tuple[Who, str]) -> Pressed:
+        before = len(self._posts())
+        hook = self.service.turns.confirmations.hook(
+            conversation_id=THREAD_ID, service_url=SERVICE_URL
+        )
+        waiting = asyncio.create_task(hook(prompt))
+        while len(self._posts()) == before:
+            await asyncio.sleep(0.01)
+        assert_teams_accepts(self._posts()[-1])
+        pressed = await self._pressed(_card_of(self._posts()[-1].body), THREAD_ID, *presses)
+        return replace(pressed, result=await asyncio.wait_for(waiting, 5))
+
+    async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
+        chats = self.service.turns._direct  # pyright: ignore[reportPrivateUsage]
+        assert chats is not None
+        send = card_sender(self.deps.upstream.sessions, chats, tenant_id=TENANT)
+        assert await send(TENANT, MEMBER, card)
+        [sent] = [r for r in self._posts() if DIRECT_CHAT_ID in r.url]
+        assert_teams_accepts(sent)
+        return await self._pressed(_card_of(sent.body), DIRECT_CHAT_ID, *presses)
+
     def told_alone(self) -> list[Any]:
         """Each message only the presser reads."""
         return self.teams.private_requests
@@ -209,6 +252,9 @@ class Scene:
     async def connections(self) -> list[store.ConnectionRow]:
         async with self.deps.upstream.sessions() as session:
             return await store.list_connections(session, tenant_id=TENANT)
+
+    async def lapse(self) -> None:
+        await self.round()
 
     async def round(self) -> None:
         """One round of the cards this process sends and of the presses it finishes."""
@@ -264,7 +310,9 @@ def _words(node: Any) -> list[str]:
         return []
     fields = cast("dict[str, Any]", node)
     own = [fields["text"]] if isinstance(fields.get("text"), str) else []
-    return own + [w for key in ("body", "items", "columns") for w in _words(fields.get(key))]
+    return own + [
+        w for key in ("body", "items", "columns", "inlines") for w in _words(fields.get(key))
+    ]
 
 
 def _actions(node: Any) -> list[dict[str, Any]]:
@@ -276,6 +324,10 @@ def _actions(node: Any) -> list[dict[str, Any]]:
     fields = cast("dict[str, Any]", node)
     own = cast("list[dict[str, Any]]", fields.get("actions") or [])
     return [a for key in ("body", "items", "columns") for a in _actions(fields.get(key))] + own
+
+
+def _drawn(card: dict[str, Any]) -> Card:
+    return Card("\n".join(_words(card)), tuple(a["title"] for a in _actions(card)))
 
 
 def _asks(answer: Any) -> bool:
@@ -330,6 +382,10 @@ async def _scene(
             for user in (ADMIN, MEMBER)
         }
         await set_role(session, accounts[ADMIN], Role.ADMIN)
+        await upsert_member(
+            session, tenant_id=TENANT, platform_user_id=MEMBER, is_admin=False, is_guest=False,
+            now=datetime.now(UTC),
+        )  # fmt: skip
         await set_dm_enabled(session, tenant_id=TENANT, enabled=True)
         await agent_owners.set_owner(
             session,
@@ -406,6 +462,13 @@ async def private(
 
 @pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
 async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
+    await rule(scene)
+
+
+@pytest.mark.parametrize("rule", FIRST_USE, ids=lambda rule: rule.__name__)
+async def test_a_person_is_asked_once_before_a_shared_connection_is_used(
+    scene: Scene, rule: Any
+) -> None:
     await rule(scene)
 
 
@@ -527,61 +590,6 @@ async def test_a_press_from_another_conversation_is_no_longer_valid(scene: Scene
     assert _told(await scene.click("member", row, ME, chat=elsewhere)).words
     await settle(scene.service.turns)
     assert not await scene.connections() and not await scene.used(row)
-
-
-async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None:
-    row = await asked(scene, "member")
-    await scene.press("member", row, ME)
-    [conn] = await scene.connections()
-    member = Actor(scene.person("member"), admin=False)
-    await requests.share(scene.deps.changes, member, conn.id, audience="everyone")
-    async with scene.deps.upstream.sessions() as session:
-        [request] = await queue.list_open(session, tenant_id=TENANT)
-    before = len(scene.teams.activity_requests)
-    await scene.round()
-    assert scene.teams.activity_requests[before:] == [], "it waits, and messages nobody"
-    entry = await inbox.asked(scene.deps.upstream.sessions, TENANT, request.id)
-    assert entry is not None
-    [card] = request_cards(entry, asker=None, who=None, owner=None, web=None)
-    chats = scene.service.turns._direct  # pyright: ignore[reportPrivateUsage]
-    assert chats is not None
-    await card_sender(scene.deps.upstream.sessions, chats, tenant_id=TENANT)(TENANT, ADMIN, card)
-    [sent] = scene.teams.activity_requests[before:]
-    assert DIRECT_CHAT_ID in sent.url, "to the admin's own chat"
-    assert_teams_accepts(sent)
-    buttons = {a["title"]: a for a in _actions(_card_of(sent.body)) if "verb" in a}
-
-    async def decide(who: Who, title: str) -> Any:
-        value: dict[str, object] = {"action": buttons[title], "trigger": "manual"}
-        user = ADMIN if who == "admin" else MEMBER
-        invoke = make_invoke("adaptiveCard/action", value, user=user, chat=DIRECT_CHAT_ID)
-        return await answered_in_time(post_activity(scene.service, invoke))
-
-    approve, decline = "Approve", "Decline"
-    assert "Only an admin" in (await decide("member", decline))["value"]
-    stopped = await decide("admin", "Stop these")
-    assert "You won't get these any more" in stopped["value"], "shown to the presser alone"
-    async with scene.deps.upstream.sessions() as session:
-        assert len(await queue.list_open(session, tenant_id=TENANT)) == 1, "the card still decides"
-    publish = card.model_copy(
-        update={"buttons": (*card.buttons[:-1], run_cards.stop_button(TENANT, "publish"))}
-    )
-    await card_sender(scene.deps.upstream.sessions, chats, tenant_id=TENANT)(TENANT, ADMIN, publish)
-    buttons = {
-        a["title"]: a
-        for a in _actions(_card_of(scene.teams.activity_requests[-1].body))
-        if "verb" in a
-    }
-    await decide("admin", "Stop these")
-    async with scene.deps.upstream.sessions() as session:
-        assert await message_choices.is_off(
-            session, account_id=scene.accounts[ADMIN], kind="publish"
-        )
-    decided = await decide("admin", decline)
-    assert decided["type"].endswith("card.adaptive"), "the decided card replaces the pressed one"
-    assert "already decided" in (await decide("admin", approve))["value"]
-    async with scene.deps.upstream.sessions() as session:
-        assert await queue.list_open(session, tenant_id=TENANT) == []
 
 
 async def test_a_person_signs_in_and_their_work_goes_on(scene: Scene) -> None:

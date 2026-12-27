@@ -108,7 +108,7 @@ _CANT_START_ALONE = (
 # data retention, Opus 5.6 and Fable among them; the text is from its documentation.
 _RETENTION_REFUSAL = "must have data retention enabled"
 #: What a private routine records for it: its raw errors are never stored.
-MODEL_BLOCKED_ERROR = "model_unavailable"
+MODEL_BLOCKED_ERROR = "model_blocked"
 _MODEL_BLOCKED = (
     "Daimon's Anthropic account can't use this model.",
     f"Pick another model, like {MODEL_DISPLAY_NAMES[OPUS]}.",

@@ -121,7 +121,7 @@ class PurgePreview(BaseModel):
     github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     routine_tool_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     prompt_rewrite_backups: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
-    connection_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    connection_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     connection_shares: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     connection_consents: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     message_choices: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -214,7 +214,7 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "access_policy_notes": ("note on an access change", "notes on access changes"),
     "routine_tool_approvals": ("routine approval you decided", "routine approvals you decided"),
     "prompt_rewrite_backups": ("backup of text you wrote", "backups of text you wrote"),
-    "connection_requests": ("connection request you sent", "connection requests you sent"),
+    "connection_approvals": ("connection you said yes to", "connections you said yes to"),
     "connection_shares": (
         "connection or agent shared with you",
         "connections or agents shared with you",

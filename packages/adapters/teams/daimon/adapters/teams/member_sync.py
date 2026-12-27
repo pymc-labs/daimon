@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 import structlog
 from daimon.adapters.teams.identity import canonical_uuid
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
-from daimon.core.connections import requests as connection_requests
+from daimon.core.connections import manage
 from daimon.core.member_reloads import MemberState
 from daimon.core.stores import workspace_members
 from daimon.core.stores.feature_values import lock_tenant
@@ -202,7 +202,7 @@ class TeamMembers:
                 | dict.fromkeys(left),
                 now=datetime.now(UTC),
             )
-            await connection_requests.forget_left(
+            await manage.forget_left(
                 session, tenant_id=self._tenant_id, platform="teams", user_ids=left
             )
         log.info("teams.members_read", teams=len(rosters), people=len(found), left=len(left))

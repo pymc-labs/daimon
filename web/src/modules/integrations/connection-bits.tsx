@@ -10,16 +10,13 @@ import { Pill } from "../agents/bits"
 import { BASE, KEY, STATUS, who } from "./connection-words"
 import type { AudienceOptions, ConnectionStatus, Share, ShareBody } from "./types"
 
-/** Every waiting state, from a connection to one tool, wears this tone. */
-const WAIT = "bg-warning/10 text-warning"
-const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", needs_key: WAIT, waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground", withdrawn: "bg-muted text-muted-foreground" }
-export const WaitingPill = ({ children = "Waiting" }: { children?: React.ReactNode }) => <Pill className={cn("border-transparent", WAIT)}>{children}</Pill>
+const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", needs_key: "bg-warning/10 text-warning", paused: "bg-muted text-muted-foreground", withdrawn: "bg-muted text-muted-foreground" }
 export const StatusPill = ({ status }: { status: ConnectionStatus }) => <Pill className={cn("border-transparent", TONE[status])}>{STATUS[status]}</Pill>
 
 const shareKey = (s: Share) => (s.audience === "everyone" ? "everyone" : `${s.audience}:${(s.person ?? s.space)!.id}`)
 const ICON = { everyone: <Globe className="size-3.5" />, space: <Users className="size-3.5" />, person: <User className="size-3.5" /> }
 
-/** Chips for who something is shared with, and a searchable list to add Everyone, a Space or a person. A waiting share says so. `leaveOut` are people who reach it already; `spacesOnly` offers Spaces alone. */
+/** Chips for who something is shared with, and a searchable list to add Everyone, a Space or a person. `leaveOut` are people who reach it already; `spacesOnly` offers Spaces alone. */
 export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [], spacesOnly }: { shares: Share[]; onAdd: (b: ShareBody) => void; onRemove: (s: Share) => void; disabled?: boolean; leaveOut?: (string | undefined)[]; spacesOnly?: boolean }) {
   const [text, setText] = useState("")
   const found = useQuery({
@@ -29,11 +26,10 @@ export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [], 
   for (const s of shares) {
     items.set(shareKey(s), {
       id: shareKey(s), label: who(s), icon: ICON[s.audience],
-      node: <>{ICON[s.audience]}<span className="truncate">{who(s)}</span>{s.state === "pending" && <span className="text-warning">Waiting</span>}</>,
     })
   }
   const options: PickItem[] = [
-    ...(!spacesOnly && "everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
+    ...(!spacesOnly && found.data?.everyone !== false && "everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
     ...(found.data?.spaces ?? []).map((x) => ({ id: `space:${x.id}`, label: x.name, icon: ICON.space })),
     ...(spacesOnly ? [] : found.data?.people ?? []).filter((x) => !leaveOut.includes(x.id)).map((x) => ({ id: `person:${x.id}`, label: x.name, icon: ICON.person })),
   ]

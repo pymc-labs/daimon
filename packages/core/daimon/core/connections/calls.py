@@ -3,13 +3,13 @@ gate, and the gate and the plain-http channel that `skills_knowledge` reads thro
 link is `sign_in`'s.
 
 Every path runs in the same order. The reach is decided before anything leaves Daimon
-(`decide_read`), then the server's listing is read (the tools through a cache, noted for an
-admin's review on a miss), the tool or skill is looked up as `review` finds it for the caller
-and decided (`decide_call`, `decide_read`), and only then is the server dialled
-for the call or the read. An agent's reach is `agent_use`, read afresh for each use, with the
-access of the person its turn runs for. Each use ends in
-one record (`record`) with its outcome and the agent that made it, never its arguments or
-its result. A record that cannot be written is logged and does not fail the call, as the
+(`decide_read`), then the server's listing is read (the tools through a cache, noted on a
+miss), the tool or skill is looked up as `review` finds it for the caller and decided
+(`decide_call`, `decide_read`), and only then is the server dialled for the call or the read.
+An agent's reach is `agent_use`, read afresh for each use, with the access of the person its turn
+runs for. Each use ends in one record (`record`) with its outcome and the agent that made it,
+never its arguments or its result.
+A record that cannot be written is logged and does not fail the call, as the
 security audit is kept everywhere else (`security_audit.write_failed`): the work was
 already done or already refused.
 """
@@ -29,7 +29,7 @@ from typing import Final, Literal
 import httpx
 import structlog
 from daimon.core.config import McpIdentitySettings, Settings
-from daimon.core.connections import review, standing
+from daimon.core.connections import review
 from daimon.core.connections.access import Sessions, reached
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
@@ -71,6 +71,7 @@ from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
@@ -280,10 +281,9 @@ _WHY: Final[Mapping[str, str | None]] = {
     "not_shared": "Not shared with them",
     "not_here": "Not for this agent and place",
     "paused": "Paused",
-    "tool_waiting": "This tool waits for review",
+    "needs_yes": "They had not said yes to it yet",
     "tool_off": "An admin gave this tool no access",
     "no_such_tool": "No such tool or skill",
-    "skill_waiting": "This skill waits for review",
     "not_set_up": "Not set up for them",
     "needs_make_change": "Needed approval first",
     "needs_own_name": "A change sent as a read",
@@ -479,33 +479,56 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
             raise Stop("not_shared", SPACES_UNREAD)
         return mine
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
-    found = use.find(key) if isinstance(use, AgentUse) else use
-    if isinstance(found, Reach):
-        return found
-    await note_run(sessions, caller.turn, use.lacking if isinstance(use, AgentUse) else (), key)
-    raise Stop("not_here", found.text)
+    if isinstance(use, Refused):
+        raise Stop("not_here", use.text)
+    found = await find_here(sessions, caller.turn, use, key)
+    if isinstance(found, Refused):
+        waits = isinstance(use.named(key), Reach)
+        raise Stop("needs_yes" if waits else "not_here", found.text)
+    return found
 
 
-async def note_run(
-    sessions: Sessions, turn: AgentTurn, lacking: Sequence[Reach], wanted: str
-) -> None:
-    """A run that lacks its owner's yes for the connection it named in a call leaves a note, so
-    the owner is asked once; with nobody to run for, what it held is noted as lost. The agent
+async def find_here(
+    sessions: Sessions, turn: AgentTurn, use: AgentUse, wanted: str
+) -> Reach | Refused:
+    """The connection a call of the agent names, or why it can't be used. A run that lacks its
+    owner's yes leaves a note (`_note_run`)."""
+    found = use.find(wanted)
+    if isinstance(found, Refused):
+        waits = use.named(wanted)
+        await _note_run(sessions, turn, waits if isinstance(waits, Reach) else None, wanted)
+    return found
+
+
+async def _note_run(sessions: Sessions, turn: AgentTurn, waits: Reach | None, wanted: str) -> None:
+    """A run that lacks its owner's yes for the connection a call named leaves a note, so the
+    owner is asked once; with nobody to run for, the admins picked for it are told. The agent
     reads the same refusal either way."""
-    if turn.task is None:
+    if turn.task is None or (waits is None and turn.person is not None):
         return
-    if turn.person is None:
-        await standing.owner_gone(
-            sessions, tenant_id=turn.place.tenant_id, agent_id=turn.agent_id, task=turn.task
-        )
-    elif isinstance(lacked := pick(lacking, wanted, missing=""), Reach):
-        await standing.ask(
-            sessions,
-            person=turn.person,
-            agent_id=turn.agent_id,
-            task=turn.task,
-            connection_id=lacked.connection.id,
-        )
+    kind, place_id = turn.task
+    tenant_id = turn.place.tenant_id
+    try:
+        async with sessions.begin() as session:
+            conn = None if waits is None else waits.connection
+            if conn is None:
+                rows = await store.list_connections(session, tenant_id=tenant_id)
+                there = [Reach(row) for row in rows if not row.withdrawn]
+                named = pick(there, wanted, missing="")
+                conn = named.connection if isinstance(named, Reach) else None
+            if conn is None:
+                return
+            await connection_run_asks.open_ask(
+                session,
+                tenant_id=tenant_id,
+                account_id=None if turn.person is None else turn.person.account_id,
+                agent_id=turn.agent_id,
+                kind=kind,
+                place_id=place_id,
+                connection_id=conn.id,
+            )
+    except SQLAlchemyError as err:  # boundary: the refusal stands without the note
+        log.warning("connection.run_ask_failed", error_type=type(err).__name__)
 
 
 def let_in(reach: Reach | None) -> Reach:
@@ -546,7 +569,7 @@ async def _listed(
     deps: CallDeps, caller: Caller, reach: Reach, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
     """The server's tools as listed for the caller, with its instructions
-    (`review.with_instructions`): from the cache, else asked and noted for review. Raises
+    (`review.with_instructions`): from the cache, else asked and noted. Raises
     `Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
     conn, user = reach.connection, _access(caller)
@@ -557,7 +580,7 @@ async def _listed(
     if user is not None and reach.own_account:
         requester = user.account_id
     stamp = fingerprint(plan)
-    # Its own entry for each connection: two may have one address, each with its own review.
+    # Its own entry for each connection: two may have one address, each with its own tools.
     where = f"{conn.id} {conn.url}"
     cached = deps.tools.get(conn.tenant_id, requester, where, stamp)
     if cached is not None:
@@ -587,24 +610,27 @@ async def _listed(
     return listed
 
 
-async def _tool_rows(deps: CallDeps, conn: ConnectionRow) -> list[store.ConnectionToolRow]:
+async def _tool_rows(
+    deps: CallDeps, conn: ConnectionRow, listed: Sequence[review.Listed] = ()
+) -> list[store.ConnectionToolRow]:
+    """The connection's tools with the level each has, of the kind `listed` says."""
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return within(deps.upstream.identity, conn, rows)
+    return within(deps.upstream.identity, conn, review.as_listed(rows, listed))
 
 
 async def list_tools(
     deps: CallDeps, caller: Caller, reach: Reach
 ) -> list[Offered] | NeedsSignIn | Refused:
     """The tools of one connection the caller may call now: what the server lists, less what
-    an admin has not approved. Nothing is recorded; the server is asked only on a cache miss."""
+    an admin turned off. Nothing is recorded; the server is asked only on a cache miss."""
     try:
         listed = await _listed(deps, caller, let_in(reach))
     except Stop as stop:
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
         return Refused(stop.text)
-    rows, where = await _tool_rows(deps, reach.connection), _where(caller)
+    rows, where = await _tool_rows(deps, reach.connection, listed), _where(caller)
     offered = review.offered(reach, listed, rows, app=isinstance(caller, Person))
     return [
         t
@@ -619,19 +645,20 @@ async def only_in_chat(deps: CallDeps, caller: Caller, reach: Reach) -> list[str
     return [
         row.name
         for row in rows
-        if row.level not in (None, "none")
+        if row.level != "none"
         and fit(deps.upstream.identity, reach.connection, row.name, where) == "in_chat"
     ]
 
 
 async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | None:
-    """The server's instructions the caller may read: approved as they are now worded, None
-    otherwise or where the server cannot be asked. Nothing is recorded."""
+    """The server's instructions the caller may read: None where an admin turned them
+    off or the server cannot be asked. Nothing is recorded."""
     try:
         listed = await _listed(deps, caller, let_in(reach))
     except Stop:
         return None
-    return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
+    rows = await _tool_rows(deps, reach.connection, listed)
+    return review.instructions(reach, listed, rows)
 
 
 async def _ready(
@@ -645,15 +672,16 @@ async def _ready(
     listed: Sequence[review.Listed] | None = None,
     placed: bool = True,
 ) -> Offered:
-    """The steps before a tool runs, in the one order every use has: the server lists it, the
-    review says what it may do, it works in this place, and the gate lets the call through; else
+    """The steps before a tool runs, in the one order every use has: the server lists it, its
+    level says what it may do, it works in this place, and the gate lets the call through; else
     `Stop`. `arguments` are a call's own, and only then has tool safety a say; `listed` is what
     the server lists, where the caller has it. `attached` is a use from a session that has the
     server from before: a card for a change, none for a read. `placed` is False where the caller
     knows itself whether the tool works from there."""
     if listed is None:
         listed = await _listed(deps, caller, reach, patient=True)
-    offered = review.tool_standing(reach, listed, await _tool_rows(deps, reach.connection), tool)
+    rows = await _tool_rows(deps, reach.connection, listed)
+    offered = review.tool_standing(listed, rows, tool)
     rule: Rule = "allow"
     attended, app = True, isinstance(caller, Person)
     if via == "attached":
@@ -781,9 +809,9 @@ __all__ = [
     "Result",
     "Verdict",
     "call",
+    "find_here",
     "instructions",
     "list_tools",
-    "note_run",
     "readable",
     "recent",
     "record",

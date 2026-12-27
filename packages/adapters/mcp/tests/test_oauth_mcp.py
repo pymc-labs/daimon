@@ -40,12 +40,11 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import connection_consents
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
-from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import (
     ConnectorTokenRow,
     CredentialRequestRow,
@@ -523,16 +522,11 @@ async def test_callback_with_an_unusable_token_body_answers_instead_of_crashing(
     assert not await _grants(db_session_factory, flow), "nothing is stored without an access token"
 
 
-@pytest.mark.parametrize(
-    ("clients", "kept"),
-    [(None, "read"), ([_CONFIGURED_CLIENT], "read offline_access")],
-    ids=["registered", "configured"],
-)
-async def test_only_a_configured_client_keeps_offline_access_in_the_refresh_scope(
+@pytest.mark.parametrize("clients", [None, [_CONFIGURED_CLIENT]], ids=["registered", "configured"])
+async def test_a_client_keeps_the_offline_access_its_sign_in_asked_for_in_the_refresh_scope(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     clients: list[McpOAuthClientSettings] | None,
-    kept: str,
 ) -> None:
     flow, _ = await _seed_connection_flow(db_session)
     await db_session.commit()
@@ -555,9 +549,8 @@ async def test_only_a_configured_client_keeps_offline_access_in_the_refresh_scop
 
     assert done.status_code == 200, done.text
     (grant,) = await _grants(db_session_factory, flow)
-    assert grant.scope == kept, (
-        "a registered client stores the scope the server granted, byte for byte; only a "
-        "configured client keeps the offline_access its sign-in asked for"
+    assert grant.scope == "read offline_access", (
+        "the server's answer leaves offline_access out; the grant keeps what the sign-in asked for"
     )
 
 
@@ -752,8 +745,8 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
         page = await client.get(f"/oauth/mcp/callback?{answer}&state={state}")
 
     async with db_session_factory() as session:
-        yes = ConsentKey(tenant.id, account.id, agent.id, "discord", "dm:1")
-        allowed = await connection_consents.held(session, yes, now=datetime.now(UTC))
+        ids = {"tenant_id": tenant.id, "account_id": account.id}
+        allowed = await connection_approvals.of_person(session, **ids)
         works = [work for _, _, work in await ready_turns(session)]
         after = await requests_store.peek_credential_request(session, token=row.token)
     assert after is not None and after.outcome == outcome
@@ -761,6 +754,6 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
         assert "Signed in to" in page.text and "go back to your chat" in page.text, page.text
         assert len(allowed) == 1 and works == ["file this bug"]
     else:
-        assert (allowed, works) == ({}, [])
+        assert (allowed, works) == (set(), [])
         said = "cancelled" if outcome == "declined" else "did not complete"
         assert said in page.text, page.text

@@ -95,13 +95,11 @@ def build_authorization_url(
 
 
 def requested_scope(scopes: list[str] | None, server_scopes: list[str] | None) -> str | None:
-    """A pre-registered client's scopes, plus `offline_access` when the server offers it.
+    """The client's scopes, plus `offline_access` when the server offers it.
 
     Some authorization servers issue a refresh token only for `offline_access`;
-    without one the grant lapses with its first access token. Dynamically
-    registered clients do not get it, so those servers see the request they
-    always did. No scope stays no scope, so the server's default set is not
-    narrowed to that one.
+    without one the grant lapses with its first access token. No scope stays
+    no scope, so the server's default set is not narrowed to that one.
     """
     if not scopes:
         return None

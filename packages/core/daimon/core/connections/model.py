@@ -13,16 +13,12 @@ from urllib.parse import urlsplit
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings
-from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
     Level,
     ShareRow,
-    ShareState,
     SignIn,
-    SkillsMode,
-    SkillState,
     ToolKind,
 )
 from pydantic import JsonValue
@@ -45,16 +41,13 @@ KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
 
 
 #: The private messages Daimon sends about connections and workflow publish requests (`messages`):
-#: to the admins picked for the kind, and to the person they are about.
-AdminKind = Literal["share", "review", "ownerless", "publish"]
-PersonalKind = Literal["answers", "routines"]
+#: to the admins picked for the kind, and to whoever a task runs for.
+AdminKind = Literal["ownerless", "publish"]
+PersonalKind = Literal["routines"]
 MessageKind = AdminKind | PersonalKind
 MESSAGE_LABELS: Final[dict[MessageKind, str]] = {
-    "share": "Share requests",
-    "review": "New and changed tools",
     "ownerless": "Tasks with no owner",
     "publish": "Publish requests",
-    "answers": "Answers to your requests",
     "routines": "Your routines, watches and workflows",
 }
 
@@ -103,14 +96,6 @@ class Done:
 
 
 @dataclass(frozen=True, slots=True)
-class Waiting:
-    """An admin has to decide; `request` is theirs to find."""
-
-    request: ConnectionRequestRow
-    text: str = "Waiting for an admin. An admin can approve it in the web app or by asking Daimon."
-
-
-@dataclass(frozen=True, slots=True)
 class Refused:
     """Nothing changed. `text` is plain words and ends with a next step. `again` says a later
     try may get past it, `sent` that a change went out and may have happened, `notice` that it is
@@ -122,16 +107,7 @@ class Refused:
     notice: bool = field(default=False, compare=False)
 
 
-Outcome = Done | Waiting | Refused
-
-
-@dataclass(frozen=True, slots=True)
-class Decided:
-    """An admin decided a request about `name`. `told` is what the requester is to be told."""
-
-    request: ConnectionRequestRow
-    name: str
-    told: str
+Outcome = Done | Refused
 
 
 def keys_missing(fernet: MultiFernet | None, sign_in: SignIn) -> str | None:
@@ -145,10 +121,16 @@ def manages(actor: Actor, conn: ConnectionRow) -> bool:
     return actor.admin or conn.added_by == actor.person.account_id
 
 
-def may_resume(actor: Actor, conn: ConnectionRow, *, shared: bool) -> bool:
-    """An admin turns a paused connection back on; so does the person who added it while
-    nothing is shared. Resuming gives back the reach others had, so it counts as approving."""
-    return actor.admin or (conn.added_by == actor.person.account_id and not shared)
+def may_resume(actor: Actor, conn: ConnectionRow) -> bool:
+    """An admin turns a paused connection back on; so does whoever paused it."""
+    return actor.admin or conn.paused_by == actor.person.account_id
+
+
+def needs_yes(conn: ConnectionRow, account_id: uuid.UUID, approved: Collection[uuid.UUID]) -> bool:
+    """Whether the person is asked before anything uses the connection for them, whoever asks:
+    somebody else added it, no admin lets it in for everyone, and it is none of the connections
+    they `approved` (`connection_approvals.of_person`)."""
+    return not (conn.preapproved or conn.added_by == account_id or conn.id in approved)
 
 
 def own_account(conn: ConnectionRow) -> bool:
@@ -180,14 +162,15 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Reach:
-    """A connection a person reaches. `tester` is the person who added it, while nothing is
-    shared and until an admin has reviewed its tools: they use the tools no admin has checked.
-    `shares` are the approved shares that name the person. `called` is an agent's older name
-    for it, where it had one. `reads_only`: guests read the answer, so nothing is changed."""
+    """A connection a person reaches. `needs_yes`: they never said yes to it, so nothing uses it
+    for them and an agent knows only its name; `shared_by` is then who added it, where that is
+    known. `shares` are the shares that name the person. `called` is an agent's older name for it,
+    where it had one. `reads_only`: guests read the answer, so nothing is changed."""
 
     connection: ConnectionRow
-    tester: bool
     shares: tuple[ShareRow, ...] = ()
+    needs_yes: bool = False
+    shared_by: str = ""
     called: str | None = None
     reads_only: bool = False
 
@@ -211,15 +194,13 @@ class Reach:
 @dataclass(frozen=True, slots=True)
 class Offered:
     """A tool the server lists, as one person finds it: whether it changes anything, and its
-    level for them, None while it waits for an admin. `digest` names the wording it was offered
-    as, `hints` are what its server says of it, as sent."""
+    level for them. `hints` are what its server says of it, as sent."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
-    level: Level | None
-    digest: str = ""
+    level: Level
     hints: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
     @property
@@ -232,7 +213,6 @@ __all__ = [
     "Actor",
     "AdminKind",
     "Audience",
-    "Decided",
     "Deps",
     "Done",
     "GONE",
@@ -248,16 +228,13 @@ __all__ = [
     "PersonalKind",
     "Reach",
     "Refused",
-    "ShareState",
     "SignIn",
-    "SkillState",
-    "SkillsMode",
     "ToolKind",
-    "Waiting",
     "free_key",
     "keys_missing",
     "manages",
     "may_resume",
+    "needs_yes",
     "own_account",
     "shown_address",
     "shown_host",

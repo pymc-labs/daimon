@@ -84,6 +84,7 @@ from daimon.adapters.slack.boot_sweep import (
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
 from daimon.adapters.slack.channel_reads import load_channel_read_policy
+from daimon.adapters.slack.connection_cards import retire_lapsed_sign_ins
 from daimon.adapters.slack.context import (
     build_channel_context_xml,
     build_context_xml,
@@ -910,6 +911,7 @@ class SlackApp:
                 platform="slack",
                 post=self._post_github_request_expiry,
                 should_stop=lambda: self.draining,
+                retire_sign_ins=lambda: retire_lapsed_sign_ins(self.runtime),
             )
         )
 
@@ -1045,7 +1047,6 @@ class SlackApp:
                     settings,
                     platform="slack",
                     send=card_sender(self.runtime),
-                    links=web_at(self.runtime),
                     workflow_round=chat_cards.follower(
                         sm,
                         settings,
@@ -1730,8 +1731,8 @@ class SlackApp:
             self._spawn(self._confirmations.handle_click(payload))
         elif is_workflow_action(action_id):
             self._spawn(handle_workflow_click(self.runtime, payload))
-        elif connection_cards.is_request_card_action(action_id):
-            self._spawn(connection_cards.press_request_card(self.runtime, payload))
+        elif connection_cards.is_run_card_action(action_id):
+            self._spawn(connection_cards.press_run_card(self.runtime, payload))
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:

@@ -477,7 +477,7 @@ async def told_where(
     who = request.requested_by_account_id
     dm = await requester_dm(session, policies, request.tenant_id, who)
     if dm is None or (
-        who is not None and await message_choices.is_off(session, account_id=who, kind="answers")
+        who is not None and await message_choices.is_off(session, account_id=who, kind="routines")
     ):
         return TOLD_LATER
     return TOLD_BY_DM

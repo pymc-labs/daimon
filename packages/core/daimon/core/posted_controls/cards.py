@@ -478,9 +478,7 @@ def build_posted_card(
 
     if state in ("requested", "received"):
         if of_connection:
-            headline, facts, actions = connect_card.requested(
-                kind, shown, name=target, agent=agent_name
-            )
+            headline, facts, actions = connect_card.requested(kind, shown, name=target)
         else:
             actions = (connect_card.CardAction(_BUTTON_LABEL[kind]),)
             headline, facts = _requested_content(
@@ -522,7 +520,7 @@ def build_posted_card(
         )
 
     if of_connection and state == "applied":
-        lines = connect_card.applied(kind, shown, name=target, agent=agent_name)
+        lines = connect_card.applied(kind, shown, name=target)
     elif state in ("applied", "partial"):
         lines = _outcome_content(state, outcome)
     elif state == "expired":

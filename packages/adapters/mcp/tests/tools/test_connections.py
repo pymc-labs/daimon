@@ -1,5 +1,5 @@
-"""The chat tools that manage connections: who a person may name, what waits for an admin,
-and who may change an agent. The rules themselves are the core's and are tested there."""
+"""The chat tools that manage connections: who a person may name, that sharing is done
+at once, and who may change an agent. The rules themselves are the core's and are tested there."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import connection_messages as messages_tool
 from daimon.adapters.mcp.tools import connections as tool
-from daimon.adapters.mcp.tools._card import CHANGED_SINCE
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
@@ -183,33 +182,18 @@ async def test_a_member_hears_why_a_connection_may_be_missing_for_now(scene: Sce
     assert [c.handle for c in everything.connections] == ["docs"] and everything.note is None
 
 
-async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: Scene) -> None:
+async def test_whoever_added_a_connection_or_an_admin_shares_it_at_once(scene: Scene) -> None:
     mine = await _added_by(scene, scene.member, "Wiki")
     theirs = await _added_by(scene, scene.admin, "Docs")
     kwargs: dict[str, Any] = {"people": (), "everyone": True, "space": None}
 
-    waiting = await tool.share_connection_impl(
-        scene.runtime, await scene.carded(scene.member), connection=mine, **kwargs
-    )
-    done = await tool.share_connection_impl(
-        scene.runtime, await scene.carded(scene.admin), connection=theirs, **kwargs
-    )
-    assert waiting.startswith("Waiting for an admin.")
-    assert done == "Shared."
-
-    seen = await tool.list_connections_impl(scene.runtime, scene.admin)
-    (asked,) = seen.open_requests
-    assert (asked.connection, asked.detail) == ("Wiki", "Everyone"), "the admin sees the request"
-    assert await tool.list_connections_impl(scene.runtime, scene.member) is not None
-    approved = await tool.decide_connection_request_impl(
-        scene.runtime,
-        await scene.carded(scene.admin),
-        request_ids=[asked.id],
-        approve=True,
-        skills="review",
-    )
-    assert approved == "Approved."
-    assert (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests == []
+    for who, handle in ((scene.member, mine), (scene.admin, theirs)):
+        done = await tool.share_connection_impl(
+            scene.runtime, await scene.carded(who), connection=handle, **kwargs
+        )
+        assert done == "Shared."
+    seen = (await tool.list_connections_impl(scene.runtime, scene.member)).connections
+    assert {c.handle: c.waits_for_your_yes for c in seen} == {"wiki": False, "docs": True}
 
 
 async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> None:
@@ -228,33 +212,6 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert managed.address == "https://docs.example.com/mcp"
 
 
-async def test_a_review_is_refused_for_a_skill_changed_after_its_card(scene: Scene) -> None:
-    handle = await _added_by(scene, scene.admin)
-
-    async def note(digest: str) -> None:
-        async with scene.runtime.session_factory.begin() as session:
-            (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
-            await store.note_skills(
-                session, tenant_id=scene.tenant_id, connection_id=conn.id,
-                listed=[store.SkillNote("skill://a", "Guide", digest)],
-            )  # fmt: skip
-
-    async def review(admin: AuthIdentity) -> object:
-        return await tool.review_connection_impl(
-            scene.runtime, admin, connection=handle, skills=["Guide"]
-        )
-
-    await note("one")
-    shown = await scene.carded(scene.admin)
-    await review(shown)
-    await note("one")
-    await review(shown)  # read again unchanged, its card still counts
-    await note("two")
-    with pytest.raises(ToolError, match=CHANGED_SINCE):
-        await review(shown)
-    await review(await scene.carded(scene.admin))  # a new card shows the new text
-
-
 async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
     handle = await _added_by(scene, scene.member)
     with pytest.raises(ToolError, match="Only an admin"):
@@ -263,37 +220,17 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
         (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
         await store.note_tools(
             session, tenant_id=scene.tenant_id, connection_id=conn.id,
-            listed=[store.ToolNote("search", "d1", "read", {})],
+            listed=[store.ToolNote("search", "read", {})],
         )  # fmt: skip
-    asked = await tool.share_connection_impl(
-        scene.runtime,
-        await scene.carded(scene.member),
-        connection=handle,
-        people=(),
-        everyone=True,
-        space=None,
-    )
-    assert asked.startswith("Waiting for an admin.")
-    (request,) = (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests
-    levels: tuple[store.Level, ...] = ("none", "ask", "full")
-    for level in levels:
-        with pytest.raises(ToolError, match="Only an admin"):
-            await tool.review_connection_impl(
-                scene.runtime,
-                await scene.carded(scene.member),
-                connection=handle,
-                tools={"search": level},
+    for change in ({"tools": {"search": "full"}}, {"preapproved": True}, {"outside": True}):
+        with pytest.raises(ToolError, match="[Aa]n admin"):
+            await tool.change_connection_impl(
+                scene.runtime, await scene.carded(scene.member), connection=handle, **change
             )
-    with pytest.raises(ToolError, match="Only an admin"):
-        await tool.decide_connection_request_impl(
-            scene.runtime,
-            await scene.carded(scene.member),
-            request_ids=[request.id],
-            approve=True,
-            skills=None,
-        )
     async with scene.runtime.session_factory() as session:
+        (now,) = await store.list_connections(session, tenant_id=scene.tenant_id)
         (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
+    assert not now.preapproved and not now.outside
     assert row.level is None, "who added it did not set it by any of these"
 
 
@@ -432,7 +369,7 @@ async def test_the_list_offers_no_address_for_a_platform_without_a_mount(scene: 
     assert (await tool.list_connections_impl(scene.runtime, slack)).coding_tool is None
 
 
-async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
+async def test_whoever_opens_a_connection_sees_what_each_tool_does_and_may_do(scene: Scene) -> None:
     handle = await _added_by(scene, scene.admin)
     async with scene.runtime.session_factory.begin() as session:
         (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
@@ -443,7 +380,6 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
             listed=[
                 store.ToolNote(
                     name="search",
-                    digest="d1",
                     kind="read",
                     snapshot={"description": "Find a page."},
                 )
@@ -452,8 +388,8 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
 
     shown = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
 
-    assert [(t.name, t.description, t.does, t.level, t.suggested) for t in shown.tools] == [
-        ("search", "Find a page.", "Reads", "Waiting for an admin", "Full access")
+    assert [(t.name, t.description, t.does, t.level) for t in shown.tools] == [
+        ("search", "Find a page.", "Reads", "Full access")
     ]
 
 
@@ -522,37 +458,34 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
 
     async def pick(who: AuthIdentity, *people: str, stop: bool = False) -> str:
         return await messages_tool.pick_message_admins_impl(
-            scene.runtime, await scene.carded(who), kind="share", people=people, stop=stop
+            scene.runtime, await scene.carded(who), kind="ownerless", people=people, stop=stop
         )
 
     seen = await ask(scene.member)
     assert seen.who_gets is None, "only an admin sees who gets what"
     assert {g.kind: (g.on, g.can_switch) for g in seen.you_get} == {
-        "share": (False, False),
-        "review": (False, False),
         "ownerless": (False, False),
         "publish": (False, False),
-        "answers": (True, True),
         "routines": (True, True),
     }
-    off = await ask(scene.member, kind="answers", on=False)
-    assert off.done == "Answers to your requests: off."
-    assert [g.on for g in off.you_get if g.kind == "answers"] == [False]
+    off = await ask(scene.member, kind="routines", on=False)
+    assert off.done == "Your routines, watches and workflows: off."
+    assert [g.on for g in off.you_get if g.kind == "routines"] == [False]
     with pytest.raises(ToolError, match="Only an admin"):
         await pick(scene.member, "111")
     with pytest.raises(ToolError, match="Only an admin"):
-        await ask(scene.member, kind="share", on=True)
+        await ask(scene.member, kind="ownerless", on=True)
     with pytest.raises(ToolError, match="Say which kind"):
         await ask(scene.member, on=False)
     with pytest.raises(ToolError, match="Say which admins"):
         await pick(scene.admin)
 
-    assert "gets share requests" in await pick(scene.admin, "111")
+    assert "gets tasks with no owner" in await pick(scene.admin, "111")
     picked = await ask(scene.admin)
     assert picked.who_gets is not None
     assert len(picked.who_gets[0].people) == 1 and not picked.who_gets[0].people[0].turned_off
-    assert "does not get share requests" in await pick(scene.admin, "111", stop=True)
+    assert "does not get tasks with no owner" in await pick(scene.admin, "111", stop=True)
     dropped = await ask(scene.admin)
     assert dropped.who_gets is not None and dropped.who_gets[0].people == []
     asker = replace(scene.admin, platform_user_id="111")
-    assert "gets share requests" in await pick(asker, "me")
+    assert "gets tasks with no owner" in await pick(asker, "me")

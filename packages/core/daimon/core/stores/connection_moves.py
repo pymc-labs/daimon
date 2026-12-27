@@ -11,10 +11,10 @@ from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
-from daimon.core._models import Connection, ConnectionMove, Tenant
+from daimon.core._models import Connection, ConnectionMove, ConnectionTool, Tenant
 from daimon.core.stores.tenants import background_tenant_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,7 +90,7 @@ async def mark_undone(
 
 
 async def unlisted(session: AsyncSession, *, now: datetime) -> list[tuple[uuid.UUID, uuid.UUID]]:
-    """The moved connections whose first good listing is still approved as it is, as
+    """The moved connections whose first good listing still sets what their tools may do, as
     `(workspace, connection)`. A signed one is not among them: only a call for a person can ask
     it (`calls`)."""
     rows = await session.execute(
@@ -108,7 +108,7 @@ async def held(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
 
 async def open_until(session: AsyncSession, *, tenant_id: uuid.UUID) -> datetime | None:
     """Until when an agent of a workspace that was started may wait for its move. None: held, or
-    closed, and then an admin reviews the tools of a server found in a definition since."""
+    closed, and then the tools of a server found in a definition since take the defaults."""
     return await session.scalar(select(Tenant.servers_open_until).where(Tenant.id == tenant_id))
 
 
@@ -124,6 +124,9 @@ async def any_left(session: AsyncSession, *, now: datetime) -> bool:
 
 async def unopened(session: AsyncSession) -> list[uuid.UUID]:
     """The held workspaces with a data server whose tools nothing let in yet."""
+    let_in = exists().where(
+        ConnectionTool.connection_id == Connection.id, ConnectionTool.level.is_not(None)
+    )
     rows = await session.scalars(
         select(Connection.tenant_id)
         .join(Tenant, Tenant.id == Connection.tenant_id)
@@ -131,7 +134,7 @@ async def unopened(session: AsyncSession) -> list[uuid.UUID]:
             Tenant.servers_held,
             Tenant.archived_at.is_(None),
             Connection.kept_to_spaces,
-            Connection.reviewed.is_(False),
+            ~let_in,
             Connection.approve_until.is_(None),
         )
         .distinct()
