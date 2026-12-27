@@ -12,7 +12,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -57,6 +57,7 @@ from daimon.core.caller_proof import (
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
+from daimon.core.config import McpOAuthClientSettings
 from daimon.core.connections.agent_use import own_turn
 from daimon.core.connections.moved import over_https, still_served
 from daimon.core.connector_relay import (
@@ -1350,6 +1351,7 @@ async def relay_token(
     connector: Connector,
     *,
     http_factory: HttpFactory | None = None,
+    clients: Sequence[McpOAuthClientSettings] = (),
 ) -> str | None:
     """The requester's own token, or on a shared thread only an agent-wide one."""
     from daimon.core.mcp_oauth.connector_tokens import connector_access_token
@@ -1366,6 +1368,7 @@ async def relay_token(
             hide_personal=turn.shared,
             fernet=fernet,
             http_factory=http_factory,
+            clients=clients,
         )
         if token is not None:
             return token
@@ -1565,7 +1568,13 @@ def build_connector_relay(
             return None
         if connector.url == github_router_url(public_url):
             return await routers.bearer(turn, runtime.fernet)
-        return await relay_token(sessionmaker, runtime.fernet, turn, connector)
+        return await relay_token(
+            sessionmaker,
+            runtime.fernet,
+            turn,
+            connector,
+            clients=runtime.settings.mcp_oauth.clients,
+        )
 
     return ConnectorRelay(
         auth=auth,

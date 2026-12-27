@@ -30,7 +30,12 @@ from typing import Final, Protocol, assert_never
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    McpOAuthClientSettings,
+    SignedIdentityServer,
+)
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.declared import agrees, server_of
 from daimon.core.connections.model import KEYS_OFF, Person, Refused
@@ -106,6 +111,8 @@ class UpstreamDeps:
     resolve: Resolver = resolve_public_address
     wire: httpx.AsyncBaseTransport | None = None
     sender: Sender | None = None
+    oauth_clients: Sequence[McpOAuthClientSettings] = ()
+    """The operator's own OAuth clients: a person's sign-in made with one is not replaced."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +419,7 @@ async def _person_token(
                 token_id=row.id,
                 fernet=fernet,
                 clock=deps.clock,
+                clients=deps.oauth_clients,
             )
         except ConnectorReconnectRequiredError:
             return NeedsSignIn(conn)

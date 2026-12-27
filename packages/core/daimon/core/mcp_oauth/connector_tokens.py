@@ -160,6 +160,7 @@ async def connector_access_token(
     clock: Clock = lambda: dt.datetime.now(dt.UTC),
     http_factory: HttpFactory | None = None,
     sleep: Sleep = asyncio.sleep,
+    clients: Sequence[McpOAuthClientSettings] = (),
 ) -> str | None:
     """The bearer token for this turn, refreshed first when near expiry; None without one
     (`server_needs_sign_in` says whether that means a reconnect).
@@ -194,6 +195,7 @@ async def connector_access_token(
                 clock=clock,
                 http_factory=http_factory,
                 sleep=sleep,
+                clients=clients,
             )
         except ConnectorReconnectRequiredError:
             return None
@@ -287,11 +289,14 @@ async def refresh_connector_token(
     sleep: Sleep = asyncio.sleep,
     wait_s: float = 30.0,
     refresh_early: dt.timedelta | None = None,
+    clients: Sequence[McpOAuthClientSettings] = (),
 ) -> ConnectorTokenRow:
     """Refresh one Daimon-owned grant; concurrent callers share one token call.
 
     Raises `ConnectorReconnectRequiredError` when the grant is gone, has no
-    refresh token, or the server answers `invalid_grant` (the row is deleted).
+    refresh token, or the server answers `invalid_grant` (the row is deleted), or
+    `invalid_client` or `unauthorized_client` for a client Daimon registered itself: a new
+    sign-in registers anew. The operator's own `clients` are not Daimon's to replace.
     """
     async with session_factory() as session:
         row = await store.get_connector_token_by_id(session, tenant_id=tenant_id, token_id=token_id)
@@ -324,6 +329,7 @@ async def refresh_connector_token(
             fernet=fernet,
             http_factory=http_factory,
             clock=clock,
+            clients=clients,
         )
     )
     _PENDING_EXCHANGES.add(exchange)
@@ -357,6 +363,7 @@ async def _exchange_refresh(
     fernet: MultiFernet,
     http_factory: HttpFactory | None,
     clock: Clock,
+    clients: Sequence[McpOAuthClientSettings],
 ) -> ConnectorTokenRow:
     tenant_id, token_id = claim.tenant_id, claim.id
     try:
@@ -388,7 +395,7 @@ async def _exchange_refresh(
             raise ConnectorReconnectRequiredError("the connector grant was removed")
         return written
     except McpOAuthTokenRefusedError as err:
-        if err.error_code != "invalid_grant":
+        if not _dead_grant(err.error_code, claim, clients):
             await _release(session_factory, claim, clock=clock)
             raise
         async with session_factory() as session, session.begin():
@@ -399,6 +406,18 @@ async def _exchange_refresh(
     except BaseException:
         await _release(session_factory, claim, clock=clock)
         raise
+
+
+def _dead_grant(
+    error_code: str | None, row: ConnectorTokenRow, clients: Sequence[McpOAuthClientSettings]
+) -> bool:
+    """Whether a refused refresh means the grant can only be made again: the server forgot the
+    grant, or the client Daimon registered for it."""
+    if error_code == "invalid_grant":
+        return True
+    server = canonical_mcp_url(row.server_url)
+    operators = any(c.client_id == row.client_id and server in c.mcp_servers for c in clients)
+    return error_code in ("invalid_client", "unauthorized_client") and not operators
 
 
 async def _release(

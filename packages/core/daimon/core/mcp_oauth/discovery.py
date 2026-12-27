@@ -131,7 +131,7 @@ def authorization_server_urls(issuer: str) -> list[str]:
 async def _fetch_metadata[ModelT: BaseModel](
     http: httpx.AsyncClient, url: str, model: type[ModelT]
 ) -> ModelT | None:
-    """GET one metadata document; None when it is not there, `_NotMetadata` when a 200 is not one."""
+    """GET one metadata document: None if absent, `_NotMetadata` for a 200 that is not one."""
     response = await http.get(url, headers={"Accept": "application/json"})
     if response.status_code != 200:
         return None
