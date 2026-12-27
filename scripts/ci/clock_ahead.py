@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -20,16 +21,33 @@ EXTRA_LEGS: tuple[dict[str, str | int], ...] = (
     {"suite": "notebook-host", "paths": "apps/notebook-host", "shard": 0, "shards": 1},
 )
 
-# Python issues a short-lived credential under the shifted clock; another process checks it today.
-NOT_JUDGED_MIXED_CLOCK: dict[str, str] = {
+
+@dataclass(frozen=True)
+class MixedClockCase:
+    reason: str
+    failure_text: tuple[str, ...]
+
+
+# Python issues a short-lived credential under the shifted clock; another clock checks it today.
+# Signatures are failure text observed in run 52156241954, never test IDs alone.
+NOT_JUDGED_MIXED_CLOCK: dict[str, MixedClockCase] = {
     (
         "apps.harness.tests.test_repository_git::"
         "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows"
-    ): ("Git checks a Python-generated certificate against the real clock."),
+    ): MixedClockCase(
+        "The Python forwarder's OpenSSL checks its test certificate against the real OS clock.",
+        (
+            'await grant("turn-1", WRITE_TOKEN, "owner/name")',
+            "AssertionError: assert ['owner/name'] == []",
+        ),
+    ),
     (
         "packages.core.tests.artifacts.test_azurite::"
         "test_private_upload_sas_read_headers_and_tamper_rejection"
-    ): ("Azurite checks a Python-signed link's start time against the real clock."),
+    ): MixedClockCase(
+        "Azurite checks a Python-signed link's start time against the real clock.",
+        ("assert response.status_code == 200", "assert 403 == 200"),
+    ),
 }
 
 
@@ -53,6 +71,7 @@ def legs() -> list[dict[str, str | int]]:
 
 
 def write_matrix() -> None:
+    days_ahead()
     matrix = json.dumps({"include": legs()}, separators=(",", ":"))
     if path := os.environ.get("GITHUB_OUTPUT"):
         with Path(path).open("a") as output:
@@ -61,14 +80,18 @@ def write_matrix() -> None:
         print(matrix)
 
 
+def days_ahead() -> int:
+    days = int(os.environ.get("CLOCK_AHEAD_DAYS") or "30")
+    if days < 1:
+        raise ValueError("CLOCK_AHEAD_DAYS must be positive")
+    return days
+
+
 def pytest_load_initial_conftests(early_config: object, parser: object, args: list[str]) -> None:
     """Start the clock before conftest files and test modules are imported."""
     import time_machine
 
-    days = int(os.environ.get("CLOCK_AHEAD_DAYS") or "30")
-    if days < 1:
-        raise ValueError("CLOCK_AHEAD_DAYS must be positive")
-    clock = time_machine.travel(datetime.now(UTC) + timedelta(days=days), tick=True)
+    clock = time_machine.travel(datetime.now(UTC) + timedelta(days=days_ahead()), tick=True)
     clock.start()
     _clocks.append(clock)
 
@@ -79,24 +102,40 @@ def stop_clock() -> None:
         _clocks.pop().stop()
 
 
-def failing_ids(report: Path) -> set[str]:
-    """Read failed and errored pytest cases from a JUnit report."""
+def failed_cases(report: Path) -> dict[str, list[tuple[str, str]]]:
+    """Read each failure's kind and text, retaining duplicate JUnit IDs."""
     root = ElementTree.parse(report).getroot()
     cases = list(root.iter("testcase"))
     if not cases:
         raise ValueError(f"{report} contains no test cases")
-    return {
-        f"{case.get('classname')}::{case.get('name')}"
-        for case in cases
-        if case.find("failure") is not None or case.find("error") is not None
-    }
+    failed: dict[str, list[tuple[str, str]]] = {}
+    for case in cases:
+        test_id = f"{case.get('classname')}::{case.get('name')}"
+        for kind in ("failure", "error"):
+            for outcome in case.findall(kind):
+                failed.setdefault(test_id, []).append((kind, outcome.text or ""))
+    return failed
+
+
+def failing_ids(report: Path) -> set[str]:
+    """Read failed and errored pytest IDs from a JUnit report."""
+    return set(failed_cases(report))
 
 
 def compare(real: Path, ahead: Path, suite: str) -> int:
-    today = failing_ids(real)
-    future = failing_ids(ahead)
-    new = sorted((future - today) - NOT_JUDGED_MIXED_CLOCK.keys())
-    not_judged = sorted(future & NOT_JUDGED_MIXED_CLOCK.keys())
+    today = failed_cases(real)
+    future = failed_cases(ahead)
+    shifted_only = future.keys() - today.keys()
+    not_judged = sorted(
+        test_id
+        for test_id in shifted_only & NOT_JUDGED_MIXED_CLOCK.keys()
+        if all(
+            kind == "failure"
+            and all(part in failure_text for part in NOT_JUDGED_MIXED_CLOCK[test_id].failure_text)
+            for kind, failure_text in future[test_id]
+        )
+    )
+    new = sorted(shifted_only - set(not_judged))
     lines = [
         f"## Clock ahead: {suite}",
         "",
@@ -112,7 +151,9 @@ def compare(real: Path, ahead: Path, suite: str) -> int:
         lines += ["No new failures or errors with the clock ahead."]
     if not_judged:
         lines += ["", "### Not judged: mixed clock", ""]
-        lines += [f"- `{test_id}` — {NOT_JUDGED_MIXED_CLOCK[test_id]}" for test_id in not_judged]
+        lines += [
+            f"- `{test_id}` — {NOT_JUDGED_MIXED_CLOCK[test_id].reason}" for test_id in not_judged
+        ]
     summary = "\n".join(lines) + "\n"
     print(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):

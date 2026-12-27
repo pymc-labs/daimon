@@ -29,6 +29,8 @@ jobs:
         with:
           fetch-depth: 0
       - id: legs
+        env:
+          CLOCK_AHEAD_DAYS: ${{ inputs.days }}
         run: python3 scripts/ci/clock_ahead.py matrix
 
   compare:

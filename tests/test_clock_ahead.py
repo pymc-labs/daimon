@@ -108,6 +108,7 @@ def test_clock_workflow_is_read_only_and_checks_out_full_history() -> None:
     assert workflow["permissions"] == {"contents": "read"}
     plan_step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "legs")
     assert plan_step["run"] == "python3 scripts/ci/clock_ahead.py matrix"
+    assert plan_step["env"]["CLOCK_AHEAD_DAYS"] == "${{ inputs.days }}"
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
@@ -128,6 +129,22 @@ def test_matrix_writes_one_output_line(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert len(output.read_text().splitlines()) == 1
+
+
+def test_matrix_rejects_manual_zero_before_starting_legs(tmp_path: Path) -> None:
+    output = tmp_path / "github-output"
+    output.touch()
+    result = subprocess.run(
+        [sys.executable, "scripts/ci/clock_ahead.py", "matrix"],
+        cwd=_ROOT,
+        env={**os.environ, "CLOCK_AHEAD_DAYS": "0", "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "CLOCK_AHEAD_DAYS must be positive" in result.stderr
+    assert output.read_text() == ""
 
 
 def test_clock_workflow_pins_every_third_party_action() -> None:
@@ -197,12 +214,26 @@ def test_mixed_clock_table_matches_real_junit_ids(
         "    for item in items:\n"
         "        item.add_marker(pytest.mark.skip(reason='JUnit ID contract only'))\n"
     )
+    observed_failures = {
+        "apps.harness.tests.test_repository_git::"
+        "test_real_git_clones_fetches_and_pushes_only_as_the_grant_allows": (
+            'await grant("turn-1", WRITE_TOKEN, "owner/name")\n'
+            'assert (await asyncio.to_thread(prepare, work, payload))["failed"] == []\n'
+            "AssertionError: assert ['owner/name'] == []"
+        ),
+        "packages.core.tests.artifacts.test_azurite::"
+        "test_private_upload_sas_read_headers_and_tamper_rejection": (
+            "assert response.status_code == 200\nAssertionError: assert 403 == 200"
+        ),
+    }
+    assert observed_failures.keys() == NOT_JUDGED_MIXED_CLOCK.keys()
     pythonpath = os.pathsep.join((str(tmp_path), str(_ROOT), os.environ.get("PYTHONPATH", "")))
-    for index, (expected_id, reason) in enumerate(NOT_JUDGED_MIXED_CLOCK.items()):
+    for index, (expected_id, exception) in enumerate(NOT_JUDGED_MIXED_CLOCK.items()):
         module, test = expected_id.split("::")
         path = _ROOT / (module.replace(".", "/") + ".py")
         assert path.is_file(), expected_id
-        assert reason and "\n" not in reason
+        assert exception.reason and "\n" not in exception.reason
+        assert all(part in observed_failures[expected_id] for part in exception.failure_text)
         real = tmp_path / f"real-{index}.xml"
         result = subprocess.run(
             [
@@ -231,7 +262,8 @@ def test_mixed_clock_table_matches_real_junit_ids(
         assert f"{case.get('classname')}::{case.get('name')}" == expected_id
 
         case.remove(skipped)
-        case.append(ElementTree.Element("failure"))
+        failure = ElementTree.SubElement(case, "failure")
+        failure.text = observed_failures[expected_id]
         ahead = tmp_path / f"ahead-{index}.xml"
         tree.write(ahead)
         assert failing_ids(ahead) == {expected_id}
@@ -239,4 +271,23 @@ def test_mixed_clock_table_matches_real_junit_ids(
         monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
         assert compare(real, ahead, "harness") == 0
         assert "Not judged: mixed clock" in summary.read_text()
+        assert expected_id in summary.read_text()
+
+        assert compare(ahead, ahead, "harness") == 0
+        assert summary.read_text().count("Not judged: mixed clock") == 1
+
+        failure.text = "AssertionError: a different failure"
+        tree.write(ahead)
+        summary.unlink()
+        assert compare(real, ahead, "harness") == 1
+        assert "Not judged: mixed clock" not in summary.read_text()
+        assert expected_id in summary.read_text()
+
+        case.remove(failure)
+        error = ElementTree.SubElement(case, "error")
+        error.text = observed_failures[expected_id]
+        tree.write(ahead)
+        summary.unlink()
+        assert compare(real, ahead, "harness") == 1
+        assert "Not judged: mixed clock" not in summary.read_text()
         assert expected_id in summary.read_text()
