@@ -173,7 +173,7 @@ These variables of the `harness` service tune it; set one in
 
 ### Name a gateway's search tool
 
-A model searches the web only where its gateway
+A model searches only where its gateway
 has a search tool, which you name in the providers file with a price per
 search. Every model of the built-in `openrouter` provider searches, and agents use it
 unless `tool.web_search` is off. For

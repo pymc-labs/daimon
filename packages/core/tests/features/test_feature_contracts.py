@@ -855,6 +855,7 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "SignedIdentityServer.connection": _OPS,  # whether this server is a connection, a per-server trust setting
     "SignedIdentityServer.answers_per_person": _SHAPE,
     "SelfHostedSettings.single_tenant": _OPS,
+    "SelfHostedSettings.allow_insecure_http": _OPS,  # plain http to the harness, a network trust setting
     "NotebookSettings.allow_editable": _OPS,
     "TurnSettings.channel_backends": _ROLLOUT,
     "TurnSettings.agent_backends": _ROLLOUT,

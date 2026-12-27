@@ -1437,7 +1437,7 @@ def backend_switch_callbacks(
                     dry_run=True,
                 )
                 action = "Change the self-hosted models"
-                details = (selfhosted_models_line(models), "Applies to this whole workspace.")
+                details = (selfhosted_models_line(models), "Applies to your whole team.")
         except AgentBackendRefused as exc:
             if exc.reason in ("stale_preview", "stale_revision"):
                 raise StalePreview(STALE_SETTING_TEXT) from exc

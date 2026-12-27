@@ -120,16 +120,16 @@ def test_removed_field_of_a_lenient_block_starts_with_a_warning_naming_it(
         ("DAIMON_BILLING__SELFHOSTED__ADMISSION_CLOCK_SKEW_S", "5", "DAIMON_BILLING__SELFHOSTED"),
     ],
 )
-def test_removed_selfhosted_setting_warns_and_names_the_init_command(
+def test_removed_selfhosted_setting_warns_and_names_the_harness_address(
     variable: str, value: str, warned: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Self-hosted turns read each tenant's setup and catalog now, never these variables."""
+    """Self-hosted turns read the harness's address and its own model list, never these."""
     monkeypatch.setenv(variable, value)
     with capture_logs() as logs:
         load_settings(_env_file=None)
     (entry,) = [e for e in logs if e["event"] == "settings.removed_variable_ignored"]
     assert entry["variable"] == warned, logs
-    assert "daimon selfhosted init" in str(entry["hint"])
+    assert "DAIMON_SELFHOSTED__HARNESS_URL" in str(entry["hint"])
 
 
 # What the release with the history store accepted and this one does not read, each with the
