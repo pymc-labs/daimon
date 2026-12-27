@@ -12,10 +12,16 @@ from typing import Annotated, Literal, cast
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 MAX_FINDINGS = 25
+_UNSTORABLE = re.compile("[\\x00\\ud800-\\udfff]")
+
+
+def storable_text(value: str) -> str:
+    """Remove characters PostgreSQL JSON cannot keep unchanged."""
+    return _UNSTORABLE.sub("", value)
 
 
 def _text(value: object) -> str:
-    return value if isinstance(value, str) else "" if value is None else str(value)
+    return storable_text(value if isinstance(value, str) else "" if value is None else str(value))
 
 
 def _texts(value: object) -> list[str]:

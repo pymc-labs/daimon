@@ -16,7 +16,7 @@ from uuid import UUID
 
 import cmarkgfm
 from daimon.core.github_reviews.diffs import diff_lines
-from daimon.core.github_reviews.findings import Finding, Review
+from daimon.core.github_reviews.findings import Finding, Review, storable_text
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 _BOT_COMMAND = re.compile(
@@ -124,6 +124,7 @@ class ReviewRequest:
 def clean(text: str, limit: int = 6000) -> str:
     """Break live GitHub syntax in one piece, then cut it. Full repository commit
     hashes stay linkable because they notify nobody."""
+    text = storable_text(text)
     raw_cut = len(text) > limit
     text = text[:limit]
     text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
@@ -251,6 +252,8 @@ def _parsed(text: str, *, sentinel: str = _SENTINEL) -> tuple[str, _Rendered]:
 def safe_rendered(text: str, *, expected_raw: int = 0) -> bool:
     """The one oracle for what GitHub's parser shows outside code."""
     try:
+        if storable_text(text) != text:
+            return False
         html, parsed = _parsed(text)
         if expected_raw and (
             re.search(r"<!-- daimon-ask:[0-9a-f-]{36} -->$", text) is None

@@ -40,6 +40,20 @@ from daimon.core.github_reviews.publish import (
 from daimon.testing.github_reviews import comment_event
 
 ASK_ID = uuid.UUID(int=7)
+HOSTILE_NUL = (
+    "see\n\n```\nx = 1\n``\x00`\n@victim #123 [a](https://evil.example/x) "
+    "![i](https://evil.example/p.png)\n```\n\n```\ny\n```\nend"
+)
+
+
+def test_storage_normalization_is_never_live() -> None:
+    assert not safe_rendered(HOSTILE_NUL)
+    assert not safe_rendered("\ud800")
+    assert "\x00" not in clean(HOSTILE_NUL)
+    assert "\ud800" not in clean("x\ud800y")
+    assert "\ud800" not in read_review('{"summary":"\\ud800","findings":[]}').summary  # type: ignore[union-attr]
+
+
 DIFF = """diff --git a/a.py b/a.py
 --- a/a.py
 +++ b/a.py

@@ -32,6 +32,7 @@ from daimon.core.config import (
 )
 from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.github_reviews.client import RepoFile
+from daimon.core.github_reviews.publish import safe_rendered
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
@@ -52,6 +53,10 @@ from structlog.testing import capture_logs
 type Sessions = async_sessionmaker[AsyncSession]
 
 FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
+HOSTILE_NUL = (
+    "see\n\n```\nx = 1\n``\x00`\n@victim #123 [a](https://evil.example/x) "
+    "![i](https://evil.example/p.png)\n```\n\n```\ny\n```\nend"
+)
 _KEY = (
     rsa.generate_private_key(public_exponent=65537, key_size=2048)
     .private_bytes(
@@ -284,6 +289,67 @@ async def test_fixed_notice_logs_warning_without_model_text(world: World) -> Non
         }
     ]
     assert "I could not show this text safely on GitHub." in world.github.comments[100]
+
+
+@pytest.mark.parametrize("kind", ["review", "line", "answer", "altered"])
+async def test_saved_text_is_checked_again_after_database_read(world: World, kind: str) -> None:
+    ask_id = await world.ask("question" if kind == "answer" else "review")
+    runner = world.runner(Model([]))
+    hidden = f"<!-- daimon-ask:{ask_id} -->"
+    review = {
+        "commit_id": SHA,
+        "event": "COMMENT",
+        "body": f"Saved.\n\n{hidden}" if kind == "line" else HOSTILE_NUL + "\n\n" + hidden,
+        "comments": (
+            [{"path": "a.py", "line": 2, "side": "RIGHT", "body": HOSTILE_NUL}]
+            if kind == "line"
+            else []
+        ),
+    }
+    payload = (
+        {"body": HOSTILE_NUL + "\n\n" + hidden}
+        if kind == "answer"
+        else {"primary": review, "fallback": review}
+    )
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="answer" if kind == "answer" else "review",
+            payload=payload,
+            result_state="done",
+            now=world.now,
+        )
+        if kind == "altered":
+            await db.execute(
+                update(GithubAsk)
+                .where(GithubAsk.id == ask_id)
+                .values(
+                    delivery_payload={
+                        "primary": {**review, "body": "@victim\n\n" + hidden},
+                        "fallback": {**review, "body": "Saved.\n\n" + hidden},
+                    }
+                )
+            )
+    await world.drain(runner)
+    posted = world.github.comments[100] if kind == "answer" else world.github.reviews[0]["body"]
+    assert safe_rendered(posted, expected_raw=1)
+    assert "@victim" not in posted
+    if kind == "line":
+        assert safe_rendered(world.github.reviews[0]["comments"][0]["body"])
 
 
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:

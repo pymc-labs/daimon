@@ -273,6 +273,33 @@ class ReviewRunner:
             logger = log.warning if step in ("c", "d") else log.info
             logger("github_reviews.post_text", ask_id=str(saved.id), step=step)
 
+        def checked_body(body: str, *, raw: int, hidden: bool) -> str:
+            if publish.safe_rendered(body, expected_raw=raw):
+                return body
+            log.warning("github_reviews.saved_text_unsafe", ask_id=str(saved.id))
+            return publish.finish_text("", "\n\n" + mark if hidden else "", fixed_only=True)
+
+        def checked_review(value: dict[str, object]) -> dict[str, object]:
+            body = value.get("body")
+            comments = value.get("comments")
+            if not isinstance(body, str) or not isinstance(comments, list):
+                raise ValueError("bad saved review text")
+            expected = payload.get("expected_raw", 1)
+            if not isinstance(expected, int):
+                raise ValueError("bad saved review allowance")
+            safe_comments: list[dict[str, object]] = []
+            for item in comments:
+                if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                    raise ValueError("bad saved line comment")
+                safe_comments.append(
+                    {**item, "body": checked_body(item["body"], raw=0, hidden=False)}
+                )
+            return {
+                **value,
+                "body": checked_body(body, raw=expected, hidden=True),
+                "comments": safe_comments,
+            }
+
         if saved.delivery_kind == "review":
             primary, fallback = payload["primary"], payload["fallback"]
             if not isinstance(primary, dict) or not isinstance(fallback, dict):
@@ -288,13 +315,15 @@ class ReviewRunner:
             try:
                 post_step(primary_step)
                 return await client.post_review(
-                    saved.pr_number, cast(dict[str, object], primary), mark=mark
+                    saved.pr_number, checked_review(cast(dict[str, object], primary)), mark=mark
                 )
             except LineRefused:
                 try:
                     post_step(fallback_step)
                     return await client.post_review(
-                        saved.pr_number, cast(dict[str, object], fallback), mark=mark
+                        saved.pr_number,
+                        checked_review(cast(dict[str, object], fallback)),
+                        mark=mark,
                     )
                 except httpx.HTTPStatusError as error:
                     if error.response.status_code != 422:
@@ -302,7 +331,7 @@ class ReviewRunner:
             except httpx.HTTPStatusError as error:
                 if error.response.status_code != 422:
                     raise
-            unanchored = dict(cast(dict[str, object], fallback))
+            unanchored = checked_review(cast(dict[str, object], fallback))
             unanchored.pop("commit_id", None)
             post_step(fallback_step)
             return await client.post_review(saved.pr_number, unanchored, mark=mark)
@@ -310,6 +339,7 @@ class ReviewRunner:
             body = payload["body"]
             if not isinstance(body, str):
                 raise ValueError("bad saved answer")
+            body = checked_body(body, raw=1, hidden=True)
             post_step(str(payload.get("safety_step", "a")))
             if saved.reply_to is not None:
                 url = await client.reply(saved.pr_number, saved.reply_to, body, mark=mark)
@@ -326,6 +356,11 @@ class ReviewRunner:
             counts: dict[str, int] = {}
             text = publish.finish_text(
                 body, "" if saved.status_comment_id is not None else "\n\n" + mark, counts=counts
+            )
+            text = checked_body(
+                text,
+                raw=0 if saved.status_comment_id is not None else 1,
+                hidden=saved.status_comment_id is None,
             )
             post_step(_safety_step(counts))
             if saved.status_comment_id is not None:
@@ -859,6 +894,7 @@ class ReviewRunner:
             payload={
                 "primary": request.payload(counts=primary_counts),
                 "fallback": flat.payload(counts=fallback_counts),
+                "expected_raw": request.expected_raw,
                 "safety_steps": {
                     "primary": _safety_step(primary_counts),
                     "fallback": _safety_step(fallback_counts),

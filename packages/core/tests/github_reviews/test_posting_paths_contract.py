@@ -93,38 +93,38 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
             "runner.py",
             "_post_saved",
             "post_review",
-            "cast(dict[str, object], primary)",
-        ): "ReviewRequest.payload finishes the main review and line comments.",
+            "checked_review(cast(dict[str, object], primary))",
+        ): "The saved review and line comments are rendered again after database read.",
         (
             "runner.py",
             "_post_saved",
             "post_review",
-            "cast(dict[str, object], fallback)",
-        ): "ReviewRequest.payload finishes the review without line comments.",
+            "checked_review(cast(dict[str, object], fallback))",
+        ): "The saved fallback review is rendered again after database read.",
         (
             "runner.py",
             "_post_saved",
             "post_review",
             "unanchored",
-        ): "This copies the finished fallback and removes only its commit anchor.",
+        ): "This copies the checked fallback and removes only its commit anchor.",
         (
             "runner.py",
             "_post_saved",
             "reply",
             "body",
-        ): "build_answer finishes the saved line-thread reply.",
+        ): "checked_body verifies the saved line-thread reply after database read.",
         (
             "runner.py",
             "_post_saved",
             "edit_comment",
             "body",
-        ): "build_answer finishes the saved answer before status edit.",
+        ): "checked_body verifies the saved answer before status edit.",
         (
             "runner.py",
             "_post_saved",
             "answer",
             "body",
-        ): "build_answer finishes the saved answer before posting.",
+        ): "checked_body verifies the saved answer before posting.",
         (
             "runner.py",
             "_post_saved",
@@ -176,6 +176,7 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
     assert {"request.payload", "flat.payload"} <= _called_in("runner.py", "_review")
     assert "publish.build_answer" in _called_in("runner.py", "_answer")
     assert "publish.finish_text" in _called_in("runner.py", "_post_saved")
+    assert "publish.safe_rendered" in _called_in("runner.py", "_post_saved")
     assert "finish_text" in _called_in("publish.py", "payload")
     assert "finish_text" in _called_in("publish.py", "build_answer")
 
