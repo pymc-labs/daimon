@@ -340,7 +340,13 @@ async def test_cancelled_error_from_on_render_is_not_swallowed() -> None:
     ]
     lc = _RaisingRenderLifecycle(fail_count=1, exc_factory=asyncio.CancelledError)
 
-    state = await run_turn_on_leg(fa, lifecycle=lc, render_interval_s=0.005, now=_now)
+    with stopped_clock() as clock:
+        turn = asyncio.create_task(
+            run_turn_on_leg(fa, lifecycle=lc, render_interval_s=0.005, now=_now)
+        )
+        await clock.advance(0.005)
+        await clock.advance(0.1)
+        state = await clock.finish(turn)
 
     assert state.error is None, "the turn must still complete despite the render task dying"
     assert lc.render_calls == 2, (
