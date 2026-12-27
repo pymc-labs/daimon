@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from packages.core.tests.conftest import wait_for_origin_lock
+from packages.core.tests.conftest import wait_for_origin_lock, wait_for_pg_blocker
 
 
 async def test_origin_lock_waits_for_a_late_blocked_backend(
@@ -33,8 +34,34 @@ async def test_origin_lock_waits_for_a_late_blocked_backend(
         timer = asyncio.get_running_loop().call_later(2.2, start.set)
         try:
             await wait_for_origin_lock(sessions, blocker=holder_pid, waiter=blocked_pid)
+            assert start.is_set()
+            assert not worker.done()
+            async with sessions() as observer:
+                assert (
+                    await observer.scalar(
+                        text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
+                        {"blocker": holder_pid, "waiter": blocked_pid},
+                    )
+                    is True
+                )
         finally:
             timer.cancel()
             start.set()
             await holder.rollback()
             await worker
+
+
+async def test_pg_blocker_rejects_a_worker_that_ended_before_waiting(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    loop = asyncio.get_running_loop()
+    finished = loop.create_future()
+    finished.set_result("done")
+    with pytest.raises(AssertionError, match="worker ended without waiting: 'done'"):
+        await wait_for_pg_blocker(sessions, blocker=1, work=finished, boundary="finished work")
+
+    cancelled = loop.create_future()
+    cancelled.cancel()
+    with pytest.raises(AssertionError, match="worker was cancelled"):
+        await wait_for_pg_blocker(sessions, blocker=1, work=cancelled, boundary="cancelled work")

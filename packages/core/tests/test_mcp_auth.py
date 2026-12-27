@@ -1517,7 +1517,7 @@ async def test_confirm_door_token_in_shares_the_lock_until_the_caller_finishes(
     from daimon.core.stores.mcp_tokens import revoke_mcp_token
     from sqlalchemy import text
 
-    from .conftest import wait_for_origin_lock
+    from .conftest import wait_for_origin_lock, wait_for_pg_blocker
 
     sessions, settings, facts = issued_receiver
     confirm = mcp_auth.confirm_door_token_in
@@ -1542,11 +1542,18 @@ async def test_confirm_door_token_in_shares_the_lock_until_the_caller_finishes(
             revoker = tasks.create_task(revoke_mcp_token(writer, jti=facts.jti, now=_REGISTRY_LIVE))
             try:
                 try:
-                    await wait_for_origin_lock(sessions, blocker=first_pid, waiter=writer_pid)
-                except TimeoutError:
-                    assert not revoker.done(), (
-                        "the revoker completed while both readers held their transactions"
+                    await wait_for_pg_blocker(
+                        sessions,
+                        blocker=first_pid,
+                        waiter=writer_pid,
+                        work=revoker,
+                        boundary="revoker waiting for the first reader's lock",
                     )
+                except AssertionError:
+                    if revoker.done() and not revoker.cancelled():
+                        pytest.fail(
+                            "the revoker completed while both readers held their transactions"
+                        )
                     raise
                 await first.rollback()
                 await wait_for_origin_lock(sessions, blocker=second_pid, waiter=writer_pid)
