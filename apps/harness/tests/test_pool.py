@@ -7,6 +7,7 @@ Each started "container" is the real harness app served on the conversation's Un
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -655,6 +656,32 @@ async def test_the_pass_through_adds_the_key_in_the_providers_style(
     assert set(sent.headers) - plumbing == expected, "the fixed list, plus the provider's own"
     assert sent.headers[auth[0]] == auth[1]
     assert setup.token(KEY, "pool") not in str(sent.headers)
+
+
+async def test_the_pass_through_keeps_a_conversation_on_one_host_by_its_own_hash(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    (root / "providers.toml").write_text(
+        PROVIDERS + '[[provider]]\nid = "gw"\napi = "chat_completions"\n'
+        'base_url = "http://upstream.test/v1"\nkey_env = "LOCAL_KEY"\nhost_choice = true\n'
+        '[[provider.model]]\nid = "m"\n'
+    )
+    async with running(root) as setup:
+        await name_model(setup, "gw/m")
+        await name_model(setup, "local/tiny", 2)
+        route = "upstream.test/v1/chat/completions"
+        for n, provider, model in ((1, "gw", "m"), (2, "local", "tiny")):
+            own = {
+                "Authorization": f"Bearer {setup.token(key(n), 'pool')}",
+                "x-session-id": "chosen-by-the-sandbox",
+            }
+            await setup.conversations.post(
+                f"/p/{key(n)}/{provider}/{route}", json={"model": model}, headers=own
+            )
+        gateway, plain = setup.upstream.seen
+        assert gateway.headers["x-session-id"] == hashlib.sha256(key(1).encode()).hexdigest()
+        assert "x-session-id" not in plain.headers, "sent only where the provider picks hosts"
 
 
 async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secrets(
@@ -1408,6 +1435,23 @@ async def test_new_conversations_take_the_spare_for_good(root: Path) -> None:
         await successor.adopt()
         assert successor.home(key(2), claim=True) == spare
         assert successor.home(KEY, claim=True) == KEY
+
+
+async def test_a_failed_write_of_the_spare_record_leaves_no_half_record(root: Path) -> None:
+    async with running(root, spare=1) as setup:
+        await setup.pool.refill()
+        (spare,) = setup.pool.spares
+        first, second = setup.pool.config.homes
+        shutil.rmtree(second)
+        second.write_text("not a directory")
+        with pytest.raises(OSError):
+            setup.pool.home(key(2), claim=True)
+        assert not (first / key(2)).exists() and key(2) not in setup.pool.homes
+        assert setup.pool.spares == {spare}, "nobody holds it, so it stays on offer"
+        second.unlink()
+        second.mkdir()
+        assert setup.pool.home(key(3), claim=True) == spare
+        assert setup.pool.home(key(2), claim=True) == key(2), "the earlier failure took nothing"
 
 
 async def test_a_spare_gives_way_and_leaves_nothing(root: Path) -> None:
