@@ -42,6 +42,7 @@ _TOOLS = {
     "share_connection",
     "review_connection",
     "decide_connection_request",
+    "pick_message_admins",
     "share_agent",
 }
 

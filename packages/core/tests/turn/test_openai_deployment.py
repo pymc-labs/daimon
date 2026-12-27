@@ -250,6 +250,13 @@ async def test_plan_is_scoped_and_credential_access_is_deferred(
     assert not runtime.authorization(SCOPE, "agent", "another-agent")
     foreign = SCOPE.model_copy(update={"account_id": "foreign"})
     assert not runtime.authorization(foreign, "session", "native-openai-session")
+    # Input files the host uploads (a keys file, files carried from an earlier agent), not
+    # the files a session published.
+    assert runtime.authorization(SCOPE, "artifact", None)
+    assert runtime.authorization(SCOPE, "artifact", "file:uploaded")
+    assert not runtime.authorization(SCOPE, "artifact", "session:published")
+    assert not runtime.authorization(foreign, "artifact", None)
+    assert not runtime.authorization(foreign, "artifact", "file:uploaded")
     with pytest.raises(ScopeViolation):
         runtime.transport_factory(REVISION, foreign)
     with pytest.raises(ScopeViolation):

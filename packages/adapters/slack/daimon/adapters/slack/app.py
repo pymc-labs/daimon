@@ -3985,6 +3985,14 @@ class SlackApp:
                         ),
                     ),
                 )
+        except TURN_ERRORS as exc:
+            # The dispatcher settles the row; the card this turn posted is ours to end.
+            if not lifecycle_holder[0].ended:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await lifecycle_holder[0].end_unstarted(
+                        stopped=False, text=render_error(exc, request_id=bound_request_id())
+                    )
+            raise
         finally:
             final_lifecycle = lifecycle_holder[0]
             if final_lifecycle.status_ts is not None:

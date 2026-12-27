@@ -49,6 +49,8 @@ from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.agent_rename import AgentRenameRefused
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
+from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -61,8 +63,10 @@ from daimon.core.stores.connections import create_connection
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_stub_anthropic, list_response
 from rich.console import Console
 from sqlalchemy import event, text
@@ -1177,6 +1181,36 @@ async def test_agents_archive_calls_sdk_archive(
     assert len(archive_paths) == 1, f"expected 1 archive call, got {len(archive_paths)}"
     assert archive_paths[0].endswith("/ag_doomed/archive"), (
         f"archive must use MA agent id in URL, got {archive_paths[0]!r}"
+    )
+
+
+async def test_agents_archive_archives_an_agent_daimon_stores_itself(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The operator needs no account of their own to archive a Daimon-owned record."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+    store = SelfHostedAgents(db_session_factory)
+    scope = owned_scope(tenant.id, None)
+    made = await store.create(
+        scope,
+        AgentSpec(
+            name="doomed",
+            model=ModelRef(provider="selfhosted", id="z-ai/glm-5.2"),
+            metadata=build_metadata(tenant_id=tenant.id, name="doomed"),
+        ),
+        key="doomed",
+    )
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    rt = build_cli_runtime(db_session_factory, settings=_FakeSettings())
+    rt.anthropic.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+
+    await agents_archive(rt=rt, console=console, name="doomed", yes=True)
+
+    after = await store.retrieve(scope, made.ref)
+    assert after.archived_at is not None, "the record is archived"
+    assert "archived agent 'doomed'" in cast(StringIO, console.file).getvalue(), (
+        "the command confirms the archive"
     )
 
 

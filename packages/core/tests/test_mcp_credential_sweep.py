@@ -36,6 +36,7 @@ from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.shared_helpers import cred_wire as _cred_wire
+from mux.testing.drivers.anthropic.ma import list_response
 
 # asyncio_mode = "auto" in pyproject.toml — no pytestmark needed; async tests run automatically.
 
@@ -509,7 +510,7 @@ async def test_sweep_never_recreates_an_unbound_or_malformed_vault(db_session_fa
     def handler(req):
         requests.append((req.method, req.url.path))
         if req.method == "GET" and req.url.path == "/v1/sessions":
-            return httpx.Response(200, json={"data": [], "next_page": None})
+            return list_response([])
         if req.method == "POST" and req.url.path == "/v1/vaults/vlt_retired/archive":
             return httpx.Response(
                 200,
@@ -614,13 +615,7 @@ async def test_retired_vault_is_not_archived_while_any_live_session_mounts_it(
                 id="sess_old", vault_ids=["vlt_old"] if mounted else [], archived_at=None
             )
             archived = ma_session(id="sess_archived", vault_ids=["vlt_old"], archived_at=_NOW)
-            return httpx.Response(
-                200,
-                json={
-                    "data": [live.model_dump(mode="json"), archived.model_dump(mode="json")],
-                    "next_page": None,
-                },
-            )
+            return list_response([live.model_dump(mode="json"), archived.model_dump(mode="json")])
         assert req.method == "POST" and req.url.path == "/v1/vaults/vlt_old/archive"
         archives.append(req.url.path)
         return httpx.Response(
@@ -655,9 +650,7 @@ async def test_the_session_list_is_read_once_for_all_retired_vaults(db_session_f
         if req.method == "GET" and req.url.path == "/v1/sessions":
             session_reads.append(str(req.url))
             live = ma_session(id="sess_live", vault_ids=["vlt_a"])
-            return httpx.Response(
-                200, json={"data": [live.model_dump(mode="json")], "next_page": None}
-            )
+            return list_response([live.model_dump(mode="json")])
         assert req.method == "POST" and req.url.path.endswith("/archive")
         archives.append(req.url.path)
         vault_id = req.url.path.split("/")[3]

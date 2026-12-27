@@ -44,7 +44,13 @@ from daimon_harness.pool import (
 from daimon_harness.pool_keys import derive, load_secret
 from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits, PoolRuntimeError
 from daimon_harness.providers import ProviderRegistry, load_registry
-from daimon_harness.relay import MAX_BODY_BYTES, USAGE_UNKNOWN, VIDEO_BODY_BYTES, provider_auth
+from daimon_harness.relay import (
+    MAX_BODY_BYTES,
+    USAGE_UNKNOWN,
+    VIDEO_BODY_BYTES,
+    lookups,
+    provider_auth,
+)
 from daimon_harness.service import capabilities, create_app
 from fastapi import HTTPException
 from mux.drivers.selfhosted.transport import sandbox_id
@@ -1139,6 +1145,33 @@ async def test_a_persons_start_takes_the_slot_of_a_read_nobody_waits_for(
         assert setup.pool.conversations[key(9)].in_flight == 0
         for n in (*busy, slots):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+@pytest.mark.parametrize("path", [events(2), background(2)])
+async def test_a_container_that_only_asks_what_a_request_cost_makes_room_for_a_reply(
+    root: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Two slots: a read of late usage left one container, still asking the gateway; the other
+    is mid-reply when a third conversation's message comes."""
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=2) as setup:
+        await name_model(setup, "gpt-6-luna", 2)  # a turn moments ago, so not overdue
+        await until_state(setup, key(2), "idle")
+        await setup.pool.remove(key(2))
+        assert (await setup.client.get(path)).status_code == 200
+        lookups["cut"] = asking = asyncio.create_task(asyncio.Event().wait())
+        for n in (1, 3):
+            body = turn_for(n, "wait")
+            reply = await setup.client.post(
+                f"/v0/turns?session_id=session-{n}", json=body, headers=JSON
+            )
+            assert reply.status_code == 202, reply.text
+            await until_state(setup, key(n), "busy")
+        assert set(setup.runtime.containers) == {key(1), key(3)}
+        assert asking.cancelled(), "its next start asks again"
+        for n in (1, 3):
+            await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+    lookups.pop("cut", None)
 
 
 async def test_a_container_being_started_takes_one_slot(

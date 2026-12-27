@@ -13,7 +13,13 @@ from typing import Any, Literal, cast
 
 from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.routines import hides_moved_output
-from daimon.core.stores import identity, platform_names, web_people, workflow_triggers
+from daimon.core.stores import (
+    identity,
+    message_choices,
+    platform_names,
+    web_people,
+    workflow_triggers,
+)
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflows as workflows_store
@@ -231,6 +237,14 @@ def person(people: Mapping[uuid.UUID, Person], account_id: uuid.UUID | None) -> 
     if account_id is None:
         return Person(id="", name=GONE_PERSON)
     return people.get(account_id) or Person(id=str(account_id), name=GONE_PERSON)
+
+
+async def names_of(
+    session: AsyncSession, tenant_id: uuid.UUID, account_ids: Sequence[uuid.UUID | None]
+) -> list[str]:
+    """Each person's name, in order."""
+    people = await people_of(session, tenant_id, account_ids)
+    return [person(people, a).name for a in account_ids]
 
 
 def status_of(workflow: WorkflowRow, *, unreviewed: bool = False) -> Status:
@@ -456,11 +470,17 @@ async def told_where(
     request: publish_requests.PublishRequestRow,
 ) -> str:
     """Where the requester sees the answer: a chat requester on their card, anyone else by
-    private message where one reaches them, else on the workflow."""
+    private message where one reaches them and they have not turned answers off, else on the
+    workflow."""
     if request.origin:
         return TOLD_IN_CHAT
-    dm = await requester_dm(session, policies, request.tenant_id, request.requested_by_account_id)
-    return TOLD_LATER if dm is None else TOLD_BY_DM
+    who = request.requested_by_account_id
+    dm = await requester_dm(session, policies, request.tenant_id, who)
+    if dm is None or (
+        who is not None and await message_choices.is_off(session, account_id=who, kind="answers")
+    ):
+        return TOLD_LATER
+    return TOLD_BY_DM
 
 
 async def workflow_view(

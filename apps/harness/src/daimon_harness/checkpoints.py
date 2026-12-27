@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -25,12 +26,18 @@ from mux.drivers.selfhosted.wire import Event, TurnRequest
 from pydantic import BaseModel, ConfigDict, Field
 
 from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_work
+from .errors import HarnessError
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
 from .journal import MAX_CURSOR, Journal, identifier, request_body
 
+logger = logging.getLogger("daimon_harness.checkpoints")
+
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
+# Raise it when the archive's files change; a manifest without one is from before it had any.
+LAYOUT = 1
+UNREADABLE = ".unreadable"
 
 
 @dataclass
@@ -231,11 +238,58 @@ class WriteAhead(BaseModel):
     inventory: list[Event]
 
 
+def inventory_key(event: Event) -> tuple[str, ...]:
+    """What an inventory holds once. An estimate and the outcome that settles it are two
+    (`Journal.late_usage`)."""
+    if event.type == "turn_ended":
+        return ("turn_ended",)
+    request_id = event.data.get("request_id")
+    if not isinstance(request_id, str):
+        raise ValueError("write-ahead inventory has no request id")
+    if event.type == "usage":
+        awaiting = event.data.get("estimated") is True and bool(event.data.get("generation_id"))
+        return ("estimate" if awaiting else "usage", request_id)
+    if event.type == "model_request_started":
+        return (event.type, request_id)
+    if event.type == "error" and event.data.get("kind") == "usage_unavailable":
+        return ("unknown", request_id)
+    raise ValueError("invalid write-ahead inventory")
+
+
+def inventory_events(journal: Journal, session_id: str, turn_id: str) -> list[Event]:
+    """The turn's inventory, withheld events included."""
+    rows = journal.connection(session_id).execute(
+        "SELECT body FROM events WHERE turn_id=? AND type IN "
+        "('model_request_started', 'usage', 'error', 'turn_ended') ORDER BY seq",
+        (turn_id,),
+    )
+    events = [Event.model_validate_json(row[0]) for row in rows]
+    return [e for e in events if e.type != "error" or e.data.get("kind") == "usage_unavailable"]
+
+
+def drop_superseded_usage(journal: Journal, record: WriteAhead) -> None:
+    """Drop a withheld (so never served) local usage when the remote record already has that
+    request's cost under another sequence: it was asked for twice around a lost sandbox."""
+    db = journal.connection(record.request.session_id)
+    turn_id = record.request.turn_id
+    withheld = db.execute("SELECT seq FROM pending_inventory WHERE turn_id=?", (turn_id,))
+    if (row := withheld.fetchone()) is None:
+        return
+    remote = {event.seq for event in record.inventory}
+    held = {inventory_key(event) for event in record.inventory if event.type == "usage"}
+    with db:
+        for event in inventory_events(journal, record.request.session_id, turn_id):
+            if event.type != "usage" or event.seq < row[0] or event.seq in remote:
+                continue
+            if held & {inventory_key(event), ("usage", str(event.data["request_id"]))}:
+                db.execute("DELETE FROM events WHERE seq=?", (event.seq,))
+
+
 def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
-    """Union immutable inventory; a measured outcome always dominates unknown."""
+    """Union immutable inventory; a billed outcome always dominates unknown."""
     if remote.request != local.request or remote.digest != local.digest:
         raise ValueError("write-ahead claim changed")
-    inventory: dict[tuple[str, str], Event] = {}
+    inventory: dict[tuple[str, ...], Event] = {}
     for event in [*remote.inventory, *local.inventory]:
         if (
             event.session_id != local.request.session_id
@@ -243,28 +297,11 @@ def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
             or event.seq > max(remote.high_water, local.high_water)
         ):
             raise ValueError("foreign write-ahead inventory")
-        if event.type == "turn_ended":
-            key = ("turn_ended", "")
-        else:
-            request_id = event.data.get("request_id")
-            if not isinstance(request_id, str):
-                raise ValueError("write-ahead inventory has no request id")
-            if event.type == "model_request_started":
-                key = ("model_request_started", request_id)
-            elif event.type == "usage" or (
-                event.type == "error" and event.data.get("kind") == "usage_unavailable"
-            ):
-                key = ("outcome", request_id)
-            else:
-                raise ValueError("invalid write-ahead inventory")
-        previous = inventory.get(key)
-        if previous is not None and previous != event:
-            if key[0] == "outcome" and previous.type != event.type:
-                if previous.type == "usage":
-                    continue
-            else:
-                raise ValueError("write-ahead changed an immutable event")
-        inventory[key] = event
+        if inventory.setdefault(inventory_key(event), event) != event:
+            raise ValueError("write-ahead changed an immutable event")
+    billed = {key[1] for key in inventory if key[0] in {"estimate", "usage"}}
+    for request_id in billed:
+        inventory.pop(("unknown", request_id), None)
     events = sorted(inventory.values(), key=lambda event: event.seq)
     if len({event.seq for event in events}) != len(events):
         raise ValueError("write-ahead reused an event sequence")
@@ -337,6 +374,43 @@ def place_work(incoming: Path, sandbox: Path, user: int | None) -> None:
     sync_directory(sandbox.parent)
 
 
+def leave_notice(root: Path, session_id: str) -> None:
+    """Have the session's next turn say that messages and files may be lost."""
+    with (root / "checkpoint.notice").open("w") as output:
+        output.write(session_id)
+        output.flush()
+        os.fsync(output.fileno())
+    sync_directory(root)
+
+
+def told(journal: Journal, session_id: str) -> bool:
+    return any(event.type == "checkpoint_warning" for event in journal.events(session_id))
+
+
+def newer_version() -> HarnessError:
+    return HarnessError("checkpoint_newer", "A newer harness version saved this conversation")
+
+
+class UnreadableCheckpoint(ValueError):
+    """A checkpoint read in full whose content is unusable: no later read mends it."""
+
+    def __init__(self, name: str, reason: str) -> None:
+        super().__init__(reason)
+        self.name = name
+
+
+@contextmanager
+def content_of(name: str) -> Iterator[None]:
+    """Only the content's own faults: a full disk or a failing store passes through, to be
+    tried again."""
+    try:
+        yield
+    except sqlite3.OperationalError:
+        raise
+    except (ValueError, tarfile.TarError, zstandard.ZstdError, sqlite3.DatabaseError) as exc:
+        raise UnreadableCheckpoint(name, f"{type(exc).__name__}: {exc}") from exc
+
+
 class Checkpoints:
     def __init__(self, store: CheckpointStore, *, keep: int = 3) -> None:
         if not 1 <= keep <= 100:
@@ -390,15 +464,6 @@ class Checkpoints:
                 "tool_policy": {},
             }
         )
-        inventory = [
-            event
-            for event in journal.events(request.session_id, include_pending=True)
-            if event.turn_id == request.turn_id
-            and (
-                event.type in {"model_request_started", "usage", "turn_ended"}
-                or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-            )
-        ]
         recovered = journal.db.execute(
             "SELECT digest FROM recovery_digests WHERE turn_id=?", (request.turn_id,)
         ).fetchone()
@@ -407,7 +472,7 @@ class Checkpoints:
                 request=minimal,
                 digest=recovered[0] if recovered else hashlib.sha256(body.encode()).hexdigest(),
                 high_water=journal.latest_seq(request.session_id),
-                inventory=inventory,
+                inventory=inventory_events(journal, request.session_id, request.turn_id),
             )
             .model_dump_json()
             .encode()
@@ -469,12 +534,23 @@ class Checkpoints:
         # No checkpoint yet: a journal that still has the conversation was never lost, so its
         # parked turn waits on. An unfinished restore still counts as lost.
         intact = not cursor_file.exists() and bool(journal.turns(session_id))
-        if (
-            (records or remote_seq or after_seq)
-            and not intact
-            and not self.names(session_id)
-            and not pending.exists()
-        ):
+        while True:
+            fence = (
+                bool(records or remote_seq or after_seq)
+                and not intact
+                and not self.names(session_id)
+                and not pending.exists()
+            )
+            try:
+                if not fence:
+                    journal = self.restore_checkpoint(journal, session_id, after_seq, remote_seq)
+                break
+            except UnreadableCheckpoint as exc:
+                # It stays unreadable at every start, so go on from the one before it, or from
+                # none. The write-ahead records still name every turn and cost since.
+                logger.warning("checkpoint_unreadable name=%s reason=%s", exc.name, exc)
+                self.set_aside(session_id, exc.name)
+        if fence:
             cursor_file = journal.root / "restore.cursor"
             stage = cursor_file.with_suffix(".next")
             with stage.open("w") as output_file:
@@ -492,31 +568,35 @@ class Checkpoints:
             stage.replace(cursor_file)
             sync_directory(journal.root)
             self.restored_seq = 0
-        else:
-            journal = self.restore_checkpoint(journal, session_id, after_seq, remote_seq)
+        # The copy says what was lost, so a start that failed since, or a lost disk, cannot hide
+        # it. The turn that tells it is numbered above it.
+        damaged = self.names(session_id, UNREADABLE)
+        if damaged and damaged[-1][0] > journal.latest_seq(session_id):
+            leave_notice(journal.root, session_id)
         Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
         for record in sorted(records, key=lambda value: value.high_water):
             request = record.request
             existing = journal.find(request.turn_id)
-            if existing is not None and journal.ended(request.turn_id):
+            ended = next((e.seq for e in record.inventory if e.type == "turn_ended"), None)
+            late = ended is not None and any(
+                event.type == "usage" and event.seq > ended for event in record.inventory
+            )
+            # Only usage reported after its turn ended can be missing from an ended turn.
+            if existing is not None and journal.ended(request.turn_id) and not late:
                 continue
             if existing is None:
                 journal.remember_recovery(request, record.digest)
             Journal.record_cursor_db(journal.connection(session_id), after_seq, remote_seq)
+            drop_superseded_usage(journal, record)
             known = {
-                (event.type, event.data.get("request_id"))
-                for event in journal.events(session_id, include_pending=True)
-                if event.turn_id == request.turn_id
-                and (
-                    event.type in {"model_request_started", "usage", "turn_ended"}
-                    or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-                )
+                inventory_key(event)
+                for event in inventory_events(journal, session_id, request.turn_id)
             }
             for event in record.inventory:
                 if (
                     event.type in {"model_request_started", "usage", "turn_ended"}
                     or (event.type == "error" and event.data.get("kind") == "usage_unavailable")
-                ) and (event.type, event.data.get("request_id")) not in known:
+                ) and inventory_key(event) not in known:
                     # Import an existing event, never allocate a new identity or
                     # sequence for WAL replay (acknowledged or not).
                     db = journal.connection(session_id)
@@ -531,7 +611,7 @@ class Checkpoints:
                             "VALUES (?, ?, ?, ?)",
                             (event.seq, event.model_dump_json(), event.turn_id, event.type),
                         )
-                    known.add((event.type, event.data.get("request_id")))
+                    known.add(inventory_key(event))
             if any(event.type == "turn_ended" for event in record.inventory):
                 with journal.db:
                     journal.db.execute(
@@ -539,13 +619,23 @@ class Checkpoints:
                     )
         return journal
 
-    def names(self, session_id: str) -> list[tuple[int, str]]:
+    def set_aside(self, session_id: str, name: str) -> None:
+        """Keep the newest unreadable checkpoint's bytes under a name no restore looks at."""
+        with tempfile.TemporaryFile() as content:
+            self.store.download(name, content)
+            content.seek(0)
+            self.store.upload(name + UNREADABLE, content)
+        for _, copy in self.names(session_id, UNREADABLE)[:-1]:
+            self.store.delete(copy)
+        self.store.delete(name)
+
+    def names(self, session_id: str, kind: str = "") -> list[tuple[int, str]]:
         prefix = f"sessions/{sandbox_id(identifier(session_id))}/"
         result: list[tuple[int, str]] = []
         for name in self.store.list(prefix):
             suffix = name.removeprefix(prefix)
-            if name.startswith(prefix) and suffix.endswith(".tar.zst"):
-                seq = suffix.removesuffix(".tar.zst")
+            if name.startswith(prefix) and suffix.endswith(".tar.zst" + kind):
+                seq = suffix.removesuffix(".tar.zst" + kind)
                 if seq.isascii() and seq.isdigit():
                     result.append((int(seq), name))
         return sorted(result)
@@ -604,6 +694,7 @@ class Checkpoints:
             if total > MAX_ARCHIVE_BYTES - 1024 * 1024:
                 raise ValueError("checkpoint exceeds archive size limit")
             manifest = {
+                "layout": LAYOUT,
                 "session_id": session_id,
                 "seq": seq,
                 "sha256": digests,
@@ -685,68 +776,79 @@ class Checkpoints:
             archive = stage / "checkpoint.tar.zst"
             with archive.open("wb") as target:
                 self.store.download(name, target)
-            expected = {"manifest.json", "turns.sqlite3", "journal.sqlite3", "work.tar"}
-            seen: set[str] = set()
-            size = 0
-            with (
-                archive.open("rb") as source,
-                zstandard.ZstdDecompressor().stream_reader(source) as decoded,
-                tarfile.open(
-                    fileobj=cast(BinaryIO, LimitedReader(decoded, MAX_ARCHIVE_BYTES)), mode="r|"
-                ) as tar,
-            ):
-                for member in tar:
-                    size += member.size
-                    if (
-                        member.name not in expected
-                        or member.name in seen
-                        or not member.isfile()
-                        or member.size < 0
-                        or size > MAX_ARCHIVE_BYTES
-                        or (member.name == "manifest.json" and member.size > MAX_MANIFEST_BYTES)
-                    ):
-                        raise ValueError("invalid checkpoint archive")
-                    seen.add(member.name)
-                    content = tar.extractfile(member)
-                    if content is None:
-                        raise ValueError("missing checkpoint file")
-                    with (stage / member.name).open("xb") as output:
-                        shutil.copyfileobj(content, output, length=1024 * 1024)
-            if seen != expected:
-                raise ValueError("incomplete checkpoint archive")
-            manifest = json.loads((stage / "manifest.json").read_bytes())
-            if manifest.get("session_id") != session_id or manifest.get("seq") != seq:
-                raise ValueError("checkpoint session or sequence mismatch")
-            for filename in expected - {"manifest.json"}:
-                with (stage / filename).open("rb") as source:
-                    digest = hashlib.file_digest(source, "sha256").hexdigest()
-                if manifest.get("sha256", {}).get(filename) != digest:
-                    raise ValueError("checkpoint digest mismatch")
-            with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
-                sessions = {
-                    row[0]
-                    for row in db.execute(
-                        "SELECT session_id FROM turns UNION SELECT session_id FROM session_binding "
-                        "UNION SELECT session_id FROM sandboxes"
-                    )
-                }
-                if sessions != {session_id} or db.execute("PRAGMA integrity_check").fetchone() != (
-                    "ok",
+            with content_of(name):
+                expected = {"manifest.json", "turns.sqlite3", "journal.sqlite3", "work.tar"}
+                seen: set[str] = set()
+                size = 0
+                with (
+                    archive.open("rb") as source,
+                    zstandard.ZstdDecompressor().stream_reader(source) as decoded,
+                    tarfile.open(
+                        fileobj=cast(BinaryIO, LimitedReader(decoded, MAX_ARCHIVE_BYTES)), mode="r|"
+                    ) as tar,
                 ):
-                    raise ValueError("checkpoint contains invalid session state")
+                    for member in tar:
+                        size += member.size
+                        if member.name not in expected:
+                            raise newer_version()
+                        if (
+                            member.name in seen
+                            or not member.isfile()
+                            or member.size < 0
+                            or size > MAX_ARCHIVE_BYTES
+                            or (member.name == "manifest.json" and member.size > MAX_MANIFEST_BYTES)
+                        ):
+                            raise ValueError("invalid checkpoint archive")
+                        seen.add(member.name)
+                        content = tar.extractfile(member)
+                        if content is None:
+                            raise ValueError("missing checkpoint file")
+                        with (stage / member.name).open("xb") as output:
+                            shutil.copyfileobj(content, output, length=1024 * 1024)
+                if "manifest.json" not in seen:
+                    raise ValueError("checkpoint has no manifest")
+                manifest = json.loads((stage / "manifest.json").read_bytes())
+                if manifest.get("layout", LAYOUT) != LAYOUT:
+                    raise newer_version()
+                if seen != expected:
+                    raise ValueError("incomplete checkpoint archive")
+                if manifest.get("session_id") != session_id or manifest.get("seq") != seq:
+                    raise ValueError("checkpoint session or sequence mismatch")
+                for filename in expected - {"manifest.json"}:
+                    with (stage / filename).open("rb") as source:
+                        digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    if manifest.get("sha256", {}).get(filename) != digest:
+                        raise ValueError("checkpoint digest mismatch")
+                with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
+                    sessions = {
+                        row[0]
+                        for row in db.execute(
+                            "SELECT session_id FROM turns UNION "
+                            "SELECT session_id FROM session_binding UNION "
+                            "SELECT session_id FROM sandboxes"
+                        )
+                    }
+                    if sessions != {session_id} or db.execute(
+                        "PRAGMA integrity_check"
+                    ).fetchone() != ("ok",):
+                        raise ValueError("checkpoint contains invalid session state")
+                with closing(sqlite3.connect(stage / "journal.sqlite3")) as db:
+                    if (
+                        db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+                        or db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+                        != seq
+                    ):
+                        raise ValueError("checkpoint journal is inconsistent")
+                with (stage / "work.tar").open("rb") as source:
+                    restore_work(source, stage / "work")
+            with closing(sqlite3.connect(stage / "turns.sqlite3")) as db:
+                # Whole, but maybe from a newer harness: refused, never set aside.
                 latest = db.execute(
                     "SELECT request FROM turns ORDER BY rowid DESC LIMIT 1"
                 ).fetchone()
                 TurnRequest.model_validate_json(latest[0])
             with closing(sqlite3.connect(stage / "journal.sqlite3")) as db:
-                if (
-                    db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
-                    or db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0] != seq
-                ):
-                    raise ValueError("checkpoint journal is inconsistent")
                 Journal.record_cursor_db(db, after_seq, remote_seq)
-            with (stage / "work.tar").open("rb") as source:
-                restore_work(source, stage / "work")
             # A marker makes publication restartable if the process dies between renames.
             with pending.open("w") as marker:
                 marker.write(session_id)
@@ -778,14 +880,10 @@ class Checkpoints:
                 workspace_report.get("degraded")
                 or workspace_report.get("skipped_count")
                 or workspace_report.get("skipped")
-            ):
+            ) and not told(restored, session_id):
                 # The local notice is not archived. Recreate it from the durable
                 # omission report before publishing a completed restore.
-                notice = restored.root / "checkpoint.notice"
-                with notice.open("w") as output:
-                    output.write(session_id)
-                    output.flush()
-                    os.fsync(output.fileno())
+                leave_notice(restored.root, session_id)
             pending.unlink()
             sync_directory(journal.root)
             self.restored_seq = seq
