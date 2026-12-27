@@ -29,7 +29,7 @@ export function PublishStrip({ wf }: { wf: Workflow }) {
           {declined ? <><CircleX className="size-4 text-destructive" />v{d.version} not published</> : <><CircleCheck className="size-4 text-success" />Approved v{d.version}</>}
         </span>
         <span className="min-w-0 truncate text-muted-foreground">
-          {declined ? "Declined" : "Approved"} by {d.decided_by?.name || "an admin"}{d.decided_at && <>, <Ago iso={d.decided_at} /></>}{d.comment && `: “${d.comment}”`}
+          {declined ? "Declined" : "Approved"}{d.decided_by?.name && ` by ${d.decided_by.name}`}{d.decided_at && <>, <Ago iso={d.decided_at} /></>}{d.comment && `: “${d.comment}”`}
         </span>
       </div>
     )

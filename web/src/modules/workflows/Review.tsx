@@ -1,4 +1,4 @@
-import { ArrowRight, KeyRound } from "lucide-react"
+import { ArrowRight, CircleAlert, KeyRound, TriangleAlert } from "lucide-react"
 import { useMemo, useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -105,6 +105,7 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
   const r = useMemo(() => reviewDiff(live, draft.spec, { catalog }), [live, draft.spec, catalog])
   const grants = draft.new_grants
   const errors = draft.validation.errors
+  const problems = [...errors, ...draft.validation.warnings]
   const next = (wf.live_version ?? 0) + 1
   return (
     <div className="max-h-[62vh] space-y-5 overflow-y-auto px-5 py-4">
@@ -119,9 +120,9 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
           <ul>
             {grants.map((g, i) => (
               <li key={i}>
-                <div className="flex h-8 items-center gap-2 text-sm">
-                  <KeyRound className="size-3.5 shrink-0 text-warning" /><span className="font-medium">{GRANT[g.kind]}</span>
-                  <span className="ml-auto truncate text-xs text-muted-foreground">{g.node ? titleOf(g.node, draft.spec.nodes[g.node]) : g.detail}</span>
+                <div className="flex min-h-8 items-center gap-2 py-1 text-sm">
+                  <KeyRound className="size-3.5 shrink-0 text-warning" /><span className="min-w-0 font-medium">{GRANT[g.kind]}</span>
+                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">{g.node ? titleOf(g.node, draft.spec.nodes[g.node]) : g.detail}</span>
                 </div>
                 {g.kind === "scoped_write" && <p className="pb-1.5 pl-5.5 text-xs text-muted-foreground">{g.detail}</p>}
               </li>
@@ -133,10 +134,21 @@ export function ReviewBody({ wf, draft, note, setNote }: { wf: Workflow; draft: 
         <Heading>Runs as</Heading>
         <p className="text-sm">{draft.run_as.name}, from v{next}</p>
       </section>
-      {errors.length > 0 && (
+      {problems.length > 0 && (
         <section>
-          <Heading n={errors.length}>Problems</Heading>
-          <ul className="space-y-1 text-sm">{errors.map((p: Problem, i) => <li key={i}>{p.message}</li>)}</ul>
+          <Heading n={problems.length}>Problems</Heading>
+          <ul className="space-y-1.5 text-sm">
+            {problems.map((p: Problem, i) => {
+              const Icon = p.severity === "error" ? CircleAlert : TriangleAlert
+              return (
+                <li key={i} className="flex items-start gap-2">
+                  <Icon className={cn("mt-0.5 size-3.5 shrink-0", p.severity === "error" ? "text-destructive" : "text-warning")} />
+                  <span className="min-w-0 flex-1">{p.message}</span>
+                  {p.node && draft.spec.nodes[p.node] && <span className="shrink-0 text-xs text-muted-foreground">{titleOf(p.node, draft.spec.nodes[p.node])}</span>}
+                </li>
+              )
+            })}
+          </ul>
         </section>
       )}
     </div>

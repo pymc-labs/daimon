@@ -143,6 +143,7 @@ export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.
   w.draft = mkDraft(w, s, 2, P.maya!, 3)
   // The agent's own tool rules ask before it files an issue; only the server reads them.
   w.draft.validation.warnings.push({ severity: "warning", code: "agent_rule", message: "The agent's tool rules ask before Create issue runs", node: "file" })
+  w.draft.validation.warnings.push({ severity: "warning", code: "runs_as_you", message: "Anyone who can run it uses your access." })
 }
 
 const NOTES = ["Tighter research instructions", "Approval times out after two days", "Reply drafts propose a call", "Adds HubSpot reads", "First version"]

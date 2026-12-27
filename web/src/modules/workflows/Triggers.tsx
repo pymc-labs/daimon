@@ -29,7 +29,7 @@ const localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC
 const VERIFY = [
   { value: "standard-webhooks", label: "Standard Webhooks", fact: "webhook-signature" }, { value: "github", label: "GitHub", fact: "X-Hub-Signature-256" },
   { value: "stripe", label: "Stripe", fact: "Stripe-Signature" }, { value: "slack", label: "Slack", fact: "X-Slack-Signature" },
-  { value: "bearer", label: "Static bearer", fact: "Authorization header" }, { value: "none", label: "None", fact: "Needs an admin" },
+  { value: "bearer", label: "Static bearer", fact: "Authorization header" }, { value: "none", label: "None", fact: "Anyone with the link can start it" },
 ]
 
 type Ctx = { wf: Workflow; spec: Spec; ro: boolean; set: (id: string, fn: (t: Trigger) => void, delay?: number) => void }
@@ -93,6 +93,8 @@ function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
     () => nextFires(cron, zone, now, 3, t.every_weeks && t.anchor ? { every: t.every_weeks, anchor: t.anchor } : undefined),
     [cron, zone, now, t.every_weeks, t.anchor],
   )
+  const kindLabel = KINDS.find((k) => k.value === pick.kind)?.label
+  const repeats = t.every_weeks ? (pick.kind === "weekly" ? `Every ${t.every_weeks} weeks` : `${kindLabel}, every ${t.every_weeks} weeks`) : undefined
   const change = (over: Partial<Sched>) => {
     const next = { ...pick, ...over }
     setPick(next)
@@ -106,7 +108,7 @@ function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
         <div className="space-y-2.5">
           <SettingRow label="Repeats">
             <Select value={pick.kind} disabled={c.ro} onValueChange={(k) => change({ kind: k as Kind, cron: k === "custom" ? toCron(pick) : pick.cron })}>
-              <SelectTrigger aria-label="Repeats" className="h-8 w-full"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label="Repeats" className="h-8 w-full"><SelectValue>{repeats}</SelectValue></SelectTrigger>
               <SelectContent>{KINDS.map((k) => <SelectItem key={k.value} value={k.value}>{k.label}</SelectItem>)}</SelectContent>
             </Select>
           </SettingRow>

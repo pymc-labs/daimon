@@ -104,7 +104,7 @@ export type Spec = {
   defaults?: { agent?: string; budget_usd?: number; other_tools?: OtherTools }; limits?: { deadline?: string; max_steps?: number; budget_usd?: number }
   /** Channels and people templated targets may reach; the board card; business days count in `timezone`. */
   destinations?: string[]; card?: { fields: Record<string, string>; date?: string }; timezone?: string
-  /** An admin's reason untrusted data may reach every step's writes unreviewed. */
+  /** The publisher's reason outside input may reach every step's writes. */
   untrusted_waiver?: string
   start: string; nodes: Record<string, Node>
 }
