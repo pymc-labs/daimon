@@ -91,8 +91,8 @@ daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-
 ```
 
 `*` matches any part of an id; `--selfhosted-models all` offers every model
-again, and a list names at least one. A model off the list is never shown or
-picked, and a turn on it is refused, even for a saved pick. `daimon tenants access-policy set --clear`
+again, and a list names at least one. A model off the list is never shown,
+and a turn on it is refused. `daimon tenants access-policy set --clear`
 keeps a list unless you add `--drop-selfhosted-models`.
 
 ## What a turn reads
@@ -159,7 +159,7 @@ These variables of the `harness` service tune it; set one in
 
 ### Name a gateway's search tool
 
-Daimon runs no web search of its own. A model searches only where its gateway
+A model searches the web only where its gateway
 has a search tool, which you name in the providers file with a price per
 search. Every model of the built-in `openrouter` provider searches, and agents use it
 unless `tool.web_search` is off. For
@@ -174,6 +174,8 @@ key_env = "ACME_KEY"
 web_search_tool = { type = "acme:web_search" }
 web_search_price = "0.01"
 ```
+
+`host_choice = true` lets people [choose hosts](model-hosts.md) the OpenRouter way.
 
 ## Know the limits
 
