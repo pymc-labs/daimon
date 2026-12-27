@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -751,6 +752,41 @@ async def test_stalled_run_id_save_has_a_bounded_shutdown(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(work, 1)
     assert ended_before_release, "shutdown cannot wait for an unresponsive database save"
+
+
+async def test_stalled_run_id_save_uses_one_shutdown_grace(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "RUN_ID_SAVE_GRACE_S", 0.02)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    holding, release, save_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is None:
+            return
+        holding.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            save_cancelled.set()
+            while not release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
+
+    work = asyncio.create_task(
+        NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
+    )
+    await asyncio.wait_for(holding.wait(), 1)
+    work.cancel()
+    await asyncio.wait_for(save_cancelled.wait(), 1)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    finished_after_one_grace = work.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(work, 1)
+    assert finished_after_one_grace, "a cancelled save must not get a second grace"
 
 
 async def test_slow_run_id_save_without_shutdown_waits_for_the_database(

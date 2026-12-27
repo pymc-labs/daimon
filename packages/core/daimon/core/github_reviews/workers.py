@@ -368,6 +368,7 @@ class NeonWorker:
         reading: asyncio.Task[dict[str, JsonValue]] | None = None
         status_update: asyncio.Future[None] | None = None
         saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
+        save_timed_out = False
         try:
             cancelled = False
             save_deadline: float | None = None
@@ -388,6 +389,7 @@ class NeonWorker:
                 except TimeoutError:
                     if save_deadline is not None:
                         saved.cancel()
+                        save_timed_out = True
                         raise asyncio.CancelledError from None
                 if not cancelled and why is None and not saved.done():
                     why = (
@@ -473,7 +475,7 @@ class NeonWorker:
                 if run.get("status") not in _GOING:
                     break
         except asyncio.CancelledError:
-            if not saved.done():
+            if not saved.done() and not save_timed_out:
                 try:
                     await asyncio.wait_for(asyncio.shield(saved), RUN_ID_SAVE_GRACE_S)
                 except (TimeoutError, asyncio.CancelledError):
