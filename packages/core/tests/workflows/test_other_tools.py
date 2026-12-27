@@ -407,6 +407,27 @@ async def test_a_run_shows_what_each_call_sent_and_who_approved_it(
     assert drop == ("crm/drop", "{}", "refused", None, None)
 
 
+async def test_an_allowed_call_the_agent_never_made_shows_as_not_sent(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _nodes(other_tools="ask"), "a")
+    await world.grant_all()
+    run = await world.run()
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await _tries(lane, _call(id=1))
+
+    lane = Lane(world, [asks, completes(None)])
+    await _drive(world, run.id, lane)
+    assert [row[2] for row in await _record(world, run.id)] == ["waiting"]
+    async with world.sm() as s:
+        [wait] = await workflow_waits.waits_of_step(s, (await world.steps(run.id))["a"].id)
+    await _answers(world, wait, waits.APPROVE)
+    await _drive(world, run.id, lane)
+    assert (await world.steps(run.id))["a"].status == "succeeded"
+    assert [row[2] for row in await _record(world, run.id)] == ["not_sent"], "nobody waits for it"
+
+
 async def test_a_reviewed_change_shows_what_became_of_it(db_session: AsyncSession) -> None:
     world = await make_world(db_session, _nodes(), "a")
     await world.grant_all()

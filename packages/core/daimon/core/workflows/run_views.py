@@ -1086,9 +1086,10 @@ class ActivityLine(BaseModel):
     kind: str
     text: str
     tool: str | None = None
-    #: A tool call: what it sent, how it went (None while it runs), and who approved it, how.
+    #: A tool call: what it sent, how it went (None while it runs; `not_sent` when the step
+    #: ended first), and who approved it, how.
     arguments: str | None = None
-    outcome: CallOutcome | None = None
+    outcome: CallOutcome | Literal["not_sent"] | None = None
     approved_by: Person | None = None
     approved_how: ApprovedHow | None = None
 
@@ -1200,7 +1201,7 @@ async def step_detail(
     agent = node.get("agent") or obj(spec.get("defaults")).get("agent")
     route = step.route
     way = obj(node.get("routes")).get(route) if route else None
-    activity = await _answered(session, step.id, await runs_store.list_activity(session, step.id))
+    activity = await _answered(session, step, await runs_store.list_activity(session, step.id))
     if node.get("kind") == "action" and (kept := [a.arguments for a in activity if a.arguments]):
         shown = _sent_args(kept[-1], exprs)
     plans = [p for a in activity if a.kind == "note" and (p := _plan_of(a.text))]
@@ -1250,13 +1251,13 @@ _SENT: Final[Mapping[str, CallOutcome]] = {
 
 
 async def _answered(
-    session: AsyncSession, step_id: uuid.UUID, rows: Sequence[ActivityRow]
+    session: AsyncSession, step: StepRow, rows: Sequence[ActivityRow]
 ) -> list[ActivityRow]:
     """The step's activity, where a call that waited for a person says what became of it. One
     the agent made itself after a yes shows as that call alone."""
     asked = {
         (p.tool, call_text(p.arguments)): p
-        for p in await workflow_proposals.proposals_of(session, step_id)
+        for p in await workflow_proposals.proposals_of(session, step.id)
     }
     out: list[ActivityRow] = []
     for n, row in enumerate(rows):
@@ -1274,7 +1275,8 @@ async def _answered(
         elif not any(
             (r.tool, r.arguments) == call and r.outcome != "waiting" for r in rows[n + 1 :]
         ):
-            out.append(row)
+            ended = step.status in ENDED_STEP  # allowed or not, the agent never made it
+            out.append(row.model_copy(update={"outcome": "not_sent"}) if ended else row)
     return out
 
 

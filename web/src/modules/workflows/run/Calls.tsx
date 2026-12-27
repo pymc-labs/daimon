@@ -14,6 +14,7 @@ const OUTCOME: Record<CallOutcome, { icon: typeof Wrench; label: string; cls: st
   failed: { icon: CircleX, label: "Failed", cls: "text-destructive" },
   refused: { icon: Ban, label: "Refused", cls: "text-warning" },
   waiting: { icon: Hourglass, label: "Waiting for an answer", cls: "text-warning" },
+  not_sent: { icon: Ban, label: "Not sent", cls: "text-muted-foreground" },
 }
 const HOW: Record<ApprovedHow, string> = { publish: "Approved at publish", once: "Allowed once", always: "Always allowed" }
 

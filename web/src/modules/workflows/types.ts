@@ -254,7 +254,7 @@ export type RunEvent = {
 
 export type Proposal = { id: string; tool: string; summary: string; status: "proposed" | "approved" | "rejected" | "sent" | "would_send" }
 /** How a tool call went: refused by the step's rules, or waiting for whoever published the workflow. */
-export type CallOutcome = "done" | "failed" | "refused" | "waiting"
+export type CallOutcome = "done" | "failed" | "refused" | "waiting" | "not_sent"
 /** Who let a call through: the publish, one answer for this call, or an answer that added the tool. */
 export type ApprovedHow = "publish" | "once" | "always"
 /** A tool call carries what it sent as JSON text (bounded, so it may end cut off); `outcome` is null while it runs. */
