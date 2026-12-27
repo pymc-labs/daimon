@@ -10,6 +10,7 @@ import pytest
 from anthropic.types import RawMessageStreamEvent
 from daimon.core.turn.lifecycle import InterruptSource, ReconnectReason
 from daimon.core.turn.state import TextBlock, TurnState
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import (
     BlockForever,
     DelayThenYield,
@@ -253,7 +254,14 @@ async def test_render_failure_survives_and_retries_same_delta() -> None:
     ]
     lc = _RaisingRenderLifecycle(fail_count=3)
 
-    await run_turn_on_leg(fa, lifecycle=lc, render_interval_s=0.005, now=_now)
+    with stopped_clock() as clock:
+        turn = asyncio.create_task(
+            run_turn_on_leg(fa, lifecycle=lc, render_interval_s=0.005, now=_now)
+        )
+        for _ in range(4):
+            await clock.advance(0.005)
+        await clock.advance(0.08)
+        await clock.finish(turn)
 
     assert len(lc.terminal_success) == 1, (
         "the turn must still complete after several render failures"
