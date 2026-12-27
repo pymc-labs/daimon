@@ -96,7 +96,7 @@ async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> W
             if sign_in == "person":
                 await store.add_share(
                     s, tenant_id=tenant.id, connection_id=made.id, audience="everyone",
-                    state="approved", requested_by=None,
+                    requested_by=None,
                 )  # fmt: skip
             ids[key] = made.id
     world = World(committing_sessionmaker, tenant, asker, ids)

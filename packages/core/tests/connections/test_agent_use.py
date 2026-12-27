@@ -368,7 +368,7 @@ async def _world(sessions: Sessions, platform: str) -> World:
         }  # fmt: skip
         for key in ("all", "named", "mail"):
             await store.add_share(
-                s, tenant_id=tenant.id, connection_id=made[key].id, state="approved",
+                s, tenant_id=tenant.id, connection_id=made[key].id, 
                 audience="person" if key == "named" else "everyone", requested_by=None,
                 person_id=asker.id if key == "named" else None,
             )  # fmt: skip
@@ -427,7 +427,7 @@ async def test_a_member_s_agent_asks_before_it_uses_what_its_writer_does_not_hav
     async with world.sessions.begin() as s:
         await store.add_share(
             s, tenant_id=world.tenant.id, connection_id=world.ids["named"], audience="person",
-            person_id=writer, state="approved", requested_by=None,
+            person_id=writer, requested_by=None,
         )  # fmt: skip
     assert _keys(await world.ready()) == ["all", "named"]
 
@@ -604,7 +604,7 @@ async def test_a_yes_for_one_connection_in_one_conversation_opens_nothing_else(
         )
         await store.add_share(
             s, tenant_id=world.tenant.id, connection_id=world.ids["mine"], audience="person",
-            person_id=other.id, state="approved", requested_by=None,
+            person_id=other.id, requested_by=None,
         )  # fmt: skip
     person = replace(world.person, account_id=other.id, platform_user_id="u9")
     theirs = replace(here, place=replace(here.place, person=other.id), person=person)

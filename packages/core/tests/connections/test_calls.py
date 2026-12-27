@@ -220,7 +220,6 @@ class Scene:
                 tenant_id=self.conn.tenant_id,
                 connection_id=self.conn.id,
                 audience="everyone",
-                state="approved",
                 requested_by=self.adder.account_id,
             )
 

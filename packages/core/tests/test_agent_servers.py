@@ -82,7 +82,7 @@ async def test_who_tries_a_connection_out_alone_has_its_waiting_tools_as_in_chat
     async with committing_sessionmaker.begin() as session:
         await store.add_share(
             session, tenant_id=tenant.id, connection_id=conn.id, audience="everyone",
-            state="approved", requested_by=adder.id,
+            requested_by=adder.id,
         )  # fmt: skip
     assert await allowed() == {"search", "save"}, "shared, but its tools not reviewed"
     async with committing_sessionmaker.begin() as session:
@@ -112,7 +112,7 @@ async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
             session, made[0], [{"name": name} for name in ("search", "save", "drop", "old")]
         )
         await store.add_share(
-            session, **ids, audience="person", person_id=adder.id, state="approved",
+            session, **ids, audience="person", person_id=adder.id, 
             requested_by=adder.id,
         )  # fmt: skip
         for name, level in (("search", "full"), ("save", "ask"), ("drop", "none")):

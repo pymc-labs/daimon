@@ -360,7 +360,7 @@ async def test_a_later_person_presses_once(
     async with scene.deps.upstream.sessions.begin() as session:
         await store.add_share(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
-            state="approved", requested_by=None,
+            requested_by=None,
         )  # fmt: skip
     found = await connect.sign_in_card(scene.deps, later, conn, here=where)
     if sign_in == "signed":

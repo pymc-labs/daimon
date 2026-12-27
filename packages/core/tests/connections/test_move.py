@@ -455,7 +455,6 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
                 **ids,
                 audience="person",
                 person_id=person.account_id,
-                state="approved",
                 requested_by=asked and asked.account_id,
                 decided_by=decided and decided.account_id,
             )
@@ -544,7 +543,6 @@ async def test_undo_of_an_agent_that_is_gone_ends_what_the_move_shared(
             connection_id=conn.id,
             audience="person",
             person_id=ben.account_id,
-            state="approved",
             requested_by=ben.account_id,
             decided_by=None,
         )

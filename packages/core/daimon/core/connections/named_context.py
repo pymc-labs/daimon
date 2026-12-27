@@ -2,7 +2,7 @@
 caller names, as every message would else go to each shared server that offers one.
 
 A named connection that Daimon reaches with its own key, or with none, is asked like a server
-in the agent's definition, when its context tool is a read an admin gave full access. The call goes
+in the agent's definition, when its context tool is a read with full access. The call goes
 through `connections.calls`, so a pause, a tool's level and the call record hold for it. One that
 people sign in to themselves is not asked: the message would go out in a person's name.
 """
@@ -20,6 +20,7 @@ from daimon.core.connections import calls
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Reach, Refused
+from daimon.core.connections.review import level_of
 from daimon.core.stores import connections as store
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.mcp_context import (
@@ -101,7 +102,7 @@ class NamedContext:
         async with self.deps.upstream.sessions() as session:
             rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         return any(
-            row.name == self.settings.tool and row.level == "full" and row.kind == "read"
+            row.name == self.settings.tool and level_of(row) == "full" and row.kind == "read"
             for row in rows
         )
 
