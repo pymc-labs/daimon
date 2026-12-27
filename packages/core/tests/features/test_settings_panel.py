@@ -9,7 +9,7 @@ import pytest
 from daimon.core import settings_panel as panel
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
-from daimon.core.config import ArtifactPagesSettings
+from daimon.core.config import ArtifactPagesSettings, GithubReviewsSettings
 from daimon.core.features import service
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.service import FeatureActor, read_features
@@ -99,11 +99,22 @@ async def test_every_feature_opens_with_a_control_for_an_admin(
     for spec in FEATURES.values():
         if not spec.on_platform("discord"):
             continue
+        settings = _settings()
+        if spec.key == "github_reviews":
+            settings = settings.model_copy(
+                update={
+                    "github_reviews": GithubReviewsSettings(
+                        workspace_id=actor.tenant_id, owners=("owner",)
+                    )
+                }
+            )
         op = panel.open_op(spec.category, spec.key)
         screen = await panel.show(
-            db_session_factory, _settings(), actor, _place(actor, "T1"), op, agents=_agents
+            db_session_factory, settings, actor, _place(actor, "T1"), op, agents=_agents
         )
         assert screen is not None and screen.back is not None, spec.key
+        if spec.key == "github_reviews":
+            assert screen.selects, "the paying workspace offers an admin control"
         assert len(screen.selects) <= 4, spec.key
         for select in screen.selects:
             assert 0 < len(select.options) <= panel.SELECT_LIMIT, spec.key
