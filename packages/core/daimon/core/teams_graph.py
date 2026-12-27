@@ -553,7 +553,7 @@ def image_sources(html: str) -> list[str]:
     return _parse_html(html).images
 
 
-# A markdown link as `teams_sharepoint.file_link` writes it: `\[`, `\]` and `%28`, `%29`.
+# A markdown link as `teams_sharepoint.file_link` writes it: `\[`, `\_` and `%28`, `%29`.
 _MARKDOWN_LINK = re.compile(r"\[((?:\\.|[^\\\]])*)\]\((https://[^\s)]+)\)")
 
 

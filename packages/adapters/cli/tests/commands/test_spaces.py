@@ -1186,7 +1186,7 @@ async def test_space_agent_is_stored_but_does_not_choose_who_answers(
         assert "its agent former-agent becomes other" in await _check(w, edited)
 
 
-async def test_check_shows_why_a_prepared_workspace_must_be_checked_again(
+async def test_check_shows_why_a_workspace_must_be_prepared_again(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1203,8 +1203,11 @@ async def test_check_shows_why_a_prepared_workspace_must_be_checked_again(
     monkeypatch.setattr(space_store, "status_of", status)
     await _pin_agent(w, SOUTH_ROOM, "helper")
     report = await _check(w, _file(tmp_path))
-    assert f"Preparing this workspace for Spaces must be checked again: {reason}." in report
+    notice = f"Prepare this workspace again before you turn Spaces On: {reason}."
+    assert notice in report
     assert 'the agent "helper" answers there.' in report
+    await _switch(w, "on")
+    assert "Prepare this workspace again" not in await _check(w, _file(tmp_path)), "already On"
 
 
 async def test_space_order_survives_storage_and_export(
