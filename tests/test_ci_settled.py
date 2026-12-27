@@ -75,7 +75,7 @@ def test_settled_script_verdict(selected_state, extra_state, changes_state, bad_
     )
     assert (result.returncode != 0) == (bad_name is not None), result.stderr
     if bad_name:
-        assert bad_name in result.stderr
+        assert f"::error::{bad_name}" in result.stdout
 
 
 def test_settled_job_is_advisory_and_waits_for_clean_work():

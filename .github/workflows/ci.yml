@@ -795,7 +795,8 @@ jobs:
           needs = json.loads(os.environ["NEEDS"])
           changes = needs.pop("changes")
           if changes["result"] != "success":
-              sys.exit(f"::error::changes ended {changes['result']}, so nobody knows what was needed")
+              print(f"::error::changes ended {changes['result']}, so nobody knows what was needed")
+              sys.exit(1)
           selected = set(json.loads(changes["outputs"]["jobs"]))
           bad = [
               f"{job} ended {state['result']}"
@@ -803,7 +804,9 @@ jobs:
               if state["result"] in ("failure", "cancelled")
               or (job in selected and state["result"] != "success")
           ]
-          sys.exit("::error::" + "; ".join(bad) if bad else 0)
+          if bad:
+              print("::error::" + "; ".join(bad))
+              sys.exit(1)
           PY
 
   # Pull requests and self-hosted main runs without GCP config exercise the
