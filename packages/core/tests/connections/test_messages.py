@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from daimon.core._models import ConnectionRequest
+from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections import chat_cards, messages, requests
 from daimon.core.connections.messages import AdminKind, Kind
 from daimon.core.connections.model import ADMIN_ONLY, Actor, Decided, Done, Refused
@@ -32,9 +33,11 @@ async def _pick(
         )
 
 
-async def _turn(world: World, who: Actor, kind: Kind, *, on: bool) -> Done | Refused:
+async def _turn(
+    world: World, who: Actor, kind: Kind, *, on: bool, settings: Settings = SETTINGS
+) -> Done | Refused:
     async with world.deps.sessions.begin() as session:
-        return await messages.turn(session, who, kind, on=on)
+        return await messages.turn(session, settings, who, kind, on=on)
 
 
 async def _tools_waiting(world: World) -> None:
@@ -193,6 +196,22 @@ async def test_a_member_who_turns_an_admin_kind_on_is_told_that_only_admins_get_
     async with world.deps.sessions() as session:
         shown = await messages.overview(session, world.member)
     assert shown is not None and not any(m.on for m in shown.mine if m.kind == "share")
+
+
+async def test_an_admin_who_cannot_be_messaged_cannot_turn_an_admin_kind_on(world: World) -> None:
+    await _chat(world)
+    none = SETTINGS.model_copy(
+        update={"direct_message_policies": {world.tenant_id: DirectMessagePolicy(mode="disabled")}}
+    )
+    refused = await _turn(world, world.admin, "share", on=True, settings=none)
+    assert isinstance(refused, Refused) and "cannot get private messages" in refused.text
+    async with world.deps.sessions() as session:
+        shown = await messages.overview(session, world.admin)
+    assert shown is not None and not any(m.on for m in shown.mine if m.kind == "share")
+
+    off = await _turn(world, world.admin, "share", on=False, settings=none)
+    assert isinstance(off, Done), "off is always theirs"
+    assert isinstance(await _turn(world, world.admin, "share", on=True), Done)
 
 
 async def test_someone_who_is_no_admin_any_more_gets_nothing(world: World) -> None:
