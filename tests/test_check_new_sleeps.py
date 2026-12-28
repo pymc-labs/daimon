@@ -4,6 +4,7 @@ import os
 import random
 import subprocess
 import sys
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -336,6 +337,25 @@ def test_identical_moved_call_can_release_local_timing_credit(repo: Path) -> Non
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_duplicate_is_named_before_a_same_function_edit(repo: Path) -> None:
+    old = (
+        "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(x=1), 5)\n"
+        "async def test_g():\n    marker()\n    await asyncio.wait_for(work(x=1), 5)\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(x=1), 5)\n"
+        "    await asyncio.wait_for(work(x=1), 5)\n"
+        "async def test_g():\n    marker()\n    await asyncio.wait_for(work(z=1), 5)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:4:" in result.stdout
+    assert f"{TEST}:7:" not in result.stdout
+
+
 def test_unpaid_maximizes_matches_against_brute_force() -> None:
     sys.path.insert(0, str(SCRIPT.parent))
     from check_new_sleeps import Call, unpaid
@@ -368,6 +388,20 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
 
         return optimum(0, 0)
 
+    def all_payable(old: list[Call], kept: list[Call]) -> bool:
+        @cache
+        def assign(index: int, used: int) -> bool:
+            if index == len(kept):
+                return True
+            return any(
+                not used & (1 << old_index)
+                and edge(previous, kept[index])
+                and assign(index + 1, used | (1 << old_index))
+                for old_index, previous in enumerate(old)
+            )
+
+        return assign(0, 0)
+
     rng = random.Random(217)
     for _ in range(400):
 
@@ -384,12 +418,46 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
             )
 
         old = [call(index, touched=False) for index in range(rng.randrange(6))]
-        new = [call(index, touched=bool(rng.randrange(2))) for index in range(rng.randrange(6))]
+        # An untouched call must have existed in the old file.
+        untouched = rng.sample(old, rng.randrange(len(old) + 1))
+        new = [
+            replace(item, line=index + 1, end_line=index + 1)
+            for index, item in enumerate(untouched)
+        ]
+        new.extend(call(index, touched=True) for index in range(rng.randrange(6 - len(new))))
+        rng.shuffle(new)
 
         missing = unpaid(old, new)
+        assert len(missing) == len(set(missing))
         assert all(new[index].changed_line is not None for index in missing)
+        kept = [item for index, item in enumerate(new) if index not in missing]
+        assert all_payable(old, kept), (old, new, missing)
         paid_changed = sum(item.changed_line is not None for item in new) - len(missing)
         assert paid_changed == brute_force(old, new)[1], (old, new, missing)
+
+
+def test_thousand_identical_waits_match_without_recursion() -> None:
+    sys.path.insert(0, str(SCRIPT.parent))
+    from check_new_sleeps import Call, unpaid
+
+    old = [
+        Call("test.py", index + 1, index + 1, "asyncio.sleep(1)", "asyncio.sleep", "1", ("test_f",))
+        for index in range(1000)
+    ]
+    new = [
+        Call(
+            "test.py",
+            index + 1,
+            index + 1,
+            "asyncio.sleep(1)",
+            "asyncio.sleep",
+            "1",
+            ("test_f",),
+            index + 1,
+        )
+        for index in range(1000)
+    ]
+    assert unpaid(old, new) == []
 
 
 def test_reindent_without_a_new_wait_is_quiet(repo: Path) -> None:

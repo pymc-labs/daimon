@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -277,47 +278,61 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
             return 1
         return 2 if previous.exact == item.exact else None
 
-    edges: list[list[int]] = []
-    best: list[int] = []
+    edges: list[list[tuple[int, int]]] = []
     for item in new:
         choices = sorted(
             (rank, index)
             for index, previous in enumerate(old)
             if (rank := priority(previous, item)) is not None
         )
-        edges.append([index for _, index in choices])
-        best.append(choices[0][0] if choices else 3)
-    order = sorted(
-        range(len(new)),
-        key=lambda index: (
-            new[index].changed_line is not None,
-            best[index] if new[index].changed_line is not None else 0,
-            new[index].path,
-            new[index].line,
-            index,
-        ),
-    )
+        edges.append(choices)
+    order = sorted(range(len(new)), key=lambda index: (new[index].path, new[index].line, index))
     owner = [-1] * len(old)
+    matched_old = [-1] * len(new)
 
-    def augment(new_index: int, seen: list[bool]) -> bool:
-        for old_index in edges[new_index]:
-            if seen[old_index]:
-                continue
-            seen[old_index] = True
-            previous = owner[old_index]
-            if previous < 0 or augment(previous, seen):
-                owner[old_index] = new_index
+    def augment(start: int, stage: int) -> bool:
+        for rank, old_index in edges[start]:
+            if rank > stage:
+                break
+            if owner[old_index] < 0:
+                owner[old_index] = start
+                matched_old[start] = old_index
                 return True
+        queue = deque([start])
+        seen_new = [False] * len(new)
+        seen_new[start] = True
+        seen_old = [False] * len(old)
+        parent = [-1] * len(old)
+        while queue:
+            new_index = queue.popleft()
+            for rank, old_index in edges[new_index]:
+                if rank > stage:
+                    break
+                if seen_old[old_index]:
+                    continue
+                seen_old[old_index] = True
+                parent[old_index] = new_index
+                previous = owner[old_index]
+                if previous < 0:
+                    while old_index >= 0:
+                        new_index = parent[old_index]
+                        old_index, matched_old[new_index] = matched_old[new_index], old_index
+                        owner[matched_old[new_index]] = new_index
+                    return True
+                if not seen_new[previous]:
+                    seen_new[previous] = True
+                    queue.append(previous)
         return False
 
-    for index in order:
-        augment(index, [False] * len(old))
-    paid = [False] * len(new)
-    for index in owner:
-        if index >= 0:
-            paid[index] = True
+    for changed in (False, True):
+        for stage in (0, 1, 2):
+            for index in order:
+                if (new[index].changed_line is not None) == changed and matched_old[index] < 0:
+                    augment(index, stage)
     return [
-        index for index, item in enumerate(new) if item.changed_line is not None and not paid[index]
+        index
+        for index, item in enumerate(new)
+        if item.changed_line is not None and matched_old[index] < 0
     ]
 
 
