@@ -55,6 +55,7 @@ from daimon.core.channel_settings import (
     set_tool_rule,
     set_workspace_default_agent,
 )
+from daimon.core.connections.rule_names import as_shown, rule_names
 from daimon.core.credit_views import recent_start
 from daimon.core.defaults.loader import load_platform_skills
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY
@@ -454,7 +455,13 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
             skills = await list_channel_skills(
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
-            rules = await tool_rules.list_rules(db, tenant_id=tenant_id, channel_id=channel_id)
+            names = await rule_names(db, tenant_id=tenant_id)
+            rules = [
+                as_shown(rule, names)
+                for rule in await tool_rules.list_rules(
+                    db, tenant_id=tenant_id, channel_id=channel_id
+                )
+            ]
             urls = await connection_urls(db, tenant_id=tenant_id)
             pin = await provider_pin(
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id

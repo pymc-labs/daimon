@@ -611,6 +611,7 @@ def caller_claims(
     | a routine's live fire posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
     | a workflow's agent step posting to a room | `workflow`, `channel`, `room`, `owner` |
     | a private workflow step in its person's DM | `workflow`, `sub`, `channel`, `room: dm` |
+    | a workflow's call to a connection that posts nowhere itself | `workflow`, `sub` |
     | a person's live turn, with its grant | `sub`, `channel`, `msg`, `room`, `wake: turn` |
     | a watch report in its owner's DM | `wake: watch_report`, `sub`, `channel`, `room: dm` |
     | a watch firing in the watch's own thread | `wake: watch_fired`, `channel`, `room` |
@@ -644,8 +645,9 @@ def caller_claims(
     admin's mark is `team` with `room_by` `mark`. `owner` receives what a run makes for its
     owner and is never the person asking. The caller passes `agent_chat` only for a driver
     Daimon established itself. Any other mix is refused or left out: `msg` is only the
-    calling turn's own message, and `sub` beside a `routine`, a `workflow` or a queued
-    turn's reason is only the owner in their DM.
+    calling turn's own message, and `sub` beside a `routine` or a queued turn's reason is
+    only the owner in their DM. Beside a `workflow` with no `channel` it is whom the run is for,
+    and others may read what the call returns: on the run's page, or where a later step posts it.
     """
     if agent_chat and not (
         platform_user_id
@@ -668,18 +670,30 @@ def caller_claims(
         rev, routine_name, routine = workflow_rev, workflow_name, workflow
     # A routine or a watch report posting to its owner's DM: the owner is the person.
     owned = (routine is not None or wake not in (None, "turn")) and room == "dm"
+    # A workflow's call that posts nowhere itself: whom the run is for is the person.
+    unplaced = (
+        workflow is not None
+        and place == TurnPlace(None, None)
+        and room is None
+        and bool(platform_user_id)
+    )
     if routine is None and (rev is not None or routine_name is not None):
         raise ValueError("a routine's revision and name come only with its routine")
-    if routine_owner is not None and (routine is None or owned or not routine_owner):
+    if routine_owner is not None and (routine is None or owned or unplaced or not routine_owner):
         raise ValueError("an owner claim comes only with a channel or thread routine")
     if rev is not None and not re.fullmatch(r"[0-9a-f]{64}", rev):
         raise ValueError("a routine's revision is a SHA-256 hex digest")
     if routine is not None and not (
         0 < len(routine) <= ROUTINE_CLAIM_MAX
-        and place is not None
-        and place.channel_id
-        and room is not None
-        and (room != "dm" or (not place.message_id and bool(platform_user_id)))
+        and (
+            unplaced
+            or (
+                place is not None
+                and place.channel_id
+                and room is not None
+                and (room != "dm" or (not place.message_id and bool(platform_user_id)))
+            )
+        )
     ):
         raise ValueError("a routine claim needs the room the routine posts to, and its kind")
     if wake is not None:
@@ -697,6 +711,7 @@ def caller_claims(
             raise ValueError("a continuation wake needs its room and its kind, and no message")
     person = (
         owned
+        or unplaced
         or agent_chat
         or (
             routine is None

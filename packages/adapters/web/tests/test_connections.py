@@ -412,6 +412,7 @@ async def test_the_record_names_the_agent_beside_the_person(
                     platform_user_id=None,
                     tool_name=tool,
                     operation=calls.OPERATION,
+                    scope="connection:removed-since",
                     outcome="allowed",
                     reason="ran",
                 )

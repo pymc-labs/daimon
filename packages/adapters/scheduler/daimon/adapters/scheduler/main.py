@@ -2235,6 +2235,7 @@ async def run(
                     skill_text=functools.partial(skill_text, client),
                     targets=lane_turn.targets,
                     always=functools.partial(always_allow, sm, settings, client),
+                    connections=given,
                 ),
                 "action": ActionStepExecutor(
                     sm,

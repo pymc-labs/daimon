@@ -152,6 +152,13 @@ def own_account(conn: ConnectionRow) -> bool:
     return conn.sign_in == "person" or conn.answers_per_person
 
 
+def lists_per_person(conn: ConnectionRow) -> bool:
+    """Whether the operator's server may list a tool for one person and not for another, so what
+    it listed is only ever shown to whoever it listed it for. A server kept to its Spaces has the
+    tools its declaration names, the same for everyone."""
+    return conn.answers_per_person and not conn.kept_to_spaces
+
+
 def free_key(name: str, taken: Collection[str]) -> str:
     """The key for a connection called `name`, with a number where it is `taken`."""
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:58].strip("-") or "connection"

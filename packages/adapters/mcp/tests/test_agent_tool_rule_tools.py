@@ -19,6 +19,7 @@ from daimon.adapters.mcp.tools.agent_tool_rules import (
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import connections
 from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.testing.factories import make_account, make_tenant
@@ -166,3 +167,39 @@ async def test_missing_mcp_server_is_refused(
         await _set(
             runtime, _auth(tenant, account_id, admin=True), "shared", "missing/append_note", "allow"
         )
+
+
+@pytest.mark.asyncio
+async def test_a_rule_on_a_tool_listed_for_one_person_is_not_named_but_can_be_cleared(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A chat never says it, whoever asks: others may read the answer."""
+    tenant, account_id = await _seed(committing_sessionmaker)
+    runtime = _runtime(committing_sessionmaker, tenant)
+    admin = _auth(tenant, account_id, admin=True)
+    async with committing_sessionmaker.begin() as session:
+        await connections.upsert_signed(
+            session, tenant_id=tenant.id, server="records", url=_URL,
+            answers_per_person=True, kept_to_spaces=False,
+        )  # fmt: skip
+    # By the connection's name, by the agent's own name for its address, and for every tool.
+    for key in ("records/read_pay", _TOOL, "records/*"):
+        await _set(runtime, admin, "shared", key, "deny")
+
+    async def keys() -> dict[str, store.Rule | None]:
+        listed = cast(list[store.AgentToolRule], (await _list(runtime, admin, "shared"))["rules"])
+        return {rule.tool_key: rule.rule for rule in listed}
+
+    shown = await keys()
+    hidden = [key for key in shown if "tool not shown" in key]
+    for key in hidden:
+        await _clear(runtime, admin, "shared", key)
+
+    for change in (_set(runtime, admin, "shared", f"{hidden[0]}0", "deny"),
+                   _clear(runtime, admin, "shared", "records/tool not shown")):  # fmt: skip
+        with pytest.raises(ToolError, match="rule is not here"):
+            await change
+
+    assert sorted(key.partition("/")[0] for key in hidden) == ["records", "remote"]
+    assert shown.keys() - set(hidden) == {"records/*"}
+    assert await keys() == {**dict.fromkeys(hidden), "records/*": "deny"}, "each stays its own"

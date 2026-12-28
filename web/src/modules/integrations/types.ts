@@ -93,7 +93,7 @@ export type Connection = ConnectionRow & {
   skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]
   /** `admin`: set tool levels and whether anybody is asked first. `stop`: the reader's own yes can be taken back. `outside`: the reader may switch it for people from outside and choose its channels: an admin, and whoever added it; never for a connection kept to Spaces. */
-  can: { edit: boolean; resume: boolean; stop: boolean; outside: boolean; admin: boolean }
+  can: { edit: boolean; resume: boolean; stop: boolean; outside: boolean; admin: boolean; remove: boolean }
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }

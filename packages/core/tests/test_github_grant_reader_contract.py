@@ -228,6 +228,18 @@ _FEATURE_READERS = {
     "place_feature",
     "place_feature_or_none",
     "place_guardrail",
+    "resolve_features",
+    "resolve_agent_features",
+    "deployment_on",
+    "may_turn_on",
+    "get_feature_value",
+    "list_feature_values",
+    "place_values",
+    "keyed_values",
+    "list_agent_rows_with_value",
+    "on",
+    "value",
+    "get",
 }
 
 
@@ -256,6 +268,13 @@ def _person_switch_violations(path: str, tree: ast.Module) -> list[int]:
         for target in node.targets
         if isinstance(target, ast.Name)
     }
+    aliases.update(
+        node.target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and node.value in mentions
+        and isinstance(node.target, ast.Name)
+    )
 
     def names_the_switch(node: ast.AST) -> bool:
         return any(
@@ -294,6 +313,14 @@ def test_person_switch_contract_catches_other_reader_shapes() -> None:
         assert _person_switch_violations("packages/core/daimon/core/privacy.py", tree)
         alias_tree = ast.parse(f'KEY = "github_user_access"\n{reader}(session, tenant_id, KEY)')
         assert _person_switch_violations("packages/core/daimon/core/privacy.py", alias_tree)
+    store_tree = ast.parse(
+        'list_feature_values(session, tenant_id=tid, keys=["github_user_access"])'
+    )
+    assert _person_switch_violations("packages/core/daimon/core/privacy.py", store_tree)
+    snapshot_tree = ast.parse('snapshot.value("github_user_access")')
+    assert _person_switch_violations("packages/core/daimon/core/privacy.py", snapshot_tree)
+    annotated_tree = ast.parse('KEY: str = "github_user_access"\nswitch_on(session, tid, KEY)')
+    assert _person_switch_violations("packages/core/daimon/core/privacy.py", annotated_tree)
 
 
 def test_discovery_includes_only_guarded_function_calls() -> None:

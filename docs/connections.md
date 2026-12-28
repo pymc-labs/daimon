@@ -79,7 +79,7 @@ Each tool of a connection has one level, for agents and coding tools alike:
 | Ask first | An agent asks the person on a card before each use. A workflow step runs it if [publishing approved it](workflow-access.md#tools-a-step-may-use). A coding tool is told to ask the person. |
 | Full access | The tool runs without a question. |
 
-Whoever added a connection, or an admin, sets a level. Without one, a tool that reads has Full access and one that changes things has Ask first, by what its server says, else its name. A level belongs to the tool's name, so it stays when the server changes the tool. A new or changed tool asks nobody: whoever trusts a server less gives its tools No access or Ask first.
+Whoever added a connection, or an admin, sets a level. Without one, a tool that reads has Full access and one that changes things has Ask first, by what its server says, else its name. A level belongs to the tool's name, so it stays when the server changes the tool. Where a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) lists different tools for each person, everyone sees only their own, an admin too. An admin's level for a tool still holds for everyone. A new or changed tool asks nobody: whoever trusts a server less gives its tools No access or Ask first.
 
 An agent's or a channel's [tool rule](permissions.md) can only make a level stricter.
 
@@ -178,7 +178,7 @@ The web app's chat shows no card. Daimon gives a link that opens the request on 
 
 ## See who used what
 
-Daimon records each use of a connection: the person, the agent that used it for them, the connection and tool, the time, and whether it ran. A use by an agent shows as the agent for the person, or the agent alone where nobody asked. It never records what was sent or came back. Admins read the record in chat, and the person who added a connection reads its record.
+Daimon records each use of a connection: the person, the agent that used it for them, the connection and tool, the time, and whether it ran. A use by an agent shows as the agent for the person, or the agent alone where nobody asked. It never records what was sent or came back. Admins read the record in chat, and the person who added a connection reads its record. A use of a signed server's tool that the reader does not have shows as "tool not shown".
 
 <!-- knowledge: web -->
 In the web app, each connection shows its latest calls.

@@ -396,6 +396,7 @@ async def step_refusal(
         execution_id=auth.execution_id,
         url=None,
         agent_id=agent_id,
+        calls=runtime.connections,
     )
     if step is None:
         return _NO_STEP

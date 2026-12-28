@@ -20,7 +20,7 @@ from typing import Final, Literal
 
 import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, Settings, SignedIdentityServer
-from daimon.core.connections.model import Level, free_key
+from daimon.core.connections.model import Level, free_key, lists_per_person
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import level_of, strictest
 from daimon.core.connector_relay import relay_url as connector_url
@@ -304,6 +304,11 @@ async def _put(
             answers_per_person=server.answers_per_person,
             kept_to_spaces=_kept_to_spaces(server),
         )
+        had = next((row for row in rows if row.signed_server == server.name), None)
+        stays = server.answers_per_person and not _kept_to_spaces(server)
+        if had is not None and lists_per_person(had) and not stays:
+            # What one person's listing left is not for everyone the server answers alike.
+            await store.forget_listed(session, tenant_id=tenant_id, connection_id=had.id)
 
 
 __all__ = [

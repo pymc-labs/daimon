@@ -186,6 +186,18 @@ def test_every_workflow_loop_step_is_behind_the_shared_boundary() -> None:
     assert {"_workflow_loops", "_workflows_once"} <= tick_step_names(_main_source()), "registered"
 
 
+def test_a_workflows_steps_actions_and_waits_can_ask_the_workspaces_connections() -> None:
+    """Without them a step cannot tell what a tool does that a server lists per person."""
+    given = {
+        name: "given"
+        in [ast.unparse(arg) for arg in (*call.args, *(k.value for k in call.keywords))]
+        for call in ast.walk(ast.parse(_main_source()))
+        if isinstance(call, ast.Call)
+        and (name := _call_name(call)) in ("AgentStepExecutor", "McpToolClient", "McpPollClient")
+    }
+    assert given == dict.fromkeys(("AgentStepExecutor", "McpToolClient", "McpPollClient"), True)
+
+
 def test_every_staged_loop_is_behind_the_shared_boundary() -> None:
     """Each staged switch's loop runs through `functools.partial(staged.run_staged_loop, ...)`;
     the contract follows the partial to `staged`, and flags it when its boundary is gone."""

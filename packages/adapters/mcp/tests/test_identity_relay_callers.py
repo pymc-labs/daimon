@@ -792,6 +792,8 @@ _ROWS_ELSEWHERE = {
     "test_a_step_at_a_channel_signs_its_workflow_as_the_routine_there_would",
     "a private workflow step in its person's DM": "test_identity_relay_workflow.py::"
     "test_a_private_step_signs_its_run_as_persons_dm",
+    "a workflow's call to a connection that posts nowhere itself": "packages/core/tests/"
+    "connections/test_signing.py::test_what_a_server_is_told_of_an_agents_turn",
 }
 #: What the docstring says beside its table: the agent's name, a routine's name and revision.
 _BESIDE_THE_TABLE = {"agent_name", "routine_name", "rev"}

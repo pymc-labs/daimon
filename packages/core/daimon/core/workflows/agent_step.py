@@ -30,6 +30,7 @@ from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.turn_line import connections_line
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
@@ -787,7 +788,7 @@ def proposer(
     return propose
 
 
-def other_asker(sm: Sessions, work: StepWork) -> Propose:
+def other_asker(sm: Sessions, work: StepWork, attempt_id: uuid.UUID) -> Propose:
     """Ask whoever published the version about one call outside the step's approved tools, and
     once they said yes let exactly that call through, one time. The agent makes it itself, so
     it works for every tool the agent has."""
@@ -795,6 +796,10 @@ def other_asker(sm: Sessions, work: StepWork) -> Propose:
     async def ask(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
         now = datetime.now(UTC)
         async with sm.begin() as s:
+            if await step_tools.recorded(
+                s, run_id=work.run.id, key=_key(work), attempt_id=attempt_id
+            ):  # a yes could no longer change it
+                return _deny(f"Refused {call.key}: this step already has a result.")
             if await maker_of(s, work.run) is None:
                 return _deny(f"Refused {call.key}: whoever published this workflow has left.")
             if call.key in (await waits.yeses(s, work.step.id)).always:
@@ -840,11 +845,12 @@ async def work_decider(
     propose: Propose | None,
     agent_id: AgentIdOf | None = None,
     keep_made: Callable[[TurnState], Awaitable[None]] | None = None,
+    calls: CallDeps | None = None,
 ) -> tuple[ToolSafetyPolicy, Decider]:
     """The tool policy and decider one step attempt runs under, on every provider: Managed
     Agents decides its calls in the session, another provider's at the server
     (`running_step_decider`). `agent_id` is the step's agent, which may use its person's
-    connections; None where a call cannot be one's."""
+    connections; None where a call cannot be one's. `calls` is how those are asked."""
     node = work.node
     assert isinstance(node, AgentNode)
     test = work.run.mode == "test"
@@ -885,10 +891,10 @@ async def work_decider(
         paths=created_paths(work.spec) if work.run.mode == "live" else {},
         created=await created_so_far(sm, work.run.id) if scopes else None,
         waived=record if waiver is not None else None,
-        behind=None if agent_id is None else behind_of(sm, settings, policy, work, agent_id),
+        behind=None if agent_id is None else behind_of(sm, settings, policy, work, agent_id, calls),
         keep_made=keep_made,
         other=other,
-        ask_other=other_asker(sm, work),
+        ask_other=other_asker(sm, work, attempt_id),
         stop=stop,
         stopped=ended is not None,
     )
@@ -904,6 +910,7 @@ async def running_step_decider(
     execution_id: uuid.UUID | None,
     url: str | None,
     agent_id: AgentIdOf | None = None,
+    calls: CallDeps | None = None,
 ) -> tuple[ToolSafetyPolicy, Decider] | None:
     """`work_decider` of the agent step running in the lane of `execution_id`, for a provider
     turn's call that reaches the server; a proposal records `url`, or the address of the
@@ -922,7 +929,7 @@ async def running_step_decider(
         return await connection_address(sm, work.run, await agent_id(), call.server_name or "")
 
     propose = proposer(sm, work, url_of)
-    return await work_decider(sm, settings, work, attempt_id, propose, agent_id)
+    return await work_decider(sm, settings, work, attempt_id, propose, agent_id, calls=calls)
 
 
 @dataclass(frozen=True)
@@ -1086,6 +1093,8 @@ class AgentStepExecutor:
     targets: Targets | None = None
     #: Adds a tool to a step for good (`always_allow`); None allows only the one call.
     always: AlwaysAllow | None = None
+    #: How to ask a server that lists tools per person what a call does.
+    connections: CallDeps | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     async def _connected(self, work: StepWork, node: AgentNode) -> str:
@@ -1186,6 +1195,7 @@ class AgentStepExecutor:
             self._proposer(work),
             None if targets is None else agent_id,
             activity,
+            self.connections,
         )
         step = StepTurn(
             tools=tools_of(node, other_tools_of(work.spec, node)),
