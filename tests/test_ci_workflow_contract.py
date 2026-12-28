@@ -363,13 +363,18 @@ def test_every_workflow_reference_names_something_that_exists(name: str) -> None
 
 
 def test_a_superseded_deploy_skips_every_later_step() -> None:
-    steps = _deploy_steps()
-    (fresh,) = [step for step in steps if step.get("id") == "fresh"]
+    _, start, *later = _workflow("deploy.yml")["jobs"]["deploy"]["steps"]
+    fresh, *beside = start["parallel"]
+    assert fresh["id"] == "fresh"
     # Only a main CI push: promote.yml and a manual dispatch deploy what they name.
     assert fresh["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    # Before the checkout, and once: later, skipping would leave a half-deployed staging.
-    assert steps.index(fresh) == 1
-    for step in steps[2:]:
+    # Beside it runs only what changes nothing, and nothing can use the cloud yet. Asked
+    # once: later, skipping would leave a half-deployed staging.
+    assert [step.get("uses", "").split("@")[0] or step["run"] for step in beside] == [
+        "actions/checkout",
+        "gcloud version",
+    ]
+    for step in _each(later):
         # Waiting for a step that was skipped passes; a `wait` takes no condition.
         assert "wait" in step or _FRESHNESS.removeprefix(" && ") in step["if"], step
 
