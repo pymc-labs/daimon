@@ -119,30 +119,31 @@ COPY --chown=daimon:daimon pyproject.toml ./pyproject.toml
 COPY --chown=daimon:daimon defaults/ ./defaults/
 COPY --chown=daimon:daimon packages/ ./packages/
 
-# The bytecode (the runtime cannot write it) and the checks that the base and the code
-# fit: a provider SDK missing from the venv fails here, not after deploy.
-RUN python -c "import openai; from daimon.core.turn.runtimes import hosted_backend; assert hosted_backend('openai.persistent_workspace')" \
-    && python -c "import google.genai" \
-    && python -m compileall -q -j 0 packages
+# The bytecode (the runtime cannot write it). First, so the programs below start from it.
+RUN python -m compileall -q -j 0 packages
 
 # Read by the `self_knowledge` tools, with packages/ (DAIMON_SELF_KNOWLEDGE__*). After the
 # code layers: a docs edit rebuilds nothing before it.
 COPY --chown=daimon:daimon docs/ ./docs/
 COPY --chown=daimon:daimon assets/daimon-face.png ./assets/daimon-face.png
 
-# The self_knowledge tools serve the generated reference pages too, which are never
-# committed: build them, and the llms.txt index that describes them. The first three
-# are independent; the index reads their output. A failure names its generator.
+# Two checks that the base and the code fit: a provider SDK missing from the venv fails
+# here, not after deploy. Beside them the generated reference pages, which the
+# self_knowledge tools serve too and which are never committed. These are independent;
+# the llms.txt index reads the pages. A failure names its program.
 RUN --mount=type=bind,from=generators,source=/scripts,target=/app/scripts \
     --mount=type=bind,from=generators,source=/apps,target=/app/apps \
     --mount=type=bind,from=generators,source=/mkdocs.yml,target=/app/mkdocs.yml \
     set -eu; \
     failed=0; pids=""; \
+    start() { name="$1"; shift; python "$@" & pids="$pids $!:$name"; }; \
+    start openai-sdk -c "import openai; from daimon.core.turn.runtimes import hosted_backend; assert hosted_backend('openai.persistent_workspace')"; \
+    start gemini-sdk -c "import google.genai"; \
     for g in config_reference feature_reference mcp_tool_catalogue; do \
-        python "scripts/generate_$g.py" & pids="$pids $!:$g"; \
+        start "generate_$g" "scripts/generate_$g.py"; \
     done; \
     for entry in $pids; do \
-        wait "${entry%%:*}" || { echo "generator failed: scripts/generate_${entry#*:}.py" >&2; failed=1; }; \
+        wait "${entry%%:*}" || { echo "failed: ${entry#*:}" >&2; failed=1; }; \
     done; \
     [ "$failed" = 0 ]; \
     python scripts/generate_llms_txt.py
