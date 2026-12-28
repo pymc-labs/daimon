@@ -2,8 +2,8 @@
 # bake into this image. The only secret is DAIMON_NOTEBOOK__ADMIN_SECRET,
 # supplied at runtime via `fly secrets set` or an equivalent mechanism.
 
-FROM mirror.gcr.io/library/python:3.12-slim AS lock
-COPY --from=ghcr.io/astral-sh/uv:0.9.11 /uv /usr/local/bin/uv
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS lock
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 WORKDIR /workspace
 # Reads the whole repository, so it runs again after every change. It has its own stage because
 # COPY compares contents: what the builder installs from an equal list stays cached.
@@ -12,9 +12,9 @@ RUN --mount=type=bind,source=.,target=/workspace,readonly \
       --no-emit-workspace --no-header --no-annotate \
       --output-file /requirements.txt >/dev/null
 
-FROM mirror.gcr.io/library/python:3.12-slim AS builder
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.9.11 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy
 COPY --from=lock /requirements.txt /tmp/notebook-host-requirements.txt
 
@@ -36,7 +36,7 @@ RUN uv venv /tmp/checker && \
       /tmp/notebook-host-pyproject.toml
 COPY scripts/check_notebook_host_image.py /tmp/check_notebook_host_image.py
 
-FROM mirror.gcr.io/library/python:3.12-slim
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 WORKDIR /app
 
@@ -45,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:0.9.11 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /uvx /usr/local/bin/
 COPY --from=builder /opt/notebook-host /opt/notebook-host
 ENV PATH="/opt/notebook-host/bin:$PATH"
 

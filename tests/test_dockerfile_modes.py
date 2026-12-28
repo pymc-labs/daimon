@@ -7,11 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from scripts.dockerfile_lines import logical_lines
+
 ROOT = Path(__file__).parents[1]
 
 
 def _logical_lines(path: str) -> list[str]:
-    return re.sub(r"\\\n\s*", "", (ROOT / path).read_text()).splitlines()
+    return [line for _, line in logical_lines(ROOT / path)]
 
 
 def test_a_non_root_build_step_mounts_nothing_straight_from_the_checkout() -> None:

@@ -107,6 +107,8 @@ def _routine_fence(sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> Sti
             row.updated_at,
         ):
             return "private_revision_changed"
+        if row.private and current.private != row.private:
+            return "private_revision_changed"
         if not claim_still_current(current, row, datetime.now(UTC)):
             return INTERRUPTED
         if private and (current.destination_kind, current.destination_id) != (

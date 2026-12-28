@@ -726,6 +726,39 @@ async def _routine(
     )
 
 
+@pytest.mark.parametrize("fence", ["captured", "private"])
+async def test_a_private_flip_without_revision_cannot_record_the_private_result(
+    db_session: AsyncSession,
+    fence: str,
+) -> None:
+    row = await _routine(db_session, destination=False)
+    await db_session.execute(
+        text(
+            "UPDATE routines SET destination_kind = 'dm', destination_id = 'U1', private = true WHERE id = :id"
+        ),
+        {"id": row.id},
+    )
+    captured = await get_routine(db_session, row.id, tenant_id=row.tenant_id)
+    assert captured is not None and captured.private
+    await db_session.execute(
+        text("UPDATE routines SET private = false WHERE id = :id"), {"id": row.id}
+    )
+    changed = await get_routine(db_session, row.id, tenant_id=row.tenant_id)
+    assert changed is not None and changed.updated_at == captured.updated_at
+    await record_result(
+        db_session,
+        row.id,
+        tail="private result",
+        error=None,
+        delivery="pending",
+        expected_row=captured if fence == "captured" else None,
+        expected_private=captured if fence == "private" else None,
+    )
+    after = await get_routine(db_session, row.id, tenant_id=row.tenant_id)
+    assert after is not None
+    assert after.last_result_tail is None and after.delivery_payload is None
+
+
 async def test_record_result_without_delivery_leaves_the_outbox_alone(
     db_session: AsyncSession,
 ) -> None:

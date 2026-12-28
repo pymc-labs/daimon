@@ -441,7 +441,9 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
                 finally:
                     current_intake_execution.reset(token)
             else:
-                async with routine_execution(db_session_factory, tenant.id, row.id, lifetime_s=60):
+                async with routine_execution(
+                    db_session_factory, tenant.id, row.id, lifetime_s=60, started_private=False
+                ):
                     await fire(row)
     (call,) = seen
     if case != "live":

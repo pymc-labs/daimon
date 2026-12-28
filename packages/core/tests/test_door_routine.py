@@ -29,15 +29,18 @@ from daimon.core.door_private import PrivateReadScope, private_read_document, pr
 from daimon.core.door_routine import gather_routine_evidence
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
+from daimon.core.private_job import tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_session_origin
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import set_routine_private
 from daimon.testing.factories import make_account, make_platform_principal, make_routine
+from daimon.testing.shared_helpers import settings as core_settings
 from daimon_door import (
     History,
     LiveCaller,
@@ -292,7 +295,11 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
         ] == expected
 
 
-async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefused:
+async def _evidence(
+    room: CertifiedRoom, state: str, *, private: bool = False, noted: bool = False
+) -> CallerProof | CallerRefused:
+    """`private` makes the routine a private job before its run; `noted` is the run's session
+    having taken a private job's list."""
     now = datetime.now(UTC)
     account_id = room.caller.person
     assert account_id is not None
@@ -321,6 +328,11 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
             destination_kind="dm",
         )
         routine_id = routine.id
+        if private:
+            await set_routine_private(writer, routine_id)
+            made = await get_routine(writer, routine_id, tenant_id=room.tenant_id)
+            assert made is not None
+            routine = made
         execution_routine_id = routine_id
         if state == "other routine":
             execution_routine_id = (await make_routine(writer, tenant=tenant)).id
@@ -332,6 +344,7 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
                 routine_id=execution_routine_id,
                 expires_at=now if state == "expired execution" else now_expiry,
                 routine_revision=None if state == "unknown revision" else revision,
+                tools_digest=tools_digest(core_settings()) if noted else None,
             )
         )
         if state == "paused":
@@ -380,6 +393,7 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
         )
         evidence = await gather_routine_evidence(
             reader,
+            settings=core_settings(),
             credential=credential,
             routine_execution=(routine_id, execution_id),
             routine=current,
@@ -555,6 +569,83 @@ async def test_private_document_and_refusals(certified_room: CertifiedRoom, stat
         assert f"discord:{GUILD}:{GENERAL}" in document.place.history.rooms
         assert f"discord:{GUILD}:{SMALL}" not in document.place.history.rooms
         assert f"discord:{GUILD}:{THREAD}" in document.place.history.open_threads
+
+
+@pytest.mark.parametrize(
+    ("private", "noted", "whole"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+    ids=["private job", "private job, list not noted", "shared job, list noted", "shared job"],
+)
+async def test_only_a_proven_private_job_reads_the_copy_of_a_room_limited_by_hand(
+    certified_room: CertifiedRoom, private: bool, noted: bool, whole: bool
+) -> None:
+    room = certified_room
+    policy = {"member": {"member_roles": [TEAM], "mcp_servers": ["tools"]}}
+    await _set_spaces(room, policy, channel_rules={GENERAL: {"readers": "inside"}})
+    proof = await _evidence(room, "valid", private=private, noted=noted)
+    assert isinstance(proof, CallerProof)
+    assert (proof.caller_kind, proof.attended, proof.call_place.private_run) == (
+        "routine",
+        False,
+        whole,
+    )
+    ready_by = asyncio.get_running_loop().time() + 60
+    discord = AsyncMock(spec=DiscordAdmission)
+    discord.read.return_value = _guild(room, ready_by, "valid")
+    scope = await private_read_scope(
+        room.sessions, discord=discord, proof=proof, guild_id=GUILD, server="tools",
+        ready_by=ready_by,
+    )  # fmt: skip
+    assert isinstance(scope, PrivateReadScope)
+    assert (f"discord:{GUILD}:{GENERAL}" in scope.history.rooms) is whole
+
+
+@pytest.mark.parametrize("change", ["nothing", "email", "list"])
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
+    read_setup, monkeypatch, change: str
+):
+    from daimon.core import door_decision, door_routine
+    from daimon.testing.builders import new_routine, new_routine_execution
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    settings = setup.request["settings"]
+    async with setup.sessions.begin() as db:
+        made = await new_routine(
+            db, setup.room.tenant_id, created_by_user_id=ASKER,
+            agent_id=setup.origin.responder_ma_agent_id, agent_name="reader", destination_kind="dm",
+        )  # fmt: skip
+        await set_routine_private(db, made.id)
+        routine = await get_routine(db, made.id, tenant_id=made.tenant_id)
+        assert routine is not None
+        execution = await new_routine_execution(
+            db, tenant_id=routine.tenant_id, routine_id=routine.id,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            revision=await revision_now(db, routine), tools_digest=tools_digest(settings),
+        )  # fmt: skip
+    await setup.change_origin(
+        human_invocation=False, attended=False, parent_channel_id=setup.origin.thread_id,
+        platform_channel_id=None, platform_message_id=None,
+    )  # fmt: skip
+    setup.queue(agent_only=False)
+    decision = await setup.read(
+        door_decision,
+        token=replace(setup.issued.credential, routine_execution=(routine.id, execution)),
+    )
+    assert decision.confirm_release is not None, "a shared job's answer is not checked again"
+    by = asyncio.get_running_loop().time() + 30
+    if change == "nothing":
+        assert await decision.confirm_release(by) <= by
+        return
+    if change == "email":
+        await _tie_address(setup.room)
+    else:
+        async with setup.sessions.begin() as db:
+            await record_tools_digest(db, routine.tenant_id, routine.id, execution, "other")
+    with pytest.raises(door_decision.ReadRefused) as refused:
+        await decision.confirm_release(by)
+    assert refused.value.reason == "changed"
 
 
 @pytest.mark.parametrize("read_setup", [True, "private"], ids=["room", "owner-dm"], indirect=True)

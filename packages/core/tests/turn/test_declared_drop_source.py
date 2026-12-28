@@ -653,6 +653,44 @@ def test_represented_native_builtin_loss_requires_tools_even_on_the_same_provide
         assert "tools" not in classify_source_obligations(source, native_retained, environment=None)
 
 
+@pytest.mark.parametrize("policy", ["always_ask", "auto"])
+def test_custom_tool_permission_gate_requires_tools_on_another_provider(captured, policy):
+    tool = {
+        "type": "custom",
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": {"type": "object"},
+        "permission_policy": {"type": policy},
+    }
+    extension = ExtensionConfig(
+        namespace="anthropic.agent_tools", version=1, value={"tools": [tool]}
+    )
+    source = captured.model_copy(
+        update={
+            "effective_spec": captured.effective_spec.model_copy(
+                update={"extensions": (extension,)}
+            )
+        }
+    )
+    target = source.effective_spec.model_copy(
+        update={
+            "model": ModelRef(provider="openai", id="target"),
+            "extensions": None,
+            "tools": (
+                ToolSpec(
+                    name="weather",
+                    kind="custom",
+                    description="Weather",
+                    input_schema={"type": "object"},
+                ),
+            ),
+        }
+    )
+    obligations = classify_source_obligations(source, target, environment=None)
+    assert "tools" in obligations
+    assert "source_definition" not in obligations, "the tool must be read, not rejected"
+
+
 def test_the_agent_is_told_the_exact_model_setting_that_is_off():
     line = unavailable_line(("effort_setting", "fast_mode", "sandbox"))
     assert line == "Unavailable capabilities: effort setting, fast mode, sandbox.", line

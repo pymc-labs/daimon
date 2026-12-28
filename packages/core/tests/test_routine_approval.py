@@ -205,6 +205,7 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
         tenant.id,
         routine.id,
         lifetime_s=60,
+        started_private=False,
         revision=None if fire == "unrecorded" else revision_of(began),
     ):
         grant = current_intake_execution.get()
@@ -264,7 +265,12 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
         )
     try:
         async with routine_execution(
-            sessions, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
+            sessions,
+            tenant.id,
+            routine.id,
+            lifetime_s=60,
+            started_private=False,
+            revision=revision_of(began),
         ):
             grant = current_intake_execution.get()
             assert grant is not None
@@ -442,7 +448,12 @@ async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or
         )
         await db_session.commit()
         async with routine_execution(
-            db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
+            db_session_factory,
+            tenant.id,
+            routine.id,
+            lifetime_s=60,
+            started_private=False,
+            revision=revision_of(began),
         ):
             grant = current_intake_execution.get()
             assert grant is not None

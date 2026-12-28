@@ -31,6 +31,7 @@ def _routine(kind: str | None, destination: str | None, channel: str | None) -> 
         destination_kind=kind,
         destination_id=destination,
         channel_id=channel,
+        private=False,
     )
 
 
@@ -148,4 +149,4 @@ def test_the_spaces_call_carries_whether_a_person_started_the_turn(
     """Only a person's attended chat with own-DM reach lifts a limit set by hand."""
     place = _turn(_origin("discord", "D1", "dm:u-ana", own_dm_reach=reach, attended=attended))
     call = place.spaces_call("u-ana")
-    assert (call.reach, call.attended) == (reach, attended)
+    assert (call.reach, call.whole) == (reach, attended)

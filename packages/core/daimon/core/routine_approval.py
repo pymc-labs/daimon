@@ -17,16 +17,21 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import structlog
 from daimon.core.mcp_identity import routine_revision
+from daimon.core.private_job import tools_digest
 from daimon.core.stores import routine_approvals
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
     from daimon.core.fire.subject import RoutineFacts
 
 log = structlog.get_logger()
@@ -44,6 +49,30 @@ async def _workspace(session: AsyncSession, tenant_id: uuid.UUID) -> str | None:
 async def revision_now(session: AsyncSession, row: RoutineFacts) -> str:
     """`mcp_identity.routine_revision` of `row`, in its workspace as Daimon signs it."""
     return routine_revision(row, workspace=await _workspace(session, row.tenant_id))
+
+
+async def private_run(
+    session: AsyncSession, settings: Settings | None, routine: RoutineRow, execution_id: uuid.UUID
+) -> bool:
+    """Whether this live fire may read as its owner: the proof that it can send to nobody else.
+
+    The routine is private now and reports to its owner's private chat, it is the routine the
+    fire started under, and the fire's session took the list this process knows
+    (`private_job.tools_digest`, noted before anything was sent to the session). Anything
+    missing or other is no proof, and the fire reads as a shared job's.
+    """
+    if not routine.private or (routine.destination_kind, routine.destination_id) != (
+        "dm",
+        routine.created_by_user_id,
+    ):
+        return False
+    fire = await read_routine_execution(session, routine.tenant_id, routine.id, execution_id)
+    return (
+        fire is not None
+        and fire.expires_at > datetime.now(UTC)
+        and fire.tools_digest == tools_digest(settings)
+        and fire.revision == await revision_now(session, routine)
+    )
 
 
 def approval_for(
@@ -82,4 +111,4 @@ def approval_for(
     return ask
 
 
-__all__ = ["ApprovalCheck", "approval_for", "revision_now"]
+__all__ = ["ApprovalCheck", "approval_for", "private_run", "revision_now"]

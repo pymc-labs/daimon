@@ -332,11 +332,23 @@ def _model_config_from(raw: object) -> BetaManagedAgentsModelConfig:
     return BetaManagedAgentsModelConfig(id="claude-sonnet-4-6")  # pyright: ignore[reportArgumentType]
 
 
+def _echo_custom_tool_policies(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Observed in the session echo: custom tools include permission_policy.
+    # The default value is documented by the provider; preserve explicit policies.
+    return [
+        {**tool, "permission_policy": tool.get("permission_policy", {"type": "always_allow"})}
+        if tool.get("type") == "custom"
+        else tool
+        for tool in tools
+    ]
+
+
 def _build_session_agent(
     agent_row: dict[str, object], *, version: int, overrides: dict[str, Any] | None
 ) -> BetaManagedAgentsSessionAgent:
     overrides = overrides or {}
     model_raw = overrides["model"] if "model" in overrides else agent_row.get("model")
+    tools = overrides.get("tools", agent_row.get("tools", []))
     return BetaManagedAgentsSessionAgent(
         id=str(agent_row["id"]),
         type="agent",
@@ -344,7 +356,7 @@ def _build_session_agent(
         model=_model_config_from(model_raw),
         mcp_servers=overrides.get("mcp_servers", agent_row.get("mcp_servers", [])),  # pyright: ignore[reportArgumentType]
         skills=overrides.get("skills", agent_row.get("skills", [])),  # pyright: ignore[reportArgumentType]
-        tools=overrides.get("tools", agent_row.get("tools", [])),  # pyright: ignore[reportArgumentType]
+        tools=_echo_custom_tool_policies(tools),  # pyright: ignore[reportArgumentType]
         system=overrides["system"] if "system" in overrides else agent_row.get("system"),  # pyright: ignore[reportArgumentType]
         version=version,
     )
@@ -610,7 +622,7 @@ def _apply_pending_update(state: FakeSessionsState, session_id: str) -> None:
         agent_patch = pending["agent"]
         agent_dict = session.agent.model_dump(mode="json")
         if "tools" in agent_patch:
-            agent_dict["tools"] = agent_patch["tools"]
+            agent_dict["tools"] = _echo_custom_tool_policies(agent_patch["tools"])
         if "mcp_servers" in agent_patch:
             agent_dict["mcp_servers"] = agent_patch["mcp_servers"]
         # Reconstruct (not model_copy) so the merged tools/mcp_servers are
