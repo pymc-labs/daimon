@@ -214,6 +214,7 @@ def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[R
             yield SimpleNamespace(
                 sessionmaker=w.sessions,
                 deployment_default=SimpleNamespace(agent_name=DEFAULT_AGENT),
+                anthropic=None,
             )
 
         monkeypatch.setattr(spaces_cmd, "build_runtime", runtime)
