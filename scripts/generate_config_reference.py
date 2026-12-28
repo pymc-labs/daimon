@@ -147,6 +147,9 @@ def _render_type(annotation: object) -> str:
         name = getattr(annotation, "__name__", None)
         return name if isinstance(name, str) else str(annotation)
     args = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        # Validator metadata prints its function's memory address.
+        return _render_type(args[0])
     if origin is typing.Literal:
         return " | ".join(repr(arg) for arg in args)
     if origin in (types.UnionType, typing.Union):

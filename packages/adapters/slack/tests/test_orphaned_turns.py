@@ -42,6 +42,7 @@ from daimon.core.stores.thread_sessions import (
     mark_turn_active,
 )
 from daimon.testing.builders import new_thread_session
+from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from slack_sdk.errors import SlackRequestError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -972,7 +973,14 @@ async def test_the_card_of_a_finished_turn_that_slack_will_not_let_us_read_is_le
 
 
 async def _hung_card_among_working_ones(
-    mock: Any, db: async_sessionmaker[AsyncSession], fernet_key: str, *, hung: int, ok: int
+    mock: Any,
+    db: async_sessionmaker[AsyncSession],
+    fernet_key: str,
+    *,
+    hung: int,
+    ok: int,
+    hung_card_started: asyncio.Event | None = None,
+    hung_card_cancelled: asyncio.Event | None = None,
 ) -> list[str]:
     """One workspace with `hung` orphans whose card read never comes back and `ok` working cards."""
     from aioresponses import CallbackResult
@@ -986,7 +994,13 @@ async def _hung_card_among_working_ones(
     async def card(url: Any, **_kwargs: Any) -> CallbackResult:
         query = dict(url.query)
         if int(float(query["ts"])) < 3000 + hung:
-            await asyncio.sleep(60)
+            if hung_card_started is not None:
+                hung_card_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if hung_card_cancelled is not None:
+                    hung_card_cancelled.set()
         working = [
             {"type": "actions", "elements": [{"type": "button", "action_id": "cancel_turn"}]}
         ]
@@ -1003,23 +1017,63 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from daimon.adapters.slack import boot_sweep
+    from daimon.adapters.slack import boot_sweep, card_recovery
     from sqlalchemy import text
 
-    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
-
     fernet_key = Fernet.generate_key().decode()
+    hung_card_started = asyncio.Event()
+    hung_card_cancelled = asyncio.Event()
     siblings = await _hung_card_among_working_ones(
-        fake_slack_web_client.mock, committing_sessionmaker, fernet_key, hung=1, ok=9
+        fake_slack_web_client.mock,
+        committing_sessionmaker,
+        fernet_key,
+        hung=1,
+        ok=9,
+        hung_card_started=hung_card_started,
+        hung_card_cancelled=hung_card_cancelled,
     )
     provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
     runtime = build_slack_runtime(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
 
-    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
+    async def siblings_settled() -> None:
+        while True:
+            if sweep.done():
+                await sweep
+                raise AssertionError("the sweep ended before the hung read and siblings settled")
+            if (
+                hung_card_started.is_set()
+                and len(await list_orphaned_turns(db_session, platform="slack")) == 1
+            ):
+                return
+            await asyncio.sleep(0)
+
+    budget = (
+        boot_sweep._FINISH_RESERVE_SECONDS  # pyright: ignore[reportPrivateUsage]
+        + card_recovery._CARD_READ_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
+    ) / 2
+    advance_to = (
+        budget + card_recovery._CARD_READ_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
+    ) / 2
+    before_budget = budget - (advance_to - budget)
+    with stopped_clock() as clock:
+        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=budget))
+        try:
+            await clock.finish(siblings_settled())
+            await clock.advance(before_budget)
+            assert not sweep.done(), "the sweep must not end before its budget"
+            assert not hung_card_cancelled.is_set(), (
+                "the hung read must keep running until the budget"
+            )
+            await clock.advance(advance_to - before_budget)
+            unstopped = await clock.finish(sweep)
+        finally:
+            if not sweep.done():
+                sweep.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep
 
     updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
     assert sorted(u.kwargs["json"]["ts"] for u in updates) == sorted(siblings)
@@ -1038,12 +1092,8 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from daimon.adapters.slack import boot_sweep
     from sqlalchemy import text
-
-    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
 
     fernet_key = Fernet.generate_key().decode()
     await _hung_card_among_working_ones(
@@ -1051,8 +1101,19 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     )
     from aioresponses import CallbackResult
 
+    writes_started = asyncio.Event()
+    write_cancelled = asyncio.Event()
+    writes = 0
+
     async def never(url: Any, **_kwargs: Any) -> CallbackResult:
-        await asyncio.sleep(60)
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            writes_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            write_cancelled.set()
         return CallbackResult(payload={"ok": True})  # pragma: no cover
 
     fake_slack_web_client.mock.clear()
@@ -1061,11 +1122,29 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     runtime = build_slack_runtime(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
-    started = asyncio.get_running_loop().time()
 
-    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
+    async def all_writes_started() -> None:
+        while not writes_started.is_set():
+            if sweep.done():
+                await sweep
+                raise AssertionError("the sweep ended before all card writes started")
+            await asyncio.sleep(0)
 
-    assert asyncio.get_running_loop().time() - started < 2, "the sweep ends at its budget"
+    with stopped_clock() as clock:
+        budget = 10
+        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=budget))
+        try:
+            await clock.finish(all_writes_started())
+            await clock.advance(budget - 1)
+            assert not sweep.done(), "the sweep must not end before its budget"
+            assert not write_cancelled.is_set(), "card writes must keep running until the budget"
+            await clock.advance(2)
+            unstopped = await clock.finish(sweep)
+        finally:
+            if not sweep.done():
+                sweep.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep
     assert await list_orphaned_turns(db_session, platform="slack") == []
     dead = await db_session.execute(
         text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")

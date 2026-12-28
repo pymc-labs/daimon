@@ -14,7 +14,7 @@ import pytest
 import structlog
 from daimon.core.logging_setup import (
     ERROR_TEXT_LIMIT,
-    clear_shutting_down,
+    clear_process_state,
     configure_log_level,
     configure_logging,
     install_excepthooks,
@@ -28,9 +28,9 @@ from daimon.core.observability import install_log_redaction, set_unraisable_logg
 def isolated_process_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
-    clear_shutting_down()
+    clear_process_state()
     yield
-    clear_shutting_down()
+    clear_process_state()
     set_unraisable_logger(None)
     structlog.reset_defaults()
 
@@ -217,6 +217,40 @@ def test_uncaught_exception_in_a_thread_is_logged_but_system_exit_is_not(
     assert record["exception"][0]["exc_type"] == "KeyError"
 
 
+def test_every_line_is_one_write_and_names_its_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    writes: list[str] = []
+
+    class Output(io.StringIO):
+        def write(self, text: str, /) -> int:
+            writes.append(text)
+            return len(text)
+
+    root = logging.getLogger()
+    saved_root = root.handlers[:]
+    root.handlers.clear()  # as in a deployment: nothing else is attached yet
+    monkeypatch.setattr(sys, "stdout", Output())
+    monkeypatch.setattr(sys, "stderr", Output())
+    try:
+        # A forked service configures logging again, over what its parent set.
+        for process in ("services", "slack"):
+            configure_logging("INFO", process=process)
+            structlog.get_logger().info("ours")
+            structlog.get_logger().info("ours", process="own")
+            logging.getLogger("library").warning("theirs")
+    finally:
+        root.handlers[:] = saved_root
+
+    assert all(text.endswith("\n") for text in writes), "a line and its end go out together"
+    assert [(line["event"], line["process"]) for line in map(json.loads, writes)] == [
+        ("ours", "services"),
+        ("ours", "own"),
+        ("theirs", "services"),
+        ("ours", "slack"),
+        ("ours", "own"),
+        ("theirs", "slack"),
+    ], "each line names its process unless it names one itself"
+
+
 def test_configure_logging_renders_library_output_and_uvicorn_as_json(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -229,7 +263,7 @@ def test_configure_logging_renders_library_output_and_uvicorn_as_json(
     access.addHandler(logging.StreamHandler(uvicorn_stream))
     root.handlers.clear()  # as in a deployment: nothing else is attached yet
     try:
-        configure_logging("INFO")
+        configure_logging("INFO", process="test")
         try:
             raise OSError("socket closed")
         except OSError:
@@ -279,7 +313,7 @@ def test_an_unraisable_exception_is_one_structured_line_with_a_redacted_where(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     install_log_redaction()
-    configure_logging("INFO")
+    configure_logging("INFO", process="test")
     secret = "sk-ant-api03-" + "a1B2c3D4e5F6" * 4
 
     class Holder:
@@ -330,8 +364,8 @@ def test_any_non_json_handler_on_the_fastmcp_logger_is_replaced(
     plain = logging.StreamHandler(io.StringIO())
     fastmcp_logger.handlers[:] = [plain]
     try:
-        configure_logging("INFO")
-        configure_logging("INFO")  # a second call leaves the JSON handler alone
+        configure_logging("INFO", process="test")
+        configure_logging("INFO", process="test")  # a second call leaves the JSON handler alone
         assert plain not in fastmcp_logger.handlers
         assert len(fastmcp_logger.handlers) == 1
         try:

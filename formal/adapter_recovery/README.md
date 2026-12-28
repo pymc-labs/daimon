@@ -255,13 +255,13 @@ matches.
 
 ### Can adapter processes overlap in the hosted deploy?
 
-Not as deployed. [`deploy.yml`](../../.github/workflows/deploy.yml) refreshes the
-worker VM with `docker compose -f compose.worker.yml up -d`, which recreates a
-changed service by stopping the old container before starting its replacement,
-and its health gate addresses a single `daimon-slack-1` container. Self-hosted
+Not as deployed. Two containers overlap during a deploy
+([`refresh_workers.sh`](../../scripts/ci/refresh_workers.sh)), but a service in the
+new one waits for the file lock that the same service in the old one holds until
+its process ends ([`services.py`](../../docker/services.py)). Self-hosted
 [`docker-compose.yml`](../../docker-compose.yml) runs one container per adapter.
 The worker compose file itself lives in the operator's private repository, so
-its replica count and stop timeout cannot be checked here; the code assumes one
+its stop timeout cannot be checked here; the code assumes one
 process per platform ([`thread_sessions.py`](../../packages/core/daimon/core/stores/thread_sessions.py)
 `list_orphaned_turns`, Slack `boot_sweep.py`). The `mcp` service is on Cloud Run
 and can run several instances, but it runs OAuth callbacks and MCP tools, not

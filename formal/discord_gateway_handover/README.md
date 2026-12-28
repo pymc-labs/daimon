@@ -34,8 +34,12 @@ lease revalidation and the owner connection checks complete.
 - Heartbeat grace must outlast the fail-stop path, including its scheduling margin.
   The short-grace configuration shows what can happen when grace expires first.
 - The readiness wait in the graceful deployment configurations keeps the runtime
-  build outside the gap. The model omits gateway handshake latency, rate limits
-  and the interval between a release and the next lease poll.
+  build outside the gap. The hosted deploy has no such wait: the replacement has
+  loaded its code but builds its runtime only after the old process has exited, so
+  the gap holds that build (a few seconds), as in `GatewayNoWaitReady` without the
+  import time. At most one handler still holds, since the lock and lease are
+  unchanged. The model omits gateway handshake latency, rate limits and the
+  interval between a release and the next lease poll.
 - When a process exits or is killed, the model drops its database connection and its
   locks in the same step. It does not cover the time the server takes to notice a
   dead connection. Progress assumes fair protocol steps.

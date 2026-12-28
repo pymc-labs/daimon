@@ -72,18 +72,19 @@ def test_tier_when_exactly_twenty_prs_is_low() -> None:
     assert proposal.tier(span(prs=20))[0] == "low", "the limit is more than 20"
 
 
-def _jobs(
-    conclusion: str, name: str = "Deploy to GCP (staging) / Deploy to GCP (staging)"
-) -> list[dict]:
-    step = {"name": "Mark tested staging images promotable", "conclusion": conclusion}
-    return [{"name": name, "steps": [step]}]
+def _jobs(conclusion: str, step: str = "Mark tested staging images promotable") -> list[dict]:
+    return [
+        {"name": "lint"},
+        {"name": "mark-promotable", "steps": [{"name": step, "conclusion": conclusion}]},
+    ]
 
 
-def test_promotable_only_when_staging_marked_its_images() -> None:
+def test_promotable_only_when_ci_marked_its_images() -> None:
     assert proposal.promotable(_jobs("success")), "promotable images propose"
-    assert not proposal.promotable(_jobs("skipped")), "a superseded run proposes nothing"
-    assert not proposal.promotable(_jobs("failure")), "a deploy failing late proposes nothing"
-    assert not proposal.promotable(_jobs("success", "Deploy to GCP (production)")), "staging only"
+    assert not proposal.promotable(_jobs("skipped")), "a refused run proposes nothing"
+    assert not proposal.promotable(_jobs("failure")), "a tag that failed proposes nothing"
+    assert not proposal.promotable(_jobs("success", "Set up job")), "only that step counts"
+    assert not proposal.promotable([]), "a superseded run proposes nothing"
 
 
 def _deploy(conclusion: str, completed_at: str) -> list[dict]:

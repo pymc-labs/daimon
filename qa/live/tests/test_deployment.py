@@ -228,7 +228,7 @@ def test_probe_requires_all_worker_images_and_full_sha(monkeypatch: pytest.Monke
     config.staging.deployment_probe = ["readonly-probe"]
     backend = DiscordBackend(config, "staging")
     sha = "a" * 40
-    workers = {f"daimon-{name}-1": sha for name in ("discord", "slack", "teams", "scheduler")}
+    workers = {"daimon-workers-2": sha}
     response = subprocess.CompletedProcess(
         ["readonly-probe"], 0, json.dumps({"image": sha, "workers": workers}), ""
     )
@@ -244,7 +244,7 @@ def test_probe_requires_all_worker_images_and_full_sha(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(subprocess, "run", run)
     assert backend.deployment_image() == sha
-    workers["daimon-slack-1"] = "b" * 40
+    workers["daimon-workers-3"] = "b" * 40
     response.stdout = json.dumps({"image": sha, "workers": workers})
     with pytest.raises(Pending, match="mixed"):
         backend.deployment_image()

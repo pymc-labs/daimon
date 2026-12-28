@@ -1,13 +1,20 @@
 # ---------------------------------------------------------------------------
-# Stage 0: manifest — the root pyproject without its tool tables
+# Stage 0: manifest — the files that decide what gets installed
 # ---------------------------------------------------------------------------
-# Ruff, pyright, import-linter and pytest settings change far more often than
-# dependencies. COPY keys on content, so dropping them here keeps the builder
-# below cached across those edits.
+# The root pyproject without its tool tables, and each package's pyproject. Ruff,
+# pyright, import-linter and pytest settings and the code change far more often than
+# dependencies. COPY keys on content, so the stages below stay cached across those edits.
 FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS manifest
 COPY pyproject.toml /src/pyproject.toml
 RUN awk '/^\[/ { keep = /^\[(project|dependency-groups|tool\.uv)[].]/ } keep' \
     /src/pyproject.toml > /pyproject.toml
+# hatchling writes an editable install's path file only when the package folder holds a
+# file, so each package also gets its first __init__.py, empty; the code layer replaces it.
+RUN --mount=type=bind,source=packages,target=/src/packages \
+    cd /src && for p in $(find packages -maxdepth 3 -name pyproject.toml -exec dirname {} \;); do \
+        install -D -m 644 "$p/pyproject.toml" "/out/$p/pyproject.toml"; \
+        install -D -m 644 /dev/null "/out/$(find "$p" -name __init__.py | LC_ALL=C sort | head -1)"; \
+    done
 
 # ---------------------------------------------------------------------------
 # Stage: web — the web adapter's single-page app, built once to static files
@@ -59,9 +66,12 @@ COPY --chmod=755 apps/ /apps/
 COPY --chmod=755 mkdocs.yml /mkdocs.yml
 
 # ---------------------------------------------------------------------------
-# Stage 2: runtime — slim image, no build tools
+# Stage 2: base — everything that is not our code
 # ---------------------------------------------------------------------------
-FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+# Changes only with the Python image, uv.lock, the dependency tables, web/ or a
+# package's pyproject, so a release that only edits code leaves these layers as
+# they are, in the cache and in the registry.
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -70,52 +80,77 @@ ENV PYTHONUNBUFFERED=1 \
 # Non-root runtime user
 RUN useradd --uid 1000 --create-home daimon
 
-# uv installs the workspace packages at the end of this stage
+# Where docker/services.py takes its locks; a volume mounted here starts with this owner.
+RUN install -d -o daimon /var/lib/daimon/locks
+
+# The runtime cannot write bytecode (PYTHONDONTWRITEBYTECODE, and /usr/local is root's),
+# and the image ships none for the standard library: compiled here, not on every start.
+RUN python -m compileall -q -j 0 -x site-packages /usr/local/lib/python3.12
+
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-# The dependency venv is its own layer (~360MB) and stays byte-identical
-# across source-only changes, so a host pulling a new image fetches only the
-# small layers below it.
+# The dependency venv is its own layer (~490MB).
 COPY --from=builder --chown=daimon:daimon /app/.venv ./.venv
-COPY --chown=daimon:daimon pyproject.toml ./pyproject.toml
 
-# App config + data
+# Install the workspace packages (editable, pure Python) into the venv. The code
+# arrives in a later stage; the editable install only points at its folders.
+COPY --from=manifest --chown=daimon:daimon /pyproject.toml ./pyproject.toml
+COPY --from=manifest --chown=daimon:daimon /out/packages ./packages
+USER daimon
+RUN --mount=type=bind,from=builder,source=/app/uv.lock,target=/app/uv.lock \
+    UV_LINK_MODE=copy uv sync --frozen --no-dev --extra billing --extra gemini --no-cache
+
+# The web adapter's single-page app, built once to static files.
+COPY --from=web --chown=daimon:daimon /web/dist ./packages/adapters/web/daimon/adapters/web/static/
+
+# ---------------------------------------------------------------------------
+# Stage 3: runtime — base plus our code
+# ---------------------------------------------------------------------------
+# Reads nothing from builder or web: a COPY or mount from a stage makes the cache
+# fetch that whole stage, even when it did not change.
+FROM base
+
 COPY --chown=daimon:daimon alembic.ini ./
-
 # Entrypoint script (runs `daimon defaults apply` then exec's command)
-COPY --chown=daimon:daimon docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
-
+COPY --chown=daimon:daimon --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chown=daimon:daimon pyproject.toml ./pyproject.toml
 COPY --chown=daimon:daimon defaults/ ./defaults/
 COPY --chown=daimon:daimon packages/ ./packages/
-COPY --from=web --chown=daimon:daimon /web/dist ./packages/adapters/web/daimon/adapters/web/static/
+
+# The bytecode (the runtime cannot write it) and the checks that the base and the code
+# fit: a provider SDK missing from the venv fails here, not after deploy.
+RUN python -c "import openai; from daimon.core.turn.runtimes import hosted_backend; assert hosted_backend('openai.persistent_workspace')" \
+    && python -c "import google.genai" \
+    && python -m compileall -q -j 0 packages
+
 # Read by the `self_knowledge` tools, with packages/ (DAIMON_SELF_KNOWLEDGE__*). After the
 # code layers: a docs edit rebuilds nothing before it.
 COPY --chown=daimon:daimon docs/ ./docs/
 COPY --chown=daimon:daimon assets/daimon-face.png ./assets/daimon-face.png
 
-USER daimon
-
-# Install the workspace packages (editable, pure Python) into the venv above.
-# uv.lock is mounted, not copied, so the image carries the same files as
-# before the dependency split.
-RUN --mount=type=bind,from=builder,source=/app/uv.lock,target=/app/uv.lock \
-    UV_LINK_MODE=copy uv sync --frozen --no-dev --extra billing --extra gemini --no-cache \
-    && python -c "import openai; from daimon.core.turn.runtimes import hosted_backend; assert hosted_backend('openai.persistent_workspace')" \
-    && python -c "import google.genai" \
-    && python -m compileall -q -j 0 packages
-
-# The self_knowledge tools serve the generated reference pages too, which are
-# never committed: build them, and the llms.txt index that describes them.
+# The self_knowledge tools serve the generated reference pages too, which are never
+# committed: build them, and the llms.txt index that describes them. The first three
+# are independent; the index reads their output. A failure names its generator.
 RUN --mount=type=bind,from=generators,source=/scripts,target=/app/scripts \
     --mount=type=bind,from=generators,source=/apps,target=/app/apps \
     --mount=type=bind,from=generators,source=/mkdocs.yml,target=/app/mkdocs.yml \
-    python scripts/generate_config_reference.py \
-    && python scripts/generate_feature_reference.py \
-    && python scripts/generate_mcp_tool_catalogue.py \
-    && python scripts/generate_llms_txt.py
+    set -eu; \
+    failed=0; pids=""; \
+    for g in config_reference feature_reference mcp_tool_catalogue; do \
+        python "scripts/generate_$g.py" & pids="$pids $!:$g"; \
+    done; \
+    for entry in $pids; do \
+        wait "${entry%%:*}" || { echo "generator failed: scripts/generate_${entry#*:}.py" >&2; failed=1; }; \
+    done; \
+    [ "$failed" = 0 ]; \
+    python scripts/generate_llms_txt.py
+
+# The worker services run from one process (docker/services.py). The label names the compose
+# file that does so; a deploy reads it.
+COPY --chown=daimon:daimon docker/services.py ./docker/services.py
+LABEL daimon.compose=compose.workers.yml
 
 # The commit this image was built from; daimon logs it as `release`. Last, so a
 # new commit does not invalidate the layers above.
