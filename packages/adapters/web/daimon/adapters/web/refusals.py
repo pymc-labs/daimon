@@ -38,6 +38,11 @@ def _refusal(
 _NO_ANSWER = "No answer was given."
 
 
+def changed_chat_agent() -> WebRefusalCard:
+    """An existing chat belongs to the agent chosen when it was made."""
+    return _refusal("This chat used another agent.", _NO_ANSWER, "Start a new chat.")
+
+
 def _shared(err: AdmissionDenied) -> WebRefusalCard:
     """The card for a refusal worded once in core, so the web says what chat says."""
     title, help = admission_refusal_lines(

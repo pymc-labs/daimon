@@ -99,10 +99,12 @@ from daimon.core.permissions import hub_sees
 from daimon.core.scope import ScopeContext
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.answering import answering, person_for_request
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.session_settle_state import conversation_grant_of
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.who_answers import Answers, Place, Setup
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -131,6 +133,7 @@ _STARTING = (
 
 _NOT_FOUND = "daimon not found"
 _SESSION_NOT_FOUND = "conversation not found"
+_START_NEW = "Start a new conversation."
 
 
 def _unfinished(text: str, handle: str | None) -> ToolResult:
@@ -327,6 +330,51 @@ async def _identity(
     return tenant, agent, await _auth_for(runtime, hub, tenant, agent)
 
 
+async def _handle_identity(
+    runtime: McpRuntime, ctx: Context, daimon_id: str
+) -> tuple[HubTenant, BetaManagedAgentsAgent, AuthIdentity]:
+    """An old agent id may disappear from the hub after the answer changes."""
+    try:
+        return await _identity(runtime, ctx, daimon_id)
+    except ToolError as error:
+        if str(error) == _NOT_FOUND:
+            raise ToolError(_START_NEW) from None
+        raise
+
+
+async def _check_handle_answer(
+    runtime: McpRuntime, auth: AuthIdentity, agent: BetaManagedAgentsAgent
+) -> None:
+    """A saved MCP handle can continue only under the current answer."""
+    if auth.platform_user_id is None or auth.platform is None:
+        raise ToolError(_START_NEW)
+    async with runtime.session_factory() as session:
+        person = await person_for_request(
+            session,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform,
+            channel_id=None,
+            user_id=auth.platform_user_id,
+        )
+        config = await resolve(
+            session,
+            context=ScopeContext(tenant_id=auth.tenant_id),
+            default=runtime.deployment_default,
+        )
+        answer = await answering(
+            session,
+            tenant_id=auth.tenant_id,
+            place=Place("mcp", auth.platform),
+            person=person,
+            setup=Setup(
+                workspace_agent=config.agent_name,
+                deployment_agent=runtime.deployment_default.agent_name,
+            ),
+        )
+    if not isinstance(answer, Answers) or answer.agent_name not in agent_pin_names(agent):
+        raise ToolError(_START_NEW)
+
+
 def _owned_by(session: BetaManagedAgentsSession, auth: AuthIdentity) -> bool:
     return session_belongs_to_caller(session, auth)
 
@@ -422,7 +470,7 @@ def register_hub_tools(
     _provider_chat.install(runtime, billing_config)
 
     async def _admitted(
-        ctx: Context, daimon_id: str, tool_name: str
+        ctx: Context, daimon_id: str, tool_name: str, *, is_handle: bool = False
     ) -> tuple[AuthIdentity, Subject, Callable[[], Awaitable[None]]]:
         """Admit a hub turn; returns the identity, the caller's native rights,
         and the re-check the turn runs right before its create and send.
@@ -430,7 +478,13 @@ def register_hub_tools(
         Discord rights use fresh membership evidence; other platforms use
         stored roles. The re-check runs the current admission policy again.
         """
-        _, agent, auth = await _identity(runtime, ctx, daimon_id)
+        _, agent, auth = await (
+            _handle_identity(runtime, ctx, daimon_id)
+            if is_handle
+            else _identity(runtime, ctx, daimon_id)
+        )
+        if is_handle:
+            await _check_handle_answer(runtime, auth, agent)
         subject = await load_hub_subject(runtime, auth)
 
         async def names() -> tuple[str | None, ...]:
@@ -508,7 +562,9 @@ def register_hub_tools(
         sent: list[str] = []
 
         async def work() -> ToolResult:
-            auth, subject, recheck = await _admitted(ctx, daimon_id, "ask")
+            auth, subject, recheck = await _admitted(
+                ctx, daimon_id, "ask", is_handle=handle is not None
+            )
             with hub_session_access(subject, "continue"):
                 if handle is not None:
                     await _verify_account_owns_session(runtime, auth, handle)
@@ -586,7 +642,9 @@ def register_hub_tools(
         budget = request_budget(HUB_REQUEST_S, HUB_FINISH_S)
 
         async def work() -> dict[str, str]:
-            auth, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
+            auth, subject, recheck = await _admitted(
+                ctx, daimon_id, "continue_turn", is_handle=True
+            )
             with hub_session_access(subject, "continue"):
                 await _verify_account_owns_session(runtime, auth, handle)
                 return await _continue_turn_impl(runtime, auth, handle, message, recheck=recheck)
@@ -631,7 +689,9 @@ def register_hub_tools(
 
         async def resume() -> None:
             async def work() -> None:
-                admitted, subject, recheck = await _admitted(ctx, daimon_id, "continue_turn")
+                admitted, subject, recheck = await _admitted(
+                    ctx, daimon_id, "continue_turn", is_handle=True
+                )
                 with hub_session_access(subject, "continue"):
                     await _verify_account_owns_session(runtime, admitted, handle)
                     await _continue_turn_impl(runtime, admitted, handle, None, recheck=recheck)
@@ -641,7 +701,8 @@ def register_hub_tools(
         cut = asyncio.timeout(budget.left())
         try:
             async with cut:
-                _, _, auth = await _identity(runtime, ctx, daimon_id)
+                _, agent, auth = await _handle_identity(runtime, ctx, daimon_id)
+                await _check_handle_answer(runtime, auth, agent)
                 # The driver's tool, so the driver's access: an admin's read of someone
                 # else's conversation goes through `get_session` and `list_events`.
                 with hub_session_access(await load_hub_subject(runtime, auth), "continue"):
