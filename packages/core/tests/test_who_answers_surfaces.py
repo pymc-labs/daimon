@@ -1,0 +1,264 @@
+"""Turn-start inventory: new callers must declare whether a person chose the turn."""
+
+from __future__ import annotations
+
+import ast
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from daimon.core._models import ChannelConfig, FeatureValue
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.turn.admission import admit
+from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.builders import plain_turn_deps
+from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
+from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# A person-turn caller delegates the answer to admission. A stored-turn caller
+# names the agent of a routine, helper, workflow or agent chat instead.
+PERSON = {
+    ("adapters/discord/daimon/adapters/discord/bot.py", "_orchestrate_observed_guarded", "admit"),
+    ("adapters/discord/daimon/adapters/discord/bot.py", "_run_continuation_turn_observed", "admit"),
+    (
+        "adapters/discord/daimon/adapters/discord/wizard_submit.py",
+        "run_wizard_submit_turn_observed",
+        "admit",
+    ),
+    (
+        "adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "_eligible",
+        "admit_cold_dm",
+    ),
+    (
+        "adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "start_private_answer",
+        "admit_cold_dm",
+    ),
+    ("adapters/discord/daimon/adapters/discord/commands/direct_messages.py", "dm", "admit"),
+    ("adapters/slack/daimon/adapters/slack/app.py", "_run_thread_turn_observed_guarded", "admit"),
+    ("adapters/slack/daimon/adapters/slack/app.py", "_run_continuation_turn_observed", "admit"),
+    ("adapters/slack/daimon/adapters/slack/direct_messages.py", "handle_dm_command", "admit"),
+    ("adapters/slack/daimon/adapters/slack/direct_messages.py", "_start_cold", "admit_cold_dm"),
+    ("adapters/teams/daimon/adapters/teams/app.py", "_run_turn_observed_guarded", "admit"),
+    ("adapters/web/daimon/adapters/web/turns.py", "_admitted", "admit"),
+    ("core/daimon/core/direct_messages.py", "reply_to_dm_result", "admit"),
+}
+
+# Row 0: these calls deliberately run the named or saved agent, rather than
+# selecting one for a fresh message from a person.
+STORED = {
+    ("core/daimon/core/agent_chat_turns.py", "_admit_as", "admit"): "agent chat names its agent",
+    ("core/daimon/core/helpers.py", "_run", "admit_helper"): "helper names its agent",
+    (
+        "core/daimon/core/provider_routine.py",
+        "admit_provider_routine",
+        "admit",
+    ): "routine stores its agent",
+    ("core/daimon/core/direct_messages.py", "run_channel_timer", "admit"): "timer stores its agent",
+    ("core/daimon/core/direct_messages.py", "_run_dm_fire", "admit"): "DM fire stores its agent",
+    ("core/daimon/core/evals/runner/turns.py", "_turn", "admit"): "evaluation fixes its agent",
+}
+
+WRAPPERS = {
+    ("core/daimon/core/direct_messages.py", "admit_cold_dm", "admit"),
+    ("core/daimon/core/turn/admission.py", "admit_helper", "admit"),
+}
+
+# These families start work outside a direct call to turn.admission.admit.
+# Each has a stored agent or does not start a person turn at all.
+OTHER_STORED = {
+    "core/daimon/core/fire/run.py": ("subject.agent_id", "routine fire uses its saved agent"),
+    "adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py": (
+        "admit_step",
+        "workflow step uses its lane's saved agent",
+    ),
+    "adapters/cli/daimon/adapters/cli/commands/sessions.py": (
+        "create",
+        "session creation does not start a turn",
+    ),
+    "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py": (
+        "register_agent_chat_tools",
+        "agent chat runs the explicitly selected or bound agent",
+    ),
+    "adapters/mcp/daimon/adapters/mcp/tools/hub.py": (
+        "register_hub_tools",
+        "hub registration starts no turn",
+    ),
+    "adapters/web/daimon/adapters/web/chat.py": (
+        "create_binding",
+        "web chat creation binds its chosen agent before any turn",
+    ),
+    "core/daimon/core/github_reviews/runner.py": (
+        "ReviewRunner",
+        "review runner starts no turn through admission and picks no agent",
+    ),
+}
+
+
+def _admission_calls() -> dict[tuple[str, str, str], ast.Call]:
+    found: dict[tuple[str, str, str], ast.Call] = {}
+    for path in (ROOT / "packages").rglob("*.py"):
+        relative = path.relative_to(ROOT / "packages")
+        if (
+            "tests" in relative.parts
+            or relative.parts[0] == "testing"
+            or "daimon" not in relative.parts
+        ):
+            continue
+        tree = ast.parse(path.read_text())
+        imported = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module in {"daimon.core.turn.admission", "daimon.core.direct_messages"}
+            for alias in node.names
+            if alias.name in {"admit", "admit_helper", "admit_cold_dm"}
+        }
+        if str(relative) == "core/daimon/core/turn/admission.py":
+            imported.add("admit")
+
+        def visit(
+            node: ast.AST,
+            function: str = "<module>",
+            imported: set[str] = imported,
+            relative: Path = relative,
+        ) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function = node.name
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in imported
+            ):
+                key = (str(relative), function, node.func.id)
+                assert key not in found, f"two turn starts in one family: {key}"
+                found[key] = node
+            for child in ast.iter_child_nodes(node):
+                visit(child, function)
+
+        visit(tree)
+    return found
+
+
+def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> None:
+    calls = _admission_calls()
+    assert set(calls) == PERSON | set(STORED) | WRAPPERS
+    for family in PERSON:
+        call = calls[family]
+        if family[2] == "admit":
+            keywords = {arg.arg for arg in call.keywords}
+            assert {"external_user_id", "requester_org", "channel_id"} <= keywords, family
+            assert not {"own_agent_name", "own_agent_id", "personless_account_id"} & keywords, (
+                family
+            )
+    for family, reason in STORED.items():
+        assert reason and family in calls
+    for relative, (marker, reason) in OTHER_STORED.items():
+        assert reason and marker in (ROOT / "packages" / relative).read_text(), relative
+
+
+@pytest.mark.parametrize(
+    "name,allowed", [("pick_agent", {"scope.py"}), ("resolve", {"dm_access.py"})]
+)
+def test_old_agent_selectors_have_only_their_documented_core_callers(
+    name: str, allowed: set[str]
+) -> None:
+    module = "daimon.core.scope" if name == "pick_agent" else "daimon.core.dm_routing"
+    callers: set[str] = set()
+    for path in (ROOT / "packages" / "core" / "daimon" / "core").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        imported = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == module
+            for alias in node.names
+            if alias.name == name
+        }
+        if path.name == "scope.py" and name == "pick_agent":
+            imported.add(name)
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in imported
+            for node in ast.walk(tree)
+        ):
+            callers.add(path.name)
+    assert callers == allowed
+
+
+async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from_real_rows(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The admission chokepoint shared by PERSON runs the agent chosen for this writer."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000001")
+    room, role = "720000000000000001", "710000000000000001"
+    db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id=room, agent_name="room-agent"))
+    await make_tenant_config(
+        db_session, tenant=tenant, agent_name="room-agent", environment_name="default"
+    )
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {"outside": {"rooms": [room], "guest_roles": [role], "agent": "space-agent"}}
+            )
+        ).model_copy(update={"internal_role_ids": ("710000000000000002",)}),
+    )
+    for key in ("spaces", "audience_hold"):
+        db_session.add(
+            FeatureValue(tenant_id=tenant.id, tier="workspace", key=key, value="on", surface="cli")
+        )
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id="outside-user",
+        is_admin=False,
+        role_ids=(role,),
+        now=datetime.now(UTC),
+    )
+    await db_session.commit()
+    router = MARouter()
+    agents = [
+        ma_agent(id=f"ag_{i}", name=name, tenant_id=tenant.id)
+        for i, name in enumerate(("room-agent", "space-agent"), 1)
+    ]
+    router.add_agent_list(*agents)
+    for agent in agents:
+        router.add_agent(agent)
+    environment = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
+    router.add_environment_list(environment)
+    router.add_environment(environment)
+    deps = plain_turn_deps(
+        build_fake_anthropic(router.dispatch),
+        db_session_factory,
+        deployment_default=DeploymentDefault(agent_name="room-agent", environment_name="default"),
+        defaults_root=tmp_path,
+    )
+    result = await admit(
+        deps,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="outside-user",
+        channel_id=room,
+        thread_id="730000000000000001",
+        now=datetime.now(UTC),
+        role_ids=(role,),
+        requester_org=RequesterOrg.OUTSIDER,
+        origin="chat",
+    )
+    assert result.agent.name == "space-agent"
+    assert result.config.agent_name == "space-agent"

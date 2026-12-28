@@ -20,17 +20,21 @@ import discord
 import pytest
 from daimon.adapters.discord import thread_participation
 from daimon.adapters.discord.thread_participation import ThreadParticipant
+from daimon.core._models import ChannelConfig, FeatureValue
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores import thread_participation as store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.thread_classifier import ClassifierOutcome
 from daimon.core.thread_participation import (
     ClassifierMessage,
@@ -42,8 +46,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 BOT_ID = 999
 ALICE_ID = 111
-THREAD_ID = 4242
-PARENT_ID = 4200
+THREAD_ID = 730000000000000001
+PARENT_ID = 720000000000000001
 
 ON_THREAD = ResolvedFeature("participation", "on", "thread")
 
@@ -224,6 +228,79 @@ async def test_rate_limited_thread_skips_without_a_classifier_call(
     ), "rows older than the window aside, one slot left is enough"
 
 
+async def test_two_agents_in_one_thread_share_the_hourly_automatic_reply_cap(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    classifier: _FakeClassifier,
+) -> None:
+    tenant = await _funded_tenant(db_session)
+    staff_role, outside_role = "710000000000000001", "710000000000000002"
+    db_session.add(
+        ChannelConfig(tenant_id=tenant.id, channel_id=str(PARENT_ID), agent_name="staff-agent")
+    )
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {
+                    "outside": {
+                        "rooms": [str(PARENT_ID)],
+                        "guest_roles": [outside_role],
+                        "agent": "outside-agent",
+                    }
+                }
+            )
+        ).model_copy(update={"internal_role_ids": (staff_role,)}),
+    )
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    db_session.add(
+        FeatureValue(
+            tenant_id=tenant.id, tier="workspace", key="audience_hold", value="on", surface="cli"
+        )
+    )
+    for user, role in (("staff", staff_role), ("outside", outside_role)):
+        await upsert_member(
+            db_session,
+            tenant_id=tenant.id,
+            platform_user_id=user,
+            is_admin=False,
+            role_ids=(role,),
+            now=datetime.now(UTC),
+        )
+    await db_session.commit()
+    answers = [
+        await current_answer_name(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=str(PARENT_ID),
+            thread_id=str(THREAD_ID),
+            user_id=user,
+            default=DeploymentDefault(),
+        )
+        for user in ("staff", "outside")
+    ]
+    assert answers == ["staff-agent", "outside-agent"]
+    for i, agent in enumerate(answers):
+        await store.record_auto_response(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id=str(THREAD_ID),
+            message_id=f"{agent}-{i}",
+            created_at=datetime.now(UTC),
+        )
+    await db_session.commit()
+    burst = [_msg(author_id=ALICE_ID, content="one more?", message_id=1000)]
+    assert not await _responder(db_session_factory, mode="on", max_per_hour=2).should_respond(
+        _thread([]), burst, trigger=burst[-1], tenant_id=tenant.id, resolved=ON_THREAD
+    )
+    assert classifier.calls == [], "the shared thread cap skips before classification"
+
+
 async def test_a_burst_is_one_classifier_call_over_the_window_around_it(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -401,13 +478,12 @@ async def test_a_channel_over_its_budget_never_pays_for_the_classifier(
     assert classifier.calls == [], "the budget gate must run before the model call"
 
 
-async def test_a_turn_isolation_would_refuse_never_pays_for_the_classifier(
+async def test_an_outside_room_pin_is_refused_before_the_classifier(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     classifier: _FakeClassifier,
 ) -> None:
-    """A thread under an isolated channel handed to an agent that answers elsewhere
-    would be refused at admission, so it is skipped before the model call."""
+    """An old thread handoff is ignored; a room pin outside isolation is refused."""
     tenant = await _funded_tenant(db_session)
     for channel, agent in ((str(PARENT_ID), "local"), ("4300", "shared")):
         await set_fields(
@@ -451,5 +527,15 @@ async def test_a_turn_isolation_would_refuse_never_pays_for_the_classifier(
         kind="handoff",
     )
     await db_session.commit()
-    assert await responds() is False, "a thread handed across the line stays silent"
-    assert len(classifier.calls) == 1, "the isolation gate must run before the model call"
+    assert await responds(), "the old handoff cannot change the room's answer"
+    assert len(classifier.calls) == 2
+    await set_fields(
+        db_session,
+        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=str(PARENT_ID)),
+        tenant_id=tenant.id,
+        agent_name="shared",
+        mode="agent",
+    )
+    await db_session.commit()
+    assert not await responds(), "an outside room pin is refused before classification"
+    assert len(classifier.calls) == 2, "the isolation gate must run before the model call"

@@ -19,6 +19,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_models import (
     get_thread_effort,
     get_thread_model,
+    get_thread_model_agent,
     set_thread_model,
 )
 from daimon.core.thread_models import (
@@ -36,6 +37,7 @@ from daimon.core.thread_models import (
     sent_effort,
     with_model_override,
 )
+from daimon.core.who_answers import starts_over
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_tenant
 from sqlalchemy import select
@@ -239,6 +241,48 @@ async def test_another_agent_gets_no_notice_for_a_model_it_cannot_run(
         anthropic_backend=True,
     )
     assert not result.fell_back
+
+
+async def test_effort_only_keeps_the_pickers_agent_and_old_rows_change_no_answer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    first = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_1")
+    second = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_2")
+    where = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "T1"}
+    await set_thread_model(db_session, **where, model="claude-opus-5-6", agent_id=first)
+    await db_session.commit()
+    await choose_thread_model(db_session_factory, **where, effort="low")
+    async with db_session_factory() as session:
+        assert await get_thread_model_agent(session, **where) == first
+        assert await get_thread_effort(session, **where) == "low"
+        assert (await get_thread_model(session, **where)) == "claude-opus-5-6"
+
+    # A row issued before agent_id existed still applies to either Claude agent.
+    old = {**where, "thread_id": "old"}
+    async with db_session_factory.begin() as session:
+        await set_thread_model(session, **old, model="claude-haiku-5-5")
+    async with db_session_factory() as session:
+        assert await get_thread_model_agent(session, **old) is None
+        for agent_id in ("ag_1", "ag_2"):
+            applied = await apply_thread_model(
+                session,
+                agent=ma_agent(id=agent_id, name=agent_id, model="claude-sonnet-5-5"),
+                tenant_id=tenant.id,
+                platform="discord",
+                conversation_id="old",
+                anthropic_backend=True,
+            )
+            assert applied.model_override == "claude-haiku-5-5"
+
+    # Filling only the attribution column changes no responder or model.
+    async with db_session_factory.begin() as session:
+        await set_thread_model(session, **old, agent_id=second)
+    async with db_session_factory() as session:
+        assert await get_thread_model_agent(session, **old) == second
+        assert await get_thread_model(session, **old) == "claude-haiku-5-5"
+    assert not starts_over("agent-b", "agent-b")
 
 
 @pytest.mark.parametrize(
