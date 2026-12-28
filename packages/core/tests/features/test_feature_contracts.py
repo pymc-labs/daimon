@@ -76,6 +76,17 @@ def _settings(**extra: object) -> Settings:
     )
 
 
+def test_github_reviews_exist_only_in_the_paying_workspace() -> None:
+    paying = uuid.uuid4()
+    other = uuid.uuid4()
+    settings = _settings(github_reviews={"workspace_id": paying, "owners": ["acme"]})
+    spec = FEATURES["github_reviews"]
+    assert resolve_one(spec, settings, FeaturePlace(paying, "github"), []).on
+    assert resolve_one(spec, settings, FeaturePlace(other, "github"), []).unavailable
+    assert resolve_one(spec, _settings(), FeaturePlace(paying, "github"), []).unavailable
+    assert "Whoever runs Daimon must set the paying team" in spec.doc
+
+
 @pytest.mark.parametrize("spec", FEATURES.values(), ids=list(FEATURES))
 def test_every_feature_is_well_formed(spec: FeatureSpec) -> None:
     assert spec is FEATURES[spec.key]
@@ -159,6 +170,7 @@ _NARROWED: dict[str, str] = {
     "routine_sandbox_tools": "an admin's opt-in for routine runs, so a workspace, agent or routine",
     "routine_result_header": "read when a routine posts, which has no thread; the routine sets its own",
     "github_follow_org": "an admin's choice for one agent, read by the GitHub repo refresh",
+    "github_reviews": "a deployment or workspace choice; a GitHub ask has no agent or chat thread",
     "github_user_access": _STAGED,
     "model_reactions": "a workspace or agent display choice, read when the turn starts",
     "tool_server_names": "a workspace or agent display choice, read when the turn starts",
