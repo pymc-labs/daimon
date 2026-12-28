@@ -36,7 +36,7 @@ from daimon.core.config import McpSettings, load_turn_settings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import managed_agents
-from daimon.core.scope import ResolvedConfig
+from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.shared_threads import (
     SharedThread,
     may_have_shared_binding,
@@ -53,7 +53,11 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.prepare import (  # pyright: ignore[reportPrivateUsage]
+    PreparedTurn,
+    _shared_thread,
+    bind_session,
+)
 from daimon.testing.builders import admit_chat, new_thread_session, plain_turn_deps
 from daimon.testing.factories import (
     make_account,
@@ -329,6 +333,43 @@ def test_only_a_revision_that_can_share_makes_a_thread_read_its_binding() -> Non
 
 
 # C01
+
+
+async def test_space_agent_uses_shared_slot_only_when_it_is_room_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    agent, env = await _app_agent(db_session, tenant)
+    revision = await set_channel_backend(
+        db_session, channel_ref(tenant.id, "discord", "chan-1"), _SHARED
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(db_session_factory, _Fake()),
+        deployment_default=DeploymentDefault(agent_name="daimon"),
+    )
+    admission = _admission(account.id, agent, env, revision)
+    same = replace(
+        admission,
+        config=admission.config.model_copy(update={"agent_name_tier": "space"}),
+    )
+    different = replace(
+        same,
+        config=same.config.model_copy(update={"agent_name": "agent-b"}),
+    )
+    assert (
+        await _shared_thread(
+            deps, same, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is not None
+    )
+    assert (
+        await _shared_thread(
+            deps, different, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is None
+    )
 
 
 async def test_c01_two_callers_share_one_workspace_with_their_own_attribution(

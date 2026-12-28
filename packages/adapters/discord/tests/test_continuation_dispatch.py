@@ -94,7 +94,10 @@ async def test_superseding_human_message_found_on_second_history_page() -> None:
         return _AsyncIter(posts[start : start + limit])
 
     thread.history.side_effect = history
-    assert await _latest_human_message_at(thread, after=created, requester_id="555") == posts[-1].created_at
+    assert (
+        await _latest_human_message_at(thread, after=created, requester_id="555")
+        == posts[-1].created_at
+    )
     assert thread.history.call_count == 2
 
 
@@ -163,7 +166,9 @@ async def test_failed_history_read_is_unknown() -> None:
         SimpleNamespace(status=503, reason="Unavailable"), "history unavailable"
     )
     with pytest.raises(ContinuationContextUnavailable):
-        await _latest_human_message_at(thread, after=datetime.now(UTC) - timedelta(minutes=1), requester_id="555")
+        await _latest_human_message_at(
+            thread, after=datetime.now(UTC) - timedelta(minutes=1), requester_id="555"
+        )
 
 
 async def _seed_pending_row(

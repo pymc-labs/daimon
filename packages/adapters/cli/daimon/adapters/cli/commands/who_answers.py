@@ -1,0 +1,219 @@
+"""Read the current answer for a person and place without changing settings."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+
+import typer
+from anthropic import AsyncAnthropic
+from daimon.adapters.cli.errors import run_cli
+from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
+from daimon.adapters.cli.runtime import build_runtime
+from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
+from daimon.core.authz import (
+    Action,
+    Surface,
+    authorize,
+    build_agent_ref,
+    build_subject,
+    build_turn_place,
+)
+from daimon.core.channel_audience import audience_mode
+from daimon.core.config import Settings, load_settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.dm_access import dm_agent_of, permits_dm
+from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.scope import (
+    ChannelConfigRow,
+    ChannelScopeRef,
+    TenantConfigRow,
+    TenantScopeRef,
+    answering_agent_pin,
+)
+from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import answering, person_for_request
+from daimon.core.stores.direct_messages import get_dm_agent_name
+from daimon.core.stores.discord_raw_facts import read_raw_facts
+from daimon.core.stores.scoped_config_read import get_scope
+from daimon.core.stores.web_workspace_settings import get_settings
+from daimon.core.who_answers import Answers, Person, Place, Setup, describe_no_answer
+from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def inspect_answer(
+    *,
+    tenant_id: uuid.UUID,
+    sessions: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic,
+    settings: Settings,
+    deployment_agent: str | None,
+    kind: Literal["room", "dm", "web", "mcp"],
+    room: str | None,
+    user: str | None,
+    roles: tuple[str, ...],
+) -> str:
+    """One read-only lookup through the same answering and access decisions as a turn."""
+    agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+    by_name = {agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name: agent for agent in agents}
+    by_id = {agent.id: name for name, agent in by_name.items()}
+    async with read_only_snapshot(sessions) as session:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        tenant = await get_scope(session, scope=TenantScopeRef(tenant_id=tenant_id))
+        channel_row = (
+            await get_scope(session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=room))
+            if room is not None
+            else None
+        )
+        channel = channel_row if isinstance(channel_row, ChannelConfigRow) else None
+        tenant = tenant if isinstance(tenant, TenantConfigRow) else None
+        if user is not None:
+            person = await person_for_request(
+                session,
+                tenant_id=tenant_id,
+                platform="discord",
+                channel_id=room,
+                user_id=user,
+            )
+        elif roles:
+            mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
+            person = Person(
+                mode != "on" or bool(set(roles) & set(policy.internal_role_ids)),
+                frozenset(roles),
+            )
+        else:
+            person = None
+        web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
+        answer = await answering(
+            session,
+            tenant_id=tenant_id,
+            place=Place(kind, "discord" if kind in {"room", "dm"} else kind, room),
+            person=person,
+            setup=Setup(
+                room_agent=(
+                    answering_agent_pin(channel.mode, channel.agent_name) if channel else None
+                ),
+                workspace_agent=(
+                    answering_agent_pin(tenant.mode, tenant.agent_name) if tenant else None
+                ),
+                dm_agent=await get_dm_agent_name(session, tenant_id=tenant_id)
+                if kind == "dm"
+                else None,
+                web_agent=(
+                    by_id.get(web_settings.default_agent)
+                    if web_settings and web_settings.default_agent
+                    else None
+                ),
+                deployment_agent=deployment_agent,
+            ),
+        )
+        if not isinstance(answer, Answers):
+            return describe_no_answer(answer)
+        chosen = by_name.get(answer.agent_name)
+        if chosen is None:
+            return f'Row {answer.row}: agent "{answer.agent_name}" is not available.'
+        subject = build_subject(
+            is_admin=False,
+            platform_user_id=user,
+            role_ids=tuple(person.role_ids or ()) if person else (),
+            verified_membership=person.internal is not None if person else None,
+            membership_fresh=person is not None and person.internal is not None,
+        )
+        surface = {
+            "room": Surface.CHANNEL,
+            "dm": Surface.DM,
+            "web": Surface.WEB,
+            "mcp": Surface.HUB,
+        }[kind]
+        place = build_turn_place(channel_id=room, thread_id=None) if room else None
+        decision = authorize(
+            policy,
+            subject=subject,
+            action=Action.RUN_AGENT,
+            surface=surface,
+            agent=build_agent_ref(answer.agent_name, chosen.metadata),
+            place=place,
+            answers_here=True,
+        )
+        if not decision:
+            return (
+                f'Row {answer.row}: agent "{answer.agent_name}" answers; '
+                f"refused: {decision.reason}."
+            )
+        if kind == "dm" and not await permits_dm(
+            session,
+            settings,
+            policy,
+            tenant_id=tenant_id,
+            platform="discord",
+            agent=dm_agent_of(chosen, answer.agent_name),
+            subject=subject,
+        ):
+            return f'Row {answer.row}: agent "{answer.agent_name}" answers; DM access refused.'
+        return f'Row {answer.row}: agent "{answer.agent_name}" answers.'
+
+
+def who_answers_command(
+    ctx: typer.Context,
+    room: Annotated[str | None, typer.Option("--room", help="Room id to check.")] = None,
+    dm: Annotated[bool, typer.Option("--dm", help="Check a Discord DM.")] = False,
+    web: Annotated[bool, typer.Option("--web", help="Check web chat.")] = False,
+    mcp: Annotated[bool, typer.Option("--mcp", help="Check an MCP connection.")] = False,
+    user: Annotated[str | None, typer.Option("--user", help="Discord user id to check.")] = None,
+    role: Annotated[
+        list[str] | None, typer.Option("--role", help="Role id to check; repeat for more roles.")
+    ] = None,
+    all_roles: Annotated[
+        bool, typer.Option("--all-roles", help="Check each recorded server role.")
+    ] = False,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
+) -> None:
+    """Show which agent answers here and whether this person can call it."""
+    if sum((room is not None, dm, web, mcp)) != 1:
+        raise typer.BadParameter("Choose one of --room, --dm, --web or --mcp.")
+    if all_roles and (user is not None or role):
+        raise typer.BadParameter("--all-roles cannot be combined with --user or --role.")
+    if not all_roles and user is None and not role:
+        raise typer.BadParameter("Choose --user, --role or --all-roles.")
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
+
+    async def run() -> None:
+        settings = load_settings()
+        async with build_runtime(settings, role="migrate") as rt:
+            async with rt.sessionmaker() as session:
+                selector = (
+                    TenantSelector(tenant_id=tenant, guild_id=guild) if tenant or guild else ctx.obj
+                )
+                tenant_id = await discover_tenant(
+                    session, override=await resolve_tenant_override(session, selector)
+                )
+            kind = "room" if room is not None else "dm" if dm else "web" if web else "mcp"
+            role_cases = [tuple(role or ())]
+            if all_roles:
+                raw = await read_raw_facts(rt.sessionmaker, tenant_id=tenant_id)
+                if raw is None or not raw.usable(datetime.now(UTC)):
+                    raise typer.BadParameter(
+                        "Current server roles are unavailable for this workspace."
+                    )
+                role_cases = [(role_id,) for role_id in sorted(raw.facts.roles)]
+            for case in role_cases:
+                result = await inspect_answer(
+                    tenant_id=tenant_id,
+                    sessions=rt.sessionmaker,
+                    anthropic=rt.anthropic,
+                    settings=settings,
+                    deployment_agent=rt.deployment_default.agent_name,
+                    kind=kind,
+                    room=room,
+                    user=user,
+                    roles=case,
+                )
+                label = f"Role {case[0]}: " if all_roles else ""
+                console.print(label + result)
+
+    run_cli(run(), console=console)

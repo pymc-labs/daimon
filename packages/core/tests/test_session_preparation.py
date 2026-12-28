@@ -90,7 +90,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
@@ -4598,13 +4598,11 @@ async def test_a_writable_personal_only_mount_is_not_reused_for_a_read_only_turn
         assert [r.access for r in fresh if r.type == "memory_store"] == ["read_only"]
 
 
-async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
+async def test_changed_room_agent_starts_a_fresh_conversation_in_place(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The channel now answers with research-bot. Before the switch every turn in
-    the old thread is refused; after it the next turn runs as research-bot in the
-    same thread, with the old work handed over, and the old session is closed."""
+    """The next turn uses the new room agent without carrying the old workspace."""
     tenant, transport, deps, admission_deps, first = await _changed_channel_agent(
         db_session, db_session_factory
     )
@@ -4612,11 +4610,8 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
 
     stuck = await _admit_next(admission_deps, tenant)
     assert stuck.agent.id == "ag_research"
-    with pytest.raises(SessionAgentMismatch):
-        await _prepare(deps, stuck, tenant=tenant, account=account)
-
     outcome = await _click_hand_over(admission_deps, tenant)
-    assert outcome.switched, outcome.text
+    assert not outcome.switched and "Daimon picks the agent now." in outcome.text
 
     carried: list[str] = []
 
@@ -4626,7 +4621,7 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
 
     handed = await _prepare(
         deps,
-        await _admit_next(admission_deps, tenant),
+        stuck,
         tenant=tenant,
         account=account,
         transfer=_transfer,
@@ -4635,7 +4630,7 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
     assert handed.admission.agent.id == "ag_research", "the thread now answers as research-bot"
     assert transport.state.sessions[handed.ma_session_id].agent.id == "ag_research"
     assert handed.continuity.state == "replaced"
-    assert carried == [first.ma_session_id], "the old conversation was handed over"
+    assert carried == [], "the new agent cannot receive the old conversation"
     assert first.mapping_id is not None
     old = await get_thread_session_by_id(db_session, id=first.mapping_id)
     assert old is not None and old.status == "superseded", "the old session is closed"
@@ -4658,7 +4653,7 @@ async def test_a_sealed_thread_handed_over_keeps_its_seal_and_read_only_memory(
     account = await _account_of(db_session_factory, first.admission.account_id)
     assert _sealed_stamp(transport, first.ma_session_id) == "channel-1"
 
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
 
     handed = await _prepare(
         deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
@@ -4761,7 +4756,7 @@ async def test_unseal_during_preparation_retains_inherited_memory_restriction(
     )
     account = await _account_of(factory, first.admission.account_id)
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     queued = await _admit_next(admission_deps, tenant)
     assert not queued.memory_read_only
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy(sealed_channel_ids=("channel-1",)))
@@ -4888,7 +4883,7 @@ async def test_failed_handoff_create_keeps_predecessor_writable(db_session, db_c
         db_session, factory
     )
     account = await _account_of(factory, first.admission.account_id)
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     transport.fail_session_create = True
     result = await _prepare(
         deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
@@ -4909,7 +4904,7 @@ async def test_create_fence_rechecks_inherited_seals(db_session, db_committing_e
     )
     account = await _account_of(factory, first.admission.account_id)
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     original = prepare_module._env_bytes_sha256
     stamped = False
 
@@ -4978,7 +4973,7 @@ async def test_handoff_waits_for_an_inflight_handle_send(
         db_session, factory
     )
     account = await _account_of(factory, first.admission.account_id)
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     router = MARouter()
     router.add_agent_list(first.admission.agent)
     router.add_agent(first.admission.agent)
@@ -5072,7 +5067,7 @@ async def _review_replacement(db, factory, *, sealed=False, lift=False):
     account = await _account_of(factory, first.admission.account_id)
     if lift:
         await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     transfers = []
 
     async def carry(**kw):
@@ -5087,6 +5082,7 @@ async def _review_replacement(db, factory, *, sealed=False, lift=False):
         transfer=carry,
     )
     assert isinstance(handed, PreparedTurn)
+    assert transfers == [], "replacement must not carry the former agent's transcript"
     return tenant, transport, deps, admission_deps, first, handed, transfers
 
 

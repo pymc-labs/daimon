@@ -47,19 +47,24 @@ from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
+from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
 from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.observability import redact_text
 from daimon.core.place_decision import room_facts_for
 from daimon.core.signed_contents import SIGNED_ROOM_TYPES
@@ -91,8 +96,10 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
     spaces_on,
 )
+from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.audience_facts import read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, read_raw_facts
+from daimon.core.stores.github_connected_repos import agent_repo_summary
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
@@ -644,12 +651,76 @@ def filed_policy(
     return checked, part, TenantAccessPolicy.model_validate({**rest, **part})
 
 
+def _agent_effects(
+    before: Mapping[str, SpaceSpec],
+    after: Mapping[str, SpaceSpec],
+    policy: TenantAccessPolicy,
+) -> list[str]:
+    """The new outside-role answers and the agent rules that can refuse them."""
+    lines: list[str] = []
+    for space in after.values():
+        if space.agent is None:
+            continue
+        old = before.get(space.name)
+        roles = tuple(dict.fromkeys((*space.member_roles, *space.guest_roles)))
+        old_roles: frozenset[str] = (
+            frozenset((*old.member_roles, *old.guest_roles))
+            if old is not None and old.agent == space.agent
+            else frozenset()
+        )
+        gained = [role for role in roles if role not in old_roles]
+        if gained:
+            lines.append(
+                f'The Space "{space.name}" will let agent "{space.agent}" answer outside '
+                f"people with roles {', '.join(gained)} in rooms and DMs, when access allows."
+            )
+        restrictions = agent_invoker_roles(policy, (space.agent,))
+        refused = [role for role in roles if any(role not in allowed for allowed in restrictions)]
+        if refused:
+            lines.append(
+                f'Agent "{space.agent}" does not admit a person with only '
+                f"roles {', '.join(refused)}."
+            )
+        rule = policy.agent_rules.get(space.agent)
+        if rule is not None and rule.runs_in is not None:
+            rooms = ", ".join(rule.runs_in) if rule.runs_in else "no rooms"
+            lines.append(f'Agent "{space.agent}" answers these people only in {rooms} and in a DM.')
+    return lines
+
+
+async def _agent_holdings(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    spaces: Mapping[str, SpaceSpec],
+    agents: list[BetaManagedAgentsAgent],
+) -> list[str]:
+    """Names only: the resources a newly answering agent makes reachable."""
+    wanted = {space.agent for space in spaces.values() if space.agent is not None}
+    repos = await agent_repo_summary(session, tenant_id=tenant_id)
+    lines: list[str] = []
+    for agent in agents:
+        name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
+        if name not in wanted:
+            continue
+        agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+        keys = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+        servers = sorted(server.name for server in agent.mcp_servers)
+        lines.append(
+            f'Agent "{name}" holds tool servers: {", ".join(servers) or "none"}; '
+            f"key names: {', '.join(row.key for row in keys) or 'none'}; "
+            f"repositories: {len(repos.by_agent.get(agent_id, ()))}."
+        )
+    return lines
+
+
 async def _plan(
     session: AsyncSession,
     tenant_id: uuid.UUID,
     doc: Mapping[str, object],
     raw: StoredRawFacts | None,
     now: datetime,
+    agent_names: frozenset[str] | None = None,
+    agents: list[BetaManagedAgentsAgent] | None = None,
 ) -> _Plan:
     repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
     current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
@@ -673,8 +744,15 @@ async def _plan(
     if carried_problems:
         carried_problems[-1] += f" {_CONVERSION_INSTRUCTION}"
     problems += _everyone_problems(after, guild) + carried_problems
+    if agent_names is not None:
+        problems += [
+            f'The Space "{space.name}" names an agent "{space.agent}" that does not exist.'
+            for space in after.values()
+            if space.agent is not None and space.agent not in agent_names
+        ]
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
+    on = await spaces_on(session, tenant_id)
     return _Plan(
         tenant_id,
         base,
@@ -683,18 +761,22 @@ async def _plan(
         part,
         checked.why,
         checked.approved_by,
-        await spaces_on(session, tenant_id),
+        on,
         changes,
         problems,
         missing,
         facts_checked,
         _pin_drift(before, after, pins, names),
-        [
-            f'The Space "{sp.name}" names the agent "{sp.agent}". '
-            "That key chooses nothing: the room's agent pin decides who answers."
-            for sp in after.values()
-            if sp.agent is not None
-        ],
+        (
+            _agent_effects(before, after, policy)
+            + (
+                await _agent_holdings(session, tenant_id, after, agents)
+                if agents is not None
+                else []
+            )
+            if on
+            else []
+        ),
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
@@ -1167,16 +1249,27 @@ async def spaces_check(
     selector: TenantSelector | None,
     path: Path,
     full: bool = False,
+    anthropic: AsyncAnthropic | None = None,
 ) -> int:
     """Print what `apply` would change for the file at `path`; change nothing. Totals and
     refusals first, then a few examples of each list (all of them with `full`). The exit
     code: `REFUSES` when the apply command it prints would be refused, else 0."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
+    known_agents = (
+        await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+        if anthropic is not None
+        else None
+    )
+    agent_names = (
+        frozenset(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents)
+        if known_agents is not None
+        else None
+    )
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
     now = datetime.now(UTC)
     async with sessions() as session:
-        plan = await _plan(session, tenant_id, doc, raw, now)
+        plan = await _plan(session, tenant_id, doc, raw, now, agent_names, known_agents)
         agent_pins = await space_store.agent_pins(session, tenant_id=tenant_id)
         audience = await _audience_facts(session, tenant_id, now)
     found = _reaches(raw, now, plan, audience) if raw is not None and raw.usable(now) else None
@@ -1336,13 +1429,26 @@ async def spaces_apply(
     why: str | None,
     approved_by: str | None,
     os_user: str,
+    anthropic: AsyncAnthropic | None = None,
 ) -> int:
     """Write the Spaces of the file at `path` as the next settings revision; that number."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
+    known_agents = (
+        await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+        if anthropic is not None
+        else None
+    )
+    agent_names = (
+        frozenset(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents)
+        if known_agents is not None
+        else None
+    )
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
     async with policy_write_transaction(sessions, tenant_id=tenant_id) as session:
-        plan = await _plan(session, tenant_id, doc, raw, datetime.now(UTC))
+        plan = await _plan(
+            session, tenant_id, doc, raw, datetime.now(UTC), agent_names, known_agents
+        )
         if plan.agent_notices:
             console.file.write("\n".join(plan.agent_notices) + "\n")
         why, approved_by = why or plan.why, approved_by or plan.approved_by
@@ -1646,6 +1752,7 @@ def spaces_check_command(
                 selector=_selector(ctx, tenant, guild),
                 path=path,
                 full=full,
+                anthropic=getattr(rt, "anthropic", None),
             )
 
     run_cli(run(), console=console)
@@ -1680,6 +1787,7 @@ def spaces_apply_command(
                 why=why,
                 approved_by=approved_by,
                 os_user=settings.cli.local_user,
+                anthropic=getattr(rt, "anthropic", None),
             )
 
     run_cli(run(), console=console)

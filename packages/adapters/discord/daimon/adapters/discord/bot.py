@@ -7356,8 +7356,9 @@ class DaimonBot(commands.Bot):
                     records=self.runtime.sessionmaker,
                 )
                 post_names = {
-                    derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=found.id):
-                    found.metadata.get(MA_METADATA_KEY_NAME) or found.name
+                    derive_agent_uuid(
+                        tenant_id=tenant_id, ma_agent_id=found.id
+                    ): found.metadata.get(MA_METADATA_KEY_NAME) or found.name
                     for found in agents
                 }
             return post_names.get(post.agent_id)

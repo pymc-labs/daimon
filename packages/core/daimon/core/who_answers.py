@@ -54,6 +54,18 @@ class NoAnswer:
     ]
 
 
+def describe_no_answer(answer: NoAnswer) -> str:
+    """The reason a person sees when no agent can answer here."""
+    return {
+        "not_their_space": "This place is outside their Space.",
+        "no_private_agent": "No agent is set up to answer this private chat.",
+        "several_agents": "More than one agent matches this person's roles.",
+        "outside_private_place": "This private place is not available to this person.",
+        "not_known": "This person's roles could not be checked.",
+        "no_agent": "There is nothing to answer it.",
+    }[answer.reason]
+
+
 def _named(name: str | None, row: int) -> Answers | NoAnswer:
     return Answers(name, row) if name else NoAnswer("no_agent")
 

@@ -139,13 +139,21 @@ even where the rule does not name the channel.
 
 ### Rooms pinned to a Space
 
-The room's agent pin chooses who answers in a fresh thread. The Space
-controls access. `deny` and `ask` rules follow the agent until a Space holds
-them. The agent's room set, a Space for its pinned rooms, keeps its keys and rules.
+The room's agent pin answers internal members. A Space's agent answers outside
+roles, even in existing threads. The Space holds the agent's keys and rules for
+pinned rooms.
 
-When moving a room out of that set, unpin the agent, apply, and pin it again
-even if apply is refused. The default agent can answer while the pin is unset.
+Unpin the agent before moving a room. Apply, then pin it again, even after a
+refusal. The default agent may answer while the pin is unset.
 [Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
+
+Check one person's or every role's answer before changing Spaces. The command
+also checks access to the chosen agent.
+
+```bash
+daimon who-answers --guild GUILD_ID --room ROOM_ID --user USER_ID
+daimon who-answers --guild GUILD_ID --room ROOM_ID --all-roles
+```
 
 ## Approval overrides
 

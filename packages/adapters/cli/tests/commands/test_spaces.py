@@ -67,6 +67,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import Pin, named_space_id
 from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from daimon.testing.ma_models import ma_agent
 from hypothesis import given
 from hypothesis import strategies as st
 from rich.console import Console
@@ -1162,20 +1163,15 @@ async def test_space_preview_ignores_a_kept_non_agent_channel_config(
 
 
 @pytest.mark.parametrize("agent", ["former-agent", None])
-async def test_space_agent_is_stored_but_does_not_choose_who_answers(
+async def test_staged_space_agent_is_stored_without_changing_answers(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, agent: str | None
 ) -> None:
     w = await _world(schema_sessionmaker)
     path = _file(tmp_path, FILE.replace("  south:\n", f"  south:\n    agent: {agent or 'null'}\n"))
-    notice = (
-        f'The Space "south" names the agent "{agent}". '
-        "That key chooses nothing: the room's agent pin decides who answers."
-    )
     report, code = await _checked(w, path)
     assert code == 0, report
     result = await _apply(w, path, _base(report), stage_only=True)
-    assert (notice in report) is (agent is not None)
-    assert (notice in result) is (agent is not None)
+    assert "Nothing changes for any room or person until the spaces switch is On" in result
     assert (await _stored_spaces(w))["south"]["agent"] == agent
     assert _proposal(await _check(w, path)) == _proposal(report)
 
@@ -1184,6 +1180,54 @@ async def test_space_agent_is_stored_but_does_not_choose_who_answers(
     else:
         edited = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: other\n"))
         assert "its agent former-agent becomes other" in await _check(w, edited)
+
+
+async def test_space_agent_check_refuses_an_unknown_name_and_shows_role_effects(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.core.stores.discord_raw_facts import read_raw_facts
+
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: agent-a\n"))
+    await _switch(w, "on")
+    raw = await read_raw_facts(w.sessions, tenant_id=w.tenant)
+    agent = ma_agent(tenant_id=w.tenant, name="agent-a")
+    async with w.sessions() as session:
+        unknown = await spaces_cmd._plan(  # pyright: ignore[reportPrivateUsage]
+            session, w.tenant, spaces_cmd._read(path), raw, datetime.now(UTC), frozenset()
+        )
+        known = await spaces_cmd._plan(  # pyright: ignore[reportPrivateUsage]
+            session,
+            w.tenant,
+            spaces_cmd._read(path),
+            raw,
+            datetime.now(UTC),
+            frozenset({"agent-a"}),
+            [agent],
+        )
+    assert any("does not exist" in problem for problem in unknown.problems)
+    assert not any("does not exist" in problem for problem in known.problems)
+    assert any("agent-a" in line and "roles" in line for line in known.agent_notices)
+    assert any(
+        "key names: none" in line and "repositories: 0" in line for line in known.agent_notices
+    )
+
+
+async def test_two_spaces_can_store_the_same_answering_agent(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(
+        tmp_path,
+        FILE.replace("  north:\n", "  north:\n    agent: agent-a\n").replace(
+            "  south:\n", "  south:\n    agent: agent-a\n"
+        ),
+    )
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    await _apply(w, path, _base(report), stage_only=True)
+    stored = await _stored_spaces(w)
+    assert stored["north"]["agent"] == stored["south"]["agent"] == "agent-a"
 
 
 async def test_check_shows_why_a_workspace_must_be_prepared_again(

@@ -22,6 +22,8 @@ from datetime import datetime
 
 from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ChannelConfigRow, ConfigTier, DeploymentDefault, TenantConfigRow
+from daimon.core.spaces import SpaceSpec, spaces_of
+from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.thread_agent_bindings import list_active_setup_bindings_for_tenant
@@ -48,6 +50,17 @@ class TenantAnswer(BaseModel):
     agent_name: str
     set_by_account_id: uuid.UUID | None = None
     set_at: datetime | None = None
+
+
+class OutsideAnswer(BaseModel):
+    """An applied Space whose role holders are answered by its agent."""
+
+    model_config = ConfigDict(frozen=True)
+
+    space_name: str
+    agent_name: str
+    role_ids: tuple[str, ...]
+    room_ids: tuple[str, ...]
 
 
 class ChannelEnvironment(BaseModel):
@@ -83,6 +96,7 @@ class AnsweringMap(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     channel_overrides: tuple[ChannelAnswer, ...] = ()
+    outside_answers: tuple[OutsideAnswer, ...] = ()
     tenant_default: TenantAnswer | None = None
     deployment_default: str | None = None
     tenant_consumes_fallthrough: bool = False
@@ -122,6 +136,7 @@ def build_answering_map(
     default: DeploymentDefault,
     setup_threads: Sequence[ThreadAgentBindingRow],
     setup_threads_truncated: bool,
+    spaces: Sequence[SpaceSpec] = (),
 ) -> AnsweringMap:
     """Fold config rows and live setup conversations into one readable map.
 
@@ -152,6 +167,16 @@ def build_answering_map(
         )
     return AnsweringMap(
         channel_overrides=overrides,
+        outside_answers=tuple(
+            OutsideAnswer(
+                space_name=space.name,
+                agent_name=space.agent,
+                role_ids=tuple(dict.fromkeys((*space.member_roles, *space.guest_roles))),
+                room_ids=tuple(space.rooms),
+            )
+            for space in sorted(spaces, key=lambda value: value.name)
+            if space.agent is not None
+        ),
         tenant_default=tenant_default,
         deployment_default=default.agent_name,
         tenant_consumes_fallthrough=tenant_default is not None,
@@ -188,6 +213,9 @@ def hide_across_homes(answering: AnsweringMap, viewer: RuleViewer) -> AnsweringM
                 for row in answering.channel_overrides
                 if viewer.sees_place(row.channel_id) and viewer.sees(row.agent_name)
             ),
+            "outside_answers": tuple(
+                row for row in answering.outside_answers if viewer.sees(row.agent_name)
+            ),
             "tenant_default": tenant_default if outside else None,
             "deployment_default": deployment_default,
             # Environments follow the same line: the workspace's and the
@@ -214,6 +242,7 @@ def routed_agent_names(answering_map: AnsweringMap) -> frozenset[str]:
     the fall-through away from it.
     """
     names = {answer.agent_name for answer in answering_map.channel_overrides}
+    names.update(answer.agent_name for answer in answering_map.outside_answers)
     if answering_map.tenant_default is not None:
         names.add(answering_map.tenant_default.agent_name)
     if answering_map.deployment_default and not answering_map.tenant_consumes_fallthrough:
@@ -237,11 +266,16 @@ async def load_answering_map(
     setup_threads, truncated = await list_active_setup_bindings_for_tenant(
         session, tenant_id=tenant_id, platform=platform
     )
+    applied_spaces: tuple[SpaceSpec, ...] = ()
+    if platform == "discord" and await spaces_on(session, tenant_id):
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        applied_spaces = tuple(spaces_of({"spaces": policy.spaces}).values())
     answering = build_answering_map(
         tenant=tenant_row,
         channels=channel_rows,
         default=default,
         setup_threads=setup_threads,
         setup_threads_truncated=truncated,
+        spaces=applied_spaces,
     )
     return answering if viewer is None else hide_across_homes(answering, viewer)

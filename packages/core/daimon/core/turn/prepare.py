@@ -1286,10 +1286,23 @@ async def _shared_thread(
         or channel_id is None
         or admission.private_dm_id is not None
         or admission.config.thread_binding_kind == "setup"
-        or admission.config.agent_name_tier == "space"
     ):
         return None
+    assert revision is not None
     async with deps.sessionmaker() as session:
+        # A Space may choose the room agent or a different one. Only the room
+        # agent may acquire its shared slot, including on the first turn.
+        if admission.config.agent_name_tier == "space":
+            from daimon.core.scope import ScopeContext
+            from daimon.core.stores.scoped_config_read import resolve as resolve_config
+
+            room_config = await resolve_config(
+                session,
+                context=ScopeContext(tenant_id=tenant_id, platform=platform, channel_id=channel_id),
+                default=deps.deployment_default,
+            )
+            if room_config.agent_name != admission.config.agent_name:
+                return None
         try:
             shared = await resolve_shared_thread(
                 session,

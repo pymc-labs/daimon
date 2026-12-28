@@ -1237,12 +1237,9 @@ async def _prepare_session_for_turn_locked(
         if isinstance(decision, ReplaceSession):
             # A different agent starts without the predecessor's work. A move
             # between Spaces also carries nothing from the earlier place.
-            carry = (
-                not changed_agent
-                and not (
-                    recorded is not None
-                    and space_binding_changed(recorded.space_binding, desired.space_binding)
-                )
+            carry = not changed_agent and not (
+                recorded is not None
+                and space_binding_changed(recorded.space_binding, desired.space_binding)
             )
             await lock_session_mutation(db, row.ma_session_id)
             observed = None

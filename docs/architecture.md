@@ -263,13 +263,11 @@ Storage depends on the [provider](providers.md). Postgres keeps identity, sessio
 stores a `SessionSnapshot` of what it actually runs, and later turns compare
 and bill against that.
 
-### Same-thread handoff
+### Answers in a shared thread
 
-A thread can move to another agent without a new thread; see
-[Handoffs](helpers.md#handoffs) for how a person asks. Both paths call
-`core/thread_handoff.py`, which checks `authorize` and writes only the new
-binding. The new agent replaces the old session, and its transcript carries over
-only if it could read it.
+Each request chooses an agent from the requester and the room. When the answer
+changes, that requester starts a new conversation with the chosen agent. A
+room's shared session is used only when that agent answers the request.
 
 ## Entry points that are not a chat message
 

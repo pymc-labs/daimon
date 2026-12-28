@@ -124,11 +124,11 @@ once, and a **watch** polls a source and wakes the agent only when it changes.
 Both run as an [unattended turn](unattended.md). See [Routines](routines.md) and
 [Watches](watches.md).
 
-## Helper agents and handoffs
+## Helper agents and thread answers
 
-An agent may ask any other agent the person may use for help inside one turn, and a person can
-ask an agent to hand a thread to another agent. Agents can also be asked from outside
-chat, with an agent key. See [Helpers and handoffs](helpers.md).
+An agent may ask any other agent the person may use for help inside one turn.
+Agents can also be asked from outside chat, with an agent key. Daimon chooses
+who answers each person's request in a thread. See [Helpers](helpers.md).
 
 ## Approvals and permissions
 
