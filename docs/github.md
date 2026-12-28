@@ -157,7 +157,7 @@ is read as text by a model that cannot run code.
    to the workspace that pays, and
    [`DAIMON_GITHUB_REVIEWS__OWNERS`](configuration.md#daimon_github_reviews__owners)
    to the GitHub organizations or accounts whose repositories may ask.
-4. Restart the MCP server and the scheduler.
+4. Restart all Daimon services.
 
 Reviews are on for the named owners after setup. An admin can turn off **Pull request
 reviews** for the deployment or paying workspace. Queued asks stop when it is off.
