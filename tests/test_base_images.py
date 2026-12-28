@@ -132,20 +132,24 @@ def test_dockerfile_discovery_includes_untracked_nonignored_files(tmp_path: Path
     (tmp_path / "Dockerfile").touch()
     subprocess.run(["git", "-C", str(tmp_path), "add", "Dockerfile"], check=True)
     (tmp_path / "new.Dockerfile").touch()
-    (tmp_path / "new.dockerfile").touch()
     (tmp_path / "Dockerfile.dev").touch()
-    (tmp_path / "dockerfile").touch()
-    (tmp_path / "dockerfile.dev").touch()
+    # Lower-case names live in their own folder: beside the others they would be
+    # the same file on a file system that ignores case.
+    lower = tmp_path / "lower"
+    lower.mkdir()
+    (lower / "dockerfile").touch()
+    (lower / "dockerfile.dev").touch()
+    (lower / "new.dockerfile").touch()
     (tmp_path / "ignored.dockerfile").touch()
     (tmp_path / ".gitignore").write_text("ignored.dockerfile\n")
-    assert _dockerfiles(tmp_path) == (
+    assert set(_dockerfiles(tmp_path)) == {
         tmp_path / "Dockerfile",
         tmp_path / "Dockerfile.dev",
-        tmp_path / "dockerfile",
-        tmp_path / "dockerfile.dev",
         tmp_path / "new.Dockerfile",
-        tmp_path / "new.dockerfile",
-    )
+        lower / "dockerfile",
+        lower / "dockerfile.dev",
+        lower / "new.dockerfile",
+    }
 
 
 @pytest.mark.parametrize(
