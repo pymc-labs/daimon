@@ -658,54 +658,6 @@ class ReviewRunner:
         The surrounding drive keeps this ask's lease until the decision is saved.
         """
 
-        if shutdown:
-            async with self.sm.begin() as db:
-                current = await store.get(db, ask.id)
-                if current is None or current.state != "running":
-                    return None
-                if (
-                    current.run_id is None
-                    and current.plain_result is None
-                    and current.run_context is not None
-                    and current.run_context.get("create_sent") is True
-                ):
-                    await store.charge_reserve(
-                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
-                    )
-                    await store.save_delivery(
-                        db,
-                        ask.id,
-                        owner=self.owner,
-                        kind="notice",
-                        payload={"body": _failed(ask)},
-                        result_state="failed",
-                        now=self.clock(),
-                    )
-                else:
-                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
-            return None
-
-        if saved_delivery is not None:
-            reason = await self._block_reason(ask, stop)
-            if reason == "silent":
-                async with self.sm.begin() as db:
-                    await store.finish(
-                        db,
-                        ask.id,
-                        state="stopped",
-                        now=self.clock(),
-                        owner=self.owner,
-                        delivering=True,
-                        drop_delivery=True,
-                    )
-                return None
-            if reason == "stopped" and saved_delivery.delivery_result_state != "stopped":
-                async with self.sm.begin() as db:
-                    saved_delivery = await store.stop_delivery(db, ask.id, owner=self.owner)
-                if saved_delivery is None:
-                    raise _LostLease
-            return await self._post_saved(saved_delivery)
-
         async def settle_block(reason: str) -> None:
             stop.set()
             async with self.sm() as db:
@@ -770,6 +722,58 @@ class ReviewRunner:
                 )
             else:
                 await self._finish(ask, "stopped", note="reviews unavailable")
+
+        if shutdown:
+            reason = await self._block_reason(ask, stop)
+            if reason is not None:
+                await settle_block(reason)
+                return None
+            async with self.sm.begin() as db:
+                current = await store.get(db, ask.id)
+                if current is None or current.state != "running":
+                    return None
+                if (
+                    current.run_id is None
+                    and current.plain_result is None
+                    and current.run_context is not None
+                    and current.run_context.get("create_sent") is True
+                ):
+                    await store.charge_reserve(
+                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                    )
+                    await store.save_delivery(
+                        db,
+                        ask.id,
+                        owner=self.owner,
+                        kind="notice",
+                        payload={"body": _failed(ask)},
+                        result_state="failed",
+                        now=self.clock(),
+                    )
+                else:
+                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+            return None
+
+        if saved_delivery is not None:
+            reason = await self._block_reason(ask, stop)
+            if reason == "silent":
+                async with self.sm.begin() as db:
+                    await store.finish(
+                        db,
+                        ask.id,
+                        state="stopped",
+                        now=self.clock(),
+                        owner=self.owner,
+                        delivering=True,
+                        drop_delivery=True,
+                    )
+                return None
+            if reason == "stopped" and saved_delivery.delivery_result_state != "stopped":
+                async with self.sm.begin() as db:
+                    saved_delivery = await store.stop_delivery(db, ask.id, owner=self.owner)
+                if saved_delivery is None:
+                    raise _LostLease
+            return await self._post_saved(saved_delivery)
 
         reason = await self._block_reason(ask, stop)
         if reason is not None:

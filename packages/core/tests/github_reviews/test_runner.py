@@ -3978,3 +3978,55 @@ async def test_unknown_run_ends_after_deadline_grace_and_later_corrects_cost(wor
     assert row.state == "failed" and row.cost_usd == Decimal("0.159")
     assert not row.cost_estimated and not row.cleanup_pending
     assert row.reserved_usd == 0 and not world.github.reviews
+
+
+async def test_shutdown_applies_the_disabled_review_block_to_a_saved_result(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=runner.owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="plain:shutdown-block",
+                outcome="done",
+                cost_usd=Decimal("0.30"),
+            ),
+            plain_result={"outcome": "done", "text": review_text()},
+            now=world.now,
+        )
+        await feature_values.set_feature_value(
+            db,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_reviews",
+            value="off",
+            set_by=None,
+            surface="system",
+        )
+    await runner._resolve(  # pyright: ignore[reportPrivateUsage]
+        claimed,
+        runner._client(claimed),
+        asyncio.Event(),
+        resume=False,
+        shutdown=True,  # pyright: ignore[reportPrivateUsage]
+    )
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.reserved_usd == 0
+    assert row.plain_result is None and row.delivery_payload is None
+    assert row.cost_usd == Decimal("0.30") and not world.github.token_bodies
