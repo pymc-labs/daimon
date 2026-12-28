@@ -65,7 +65,7 @@ async def resolve(
                     else frozenset(context.requester_role_ids)
                 ),
             )
-            if context.requester_internal is not None
+            if context.requester_present
             else None
         )
         answer = await answering(

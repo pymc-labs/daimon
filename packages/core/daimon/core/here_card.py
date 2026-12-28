@@ -485,6 +485,7 @@ async def load_here_card(
     is_admin: bool,
     is_dm: bool = False,
     caller_account_id: uuid.UUID | None,
+    requester_id: str | None = None,
     resolve_setter_display: Callable[[str], Awaitable[str | None]] | None = None,
     channel_level_only: bool = False,
     visible_channel_ids: Collection[str] | None = None,
@@ -500,6 +501,19 @@ async def load_here_card(
     """Load the current routing and credential names for one caller's place. `web` is
     offered where `web_awareness` is On for the answering agent here (`links_at`)."""
     policy = await load_access_policy(session, tenant_id=tenant_id)
+    from daimon.core.stores.answering import person_for_request
+
+    requester = (
+        await person_for_request(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=requester_id,
+        )
+        if requester_id is not None
+        else None
+    )
     viewer = await load_rule_viewer(
         session,
         anthropic,
@@ -521,6 +535,7 @@ async def load_here_card(
         default=default,
         viewer=viewer,
         records=records,
+        requester_id=requester_id,
     )
     answering = roster.answering.ma_agent_id if roster.answering is not None else None
     if web is not None:
@@ -529,7 +544,17 @@ async def load_here_card(
     resolved = await scoped_config_read.resolve(
         session,
         context=ScopeContext(
-            tenant_id=tenant_id, channel_id=channel_id, platform=platform, thread_id=thread_id
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            platform=platform,
+            thread_id=thread_id,
+            requester_present=requester is not None,
+            requester_internal=requester.internal if requester is not None else None,
+            requester_role_ids=(
+                tuple(requester.role_ids)
+                if requester is not None and requester.role_ids is not None
+                else None
+            ),
         ),
         default=default,
     )

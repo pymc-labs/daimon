@@ -143,6 +143,7 @@ class ParticipationGates:
             channel_id=channel_id,
             thread_id=thread_id,
             default=self._deployment_default or DeploymentDefault(),
+            caller_id=caller_id,
         )
         async with self._sessionmaker() as session:
             backend = await effective_thread_backend(
@@ -205,6 +206,7 @@ class ParticipationGates:
             channel_id=channel_id,
             thread_id=thread_id,
             default=self._deployment_default,
+            caller_id=caller_id,
         ):
             log.info("thread_participation.skipped", reason="agent_refused", thread_id=thread_id)
             return False

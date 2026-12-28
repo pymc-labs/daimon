@@ -439,6 +439,7 @@ async def is_thread_turn_refused(
     channel_id: str,
     thread_id: str,
     default: DeploymentDefault,
+    caller_id: str | None = None,
 ) -> bool:
     """Whether admission would refuse a turn in `thread_id` for a rule.
 
@@ -448,18 +449,41 @@ async def is_thread_turn_refused(
     None reads Daimon's own agent records only, as for a self-hosted thread.
     """
     async with sessionmaker() as session:
+        from daimon.core.stores.answering import person_for_request
+
         policy = await load_access_policy(session, tenant_id=tenant_id)
         if not (any_agent_rules(policy) or any_own_readers(policy)):
             return False
+        person = (
+            await person_for_request(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                user_id=caller_id,
+            )
+            if caller_id is not None
+            else None
+        )
         context = ScopeContext(
-            tenant_id=tenant_id, channel_id=channel_id, platform=platform, thread_id=thread_id
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            platform=platform,
+            thread_id=thread_id,
+            requester_present=person is not None,
+            requester_internal=person.internal if person is not None else None,
+            requester_role_ids=(
+                tuple(person.role_ids)
+                if person is not None and person.role_ids is not None
+                else None
+            ),
         )
         try:
             config = await resolve(session, context=context, default=default)
         except DaimonError:  # a deleted binding: admission words that refusal
             return False
     if config.agent_name is None:
-        return False
+        return caller_id is not None
     names: tuple[str | None, ...] = (config.agent_name,)
     if home_of(policy, thread_id, channel_id) is not None:
         agent = await find_agent_by_daimon_tag(
@@ -469,7 +493,16 @@ async def is_thread_turn_refused(
             names = (config.agent_name, *agent_pin_names(agent.name, agent.metadata))
     return not authorize(
         policy,
-        subject=Subject(),
+        subject=(
+            Subject(
+                platform_user_id=caller_id,
+                role_ids=tuple(person.role_ids or ()),
+                verified_membership=person.role_ids is not None,
+                client=person.internal is False,
+            )
+            if person is not None
+            else Subject()
+        ),
         action=Action.RUN_AGENT,
         agent=AgentRef.of(*names),
         place=replace(

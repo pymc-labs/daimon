@@ -166,6 +166,7 @@ class HereCog(commands.Cog):
                     web=panel_links(runtime.settings.web, tenant_id, admin=routing_admin),
                     settings=runtime.settings,
                     caller_account_id=principal.account_id if principal else None,
+                    requester_id=str(interaction.user.id),
                     visible_channel_ids=visible_ids,
                     bot_can_view=bot_view,
                     caller_can_view=caller_perms.view_channel if caller_perms else None,

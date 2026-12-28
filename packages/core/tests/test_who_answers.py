@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.answering import person_for_request
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -148,6 +152,7 @@ async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(
                 thread_id=thread,
                 requester_internal=False,
                 requester_role_ids=(role,),
+                requester_present=True,
             ),
             default=DeploymentDefault(agent_name="deployment-agent"),
         )
@@ -167,7 +172,54 @@ async def test_without_an_applied_space_the_room_still_answers(db_session: Async
             platform="discord",
             requester_internal=False,
             requester_role_ids=("710000000000000001",),
+            requester_present=True,
         ),
         default=DeploymentDefault(agent_name="deployment-agent"),
     )
     assert config.agent_name == "room-agent"
+
+
+async def test_unknown_requester_does_not_get_the_room_agent(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    config = await resolve(
+        db_session,
+        context=ScopeContext(
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="room",
+            requester_present=True,
+        ),
+        default=DeploymentDefault(agent_name="deployment-agent"),
+    )
+    assert config.agent_name is None
+
+
+async def test_requester_reader_gets_roles_and_outside_standing(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000001")
+    role = "710000000000000001"
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(internal_role_ids=("710000000000000002",)),
+    )
+    db_session.add(
+        FeatureValue(
+            tenant_id=tenant.id,
+            tier="workspace",
+            key="audience_hold",
+            value="on",
+            surface="cli",
+        )
+    )
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id="person-a",
+        is_admin=False,
+        role_ids=(role,),
+        now=datetime.now(UTC),
+    )
+    await db_session.commit()
+    assert await person_for_request(
+        db_session, tenant_id=tenant.id, platform="discord", channel_id="room", user_id="person-a"
+    ) == Person(False, frozenset({role}))

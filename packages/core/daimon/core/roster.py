@@ -134,6 +134,7 @@ async def load_roster(
     default: DeploymentDefault,
     viewer: RuleViewer | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    requester_id: str | None = None,
 ) -> Roster:
     """Build the tenant's roster, marking whichever agent answers for the caller.
 
@@ -151,6 +152,19 @@ async def load_roster(
     answering_name: str | None = None
     answering_tier: ConfigTier | None = None
     if channel_id is not None:
+        from daimon.core.stores.answering import person_for_request
+
+        person = (
+            await person_for_request(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                user_id=requester_id,
+            )
+            if requester_id is not None
+            else None
+        )
         config = await scoped_config_read.resolve(
             session,
             context=ScopeContext(
@@ -158,6 +172,13 @@ async def load_roster(
                 channel_id=channel_id,
                 platform=platform,
                 thread_id=thread_id,
+                requester_present=person is not None,
+                requester_internal=person.internal if person is not None else None,
+                requester_role_ids=(
+                    tuple(person.role_ids)
+                    if person is not None and person.role_ids is not None
+                    else None
+                ),
             ),
             default=default,
         )

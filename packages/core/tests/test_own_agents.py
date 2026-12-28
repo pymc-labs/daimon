@@ -332,7 +332,7 @@ def test_a_viewer_sees_only_its_side_of_the_environments() -> None:
     )
 
 
-async def test_thread_precheck_refuses_a_handed_thread_inside(
+async def test_thread_precheck_ignores_old_room_handoffs(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -382,7 +382,7 @@ async def test_thread_precheck_refuses_a_handed_thread_inside(
     await set_access_policy(db_session, tenant_id=tenant.id, policy=POLICY)
     await db_session.commit()
     assert (await load_access_policy(db_session, tenant_id=tenant.id)) == POLICY
-    assert await refused("t1")
+    assert not await refused("t1"), "an old room handoff no longer changes who answers"
     assert not await refused("t2")
     assert not await refused("t3"), "an unbound thread answers as the channel's own agent"
     assert not await refused("t4"), "its MA name makes it an own agent"

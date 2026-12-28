@@ -9,6 +9,34 @@ from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+async def person_for_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str | None,
+    user_id: str,
+) -> Person:
+    """Use recorded membership and standing for a per-request lookup."""
+    from daimon.core.channel_audience import audience_mode, person_standing
+    from daimon.core.features.snapshot import FeaturePlace
+    from daimon.core.stores.workspace_members import member_role_ids
+
+    roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
+    if (
+        platform != "discord"
+        or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id)) != "on"
+    ):
+        return Person(True, frozenset(roles or ()))
+    if roles is None:
+        return Person(None, None)
+    standing = await person_standing(session, tenant_id=tenant_id, user_id=user_id)
+    return Person(
+        None if standing == "unknown" else standing == "internal",
+        frozenset(roles),
+    )
+
+
 async def answering(
     session: AsyncSession,
     *,

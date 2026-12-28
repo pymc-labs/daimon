@@ -80,6 +80,7 @@ class ScopeContext(BaseModel):
     # None means a place-level lookup (for a display or setup operation).
     requester_internal: bool | None = None
     requester_role_ids: tuple[str, ...] | None = None
+    requester_present: bool = False
 
 
 class UserConfigRow(BaseModel):

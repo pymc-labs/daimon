@@ -1415,6 +1415,7 @@ async def _admit_gates(
                 else True
             ),
             requester_role_ids=subject.role_ids,
+            requester_present=True,
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)
         if dm_agent_name is not None:

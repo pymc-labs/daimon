@@ -158,6 +158,7 @@ async def guard_selfhosted_channel(
                 channel_id=channel_id,
                 thread_id=thread_id,
                 default=default,
+                caller_id=caller_id,
             )
         async with sessionmaker() as session:
             backend = await effective_thread_backend(
