@@ -352,8 +352,18 @@ def test_bot_mention_stays_broken_in_review_line_comment(command: str) -> None:
     assert f"`@\u2060{command.split()[0][1:]}`" in str(comments[0]["body"])
 
 
-def test_answer_leading_indentation_cannot_turn_into_a_mention() -> None:
-    assert not build_answer("    @victim", ASK_ID).lstrip().startswith("@victim")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "    @victim",
+        "\u200b    @victim",
+        "\ufeff    @victim",
+        "\x00    @victim",
+        "<!-- x -->    @victim",
+    ],
+)
+def test_answer_leading_indentation_cannot_turn_into_a_mention(text: str) -> None:
+    assert not build_answer(text, ASK_ID).lstrip().startswith("@victim")
 
 
 def test_cr_commands_and_suggestion_newline_are_not_misread() -> None:

@@ -487,4 +487,4 @@ def without_lines(request: ReviewRequest, review: Review) -> ReviewRequest:
 
 
 def build_answer(text: str, ask_id: UUID, *, counts: MutableMapping[str, int] | None = None) -> str:
-    return finish_text(clean(text.lstrip(), 20_000), "\n\n" + mark(ask_id), counts=counts)
+    return finish_text(clean(text.lstrip(), 20_000).lstrip(), "\n\n" + mark(ask_id), counts=counts)
