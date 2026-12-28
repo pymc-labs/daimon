@@ -202,12 +202,16 @@ async def test_a_listing_is_not_kept_and_a_level_holds_for_everyone(office: Offi
 
 
 async def test_an_unset_read_runs_and_an_unset_change_asks_first(office: Office) -> None:
-    deps, verdicts = office.records.deps, {}
-    for name in (PAY, RAISE):
-        verdicts[name] = await calls.call(deps, office.ana, "records", name, {}, via="use_tool")
-    theirs = await calls.call(deps, office.ben, "records", PAY, {}, via="use_tool")
+    """With no row of either: only the person's own listing says what a tool does."""
+    deps, server = office.records.deps, office.server
+    server.tools = [tool("new_read", reads=True), tool("new_change", reads=False)]
+    server.only = dict.fromkeys(("new_read", "new_change"), "ana")
 
-    assert isinstance(verdicts[PAY], dict), verdicts
-    assert isinstance(verdicts[RAISE], Refused) and "make_change" in verdicts[RAISE].text, verdicts
-    assert isinstance(theirs, Refused), "the server did not list it for him"
-    assert [name for name, _ in office.server.calls] == [PAY]
+    read = await calls.call(deps, office.ana, "records", "new_read", {}, via="use_tool")
+    change = await calls.call(deps, office.ana, "records", "new_change", {}, via="use_tool")
+    his = await calls.call(deps, office.ben, "records", "new_read", {}, via="use_tool")
+
+    assert isinstance(read, dict), read
+    assert isinstance(change, Refused) and "make_change" in change.text, change
+    assert isinstance(his, Refused), "the server did not list it for him"
+    assert [name for name, _ in server.calls] == ["new_read"]
