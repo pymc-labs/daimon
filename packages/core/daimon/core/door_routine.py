@@ -104,7 +104,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
 from daimon.core.provider_routine import routine_scope_thread
-from daimon.core.routine_approval import revision_now
+from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.routine_provider import live_turn_ends
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -197,6 +197,7 @@ def _room_routine_release_by(
 async def gather_routine_evidence(
     session: AsyncSession,
     *,
+    settings: Settings,
     credential: SessionCredential,
     routine_execution: tuple[UUID, UUID],
     routine: RoutineRow,
@@ -231,6 +232,7 @@ async def gather_routine_evidence(
         unedited=unedited,
         thread_parent=thread_parent,
         held=credential.hold.channel_id if credential.hold else None,
+        private_run=await private_run(session, settings, routine, routine_execution[1]),
     )
 
 
@@ -246,6 +248,7 @@ async def _dm_routine(
 async def _private_proof(
     db: AsyncSession,
     *,
+    settings: Settings,
     credential: SessionCredential,
     claim: tuple[UUID, UUID],
     routine: RoutineRow,
@@ -256,6 +259,7 @@ async def _private_proof(
     execution = await read_routine_execution(db, credential.tenant_id, *claim)
     evidence = await gather_routine_evidence(
         db,
+        settings=settings,
         credential=credential,
         routine_execution=claim,
         routine=routine,
@@ -394,6 +398,7 @@ async def decide_private_read(
             assert routine is not None
             proof, _ = await _private_proof(
                 db,
+                settings=settings,
                 credential=credential,
                 claim=claim,
                 routine=routine,
@@ -599,6 +604,7 @@ async def decide_private_read(
             current_routine = await _dm_routine(db, credential, claim)
             current_proof, routine_expires_at = await _private_proof(
                 db,
+                settings=settings,
                 credential=credential,
                 claim=claim,
                 routine=current_routine,
@@ -607,6 +613,16 @@ async def decide_private_read(
                 now=now,
             )
             expires_at = min(expires_at, routine_expires_at)
+            if current_proof.call_place.private_run:
+                owner = await private_document_person(
+                    db,
+                    tenant_id=tenant_id,
+                    account_id=credential.account_id,
+                    asker_user_id=current_routine.created_by_user_id or "",
+                    guild_id=guild_id,
+                )
+                if owner != scope.person:
+                    raise ReadRefused("changed", unverified)
             agent_name = current_routine.agent_name
         if proof != current_proof or (
             claim is None
@@ -690,13 +706,14 @@ async def decide_private_read(
     else:
         operation = GateOff("rule", exact.op) if exact else Read()
     document = private_read_document(scope, operation)
+    checked_again = (claim is None and not draft and not edits) or proof.call_place.private_run
     return PrivateReadDecision(
         tool_name,
         arguments_json,
         document,
         document_text(document).encode("utf-8"),
         deadline,
-        confirm_release=confirm_release if claim is None and not draft and not edits else None,
+        confirm_release=confirm_release if checked_again else None,
         signed_arguments=edit.ordered if edit else exact.ordered if exact else None,
         edit=attempt,
         asked=(here, asked[0]) if asked else None,
@@ -905,6 +922,7 @@ async def _decide_unattended_room(
             execution = await read_routine_execution(db, tenant_id, *claim)
             evidence = await gather_routine_evidence(
                 db,
+                settings=settings,
                 credential=credential,
                 routine_execution=claim,
                 routine=current,

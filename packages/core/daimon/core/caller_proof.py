@@ -82,6 +82,8 @@ class RoutineEvidence:
     held: str | None
     #: The workflow run whose step this is; `routine` then holds the step's facts.
     run_id: uuid.UUID | None = None
+    #: A private job's run with its proof (`routine_approval.private_run`).
+    private_run: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +303,7 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         owner=evidence.owner if private else None,
         held=evidence.held,
         step=step,
+        private_run=evidence.private_run,
     )
     if nowhere:
         place = replace(place, kind="dm")

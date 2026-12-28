@@ -10,6 +10,7 @@ pattern. No DB required.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -173,9 +174,23 @@ class TestToBlocks:
 
     def test_fallback_text_is_the_headline_in_plain_words(self) -> None:
         state = _make_state(phase=TurnPhase.TOOL_RUNNING, started_at=1.0)
-        assert to_fallback_text(state, now=66.0) == "Working on it…", (
+        assert to_fallback_text(state) == "Working on it…", (
             "notifications read the headline, not an internal phase name"
         )
+
+    def test_the_time_and_model_sit_beside_stop(self) -> None:
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.THINKING, started_at=100.0), model_label="Opus 5.5"
+        )
+        blocks = to_blocks(state, now=165.0, cancel_key="turn-1")
+        assert blocks[-2]["type"] == "divider", "the row follows the divider"
+        row = blocks[-1]
+        assert row["text"] == {"type": "mrkdwn", "text": "1m 5s\nOpus 5.5"}
+        assert row["accessory"]["action_id"] == "cancel_turn", "Stop is the section's accessory"
+        assert row["accessory"]["value"] == "turn-1"
+        assert not _find_action_ids(blocks), "no separate actions block"
+        bare = to_blocks(_make_state(), now=None)
+        assert _find_action_ids(bare) == ["cancel_turn"], "without time or model Stop stands alone"
 
     def test_running_state_has_cancel_button_with_correct_action_id(self) -> None:
         """While a turn runs, an actions block with action_id='cancel_turn' is present."""

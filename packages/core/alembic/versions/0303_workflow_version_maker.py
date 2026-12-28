@@ -11,8 +11,8 @@ schema: contract
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0302_workflow_version_maker"
-down_revision: str | None = "0301_connections_first_use"
+revision: str = "0303_workflow_version_maker"
+down_revision: str | None = "0302_private_routines"
 branch_labels: str | None = None
 depends_on: str | None = None
 

@@ -1,4 +1,4 @@
-"""Exercise the staging promotion step against a stateful fake Artifact Registry."""
+"""Exercise scripts/ci/mark_promotable.sh against a stateful fake Artifact Registry."""
 
 import json
 import os
@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
 
 _ROOT = Path(__file__).resolve().parents[1]
 _DIGESTS = {
@@ -14,7 +13,7 @@ _DIGESTS = {
     "report-host": "sha256:" + "b" * 64,
     "daimon": "sha256:" + "c" * 64,
 }
-_TAG = "a747f4a"
+_TAG = "a" * 40
 _FAKE_GCLOUD = r"""#!/usr/bin/env python3
 import json
 import os
@@ -80,28 +79,9 @@ def registry(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
         "PROJECT_ID": "test-project",
         "REGION": "us-central1",
         "REPO": "test-repo",
-        "AR_HOST": "us-central1-docker.pkg.dev",
+        "SHA": _TAG,
     }
     return state, log, env
-
-
-def _script() -> str:
-    workflow = yaml.safe_load((_ROOT / ".github/workflows/deploy.yml").read_text())
-    steps = workflow["jobs"]["deploy"]["steps"]
-    script = next(
-        step["run"] for step in steps if step.get("name") == "Mark tested staging images promotable"
-    )
-    for package, output in (
-        ("notebook-host", "notebook"),
-        ("report-host", "report"),
-        ("daimon", "daimon"),
-    ):
-        source = f"us-central1-docker.pkg.dev/test-project/test-repo/{package}@{_DIGESTS[package]}"
-        target = f"us-central1-docker.pkg.dev/test-project/test-repo/{package}:{_TAG}"
-        script = script.replace(f"${{{{ steps.record.outputs.{output} }}}}", source)
-        script = script.replace(f"${{{{ steps.tags.outputs.{output} }}}}", target)
-    assert "${{" not in script
-    return script
 
 
 def _run(
@@ -109,7 +89,14 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     state.write_text(json.dumps(tags))
     return subprocess.run(
-        ["bash", "-e", "-c", _script()], env=env, capture_output=True, text=True, check=False
+        [
+            str(_ROOT / "scripts/ci/mark_promotable.sh"),
+            *(f"example.test/project/images/{name}@{digest}" for name, digest in _DIGESTS.items()),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -167,7 +154,7 @@ def test_lookup_failure_is_not_treated_as_missing(registry) -> None:
     env["FAKE_LOOKUP_FAIL"] = "1"
     result = _run(state, env, {})
     assert result.returncode != 0
-    assert "Could not inspect canonical tag" in result.stderr
+    assert "registry lookup failed" in result.stderr
     assert json.loads(state.read_text()) == {}
     assert not any(call[:3] == ["artifacts", "tags", "create"] for call in _calls(log))
 
@@ -183,4 +170,4 @@ def test_concurrent_creation_preserves_existing_tag(registry, race: str, success
         assert tags == {f"{package}:{_TAG}": digest for package, digest in _DIGESTS.items()}
     else:
         assert tags == {f"notebook-host:{_TAG}": "sha256:" + "d" * 64}
-        assert "Could not safely publish" in result.stderr
+        assert "points to" in result.stderr

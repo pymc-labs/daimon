@@ -10,8 +10,8 @@ with Discord; ``escape_mrkdwn`` is imported from the sibling ``mrkdwn`` module
 (same adapter package boundary; not a cross-adapter import).
 
 Phase reference:
-  THINKING     → *Working on it…*
-  TOOL_RUNNING → *Working on it…*  (a tool call is running)
+  THINKING     → *Working on it…*  (*Thinking…* with `card_timer`)
+  TOOL_RUNNING → *Working on it…*  (a tool call is running; *Working…* with `card_timer`)
   DONE         → collapsed summary (terminal)
   ERROR        → ❌ collapsed summary (terminal)
 
@@ -20,7 +20,8 @@ Status surface shape (non-terminal):
   section  — > {escaped draft lines}, the last few  (when any; expand=True)
   context  — *Plan* and the plan, one line each  (when progress plans are on)
   context  — *Details* and the tool lines, likewise  (when the turn has made tool calls)
-  actions  — Cancel button (action_id="cancel_turn"; style="danger"; no value)
+  section  — the time and the model, with the Cancel button beside them as its accessory
+             (action_id="cancel_turn"; style="danger")
 
 Terminal collapse (DONE/ERROR):
   section  — outcome and retry step when needed
@@ -62,8 +63,8 @@ from daimon.core.turn.status_lines import (
     CardSection,
     LabelledSection,
     draft_log,
-    format_duration,
     format_headline,
+    format_status,
     format_summary,
     in_card_order,
     literal_text,
@@ -166,20 +167,17 @@ def notice_update_fields(
     return {"text": "", "blocks": [], **notice_fields(text, neutral=neutral, blocks=blocks)}
 
 
-def to_fallback_text(state: State, *, now: float | None) -> str:
+def to_fallback_text(state: State) -> str:
     """The running card's headline in plain words, e.g. ``Working on it…``.
 
     Slack shows it in notifications and to screen readers instead of the blocks.
     """
-    return _headline(state, now, bold=lambda word: word)
+    return _headline(state, bold=lambda word: word)
 
 
-def _headline(state: State, now: float | None, *, bold: Callable[[str], str]) -> str:
-    elapsed_seconds = now - state.started_at if now is not None and state.started_at else None
+def _headline(state: State, *, bold: Callable[[str], str]) -> str:
     return format_headline(
-        is_working=state.phase is TurnPhase.TOOL_RUNNING,
-        elapsed_seconds=elapsed_seconds,
-        bold=bold,
+        is_working=state.phase is TurnPhase.TOOL_RUNNING, bold=bold, timed=state.timed
     )
 
 
@@ -239,7 +237,9 @@ def to_blocks(
         - section  : > {escaped draft lines}, the last three, oldest first  (when any; expand=True)
         - context  : *Plan* and the plan, one line each  (when progress plans are on)
         - context  : *Details* and the tool lines, likewise  (when there are any)
-        - actions  : Cancel button  (action_id="cancel_turn", style="danger")
+        - section  : the time and the model, one line each, with the Cancel button as its
+                     accessory  (action_id="cancel_turn", style="danger"); with neither
+                     known, the button alone in an actions block
 
     Terminal (DONE / ERROR):
         - context  : one line with name, time, cost and money left
@@ -294,7 +294,7 @@ def to_blocks(
         return blocks
 
     # Non-terminal: the headline, then its sections in `CARD_SECTIONS` order.
-    headline = _headline(state, now, bold=lambda word: f"*{word}*")
+    headline = _headline(state, bold=lambda word: f"*{word}*")
     blocks: list[dict[str, Any]] = [
         {"type": "section", "text": {"type": "mrkdwn", "text": headline}},
     ]
@@ -331,19 +331,19 @@ def to_blocks(
     if cancel_key is not None:
         cancel_button["value"] = cancel_key
     blocks.append({"type": "divider"})
-    blocks.append(
-        {
-            "type": "actions",
-            "elements": [cancel_button],
-        }
-    )
-    if now is not None and state.started_at:
+    elapsed = now - state.started_at if now is not None and state.started_at else None
+    status = format_status(elapsed_seconds=elapsed, model=state.model_label)
+    if status:
+        text = "\n".join(escape_mrkdwn(literal_text(line)) for line in status)
         blocks.append(
             {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": format_duration(now - state.started_at)}],
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": text},
+                "accessory": cancel_button,
             }
         )
+    else:  # A section needs text.
+        blocks.append({"type": "actions", "elements": [cancel_button]})
 
     return blocks
 

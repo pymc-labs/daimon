@@ -4,11 +4,11 @@ The one-shot version of migration 0105 could break an in-flight turn: it dropped
 
 | Action | Code boundary |
 | --- | --- |
-| `StartTurn`, `EndTurn` | An old worker may run across the migration gate; `.github/workflows/deploy.yml:206-215,346-355` does not stop it first. |
+| `StartTurn`, `EndTurn` | An old worker may run across the migration gate; the "Run migrations (blocking gate)" step of `.github/workflows/deploy.yml` does not stop it first. |
 | `Expand` | `packages/core/alembic/versions/0105_github_app_only.py:23-185` retires current legacy rows, adds `app_visible` and a trigger, and leaves old tables and columns in place. `PreserveModes=TRUE` represents retaining/upserting modes; `BackfillAllRetained=TRUE` represents selecting every `app_visible` grant at lines 150-158. `FALSE` represents the rejected usable-only backfill. |
 | `RetireCredentialSessions` | The expand migration resolves every retired credential to one tenant from all tenant-scoped key, repo, skill, mode, and grant rows plus exact derived agent UUID matches against known live sessions. Each scoped source contributes independently; principal links are not ownership evidence. Conflicting or missing evidence stops before writes and names the agent UUID; retirement-preview reports the same set. It marks the affected agents' live sessions and unknown-identity live sessions in their resolved tenants, recording each original session ID and marking time in `github_retirement_session_audit` in the same transaction. Current `session_preparation.py` checks the marker before reuse and skips copying the old workspace on replacement (`:426`). During the rollout window, an old-image process may reuse a marked session when its legacy budget metadata read fails (`d95cef53d:session_preparation.py:795-818`) or return a marked active session for reuse (`:920-926`). Repeated metadata failures allow repeated reuse until that process refreshes. The marker persists, and new code replaces the session on its next turn. This session boundary is replayed in the database tests and is outside the rollout order model. |
 | `OneShot` | Rejected version of 0105 dropped the old tables and the `staged` and `activation_status` columns before replacement processes started. |
-| `DeployMcp`, `DeployWorker` | `.github/workflows/deploy.yml:212-215,346-355` updates MCP and workers after 0105. |
+| `DeployMcp`, `DeployWorker` | The "Hand over to the new release" step of `.github/workflows/deploy.yml` updates MCP and workers after 0105 (`scripts/ci/hand_over.sh`). |
 | `Contract` | **Later schema-removal migration, absent from this PR.** After every MCP and worker process is on the new image and old turns have drained, repeat the exact-UUID loss guard under table locks; remove any late legacy key, binding, mode, token-file, skill-credential and staged-grant rows; then drop the old tables, `staged`, `activation_status`, the visibility trigger and function, the audit table after the release checks, and the retired credential-request kinds. Keep `app_visible` as a regular true-default column for new readers. |
 | `OldSchemaRead` | The deployed base revision `d95cef53d` reads `AgentGitHubGrant.staged` in `packages/core/daimon/core/stores/github_access.py:142` and `GitHubConnectInvitation.activation_status` in `stores/github_connect.py:598,659`. |
 | `OldGrantWrite` | `d95cef53d:packages/core/daimon/core/stores/github_access.py:375-377,447-486` treats a missing mode as legacy and writes `staged=TRUE`; 0105's visibility trigger then sets `app_visible=FALSE`. An App mode row makes that old write keep the grant visible. |
@@ -45,7 +45,7 @@ In that SSH shell, set `EXPECTED_DAIMON_IMAGE` to the same reference:
 set -e
 cd /etc/daimon
 expected_id=$(sudo docker image inspect "$EXPECTED_DAIMON_IMAGE" --format '{{.Id}}')
-containers=$(sudo docker compose -f compose.worker.yml ps -q)
+containers=$(sudo docker compose ps -q)
 test -n "$containers"
 for container in $containers; do
   image_id=$(sudo docker inspect "$container" --format '{{.Image}}')
@@ -56,7 +56,7 @@ done
 ```
 
 Every printed MCP revision must show `EXPECTED_DAIMON_IMAGE`; every running
-worker must show `expected_id`. After in-flight turns drain, run these
+container must show `expected_id`. After in-flight turns drain, run these
 read-only queries. The first finds every recorded outcome, regardless of
 reason, for a turn that started on a marked original session after its mark:
 

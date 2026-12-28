@@ -1,8 +1,9 @@
-"""Advise on new real sleeps and short wait limits in test code. Stdlib only.
-
-Compare resolved calls in changed test files at two commits. A call may move or
-be rewrapped without becoming new. On a push, omit --base to skip this advice.
-Pass --blocking when the rule is ready to fail pull requests.
+"""Advise on new test waits: base and head calls participate only when a diff hunk
+touches them through changed lines or a gap strictly inside a multiline call.
+A base call pays for a head call with the same API and exact text anywhere, or
+the same API and timing in the same file and function.
+Unpaid head calls without an opt-out are findings; a gap-only finding uses
+the call's first line.
 """
 
 from __future__ import annotations
@@ -13,9 +14,10 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from check_test_patches import dotted, imports
 
@@ -24,7 +26,7 @@ _MESSAGE = (
     "Use daimon.testing.hang_limit (the shared 60-second hang limit), "
     "an event, stopped_clock for event-loop time, or eventually instead. "
     "stopped_clock does not stop time.sleep. "
-    "A helper closure outside stopped_clock needs an opt-out. "
+    "A wait that runs under stopped_clock through a helper or fixture needs an opt-out. "
     "For a necessary exception, add `# sleep-ok: <reason>` in the call."
 )
 _SLEEPS = {"time.sleep", "asyncio.sleep", "anyio.sleep"}
@@ -38,16 +40,20 @@ _LIMITS = {
     "daimon.testing.eventually.eventually": (None, ("seconds",)),
 }
 _STOPPED_CLOCK = {"daimon.testing.stopped_clock", "daimon.testing.stopped_clock.stopped_clock"}
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
-class Finding:
+class Call:
     path: str
     line: int
     end_line: int
-    source: str
+    exact: str
     kind: str
+    timing: str
+    scope: tuple[str, ...]
+    opted_out: bool = False
+    gap_only: bool = False
 
 
 def git(root: Path, *args: str) -> str:
@@ -83,7 +89,7 @@ def is_test(path: str) -> bool:
 
 def number(node: ast.expr) -> int | float | None:
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-        return node.value
+        return cast(int | float, node.value)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         value = number(node.operand)
         if value is not None:
@@ -97,14 +103,14 @@ def argument(call: ast.Call, position: int | None, keywords: tuple[str, ...]) ->
     return next((word.value for word in call.keywords if word.arg in keywords), None)
 
 
-def scan(path: str, source: str) -> list[Finding]:
+def scan(path: str, source: str) -> list[Call]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []  # Python syntax is checked separately by ruff.
     lines = source.splitlines()
     bindings = imports(tree, "", False)
-    found: list[Finding] = []
+    found: list[Call] = []
 
     def resolved(node: ast.expr) -> str:
         raw = dotted(node)
@@ -115,6 +121,38 @@ def scan(path: str, source: str) -> list[Finding]:
     class Calls(ast.NodeVisitor):
         def __init__(self) -> None:
             self.clock_stopped = False
+            self.scope: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            # Defaults and decorators run while the function is defined.
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            for parameter in node.type_params:
+                self.visit(parameter)
+            self.visit(node.args)
+            if node.returns:
+                self.visit(node.returns)
+            self.scope.append(node.name)
+            for statement in node.body:
+                self.visit(statement)
+            self.scope.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.visit_FunctionDef(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            for parameter in node.type_params:
+                self.visit(parameter)
+            for base in node.bases:
+                self.visit(base)
+            for keyword in node.keywords:
+                self.visit(keyword.value)
+            self.scope.append(node.name)
+            for statement in node.body:
+                self.visit(statement)
+            self.scope.pop()
 
         def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
@@ -131,30 +169,42 @@ def scan(path: str, source: str) -> list[Finding]:
                 self.visit(statement)
             self.clock_stopped = before
 
-        visit_AsyncWith = visit_With
+        def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+            self.visit_With(node)
 
-        def visit_Call(self, call: ast.Call) -> None:
-            name = resolved(call.func)
+        def visit_Call(self, node: ast.Call) -> None:
+            name = resolved(node.func)
             if (not self.clock_stopped or name == "time.sleep") and name in _SLEEPS:
-                delay = argument(call, 0, ("delay", "seconds"))
+                delay = argument(node, 0, ("delay", "seconds"))
                 if delay is not None and not (
                     isinstance(delay, ast.Constant)
                     and type(delay.value) in (int, float)
                     and delay.value == 0
                 ):
-                    self.add(call, name)
+                    self.add(node, name, delay)
             elif not self.clock_stopped and name in _LIMITS:
                 position, keywords = _LIMITS[name]
-                limit = argument(call, position, keywords)
+                limit = argument(node, position, keywords)
                 value = number(limit) if limit is not None else None
-                if value is not None and 0 < value < 10:
-                    self.add(call, name)
-            self.generic_visit(call)
+                if limit is not None and value is not None and 0 < value < 10:
+                    self.add(node, name, limit)
+            self.generic_visit(node)
 
-        @staticmethod
-        def add(call: ast.Call, name: str) -> None:
-            if not any(_OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]):
-                found.append(Finding(path, call.lineno, call.end_lineno, ast.unparse(call), name))
+        def add(self, call: ast.Call, name: str, timing: ast.expr) -> None:
+            found.append(
+                Call(
+                    path,
+                    call.lineno,
+                    call.end_lineno or call.lineno,
+                    ast.unparse(call),
+                    name,
+                    ast.unparse(timing),
+                    tuple(self.scope),
+                    opted_out=any(
+                        _OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]
+                    ),
+                )
+            )
 
     Calls().visit(tree)
     return found
@@ -171,8 +221,11 @@ def read(root: Path, rev: str, path: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
-def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str, list[range]]:
-    ranges: dict[str, list[range]] = {}
+def diff_ranges(
+    root: Path, base: str, head: str, paths: list[str]
+) -> tuple[dict[str, list[range | int]], dict[str, list[range | int]]]:
+    removed: dict[str, list[range | int]] = {}
+    added: dict[str, list[range | int]] = {}
     for path in paths:
         diff = git(
             root,
@@ -192,49 +245,141 @@ def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str
         for line in diff.splitlines():
             if not (match := _HUNK.match(line)):
                 continue
-            start = int(match[1])
-            count = int(match[2]) if match[2] is not None else 1
-            if count:
-                ranges.setdefault(path, []).append(range(start, start + count))
-    return ranges
+            for ranges, start_text, count_text in (
+                (removed, match[1], match[2]),
+                (added, match[3], match[4]),
+            ):
+                start = int(start_text)
+                count = int(count_text) if count_text is not None else 1
+                if count:
+                    ranges.setdefault(path, []).append(range(start, start + count))
+                else:
+                    # A zero-count side names the gap after start.
+                    ranges.setdefault(path, []).append(start)
+    return removed, added
 
 
-def added_line(item: Finding, ranges: list[range]) -> int | None:
-    for lines in ranges:
+def touched_line(item: Call, changes: list[range | int]) -> tuple[int, bool] | None:
+    for lines in changes:
+        if not isinstance(lines, range):
+            continue
         first = max(item.line, lines.start)
         if first <= item.end_line and first < lines.stop:
-            return first
+            return first, False
+    if any(item.line <= gap < item.end_line for gap in changes if isinstance(gap, int)):
+        return item.line, True
     return None
 
 
-def added(root: Path, base: str, head: str) -> list[Finding]:
-    paths = [
+def priority(previous: Call, item: Call) -> int | None:
+    if previous.kind != item.kind:
+        return None
+    same_place = previous.path == item.path and previous.scope == item.scope
+    if previous.opted_out:
+        return 0 if item.opted_out and same_place and previous.exact == item.exact else None
+    if same_place and previous.exact == item.exact:
+        return 1 if item.opted_out else 0
+    if item.opted_out:
+        return None
+    if same_place and previous.timing == item.timing:
+        return 2
+    return 3 if previous.exact == item.exact else None
+
+
+def unpaid(old: list[Call], new: list[Call]) -> list[int]:
+    """Find added calls unpaid by a maximum matching with removed calls."""
+
+    edges: list[list[tuple[int, int]]] = []
+    for item in new:
+        choices = sorted(
+            (rank, index)
+            for index, previous in enumerate(old)
+            if (rank := priority(previous, item)) is not None
+        )
+        edges.append(choices)
+    order = sorted(
+        range(len(new)),
+        key=lambda index: (
+            new[index].opted_out,
+            not new[index].gap_only,
+            new[index].path,
+            new[index].line,
+            index,
+        ),
+    )
+    owner = [-1] * len(old)
+    matched_old = [-1] * len(new)
+    locked_old = [False] * len(old)
+
+    def augment(start: int, stage: int) -> bool:
+        for rank, old_index in edges[start]:
+            if rank > stage:
+                break
+            if locked_old[old_index]:
+                continue
+            if owner[old_index] < 0:
+                owner[old_index] = start
+                matched_old[start] = old_index
+                return True
+        queue = deque([start])
+        seen_new = [False] * len(new)
+        seen_new[start] = True
+        seen_old = [False] * len(old)
+        parent = [-1] * len(old)
+        while queue:
+            new_index = queue.popleft()
+            for rank, old_index in edges[new_index]:
+                if rank > stage:
+                    break
+                if locked_old[old_index]:
+                    continue
+                if seen_old[old_index]:
+                    continue
+                seen_old[old_index] = True
+                parent[old_index] = new_index
+                previous = owner[old_index]
+                if previous < 0:
+                    while old_index >= 0:
+                        new_index = parent[old_index]
+                        old_index, matched_old[new_index] = matched_old[new_index], old_index
+                        owner[matched_old[new_index]] = new_index
+                    return True
+                if not seen_new[previous]:
+                    seen_new[previous] = True
+                    queue.append(previous)
+        return False
+
+    for stage in (0, 1, 2, 3):
+        for index in order:
+            if matched_old[index] < 0:
+                augment(index, stage)
+        if stage in (0, 1):
+            locked_old = [new_index >= 0 for new_index in owner]
+    return [index for index in range(len(new)) if matched_old[index] < 0]
+
+
+def added(root: Path, base: str, head: str) -> list[Call]:
+    paths = sorted(
         path
         for path in git(
             root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", base, head
         ).splitlines()
         if is_test(path)
-    ]
-    old = Counter(
-        (item.source, item.kind) for path in paths for item in scan(path, read(root, base, path))
     )
-    ranges = added_ranges(root, base, head, paths)
-    changed: list[tuple[Finding, int]] = []
-    for path in paths:
-        for item in scan(path, read(root, head, path)):
-            line = added_line(item, ranges.get(path, []))
-            if line is None:
-                if old[(item.source, item.kind)] > 0:
-                    old[(item.source, item.kind)] -= 1
-            else:
-                changed.append((item, line))
-    found: list[Finding] = []
-    for item, line in changed:
-        key = (item.source, item.kind)
-        if old[key] > 0:
-            old[key] -= 1
-        else:
-            found.append(replace(item, line=line))
+    removed, added_lines = diff_ranges(root, base, head, paths)
+    old = [
+        item
+        for path in paths
+        for item in scan(path, read(root, base, path))
+        if touched_line(item, removed.get(path, [])) is not None
+    ]
+    new = [
+        replace(item, line=touch[0], gap_only=touch[1])
+        for path in paths
+        for item in scan(path, read(root, head, path))
+        if (touch := touched_line(item, added_lines.get(path, []))) is not None
+    ]
+    found = [new[index] for index in unpaid(old, new) if not new[index].opted_out]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
 
 

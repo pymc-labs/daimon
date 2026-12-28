@@ -651,7 +651,7 @@ async def test_the_own_dm_comparison_holds_own_dm_reach(
     assert isinstance(found, Placed) and found.own is not None, found
     own = [c for c in calls if c.path == ("turn", "discord", "dm")]
     assert len(own) == 1 and own[0].reach and own[0].asker_discord == ASKER, calls
-    assert not own[0].attended
+    assert not own[0].whole
 
 
 # ---- On: unplaced -------------------------------------------------------------------------------

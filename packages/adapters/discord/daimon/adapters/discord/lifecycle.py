@@ -7,7 +7,8 @@ Design decisions:
 - send/edit callables injected at construction (no discord.py imports required
   for testing)
 - The turn card is a card (`card.LiveCardView`, a Components V2 container with
-  no stripe) holding `embed.card_content`'s text, with Stop inside. A card can
+  no stripe) holding `embed.card_content`'s text, with Stop and the status beside
+  each other under it. A card can
   never become a plain message again, so every edit of it sends a card
 - 10s debounce between intermediate card edits
 - First SSE event causes immediate card post
@@ -47,6 +48,7 @@ from daimon.adapters.discord.embed import (
     TurnPhase,
     card_content,
     format_termination_notice,
+    status_text,
     summary_line,
     to_embed_data,
     update,
@@ -377,6 +379,7 @@ def _mentions(mention: int | None) -> discord.AllowedMentions:
 def _card_write(
     content: str,
     *,
+    status: str | None = None,
     mention: int | None = None,
     card: LiveCardView | None = None,
     controls: list[discord.ui.Item[Any]] | None = None,
@@ -384,11 +387,16 @@ def _card_write(
     """Keyword arguments that edit the turn card into a card showing ``content``.
 
     ``card`` is the working card's own view (`views.CancelView`), which keeps
-    its Stop; otherwise the card is a new one with ``controls`` (none for a
-    finished card). The edit clears the content and embeds of a card posted as
-    text or an embed before cards became boxes.
+    its Stop and shows ``status`` beside it; otherwise the card is a new one with
+    ``controls`` (none for a finished card), and ``status`` under its text. The
+    edit clears the content and embeds of a card posted as text or an embed
+    before cards became boxes.
     """
-    view = card.show(content) if card is not None else card_view(content, controls=controls or ())
+    view = (
+        card.show(content, status)
+        if card is not None
+        else card_view(with_summary(content, status), controls=controls or ())
+    )
     return {**card_edit(view), "allowed_mentions": _mentions(mention)}
 
 
@@ -1194,16 +1202,20 @@ class DiscordTurnLifecycle(OutputGate):
             log.warning("turn.stale_replacement_reconcile_failed", exc_info=True)
         return True
 
-    def _progress_content(self, now: float) -> str:
-        """The working card's text: headline, the last few draft lines, plan and tool lines."""
-        self._progress_text = card_content(to_embed_data(self._state, now=now))
-        return self._progress_text
+    def _progress_content(self, now: float) -> tuple[str, str | None]:
+        """The working card's text, which is its headline, the last few draft lines, plan
+        and tool lines, and its status, the time and the model."""
+        data = to_embed_data(self._state, now=now)
+        content, status = card_content(data), status_text(data)
+        # A replacement for a stale card has no Stop to put the status beside.
+        self._progress_text = with_summary(content, status)
+        return content, status
 
-    def _working_card(self, content: str) -> discord.ui.LayoutView:
+    def _working_card(self, content: str, status: str | None) -> discord.ui.LayoutView:
         """The working card showing ``content``: the Stop view itself, so Stop keeps working."""
         if self._cancel_view is not None:
-            return self._cancel_view.show(content)
-        return card_view(content)
+            return self._cancel_view.show(content, status)
+        return card_view(with_summary(content, status))
 
     async def _maybe_flush(self) -> None:
         """Post or edit the card, subject to debounce. No-op after terminal."""
@@ -1213,9 +1225,9 @@ class DiscordTurnLifecycle(OutputGate):
         if self._message_ref is None:
             # First post — immediate, no debounce
             self._first_post_attempted = True
-            content = self._progress_content(now)
+            content, status = self._progress_content(now)
             message = await self._send_message(
-                view=self._working_card(content),
+                view=self._working_card(content, status),
                 allowed_mentions=discord.AllowedMentions.none(),
                 role="status",
             )
@@ -1235,11 +1247,11 @@ class DiscordTurnLifecycle(OutputGate):
             await self._on_first_post(self._message_ref)
             self._on_first_post = None
         elif now - self._last_flush >= _DEBOUNCE_S:
-            content = self._progress_content(now)
+            content, status = self._progress_content(now)
             # Keep every on-wire edit alive when the render loop is cancelled.
             # Its completion reconciles the card if terminal delivery overtook it.
             task = asyncio.create_task(
-                self._edit_progress(self._message_ref, content),
+                self._edit_progress(self._message_ref, content, status),
                 name="discord.progress_edit",
             )
             self._progress_edits.add(task)
@@ -1269,6 +1281,7 @@ class DiscordTurnLifecycle(OutputGate):
         self,
         message: discord.Message,
         content: str,
+        status: str | None,
     ) -> None:
         try:
             if not self._terminal and not self._thread_stopped():
@@ -1276,7 +1289,9 @@ class DiscordTurnLifecycle(OutputGate):
                 # briefly for the room's facts, and the render skips it (`on_render`).
                 with replaceable_output():
                     await self._edit_message(
-                        message, progress=True, **_card_write(content, card=self._cancel_view)
+                        message,
+                        progress=True,
+                        **_card_write(content, status=status, card=self._cancel_view),
                     )
         except AdmissionDenied as refusal:
             if refusal.detail not in _GATE_STOPS:

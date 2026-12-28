@@ -475,28 +475,21 @@
               "type": "divider"
             },
             {
-              "elements": [
-                {
-                  "action_id": "cancel_turn",
-                  "style": "danger",
-                  "text": {
-                    "text": "Stop",
-                    "type": "plain_text"
-                  },
-                  "type": "button",
-                  "value": "00000000000000000000000000000007"
-                }
-              ],
-              "type": "actions"
-            },
-            {
-              "elements": [
-                {
-                  "text": "0s",
-                  "type": "mrkdwn"
-                }
-              ],
-              "type": "context"
+              "accessory": {
+                "action_id": "cancel_turn",
+                "style": "danger",
+                "text": {
+                  "text": "Stop",
+                  "type": "plain_text"
+                },
+                "type": "button",
+                "value": "00000000000000000000000000000007"
+              },
+              "text": {
+                "text": "0s\nSonnet 4.6",
+                "type": "mrkdwn"
+              },
+              "type": "section"
             }
           ],
           "channel": "C100000",

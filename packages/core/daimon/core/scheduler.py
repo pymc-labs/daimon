@@ -318,6 +318,7 @@ class RoutineFireStore:
             self._row.id,
             lifetime_s=lifetime_s,
             revision=self._revision(),
+            started_private=self._row.private,
         ):
             yield
 
@@ -519,6 +520,7 @@ class _ClaimedFire(RoutineFireStore):
             self._identity,
             lifetime_s=lifetime_s,
             revision=self._revision(),
+            started_private=self._row.private,
         ):
             yield
 

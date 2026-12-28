@@ -1,0 +1,180 @@
+{
+  "a custom tool is reported with": [
+    [
+      "description",
+      "input_schema",
+      "name",
+      "permission_policy",
+      "type"
+    ]
+  ],
+  "the agent keeps its own servers": [
+    "attached",
+    "daimon-mcp"
+  ],
+  "with a custom tool: given the wider set back": true,
+  "with a custom tool: narrowed when new": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
+  "with read-only built-ins: before": {
+    "servers": [
+      "attached",
+      "daimon-mcp"
+    ],
+    "tools": {
+      "attached": {
+        "asks": true,
+        "on by name": [],
+        "others on": true
+      },
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": true
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": [],
+        "others on": true
+      }
+    }
+  },
+  "with read-only built-ins: given the wider set back": true,
+  "with read-only built-ins: narrowed after it had the wider set": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [
+          "glob",
+          "grep",
+          "read"
+        ],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
+  "with read-only built-ins: narrowed when new": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [
+          "glob",
+          "grep",
+          "read"
+        ],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
+  "with read-only built-ins: the next send updates it again": [
+    false,
+    false
+  ],
+  "without built-ins: before": {
+    "servers": [
+      "attached",
+      "daimon-mcp"
+    ],
+    "tools": {
+      "attached": {
+        "asks": true,
+        "on by name": [],
+        "others on": true
+      },
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": true
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": [],
+        "others on": true
+      }
+    }
+  },
+  "without built-ins: given the wider set back": true,
+  "without built-ins: narrowed after it had the wider set": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
+  "without built-ins: narrowed when new": {
+    "servers": [
+      "daimon-mcp"
+    ],
+    "tools": {
+      "built-ins": {
+        "asks": false,
+        "on by name": [],
+        "others on": false
+      },
+      "daimon-mcp": {
+        "asks": true,
+        "on by name": {
+          "missing": [],
+          "unlisted": []
+        },
+        "others on": false
+      }
+    }
+  },
+  "without built-ins: the next send updates it again": [
+    false,
+    false
+  ]
+}

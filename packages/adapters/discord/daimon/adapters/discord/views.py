@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import structlog
-from daimon.adapters.discord.card import LiveCardView, card_rows, notice_card
+from daimon.adapters.discord.card import LiveCardView, notice_card
 from daimon.adapters.discord.checks import ADMIN_NOUN, admin_caller
 from daimon.adapters.discord.turn_card_recovery import turn_card_custom_id
 
@@ -135,7 +135,7 @@ class GuardedView(_Guard, discord.ui.View):
 class CancelView(_Guard, LiveCardView):
     """The turn's working card with its Stop inside; no timeout, the lifecycle removes it.
 
-    The lifecycle rewrites the card's text on each progress edit (`show`) and
+    The lifecycle rewrites the card's text and status on each progress edit (`show`) and
     sends this same view, so Stop keeps working on the edited message.
     """
 
@@ -152,7 +152,7 @@ class CancelView(_Guard, LiveCardView):
         if turn_id is not None:
             self.cancel_button.custom_id = turn_card_custom_id(turn_id)
         self.cancel_button.callback = self._stop_pressed
-        super().__init__(controls=card_rows([self.cancel_button]), timeout=None)
+        super().__init__(stop=self.cancel_button, timeout=None)
         self._init_guard(allowed_user_id)
         self._cancel = cancel
         self._turn_id = turn_id

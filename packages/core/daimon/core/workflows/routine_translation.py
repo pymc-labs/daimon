@@ -51,6 +51,7 @@ Reason = Literal[
     "handback_paused",
     "invalid_schedule",
     "owner_unlinked",
+    "private_job",
     "busy",
     "not_a_routine",
     "changed",
@@ -124,6 +125,7 @@ class RoutineSnapshot:
     source_channel_id: str | None
     source_thread_id: str | None
     created_at: datetime
+    private: bool = False
     owner_account_id: uuid.UUID | None = None
     owner_notice: dict[str, Any] | None = None
     header: bool = False
@@ -314,6 +316,9 @@ def translate(snap: RoutineSnapshot, *, now: datetime, stuck_after: timedelta) -
     binding; the routine row goes. Active when it was enabled with an owner, else paused. A
     fire claimed `stuck_after` ago (the scheduler's dispatch timeout) is dead: it counts as
     finished, and the fence drops a late result."""
+    if snap.private:
+        # A workflow has no private kind: its step has its agent's own tools, senders too.
+        return Refusal("private_job")
     if snap.handback_paused_at is not None:
         return Refusal("handback_paused")
     if snap.next_slot is None:

@@ -9,7 +9,8 @@ array on `log.exception(...)`. The wrapper's filtering level makes
 `configure_logging` also renders stdlib records (discord.py, asyncio, uvicorn,
 `_log.exception` in core modules) through the same JSON shape, so a traceback
 is one line with a structured `exception`, and logs uncaught exceptions as
-`process.uncaught_exception`. `mark_shutting_down` flags every later line with
+`process.uncaught_exception`, and stamps `process` on every line: several
+services can share one output. `mark_shutting_down` flags every later line with
 `shutting_down: true` so a deploy's stop noise can be told from a real fault.
 
 Call this explicitly at each process entrypoint, NEVER at import time —
@@ -45,6 +46,7 @@ _SEVERITY = {
 }
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 _shutting_down = False
+_process: str | None = None
 
 
 def mark_shutting_down() -> None:
@@ -58,9 +60,10 @@ def is_shutting_down() -> bool:
     return _shutting_down
 
 
-def clear_shutting_down() -> None:
-    """Undo `mark_shutting_down`; only test isolation needs this."""
-    global _shutting_down
+def clear_process_state() -> None:
+    """Forget the process name and the shutdown flag; only test isolation needs this."""
+    global _process, _shutting_down
+    _process = None
     _shutting_down = False
 
 
@@ -82,11 +85,21 @@ def add_shutting_down(
     return event_dict
 
 
+def add_process(
+    logger: structlog.typing.WrappedLogger, method_name: str, event_dict: structlog.typing.EventDict
+) -> structlog.typing.EventDict:
+    del logger, method_name
+    if _process is not None:
+        event_dict.setdefault("process", _process)
+    return event_dict
+
+
 def _line_stamps() -> list[structlog.typing.Processor]:
-    """Level, severity, shutdown flag and timestamp: the fields every line has."""
+    """Level, severity, process, shutdown flag and timestamp: the fields every line has."""
     return [
         structlog.processors.add_log_level,
         add_severity,
+        add_process,
         add_shutting_down,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
     ]
@@ -139,7 +152,9 @@ def configure_log_level(level: str) -> None:
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(logging.getLevelNamesMapping()[level]),
-        logger_factory=structlog.PrintLoggerFactory(),
+        # One write per line. The print logger writes the newline apart, so processes that
+        # share an output mix their lines.
+        logger_factory=structlog.WriteLoggerFactory(),
         cache_logger_on_first_use=False,
     )
 
@@ -228,13 +243,16 @@ def _use_json_instead_of_other_handlers(formatter: logging.Formatter) -> None:
     fastmcp_logger.addHandler(replacement)
 
 
-def configure_logging(level: str) -> None:
-    """The one logging setup for every service entrypoint: the redacting JSON
-    structlog chain, redaction of all stdlib log output in the process
+def configure_logging(level: str, *, process: str) -> None:
+    """The one logging setup for every service entrypoint: `process` on every
+    line that does not set its own, the redacting JSON structlog chain,
+    redaction of all stdlib log output in the process
     (every handler including `logging.lastResort`, a root stderr handler,
     warnings and unraisable exceptions), that stdlib output (including uvicorn's
     and fastmcp's own handlers) rendered as one JSON line per record, and the
-    uncaught-exception hooks. Call before the first log line."""
+    uncaught-exception hooks. Call before the first log line; a later call replaces `process`."""
+    global _process
+    _process = process
     configure_log_level(level)
     formatter = json_line_formatter()
     install_log_redaction(formatter=formatter)

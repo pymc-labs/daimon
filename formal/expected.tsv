@@ -52,8 +52,9 @@ approvals	Approvals	ApprovalsReplayQueued	violates:NoFalseNotAccepted	1566	-	pre
 # ---- test schema cleanup ----
 test_schema_cleanup	SchemaCleanup	SchemaCleanupSafe	clean	9	-	face transaction rollback completes before test schema drop
 test_schema_cleanup	SchemaCleanup	SchemaCleanupUnsafe	violates:NoDropDuringFaceTransaction	6	-	old fixture starts table drop while queued face still holds a transaction
-ci_deploy_gate	CiDeployGate	CiDeployGateSafe	clean	10	-	candidate publish may precede tests but SHA tag waits for staging verdict
-ci_deploy_gate	CiDeployGate	CiDeployGateUnsafe	violates:PromotableOnlyAfterStagingPass	7	-	early SHA tag permits promotion while tests are pending
+ci_deploy_gate	CiDeployGate	CiDeployGateSafe	clean	16	-	deploy starts at the merge; the SHA tag waits for the tests and a live deploy
+ci_deploy_gate	CiDeployGate	CiDeployGateTagBeforeTests	violates:PromotableOnlyAfterStagingPass	16	-	tag without waiting for tests permits promotion while they are pending or failed
+ci_deploy_gate	CiDeployGate	CiDeployGateTagAfterSuperseded	violates:PromotableOnlyAfterStagingPass	14	-	tag after a superseded deploy that never went live
 github_retirement_deploy	RetirementDeploy	CurrentOrder	violates:NoOldSchemaReadFailure	18	-	one-shot migration drops schema while old MCP and workers can still read it
 github_retirement_deploy	RetirementDeploy	PhasedOrder	clean	40	-	additive 0105 backfills all retained grants and upserts App modes for new grants
 github_retirement_deploy	RetirementDeploy	DeletesModes	violates:NoLiveGrantHidden	18	-	deleting App mode rows lets an old worker hide a live grant during rollout
@@ -62,8 +63,6 @@ github_retirement_deploy	RetirementDeploy	UsableOnlyBackfill	violates:NoLiveGran
 staging_tag	StagingTag	StagingTagSafe	clean	20	-	atomic create preserves an existing different digest
 staging_tag	StagingTag	StagingTagSame	clean	20	-	identical rerun accepts the published digest
 staging_tag	StagingTag	StagingTagUnsafe	violates:ImmutableTag	20	-	replacement after a concurrent create changes the canonical tag
-staging_ssh_overlap	StagingSSHJoin	StagingSSHJoinSafe	clean	30	-	registration success or failure is joined before either VM refresh
-staging_ssh_overlap	StagingSSHJoin	StagingSSHJoinMissingJoin	violates:NoRefreshBeforeJoin	8	-	unsafe workflow starts refresh while IAP registration is still running
 # ---- Discord test connection ownership ----
 discord_test_connections	DiscordTestConnections	DiscordTestConnectionsSafe	clean	4	-	separate connections preserve single-owner transaction boundaries
 discord_test_connections	DiscordTestConnections	DiscordTestConnectionsShared	violates:AtMostOneOwner	4	-	unsafe shared fixture lets concurrent tenant and message operations own one connection

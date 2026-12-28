@@ -132,12 +132,9 @@ async def test_cancel_requester_persona_matrix(
             attachments = status.body.get("attachments")
             assert isinstance(attachments, list)
             content = cast(dict[str, Any], cast(list[dict[str, Any]], attachments)[0]["content"])
-            action = next(
-                a
-                for block in content["body"]
-                if block["type"] == "ActionSet"
-                for a in block["actions"]
-            )
+            status_row = content["body"][-1]
+            assert status_row["type"] == "ColumnSet", "Stop sits beside the time and model"
+            [action] = status_row["columns"][1]["items"][0]["actions"]
             assert action["verb"] == card.CANCEL_VERB
             value: dict[str, object] = {
                 "type": "Action.Execute",

@@ -15,11 +15,10 @@ def mock_interaction() -> MagicMock:
     """A discord.Interaction stand-in — Discord boundary mock (allowed).
 
     ``user`` is spec'd as a live guild admin (``discord.Member`` with
-    ``administrator=True``) so `authz.refuse_if_reachable_and_not_admin`'s
-    real admin short-circuit passes without a DB read — these unit tests
-    otherwise carry no real Postgres session for it to read from. Tests that
-    need a non-admin caller build their own interaction (see
-    ``test_authz.py``).
+    ``administrator=True``) so live admin checks pass without a DB read.
+    These unit tests otherwise carry no real Postgres session for such a
+    check to read from. Tests that need a non-admin caller build their own
+    interaction.
     """
     interaction = MagicMock()
     interaction.user = MagicMock(spec=discord.Member)

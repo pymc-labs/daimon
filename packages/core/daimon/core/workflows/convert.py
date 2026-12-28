@@ -59,6 +59,10 @@ REFUSALS: Final[dict[Reason, str]] = {
     "handback_paused": "This routine is paused for handback to another system, so it stays.",
     "invalid_schedule": "This routine's schedule isn't valid. Fix it first.",
     "owner_unlinked": "This routine's owner has no account. Create it again first.",
+    "private_job": (
+        "This is a private job: it reports only to its owner, and a workflow can't promise that."
+        " Its owner can make it a shared job first."
+    ),
     "busy": "This routine is running or posting. Try again once it finishes.",
     "not_a_routine": "This workflow does more than a routine can: one schedule, one agent step.",
     "changed": (

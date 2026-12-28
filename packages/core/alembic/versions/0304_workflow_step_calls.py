@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0303_workflow_step_calls"
-down_revision: str | None = "0302_workflow_version_maker"
+revision: str = "0304_workflow_step_calls"
+down_revision: str | None = "0303_workflow_version_maker"
 branch_labels: str | None = None
 depends_on: str | None = None
 

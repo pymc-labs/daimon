@@ -6,7 +6,8 @@ Components V2 message: it carries no `content` and no embeds, and once sent it
 can never be edited back to a classic message, so every later edit of it sends
 a card again (`card_edit`).
 
-Buttons ride inside the card, after a separator, as action rows.
+Buttons ride inside the card, after a separator, as action rows. The turn's working
+card puts Stop beside its status instead (`LiveCardView`).
 """
 
 from __future__ import annotations
@@ -99,22 +100,25 @@ def card_view(
 
 
 class LiveCardView(CardView):
-    """A card whose text is rewritten in place while its controls stay: the turn's working card.
+    """A card whose text and status are rewritten in place while Stop stays: the working card.
 
-    The one instance stays on the message through every edit, so its buttons
-    keep working. The card is `card_container`'s: its text, then ``controls``
-    after a separator.
+    The one instance stays on the message through every edit, so its button keeps
+    working. The card is `card_container`'s: its text, then after a separator a
+    section holding the status (the time and the model) with ``stop`` beside it.
     """
 
     def __init__(
         self,
         text: str = "…",
         *,
-        controls: Sequence[discord.ui.Item[Any]] = (),
+        stop: discord.ui.Button[Any],
         timeout: float | None = None,
     ) -> None:
         super().__init__(timeout=timeout)
-        container = card_container(text, controls=controls)
+        self._status: discord.ui.TextDisplay[Any] = discord.ui.TextDisplay("…")
+        container = card_container(
+            text, controls=[discord.ui.Section(self._status, accessory=stop)]
+        )
         self._text = next(
             item for item in container.children if isinstance(item, discord.ui.TextDisplay)
         )
@@ -125,9 +129,10 @@ class LiveCardView(CardView):
         """The card's text, as it shows now."""
         return self._text.content
 
-    def show(self, text: str) -> LiveCardView:
-        """Set the card's text, laid out as `card_container` lays out a body; returns the view."""
+    def show(self, text: str, status: str | None = None) -> LiveCardView:
+        """Set the card's text, laid out as `card_container` lays out a body, and its status."""
         self._text.content = "\n".join(card_blocks(text)) or "…"
+        self._status.content = status or "…"
         return self
 
 
