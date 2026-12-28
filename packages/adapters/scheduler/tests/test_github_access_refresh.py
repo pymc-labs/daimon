@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import httpx
+import pytest
 import structlog.testing
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -89,8 +90,10 @@ async def test_a_tick_while_the_refresh_is_off_everywhere_is_one_read(
     assert len(statements) == 1, statements
 
 
-async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_what_on_would_withhold(
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    mode: str,
 ) -> None:
     sessions = committing_sessionmaker
     async with sessions.begin() as session:
@@ -186,7 +189,7 @@ async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_wh
             tenant_id=tenant.id,
             target=FeatureTarget("agent", agent_id=agent_name),
             key="github_user_access",
-            value="shadow",
+            value=mode,
             set_by=None,
             surface="cli",
         )
@@ -218,4 +221,5 @@ async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_wh
         for path in asks
     ] == ["account-one", "account-three", "account-four"]
     would = [entry for entry in logs if entry["event"] == "github_user_access.would"]
-    assert len(would) == 2 and all(entry["withheld"] == 1 for entry in would)
+    assert len(would) == (2 if mode == "shadow" else 0)
+    assert all(entry["withheld"] == 1 for entry in would)
