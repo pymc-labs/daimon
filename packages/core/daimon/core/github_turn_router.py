@@ -65,7 +65,7 @@ async def open_turn_router(
     ended) gets everything opened here closed again.
     """
     grant_view = await effective_app_grant_view(
-        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet, asker=account_id
     )
     if not grant_view[0]:
         return None
@@ -136,7 +136,7 @@ async def open_turn_checkout(
     empty one has already revoked its tokens.
     """
     grant_view = await effective_app_grant_view(
-        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet, asker=account_id
     )
     working = {repo.installation_id for grant, repo, _ in grant_view[0] if grant.is_working_repo}
     if not working:

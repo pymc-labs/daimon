@@ -18,12 +18,17 @@ import structlog
 from daimon.adapters.teams import setup_card, setup_panel
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.setup_card import ENDED
-from daimon.core._models import ThreadSession
+from daimon.core._models import (
+    AgentGitHubGrant,
+    GitHubAppInstallation,
+    TenantGitHubRepo,
+    ThreadSession,
+)
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.setup_conversations import setup_thread_name
 from daimon.core.stores.access_policy import set_access_policy
@@ -163,6 +168,36 @@ async def test_details_offers_a_member_no_coding_tools_button_that_could_only_re
             agent_name="analyst",
             mode="agent",
         )
+        session.add(
+            GitHubAppInstallation(
+                installation_id=901,
+                account_login="owner",
+                repo_full_names=["owner/work"],
+                app="github_app",
+            )
+        )
+        session.add(
+            TenantGitHubRepo(
+                tenant_id=TENANT,
+                repo_id=17,
+                owner_id=9,
+                installation_id=901,
+                repo_full_name="owner/work",
+                max_access="read",
+                authorized_by_github_user_id=9,
+                status="active",
+            )
+        )
+        session.add(
+            AgentGitHubGrant(
+                tenant_id=TENANT,
+                agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=ANALYST_ID),
+                repo_id=17,
+                baseline_access="read",
+                ceiling_access="read",
+                is_working_repo=True,
+            )
+        )
     async with _running(db_session_factory, teams_api_fake) as (service, _):
         details = json.dumps(await post_activity(service, _click("details", agent="analyst")))
 
@@ -170,6 +205,7 @@ async def test_details_offers_a_member_no_coding_tools_button_that_could_only_re
     assert "Use from your coding tools" not in details
     assert "Coding-tool access isn't set up" not in details
     assert "Set up " in details, "the way to ask for a change stays"
+    assert "**analyst's repos**" in details and "owner/work" in details
 
 
 async def test_routing_and_details_name_channels_from_the_stored_names_not_their_ids(

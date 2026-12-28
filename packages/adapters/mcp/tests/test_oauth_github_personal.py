@@ -19,7 +19,11 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.stores.external_ids import GITHUB, GITHUB_PAIRING, ExternalId
+from daimon.core.stores.external_ids import get as get_external_id
+from daimon.core.stores.external_ids import link as link_external_id
 from daimon.core.stores.github_links import account_link_status, unlink_verified_identity
+from daimon.core.stores.github_person_identity import resolve as resolve_github_identity
 from daimon.core.stores.github_personal_links import digest, get_intent, mint_link
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -29,8 +33,10 @@ from starlette.routing import Route
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_workspace_conflict", (False, True))
 async def test_personal_link_verifies_browser_and_discord_user(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    same_workspace_conflict: bool,
 ) -> None:
     key = Fernet.generate_key().decode()
     settings = Settings(
@@ -60,6 +66,14 @@ async def test_personal_link_verifies_browser_and_discord_user(
             tenant=tenant,
             account=account,
         )
+        if same_workspace_conflict:
+            holder = await make_account(session, tenant=tenant)
+            await link_external_id(
+                session,
+                tenant_id=tenant.id,
+                account_id=holder.id,
+                tie=ExternalId(GITHUB_PAIRING, "17", "admin"),
+            )
         second_tenant = await make_tenant(session, platform="discord", workspace_id="999")
         second_account = await make_account(session, tenant=second_tenant)
         await make_platform_principal(
@@ -146,6 +160,12 @@ async def test_personal_link_verifies_browser_and_discord_user(
         linked = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
+        if same_workspace_conflict:
+            assert linked.status_code == 409
+            assert "already held by another person" in linked.text
+            async with committing_sessionmaker() as session:
+                assert await account_link_status(session, account_id=account.id) is None
+            return
         assert linked.status_code == 200
         assert "Linked as @carlos." in linked.text
         repeated = await browser.get(
@@ -174,6 +194,12 @@ async def test_personal_link_verifies_browser_and_discord_user(
     async with committing_sessionmaker() as session:
         assert await account_link_status(session, account_id=account.id) == "carlos"
         assert await account_link_status(session, account_id=second_account.id) == "carlos"
+        for account_id in (account.id, second_account.id):
+            identity = await resolve_github_identity(session, account_id=account_id)
+            assert identity is not None
+            assert (identity.github_user_id, identity.route) == (17, "own_sign_in")
+            copied = await get_external_id(session, account_id=account_id, kind=GITHUB)
+            assert copied is not None and copied.value == "17"
     async with committing_sessionmaker.begin() as session:
         assert (
             await unlink_verified_identity(
@@ -285,3 +311,8 @@ async def test_personal_link_signs_in_with_slack_before_github(
         assert "Linked as @carlos." in linked.text
     async with committing_sessionmaker() as session:
         assert await account_link_status(session, account_id=account.id) == "carlos"
+        identity = await resolve_github_identity(session, account_id=account.id)
+        assert identity is not None
+        assert (identity.github_user_id, identity.route) == (17, "own_sign_in")
+        copied = await get_external_id(session, account_id=account.id, kind=GITHUB)
+        assert copied is not None and copied.value == "17"

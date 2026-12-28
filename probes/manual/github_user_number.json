@@ -1,0 +1,7 @@
+{
+  "known login status": 200,
+  "known login has numeric id": true,
+  "known login has name": true,
+  "known login is person": true,
+  "missing login status": 404
+}

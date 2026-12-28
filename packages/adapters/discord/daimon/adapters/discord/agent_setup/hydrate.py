@@ -425,6 +425,7 @@ async def load_details_for(
             github=github_facts(runtime),
             public_mcp_url=public_mcp_url(runtime),
             is_admin=state.is_admin,
+            asker=state.account_id,
             channel_label=_channel_label(state),
             web=await links_at(
                 runtime.sessionmaker,

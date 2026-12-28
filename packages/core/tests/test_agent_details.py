@@ -37,6 +37,7 @@ from daimon.core.scope import (
 from daimon.core.stores import github_access, github_app_installations, scoped_config_write
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AgentFileRow
+from daimon.core.stores.github_access import AskerNotKnown
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
@@ -56,6 +57,7 @@ _load_agent_details = partial(
     github=_NO_GITHUB,
     public_mcp_url=None,
     is_admin=True,
+    asker=AskerNotKnown.AGENT_DETAILS,
     channel_label="#general",
 )
 
