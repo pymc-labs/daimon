@@ -298,12 +298,13 @@ async def list_staged_grant_ids(session: AsyncSession) -> list[tuple[uuid.UUID, 
 class AskerNotKnown(Enum):
     """A request path that cannot identify its asker at this boundary yet."""
 
-    HEADLESS_SESSION = "headless session or shared thread"
+    HEADLESS_SESSION = "background request or shared conversation"
     DECLARED_REPOSITORIES = "repository declaration before requester resolution"
     TOKEN_ROTATION = "token rotation has no recorded original asker"
-    ROUTER_SESSION = "router session without a person"
+    ROUTER_SESSION = "GitHub request without a person"
     SKILL_TOKEN = "skill import before a request"
     AGENT_DETAILS = "details reader has no account at this boundary"
+    REPOSITORY_MEMORY = "saved repository details before requester is known"
 
 
 type Asker = uuid.UUID | AskerNotKnown

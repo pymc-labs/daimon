@@ -5,7 +5,7 @@ from __future__ import annotations
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 
 # Select the confirmation before testing its status, as repo_for_agent does.
-# The installation checks mirror list_live_grant_repositories. Keep this CTE
+# The installation checks mirror agent_repository_inventory. Keep this CTE
 # shared by the guard, the working-repo carry, and preview diagnostics.
 RETIREMENT_LIVE_GRANTS_SQL = f"""
     SELECT g.tenant_id, g.agent_id, g.repo_id, g.is_working_repo,

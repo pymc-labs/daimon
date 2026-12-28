@@ -9,6 +9,11 @@ from datetime import UTC, datetime
 from typing import Literal
 from xml.sax.saxutils import escape, quoteattr
 
+from daimon.core.stores.github_access import (
+    AskerNotKnown,
+    asker_or_unknown,
+    request_repositories,
+)
 from daimon.core.stores.repo_memory import MemoryEntry, record_turn_state, turn_entries
 from mux.profiles import MANAGED_AGENTS
 from pydantic import BaseModel
@@ -160,10 +165,24 @@ async def turn_memory_state(
     if not allowed:
         return MemoryState()
     async with session_factory() as session:
-        repo, rows, previous_sha256 = await turn_entries(
+        grants = await request_repositories(
             session,
             tenant_id=tenant_id,
             agent_id=agent_id,
+            asker=asker_or_unknown(account_id, AskerNotKnown.REPOSITORY_MEMORY),
+        )
+        working = min(
+            (
+                (grant.repo_id, repo.repo_full_name)
+                for grant, repo in grants
+                if grant.is_working_repo
+            ),
+            default=None,
+        )
+        repo, rows, previous_sha256 = await turn_entries(
+            session,
+            tenant_id=tenant_id,
+            working_repo=working,
             account_id=account_id,
             session_provider=session_provider,
             session_id=session_id,
