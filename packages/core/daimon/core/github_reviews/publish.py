@@ -358,7 +358,8 @@ def mark(ask_id: UUID) -> str:
 
 
 def _path(path: str) -> str:
-    return f"`{clean(path, 300).replace('`', '')}`"
+    safe = clean(path, 300).replace("`", "").replace("\n", " ")
+    return f"`{safe}`"
 
 
 def _finding(finding: Finding) -> str:

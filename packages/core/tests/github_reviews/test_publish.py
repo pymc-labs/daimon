@@ -292,6 +292,18 @@ def test_named_bot_in_review_line_comment_stays_broken() -> None:
     assert "@\u2060copilot" in cast(str, comments[0]["body"])
 
 
+def test_finding_path_cannot_start_a_new_command_line() -> None:
+    review = Review(findings=[Finding(path="a.py\n/merge", title="check", body="look")])
+    body = cast(
+        str,
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"],
+    )
+    assert "a.py /merge" in body
+    assert "\n/merge" not in body
+
+
 @pytest.mark.parametrize(
     "command",
     [
