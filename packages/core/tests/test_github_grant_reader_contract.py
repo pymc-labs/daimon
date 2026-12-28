@@ -109,6 +109,7 @@ def _modules() -> list[tuple[str, ast.Module]]:
                     "request_repositories",
                     "may_read_grant_inventory",
                     "AskerNotKnown",
+                    "github_user_access",
                 )
             ):
                 continue
@@ -169,6 +170,58 @@ def test_request_reader_calls_supply_an_asker() -> None:
                 missing.append((path, node.lineno))
     assert len(calls) >= 3, "the request reader must be used by each GitHub reach path"
     assert missing == []
+
+
+def test_person_level_is_applied_only_by_the_request_reader() -> None:
+    callers = {
+        path
+        for path, tree in _modules()
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "person_level"
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "person_level"
+            )
+            for node in ast.walk(tree)
+        )
+    }
+    assert callers == {f"{STORE}github_access.py"}
+
+
+def test_person_switch_is_resolved_in_the_feature_module() -> None:
+    readers = {
+        path
+        for path, tree in _modules()
+        if any(
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "FEATURES"
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == "github_user_access"
+            for node in ast.walk(tree)
+        )
+    }
+    assert readers == {"packages/core/daimon/core/features/staged.py"}
+
+
+def test_grant_profile_is_private_to_the_grant_reader() -> None:
+    callers = {
+        path
+        for path, tree in _modules()
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"grant_profile", "_grant_profile"}
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"grant_profile", "_grant_profile"}
+            )
+            for node in ast.walk(tree)
+        )
+    }
+    assert callers == {f"{STORE}github_access.py"}
 
 
 def test_inventory_projection_callers_are_reviewed() -> None:

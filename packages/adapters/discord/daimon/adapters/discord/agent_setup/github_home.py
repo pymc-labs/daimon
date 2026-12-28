@@ -170,9 +170,11 @@ async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int)
                 count = sum(repo.status == "active" for repo in repos)
             else:
                 count = len(
-                    await request_repositories(
-                        session, tenant_id=tenant_id, agent_id=agent_id, asker=state.account_id
-                    )
+                    (
+                        await request_repositories(
+                            session, tenant_id=tenant_id, agent_id=agent_id, asker=state.account_id
+                        )
+                    ).rows
                 )
             counts.append((agent, count))
         linked_login = await account_link_status(session, account_id=state.account_id)

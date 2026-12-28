@@ -286,10 +286,10 @@ async def load_agent_details(
             default=deployment_default,
         )
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
-    grants = await request_repositories(
-        session, tenant_id=tenant_id, agent_id=agent_uuid, asker=asker
-    )
-    working = next((repo for grant, repo in grants if grant.is_working_repo), None)
+    grants = (
+        await request_repositories(session, tenant_id=tenant_id, agent_id=agent_uuid, asker=asker)
+    ).rows
+    working = next((repo for grant, repo, _profile in grants if grant.is_working_repo), None)
     repo = (
         RepoBinding(
             repo_url=working.repo_full_name,

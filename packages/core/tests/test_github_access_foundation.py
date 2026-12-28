@@ -250,12 +250,18 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
     def capture(*args: object) -> None:
         statements.append(str(args[2]))
 
-    for reader in (
-        lambda: github_access.agent_repository_inventory(
-            db_session, tenant_id=tenant_id, agent_id=agent_id
+    for reader, expected_statements in (
+        (
+            lambda: github_access.agent_repository_inventory(
+                db_session, tenant_id=tenant_id, agent_id=agent_id
+            ),
+            1,
         ),
-        lambda: github_access.request_repositories(
-            db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+        (
+            lambda: github_access.request_repositories(
+                db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+            ),
+            3,
         ),
     ):
         statements.clear()
@@ -264,12 +270,12 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
             rows = await reader()
         finally:
             event.remove(connection.sync_connection, "before_cursor_execute", capture)
-        assert len(rows) == 25
-        assert len(statements) == 1
+        assert len(rows.rows if isinstance(rows, github_access.RequestReach) else rows) == 25
+        assert len(statements) == expected_statements
     working = await github_access.request_repositories(
         db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker, working_only=True
     )
-    assert [grant.repo_id for grant, _ in working] == [100]
+    assert [grant.repo_id for grant, _, _ in working.rows] == [100]
     member_panel = await load_request_grants_panel(
         db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
     )

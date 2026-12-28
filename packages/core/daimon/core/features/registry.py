@@ -565,7 +565,13 @@ _STAGED: Final[Mapping[str, str]] = {"on": "On", "shadow": "Report only", "off":
 
 
 def _staged(
-    key: str, name: str, doc: str, *, page: str, category: Category = "capabilities"
+    key: str,
+    name: str,
+    doc: str,
+    *,
+    page: str,
+    category: Category = "capabilities",
+    tiers: tuple[Tier, ...] = ("deployment", "workspace"),
 ) -> FeatureSpec:
     """A staged switch: Off, then Report only, then On, for the whole server or one workspace.
     Off by default and a server admin's call. Its tools (`daimon.core.staged_tools`) are offered
@@ -578,7 +584,7 @@ def _staged(
         effect="capability",
         values=_STAGED,
         default="off",
-        tiers=("deployment", "workspace"),
+        tiers=tiers,
         binds="session_mutable",
         doc=doc,
         page=page,
@@ -1595,9 +1601,10 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _staged(
         "github_user_access",
         "Personal GitHub access",
-        "In private chats, Daimon uses each person's own GitHub access. Not in use yet.",
-        page="features.md#personal-github-access",
+        "Each request gets only the repositories the asking person's own GitHub account can reach.",
+        page="github.md#limit-each-person-to-their-own-github-access",
         category="guardrails",
+        tiers=("deployment", "workspace", "agent"),
     ),
     _capability(
         "lead_intake",

@@ -192,7 +192,7 @@ async def request_github_access_impl(
         and runtime.fernet is not None
     ):
         try:
-            names, permissions = await effective_repo_state(
+            state = await effective_repo_state(
                 runtime.session_factory,
                 tenant_id=origin.tenant_id,
                 agent_id=agent_id,
@@ -200,8 +200,8 @@ async def request_github_access_impl(
                 config=runtime.settings.github_app,
                 fernet=runtime.fernet,
             )
-            if f"https://github.com/{connected.repo_full_name}" in names and (
-                permissions.get(connected.repo_id, {}).get("contents") == "write"
+            if f"https://github.com/{connected.repo_full_name}" in state.urls and (
+                state.permissions.get(connected.repo_id, {}).get("contents") == "write"
             ):
                 return GitHubRequestResult(
                     status="ready", message="GitHub access is ready. Continue the request."

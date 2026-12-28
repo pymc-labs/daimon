@@ -52,8 +52,8 @@ signed-in person can see, and says how many it hides. Each selection is checked
 again against GitHub at confirmation, and the grants go live then. A repository
 the installation does not cover needs a GitHub org owner to add it first.
 
-Every connected repository is read and write for the agent, within the App's
-permissions. The person's own GitHub role does not lower that.
+By default, every connected repository is read and write for the agent, within
+the App's permissions. An admin can [limit access by person](#limit-each-person-to-their-own-github-access).
 
 The agent's working repo is checked out in its workspace. The `CLAUDE.md` in the
 root of its default branch is added to the agent's instructions, up to 32,000
@@ -80,6 +80,19 @@ daimon github people unpair --tenant <workspace-uuid> --platform discord --user 
 The CLI user must be a workspace admin. A pairing for a chat person without a
 Daimon account takes effect when their account is created. The command records
 GitHub's numeric account ID, so a username change does not move the pairing.
+
+## Limit each person to their own GitHub access
+
+An admin can turn on **Personal GitHub access** for one agent. Each request then
+gets connected repositories the asking person's account can reach, within the
+workspace and agent limits. Public repositories remain readable without an
+account. Agents with multiple GitHub installations allow write access only.
+Access removed on GitHub stops reaching new requests within about an hour.
+Existing conversations keep work they already read.
+
+### What a person sees
+
+### For operators
 
 ### Issue links and grants from the CLI
 
@@ -152,17 +165,13 @@ and posts nothing. A review is always a comment: it never approves or blocks a
 merge. A later review says which earlier findings are fixed and which are
 still open.
 
-Inline code may contain an invisible character after `@`, `#`, or `:`, and
-after `GH` or `www` only before a linked form. It can also follow `<`, `&`, or `]`
-before a tag, entity, or link. Inside code blocks, Daimon removes hidden characters
-and HTML comments. It wraps line-start slash commands and named bot commands as text.
-This includes @-mentioned bots without a verb because bots read raw comments.
+In code blocks, Daimon removes hidden characters and HTML comments. It quotes
+line-start slash commands and bot mentions so they cannot trigger another bot.
 
-Daimon works from the repository's code and the pull request alone. It has no
-access to your chat, your agents or your company data there. It runs code in a
-sandbox that reaches only Python package sites. A pusher's own fork may be checked out.
-A change from someone who cannot push, or from a fork that is not the pusher's own,
-is read as text by a model that cannot run code.
+Daimon works from the repository and pull request alone, without chat or agent
+data. Code runs in a sandbox that reaches only Python package sites. A pusher's
+own fork may be checked out. Other contributions are read as text without code
+execution.
 
 ### Turn on reviews
 

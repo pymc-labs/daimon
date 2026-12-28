@@ -1169,13 +1169,18 @@ async def test_contraction_of_501_repo_installation_enters_legacy_mode_once(
         agent_id: uuid.UUID,
         asker: github_access.Asker,
     ):
-        rows = await original_list(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
-        return sorted(
-            rows,
-            key=lambda item: (
-                item[1].installation_id != 771,
-                item[1].repo_id != 501,
-                item[1].repo_id,
+        reach = await original_list(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+        return replace(
+            reach,
+            rows=tuple(
+                sorted(
+                    reach.rows,
+                    key=lambda item: (
+                        item[1].installation_id != 771,
+                        item[1].repo_id != 501,
+                        item[1].repo_id,
+                    ),
+                )
             ),
         )
 

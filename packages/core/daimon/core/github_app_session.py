@@ -61,7 +61,6 @@ from daimon.core.stores.github_access import (
     admissible_grant_rows,
     agent_repository_inventory,
     asker_or_unknown,
-    grant_profile,
     list_authorized_repos,
     lock_agent_grants,
     projected_session_credential_count,
@@ -305,7 +304,7 @@ async def effective_repo_urls(
     mounted_only: bool = False,
 ) -> tuple[str, ...]:
     """Every repo the agent can reach, or with `mounted_only` just the mounted working repo."""
-    urls, _ = await effective_repo_state(
+    state = await effective_repo_state(
         sessionmaker,
         tenant_id=tenant_id,
         agent_id=agent_id,
@@ -314,7 +313,7 @@ async def effective_repo_urls(
         fernet=fernet,
         mounted_only=mounted_only,
     )
-    return urls
+    return state.urls
 
 
 async def effective_repo_url_sets(
@@ -417,6 +416,13 @@ def repo_credential_entries(access: AppSessionAccess) -> tuple[tuple[str, str], 
     return access.repo_credential_map if access.per_token_credentials else ()
 
 
+@dataclass(frozen=True)
+class RepoState:
+    urls: tuple[str, ...]
+    permissions: dict[int, dict[str, str]]
+    settled: bool
+
+
 async def effective_repo_state(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -426,7 +432,7 @@ async def effective_repo_state(
     config: GithubAppSettings,
     fernet: MultiFernet | None,
     mounted_only: bool = False,
-) -> tuple[tuple[str, ...], dict[int, dict[str, str]]]:
+) -> RepoState:
     rows, _, _, _ = await effective_app_grant_view(
         sessionmaker,
         tenant_id=tenant_id,
@@ -438,7 +444,7 @@ async def effective_repo_state(
         [repo.repo_id for _, repo, _ in rows],
         working_ids={grant.repo_id for grant, _, _ in rows if grant.is_working_repo},
     )
-    return (
+    return RepoState(
         tuple(
             sorted(
                 f"https://github.com/{repo.repo_full_name}"
@@ -447,6 +453,7 @@ async def effective_repo_state(
             )
         ),
         {repo.repo_id: dict(PERMISSION_PROFILES[profile]) for _, repo, profile in rows},
+        True,
     )
 
 
@@ -501,16 +508,16 @@ async def effective_app_grant_view(
 ) -> EffectiveAppGrantView:
     async with sessionmaker.begin() as session:
         await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
-        live = await request_repositories(
+        reach = await request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
         )
+        live = reach.rows
     if not live:
         return (), None, None, ()
     if fernet is None:
         raise ValueError("GitHub App mode requires encryption")
     rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
-    for grant, repo in live:
-        profile: PermissionProfile = grant_profile(grant, repo)
+    for grant, repo, profile in live:
         rows.append((grant, repo, profile))
     # Existing single-installation read grants remain valid in M1. The #1005
     # multi-installation path is write-only.
@@ -535,16 +542,17 @@ async def _declared_repositories(
     asker: Asker,
 ) -> list[tuple[AgentGrant, AuthorizedRepo]]:
     async with sessionmaker() as session:
-        live = await request_repositories(
+        reach = await request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
         )
+        live = reach.rows
     rows: EffectiveAppRows = tuple(
         (
             grant,
             repo,
-            grant_profile(grant, repo),
+            profile,
         )
-        for grant, repo in live
+        for grant, repo, profile in live
     )
     accepted, _ = admissible_grant_rows(rows)
     return [(grant, repo) for grant, repo, _ in accepted]

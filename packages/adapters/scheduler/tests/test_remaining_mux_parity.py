@@ -14,7 +14,7 @@ from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.scheduler import main
 from daimon.core.config import Settings
-from daimon.core.github_app_session import archive_app_vault
+from daimon.core.github_app_session import RepoState, archive_app_vault
 from daimon.core.mux_compat import archive_session
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import SessionSnapshot
@@ -210,10 +210,8 @@ async def test_scheduler_actual_callsite_requests_scopes_and_cleanup_order(
     async def current(*args: object, **kwargs: object) -> tokens.ClosedAppSession:
         return closed
 
-    async def desired(
-        *args: object, **kwargs: object
-    ) -> tuple[tuple[str, ...], dict[int, dict[str, str]]]:
-        return ("new",), {}
+    async def desired(*args: object, **kwargs: object) -> RepoState:
+        return RepoState(("new",), {}, True)
 
     def effect(name: str):
         async def record(*args: object, **kwargs: object) -> None:

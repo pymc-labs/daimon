@@ -262,6 +262,13 @@ async def list_agent_rows_with_value(
     return [FeatureValueRow.model_validate(row) for row in rows]
 
 
+async def agent_rows_for_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, key: str
+) -> list[FeatureValueRow]:
+    """All agent settings for one feature in a workspace."""
+    return await list_feature_values(session, tenant_id=tenant_id, keys=[key], tier="agent")
+
+
 async def replace_agent_values(
     session: AsyncSession,
     *,

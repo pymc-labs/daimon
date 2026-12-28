@@ -16,7 +16,6 @@ from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.github_access import (
     AskerNotKnown,
     admissible_grant_rows,
-    grant_profile,
     request_repositories,
 )
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
@@ -451,23 +450,25 @@ async def session_installations_needing_rotation(
         .limit(1)
     )
     live_grants = (
-        await request_repositories(
-            session,
-            tenant_id=session_token.tenant_id,
-            agent_id=session_token.agent_id,
-            asker=AskerNotKnown.TOKEN_ROTATION,
-        )
+        (
+            await request_repositories(
+                session,
+                tenant_id=session_token.tenant_id,
+                agent_id=session_token.agent_id,
+                asker=AskerNotKnown.TOKEN_ROTATION,
+            )
+        ).rows
         if session_token is not None
-        else []
+        else ()
     )
     admissible, _ = admissible_grant_rows(
         tuple(
             (
                 grant,
                 repo,
-                grant_profile(grant, repo),
+                profile,
             )
-            for grant, repo in live_grants
+            for grant, repo, profile in live_grants
         )
     )
     multi_installation = len({repo.installation_id for _, repo, _ in admissible}) > 1
