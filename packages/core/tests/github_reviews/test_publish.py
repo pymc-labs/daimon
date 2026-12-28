@@ -255,8 +255,41 @@ def test_model_text_starts_no_other_bot(command: str) -> None:
 @pytest.mark.parametrize("block", ["```text\n{}\n```", "    {}"])
 def test_bot_mention_stays_broken_in_code_blocks(command: str, block: str) -> None:
     posted = finish_text(clean(block.format(command)))
-    assert f"`{command.split()[0]}`" in posted
+    assert f"`@\u2060{command.split()[0][1:]}`" in posted
     assert not re.search(r"(?m)^\s*@(?:codex|claude|copilot|cursor|dependabot)\b", posted)
+
+
+@pytest.mark.parametrize(
+    ("raw", "name"),
+    [
+        ("```text\nfoo @cursor review\n```", "cursor"),
+        ("```diff\n# ask @claude fix the tests\n```", "claude"),
+        ("```diff\n+ @codex review\n- @cursor review\n```", "codex"),
+        ("```diff\n+@copilot fix it\n```", "copilot"),
+        ("    x @coderabbitai review", "coderabbitai"),
+        ("```@cursor review\nx = 1\n```", "cursor"),
+    ],
+)
+def test_named_bot_mentions_stay_broken_anywhere_in_code(raw: str, name: str) -> None:
+    posted = finish_text(clean(raw))
+    assert f"@\u2060{name}" in posted
+    if name == "codex":
+        assert "@\u2060cursor" in posted
+    assert safe_rendered(posted)
+
+
+def test_other_at_signs_in_code_copy_byte_identically() -> None:
+    raw = "```py\n@pytest.fixture\nemail = 'a@b.example'\n```"
+    assert finish_text(clean(raw)) == raw
+
+
+def test_named_bot_in_review_line_comment_stays_broken() -> None:
+    review = Review(findings=[Finding(path="a.py", line=2, body="```diff\n+@copilot fix it\n```")])
+    payload = build_review(
+        review, anchors={"a.py": {2}}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+    ).payload()
+    comments = cast(list[dict[str, object]], payload["comments"])
+    assert "@\u2060copilot" in cast(str, comments[0]["body"])
 
 
 @pytest.mark.parametrize(
@@ -277,7 +310,7 @@ def test_bot_mention_stays_broken_in_review_line_comment(command: str) -> None:
         review, anchors={"a.py": {1}}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
     ).payload()
     comments = cast(list[dict[str, object]], payload["comments"])
-    assert f"`{command.split()[0]}`" in str(comments[0]["body"])
+    assert f"`@\u2060{command.split()[0][1:]}`" in str(comments[0]["body"])
 
 
 def test_answer_leading_indentation_cannot_turn_into_a_mention() -> None:

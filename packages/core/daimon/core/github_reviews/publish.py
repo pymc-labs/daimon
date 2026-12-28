@@ -20,6 +20,7 @@ from daimon.core.github_reviews.findings import Finding, Review, storable_text
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 _BOT_NAMES = r"(?:cursor|bugbot|codex|claude|coderabbit\w*|copilot|daimon|dependabot)"
+_BOT_MENTION = re.compile(rf"@(?={_BOT_NAMES}\b)", re.I)
 _BOT_COMMAND = re.compile(
     rf"^([ \t]*(?:[>*-][ \t]*)*)(/\w[\w-]*|@{_BOT_NAMES}\b|{_BOT_NAMES}\b"
     r"[ :]+(?:review|run|fix|resolve|approve|merge|apply)\b)",
@@ -342,7 +343,8 @@ def _unbreak_code(text: str) -> str | None:
         _, before = _parsed(text)
         lines = [m[0] for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if m[0]]
         restored = "".join(
-            line.replace(_BREAK, "") if n in before.ranges else line for n, line in enumerate(lines)
+            _BOT_MENTION.sub("@" + _BREAK, line.replace(_BREAK, "")) if n in before.ranges else line
+            for n, line in enumerate(lines)
         )
         _, after = _parsed(restored)
         return restored if before.ranges == after.ranges else None
