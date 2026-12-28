@@ -114,6 +114,15 @@ class _Delivery:
     findings: Sequence[Mapping[str, object]] | None = None
 
 
+def _resuming(ask: GithubAskRow) -> bool:
+    return (
+        ask.run_id is not None
+        or ask.plain_result is not None
+        or ask.note
+        in ("the process running it went away", "stopped", "already_running", "month_spent")
+    )
+
+
 @dataclass
 class ReviewRunner:
     sm: async_sessionmaker[AsyncSession]
@@ -183,7 +192,7 @@ class ReviewRunner:
                 )
         full = len(self._running) >= self.settings.github_reviews.max_running
         for ask in waiting:
-            if ask.id not in self.tasks and (ask.kind == "stop" or not full):
+            if ask.id not in self.tasks and (ask.kind == "stop" or _resuming(ask) or not full):
                 self.tasks[ask.id] = asyncio.create_task(self._guarded(ask))
 
     async def wait(self) -> None:
@@ -514,12 +523,7 @@ class ReviewRunner:
             self._spending.discard(ask.id)
 
     async def _take(self, ask: GithubAskRow) -> None:
-        if (
-            ask.run_id is not None
-            or ask.plain_result is not None
-            or ask.note
-            in ("the process running it went away", "stopped", "already_running", "month_spent")
-        ):
+        if _resuming(ask):
             async with self.sm.begin() as db:
                 resumed = await store.claim_resume(db, ask.id, owner=self.owner, now=self.clock())
             if resumed is None:

@@ -3553,3 +3553,45 @@ async def test_shutdown_at_plain_result_commit_keeps_the_paid_answer(world: Worl
     assert row.state == "queued" and row.plain_result is not None
     assert row.cost_usd == Decimal("0.30") and row.reserved_usd == 0
     assert row.delivery_payload is None and not world.github.reviews
+
+
+async def test_saved_result_recovers_when_new_run_slots_are_full(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]), max_running=1)
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=1,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=runner.owner,
+            run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+        )
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=runner.owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="plain:full",
+                outcome="done",
+                cost_usd=Decimal("0.30"),
+            ),
+            plain_result={"outcome": "done", "text": review_text()},
+        )
+        assert await store.put_back(db, ask_id, owner=runner.owner, keep_run=True)
+    runner._running[uuid.uuid4()] = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "done"
+    assert len(world.github.reviews) == 1
