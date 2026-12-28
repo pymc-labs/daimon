@@ -15,6 +15,7 @@ lock when its holder exits, however it exits.
 
 from __future__ import annotations
 
+import atexit
 import fcntl
 import gc
 import json
@@ -23,11 +24,13 @@ import pkgutil
 import signal
 import sys
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 import structlog
 from daimon.core.logging_setup import configure_logging, is_shutting_down, mark_shutting_down
+from sqlalchemy.orm import configure_mappers
 
 ENTRY_POINTS = {
     "discord": "daimon.adapters.discord.__main__:run",
@@ -43,6 +46,34 @@ SIGNALS = {signal.SIGTERM, signal.SIGCHLD}
 MAX_RESTART_DELAY_S = 60
 
 log = structlog.get_logger()
+
+
+@contextmanager
+def no_teardown() -> Iterator[None]:
+    """End the process after its exit handlers, without taking the interpreter apart.
+
+    That frees every loaded object one by one: seconds of CPU, and a copy of the memory
+    shared with the parent, just when the next release starts its services.
+    """
+    code: int | None = None
+
+    # Registered before the services' own code, so it runs last: threads are joined, Sentry
+    # has sent its events and a traceback is logged by then.
+    def leave() -> None:
+        if code is not None:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+
+    atexit.register(leave)
+    try:
+        yield
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else int(stop.code is not None)
+        raise
+    except Exception:
+        code = 1
+        raise
 
 
 def fork_services(names: Iterable[str]) -> str:
@@ -78,6 +109,7 @@ def fork_services(names: Iterable[str]) -> str:
     sys.exit(0)
 
 
+@no_teardown()
 def main(
     services: Mapping[str, Mapping[str, str]],
     *,
@@ -96,6 +128,7 @@ def main(
     from daimon.core.turn.runtimes import import_channel_runtimes
 
     import_channel_runtimes()
+    configure_mappers()  # otherwise each service does it at its first query
     threads = len(os.listdir("/proc/self/task"))  # also those Python did not start
     if threads > 1:
         # Only the forking thread lives on in a child; a lock another one held never opens.
