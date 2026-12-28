@@ -453,6 +453,8 @@ def test_what_runs_in_a_deploy_depends_on_what_it_changes() -> None:
     for step in _deploy_steps():
         if not step.get("uses", "").startswith("docker/build-push-action@"):
             continue
+        if step.get("background"):  # test_the_early_image_build_is_only_a_head_start
+            continue
         built = re.fullmatch(
             r"(inputs\.selective && )?steps\.(\w+)\.outputs\.build == 'true'",
             conditions[step["name"]],
@@ -460,6 +462,44 @@ def test_what_runs_in_a_deploy_depends_on_what_it_changes() -> None:
         assert built, step["name"]
         assert bool(built[1]) is ("cache-to" in step["with"]), step["name"]
         assert step.get("id", f"build_{built[2]}") == f"build_{built[2]}"
+
+
+def test_the_early_image_build_is_only_a_head_start() -> None:
+    """It starts before the plan knows whether the image is needed, so nothing may depend on it."""
+    steps = _workflow("deploy.yml")["jobs"]["deploy"]["steps"]
+    (early,) = [
+        step
+        for step in steps
+        if step.get("background") and step.get("uses", "").startswith("docker/build-push-action@")
+    ]
+    real = _deploy_step("Build + push daimon image")
+    # The same build, or the real one would start over instead of joining it.
+    assert early["uses"] == real["uses"]
+    shared = {name: value for name, value in early["with"].items() if name != "outputs"}
+    assert shared == {k: v for k, v in real["with"].items() if k not in ("tags", "push", "sbom")}
+    assert early["with"]["outputs"] == "type=cacheonly", "keeps the result, pushes nothing"
+
+    assert without_freshness(early["if"]) == "inputs.source_registry == ''", "a deploy that builds"
+    assert early["continue-on-error"] is True
+    assert early["timeout-minutes"] <= 5
+    ids = [step.get("id") for step in steps]
+    assert ids.index("early_build") < ids.index("auth"), "no cloud credentials yet"
+    for step in steps[: ids.index("hand_over") + 1]:
+        assert "wait-all" not in step
+        assert early["id"] not in str(step.get("wait", "")), step["name"]
+
+
+@pytest.mark.parametrize("name", ["ci.yml", "deploy.yml", "promote.yml"])
+def test_a_stalled_git_download_is_tried_again_in_time(name: str) -> None:
+    """git itself waits forever; actions/checkout tries three times, at most 20 s apart."""
+    workflow = _workflow(name)
+    assert workflow["env"]["GIT_HTTP_LOW_SPEED_LIMIT"] > 0
+    stalled = workflow["env"]["GIT_HTTP_LOW_SPEED_TIME"]
+    assert stalled > 0
+    for job in workflow["jobs"].values():
+        for step in _each(job.get("steps", [])):
+            if step.get("uses", "").startswith("actions/checkout@") and "timeout-minutes" in step:
+                assert 3 * stalled + 2 * 20 < 60 * step["timeout-minutes"]
 
 
 def test_a_deploy_uses_images_by_digest_only() -> None:
