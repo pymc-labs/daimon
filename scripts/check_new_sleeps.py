@@ -2,7 +2,8 @@
 touches them through changed lines or a gap strictly inside a multiline call.
 A base call pays for a head call with the same API and exact text anywhere, or
 the same API and timing in the same file and function.
-Unpaid head calls are findings; a gap-only finding uses the call's first line.
+Unpaid head calls without an opt-out are findings; a gap-only finding uses
+the call's first line.
 """
 
 from __future__ import annotations
@@ -51,6 +52,8 @@ class Call:
     kind: str
     timing: str
     scope: tuple[str, ...]
+    opted_out: bool = False
+    gap_only: bool = False
 
 
 def git(root: Path, *args: str) -> str:
@@ -188,18 +191,20 @@ def scan(path: str, source: str) -> list[Call]:
             self.generic_visit(node)
 
         def add(self, call: ast.Call, name: str, timing: ast.expr) -> None:
-            if not any(_OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]):
-                found.append(
-                    Call(
-                        path,
-                        call.lineno,
-                        call.end_lineno or call.lineno,
-                        ast.unparse(call),
-                        name,
-                        ast.unparse(timing),
-                        tuple(self.scope),
-                    )
+            found.append(
+                Call(
+                    path,
+                    call.lineno,
+                    call.end_lineno or call.lineno,
+                    ast.unparse(call),
+                    name,
+                    ast.unparse(timing),
+                    tuple(self.scope),
+                    opted_out=any(
+                        _OK.search(line) for line in lines[call.lineno - 1 : call.end_lineno]
+                    ),
                 )
+            )
 
     Calls().visit(tree)
     return found
@@ -254,15 +259,15 @@ def diff_ranges(
     return removed, added
 
 
-def touched_line(item: Call, changes: list[range | int]) -> int | None:
+def touched_line(item: Call, changes: list[range | int]) -> tuple[int, bool] | None:
     for lines in changes:
         if not isinstance(lines, range):
             continue
         first = max(item.line, lines.start)
         if first <= item.end_line and first < lines.stop:
-            return first
+            return first, False
     if any(item.line <= gap < item.end_line for gap in changes if isinstance(gap, int)):
-        return item.line
+        return item.line, True
     return None
 
 
@@ -288,7 +293,16 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
             if (rank := priority(previous, item)) is not None
         )
         edges.append(choices)
-    order = sorted(range(len(new)), key=lambda index: (new[index].path, new[index].line, index))
+    order = sorted(
+        range(len(new)),
+        key=lambda index: (
+            new[index].opted_out,
+            not new[index].gap_only,
+            new[index].path,
+            new[index].line,
+            index,
+        ),
+    )
     owner = [-1] * len(old)
     matched_old = [-1] * len(new)
 
@@ -346,15 +360,15 @@ def added(root: Path, base: str, head: str) -> list[Call]:
         item
         for path in paths
         for item in scan(path, read(root, base, path))
-        if touched_line(item, removed.get(path, [])) is not None
+        if not item.opted_out and touched_line(item, removed.get(path, [])) is not None
     ]
     new = [
-        replace(item, line=line)
+        replace(item, line=touch[0], gap_only=touch[1])
         for path in paths
         for item in scan(path, read(root, head, path))
-        if (line := touched_line(item, added_lines.get(path, []))) is not None
+        if (touch := touched_line(item, added_lines.get(path, []))) is not None
     ]
-    found = [new[index] for index in unpaid(old, new)]
+    found = [new[index] for index in unpaid(old, new) if not new[index].opted_out]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
 
 

@@ -114,6 +114,74 @@ def test_multiline_opt_out_anywhere_in_call(repo: Path, body: str) -> None:
     assert "0 finding(s)" in result.stdout
 
 
+@pytest.mark.parametrize("multiline", [False, True])
+def test_existing_wait_opt_out_does_not_hide_new_wait(repo: Path, multiline: bool) -> None:
+    original = (
+        "    await asyncio.wait_for(\n        work(x=1),\n        5,\n    )\n"
+        if multiline
+        else "    await asyncio.wait_for(work(x=1), 5)\n"
+    )
+    commit(repo, {TEST: HEADER + original})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    opted = (
+        original.replace("        5,\n", "        5,  # sleep-ok: legacy\n")
+        if multiline
+        else original.rstrip("\n") + "  # sleep-ok: legacy\n"
+    )
+    new = HEADER + opted + "    await asyncio.wait_for(brand_new(), 5)\n"
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:{9 if multiline else 6}:" in result.stdout
+
+
+def test_removed_opt_out_comment_reports_wait(repo: Path) -> None:
+    plain = "    await asyncio.wait_for(work(x=1), 5)\n"
+    commit(repo, {TEST: HEADER + plain.rstrip("\n") + "  # sleep-ok: legacy\n"})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + plain})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:5:" in result.stdout
+
+
+def test_new_opted_out_wait_does_not_take_edited_wait_credit(repo: Path) -> None:
+    old = HEADER + "    await asyncio.wait_for(work(x=1), 5)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        HEADER
+        + "    await asyncio.wait_for(work(x=2), 5)\n"
+        + "    await asyncio.wait_for(other(), 5)  # sleep-ok: deliberate timing\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_brand_new_opted_out_wait_is_quiet(repo: Path) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(
+        repo,
+        {TEST: HEADER + "    await asyncio.wait_for(other(), 5)  # sleep-ok: deliberate timing\n"},
+    )
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("inside", ["        # old comment\n", "\n"])
+def test_deleted_line_inside_wait_names_duplicate_added_above(repo: Path, inside: str) -> None:
+    wait = "    await asyncio.wait_for(\n        work(),\n        5,\n    )\n"
+    commit(repo, {TEST: HEADER + wait.replace("        5,\n", inside + "        5,\n")})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(), 5)\n" + wait})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:5:" in result.stdout
+
+
 @pytest.mark.parametrize(
     "body",
     [
