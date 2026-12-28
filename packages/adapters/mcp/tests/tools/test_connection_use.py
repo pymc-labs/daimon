@@ -672,54 +672,6 @@ async def test_a_private_row_without_a_private_start_claim_lists_no_personal_rea
         assert "google_mail_find" not in listed, listed
 
 
-@pytest.mark.parametrize("start_kind", [False, None], ids=["started shared", "old credential"])
-async def test_a_private_row_without_a_private_start_claim_lists_no_personal_reads(
-    scene: Scene, start_kind: bool | None
-) -> None:
-    tenant = scene.turns.tenant
-    async with scene.sessions.begin() as session:
-        await session.execute(
-            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
-        )
-        made = await new_routine(
-            session, tenant.id, created_by_user_id="u-ana", agent_id=AGENT,
-            agent_name="Analyst",
-        )  # fmt: skip
-        await session.execute(
-            text(
-                "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
-            ),
-            {"id": made.id},
-        )
-        await set_routine_private(session, made.id)
-    [door] = door_settings("records").mcp_identity.doors
-    entry = door.model_dump(mode="json")
-    entry["channel_scoped"] = False
-    entry["door"]["tools"] = [["list_issues", "read"], ["google_mail_find", "read"]]
-    entry["door"]["personal_claims"] = True
-    identity = McpIdentitySettings.model_validate({"servers": [entry]})
-    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
-    scene.server.names.append("google_mail_find")
-    await scene.allow()
-
-    async with _routine_run(scene, made.id) as run:
-        assert run.execution_id is not None
-        async with scene.sessions.begin() as session:
-            assert await record_tools_digest(
-                session,
-                tenant.id,
-                made.id,
-                run.execution_id,
-                tools_digest(scene.turns.runtime.settings),
-            )
-        proven = await scene.call("what_can_i_use", identity=run)
-        assert "google_mail_find" in proven, proven
-        listed = await scene.call(
-            "what_can_i_use", identity=replace(run, routine_started_private=start_kind)
-        )
-        assert "google_mail_find" not in listed, listed
-
-
 @pytest.mark.parametrize("destination", ["dm", "channel"])
 async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
     scene: Scene, destination: str
