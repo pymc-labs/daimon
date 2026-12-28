@@ -22,6 +22,11 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# git waits forever on a stalled download; giving up lets actions/checkout try again.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000  # bytes a second
+  GIT_HTTP_LOW_SPEED_TIME: 30  # seconds: its three tries fit a 3-minute step
+
 # Shared by the jobs that need Postgres. `services:` cannot be declared in a
 # composite action, so each of those jobs spells the block out; everything
 # else they have in common (uv, the locked sync, daimon_test, alembic) is

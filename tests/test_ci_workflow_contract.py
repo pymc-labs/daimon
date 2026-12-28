@@ -489,6 +489,19 @@ def test_the_early_image_build_is_only_a_head_start() -> None:
         assert early["id"] not in str(step.get("wait", "")), step["name"]
 
 
+@pytest.mark.parametrize("name", ["ci.yml", "deploy.yml", "promote.yml"])
+def test_a_stalled_git_download_is_tried_again_in_time(name: str) -> None:
+    """git itself waits forever; actions/checkout tries three times, at most 20 s apart."""
+    workflow = _workflow(name)
+    assert workflow["env"]["GIT_HTTP_LOW_SPEED_LIMIT"] > 0
+    stalled = workflow["env"]["GIT_HTTP_LOW_SPEED_TIME"]
+    assert stalled > 0
+    for job in workflow["jobs"].values():
+        for step in _each(job.get("steps", [])):
+            if step.get("uses", "").startswith("actions/checkout@") and "timeout-minutes" in step:
+                assert 3 * stalled + 2 * 20 < 60 * step["timeout-minutes"]
+
+
 def test_a_deploy_uses_images_by_digest_only() -> None:
     steps = _deploy_steps()
     pin = next(i for i, step in enumerate(steps) if step.get("id") == "images")

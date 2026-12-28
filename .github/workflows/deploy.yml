@@ -75,6 +75,12 @@ on:
         required: true
         type: string
 
+# git waits forever on a stalled download; giving up lets actions/checkout try again. A called
+# workflow does not get its caller's `env`.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000  # bytes a second
+  GIT_HTTP_LOW_SPEED_TIME: 30  # seconds: its three tries fit a 3-minute step
+
 jobs:
   deploy:
     name: Deploy to GCP (${{ inputs.environment }})
