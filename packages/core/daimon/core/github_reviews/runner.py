@@ -574,6 +574,22 @@ class ReviewRunner:
             async with self.sm() as db:
                 enabled = await reviews_on(db, self.settings, ask.tenant_id)
             stop = asyncio.Event()
+            if not self.settings.github_reviews.takes(resumed.repo_full_name):
+                stop.set()
+                await self._run(
+                    Order(
+                        ask_id=resumed.id,
+                        tenant_id=resumed.tenant_id,
+                        step="review" if resumed.kind == "review" else "answer",
+                        prompt=None,
+                        files=None,
+                        max_usd=await self._left(resumed),
+                        deadline=(resumed.started_at or self.clock())
+                        + timedelta(minutes=self.settings.github_reviews.max_minutes),
+                        stop=stop,
+                    )
+                )
+                return await self._finish(resumed, "stopped", note="repository is not allowed")
             if not enabled or resumed.stop_requested:
                 stop.set()
             return await self._drive(resumed, self._client(resumed), stop, resume=True)

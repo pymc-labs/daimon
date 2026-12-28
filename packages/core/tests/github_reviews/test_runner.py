@@ -1306,6 +1306,106 @@ async def test_queued_review_is_ignored_when_repository_becomes_excluded(
     assert not world.github.reactions and not world.github.comments and not world.github.reviews
 
 
+async def test_saved_run_is_stopped_when_repository_becomes_excluded(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            environment_id="environment",
+            run_id="run",
+            run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+        )
+    world.now += store.LEASE + timedelta(seconds=1)
+
+    class StopsOnRequest(Model):
+        async def resume(self, order: Order, environment: str, run_id: str) -> Answer:
+            self.resumed.append(run_id)
+            return Answer(
+                "stopped" if order.stop.is_set() else "done",
+                review_text(),
+                RunCost(
+                    step="review",
+                    provider="p",
+                    model="m",
+                    native_id=run_id,
+                    outcome="stopped" if order.stop.is_set() else "done",
+                    cost_usd=Decimal("0.30"),
+                ),
+            )
+
+    model = StopsOnRequest([])
+    await world.drain(world.runner(model, excluded_repos=("acme/model",)))
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.cost_usd == Decimal("0.30")
+    assert model.resumed == ["run"] and not model.orders
+    assert not world.github.token_bodies and not world.github.archives_read
+    assert not world.github.comments and not world.github.reviews
+
+
+async def test_archive_between_listing_and_claim_refuses_new_work_but_stops_saved_run(
+    world: World,
+) -> None:
+    fresh, saved = await world.ask(), await world.ask()
+    old_owner, next_owner = uuid.uuid4(), uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                saved,
+                owner=old_owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.note(
+            db,
+            saved,
+            owner=old_owner,
+            environment_id="environment",
+            run_id="run",
+            run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
+        )
+    world.now += store.LEASE + timedelta(seconds=1)
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now)
+        assert {row.id for row in await store.queued(db, limit=50)} == {fresh, saved}
+    await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
+    async with world.sm.begin() as db:
+        assert (
+            await store.claim(
+                db,
+                fresh,
+                owner=next_owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            )
+            is None
+        )
+        resumed = await store.claim_resume(db, saved, owner=next_owner, now=world.now)
+        assert resumed is not None and resumed.stop_requested
+    assert (await world.row(fresh)).state == "queued"
+
+
 @pytest.mark.parametrize("with_status", [False, True])
 async def test_queued_review_older_than_a_day_is_ignored_without_read_or_cost(
     world: World, with_status: bool

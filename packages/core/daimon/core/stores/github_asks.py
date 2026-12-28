@@ -363,7 +363,12 @@ async def claim(
     None leaves it waiting: too many run now, running ones may still spend the month's last
     money, or another process took it."""
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('github_asks.claim'))"))
-    ask = await session.get(GithubAsk, ask_id, populate_existing=True)
+    ask = await session.scalar(
+        select(GithubAsk).where(
+            GithubAsk.id == ask_id,
+            GithubAsk.tenant_id.in_(live_tenant_ids()),
+        )
+    )
     if ask is None or ask.state != "queued" or ask.cleanup_pending:
         return None
     if ask.stop_requested:
@@ -428,11 +433,16 @@ async def claim_resume(
             GithubAsk.id == ask_id,
             GithubAsk.state == "queued",
             or_(GithubAsk.run_id.is_not(None), GithubAsk.plain_result.is_not(None)),
+            or_(GithubAsk.tenant_id.in_(live_tenant_ids()), GithubAsk.run_id.is_not(None)),
         )
         .with_for_update(skip_locked=True)
     )
     if row is None:
         return None
+    if not await session.scalar(
+        select(literal(True)).where(literal(row.tenant_id).in_(live_tenant_ids()))
+    ):
+        row.stop_requested = True
     row.state = "running"
     row.lease_owner = owner
     row.lease_expires_at = now + LEASE
