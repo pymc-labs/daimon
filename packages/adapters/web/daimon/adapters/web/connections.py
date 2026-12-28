@@ -19,11 +19,13 @@ from daimon.adapters.web.admin_common import listed_agents, names_by_account
 from daimon.adapters.web.agent_access import actor_of, agents_client, change_deps, edit_refusal
 from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.faces import avatars_of
+from daimon.adapters.web.routines import reachable_channels_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.connections import approval, calls, connect, keys, manage, sign_in, views
 from daimon.core.connections import deps as connection_deps
+from daimon.core.connections.access import on_the_team_in
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
 from daimon.core.connections.declared import limits
@@ -41,6 +43,8 @@ from daimon.core.connections.model import (
     Refused,
     SignIn,
     ToolKind,
+    power_refusal,
+    rules_over,
     shown_address,
     shown_host,
 )
@@ -53,23 +57,14 @@ from daimon.core.panel_audit import record_panel_write
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
-from daimon.core.stores.connections import ShareRow
-from daimon.core.stores.platform_names import account_names
+from daimon.core.stores.connections import ConnectionRow, ShareRow
+from daimon.core.stores.platform_names import account_names, get_channel_names
 from daimon.core.stores.spaces import space_ids
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 User = Annotated[WebCaller, Depends(requires("connections.use"))]
 
-
-async def _manager(
-    _member: User, caller: Annotated[WebCaller, Depends(requires("integrations.manage"))]
-) -> WebCaller:
-    return caller
-
-
-#: An admin of a workspace where Connections is on: the feature gates admins too.
-Manager = Annotated[WebCaller, Depends(_manager)]
 
 _CALLS_SHOWN = 50
 _PEOPLE_SHOWN = 50
@@ -148,8 +143,8 @@ class Listing(BaseModel):
 
 
 class Can(BaseModel):
-    """`admin`: decide for everyone (tool levels, no question first); `stop`: take back the
-    reader's own yes."""
+    """`admin`: decide for everyone (tool levels, no question first), for an admin and whoever
+    added it; `stop`: take back the reader's own yes."""
 
     edit: bool
     resume: bool
@@ -164,6 +159,7 @@ class Connection(Row):
     has_key: bool
     signed_in: bool
     outside: bool
+    only_in: list[Ref] | None
     tools: list[Tool]
     skill_list: list[Skill]
     knowledge: list[Knowledge]
@@ -215,6 +211,12 @@ class OutsideBody(BaseModel):
     outside: bool
 
 
+class ChannelsBody(BaseModel):
+    """The channels it is kept to, or null for anywhere. An empty list is no channel."""
+
+    channels: list[str] | None
+
+
 class PreapprovedBody(BaseModel):
     preapproved: bool
 
@@ -261,18 +263,21 @@ def _refusal(text: str) -> HTTPException:
 
 
 async def asker_of(runtime: WebRuntime, caller: WebCaller) -> Actor:
-    """Who asks, read fresh for this request: an admin holds `integrations.manage`."""
+    """Who asks, read fresh for this request: an admin holds `integrations.manage`; `team` says
+    a non-admin is on the team, not a guest."""
+    admin = "integrations.manage" in caller.capabilities
     async with runtime.sessionmaker() as db:
         tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
         principal = await caller.principal(db)
-    person = Person(
-        tenant_id=caller.person.tenant_id,
-        account_id=caller.person.account_id,
-        platform=principal.platform,
-        platform_user_id=principal.external_id,
-        workspace_id=tenant.external_id if tenant is not None else None,
-    )
-    return Actor(person, admin="integrations.manage" in caller.capabilities)
+        person = Person(
+            tenant_id=caller.person.tenant_id,
+            account_id=caller.person.account_id,
+            platform=principal.platform,
+            platform_user_id=principal.external_id,
+            workspace_id=tenant.external_id if tenant is not None else None,
+        )
+        team = admin or await on_the_team_in(db, person)
+    return Actor(person, admin=admin, team=team)
 
 
 async def settled(runtime: WebRuntime, actor: Actor, action: str, outcome: Outcome) -> Done:
@@ -375,6 +380,20 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             named = (await space_ids(db, tenant_id=tenant_id)).named
         return _Names(people, {id_: label for label, id_ in named.items()})
 
+    async def limit_of(actor: Actor, conn: ConnectionRow) -> list[Ref] | None:
+        """The channels it is kept to, by name, for who rules it; null is anywhere."""
+        if conn.only_in is None or not rules_over(actor, conn):
+            return None
+        async with runtime.sessionmaker() as db:
+            tenant = await tenants_store.get_tenant(db, actor.person.tenant_id)
+            named = await get_channel_names(
+                db,
+                tenant_id=actor.person.tenant_id,
+                platform=tenant.platform if tenant is not None else "",
+                channel_ids=conn.only_in,
+            )
+        return [Ref(id=c, name=named.get(c, c)) for c in conn.only_in]
+
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
         found = await views.detail(deps(), actor, connection_id)
         if found is None:
@@ -408,6 +427,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             has_key=conn.key_ciphertext is not None,
             signed_in=found.signed_in,
             outside=conn.outside,
+            only_in=await limit_of(actor, found.entry.connection),
             tools=tools,
             skill_list=[Skill(uri=s.uri, name=s.name) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
@@ -415,7 +435,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 edit=found.can_edit,
                 resume=found.can_resume,
                 stop=found.can_stop,
-                outside=actor.admin and not conn.kept_to_spaces and not conn.withdrawn,
+                outside=rules_over(actor, conn) and not conn.kept_to_spaces and not conn.withdrawn,
                 admin=found.can_set_tools,
             ),
             note=found.note,
@@ -493,17 +513,23 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.get(f"{base}/calls")
     async def recent_calls(  # pyright: ignore[reportUnusedFunction]
-        caller: Manager,
+        caller: User,
         connection: uuid.UUID | None = None,
         person: uuid.UUID | None = None,
     ) -> list[Call]:
+        """The record of one connection for who rules it, of all for an admin."""
         tenant_id = caller.person.tenant_id
+        actor = await asker(caller)
         conn = None
         if connection is not None:
             async with runtime.sessionmaker() as db:
                 conn = await store.get_connection(db, tenant_id=tenant_id, connection_id=connection)
             if conn is None:
                 return []
+            if (refused := power_refusal(actor, conn)) is not None:
+                raise _refusal(refused.text)
+        elif not actor.admin:
+            raise _refusal(ADMIN_ONLY)
         found = await calls.recent(
             runtime.sessionmaker,
             tenant_id,
@@ -542,6 +568,16 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 )
             )
         return out
+
+    @router.get(f"{base}/channels")
+    async def channel_options(caller: User) -> list[Ref]:  # pyright: ignore[reportUnusedFunction]
+        """The channels the reader could keep a connection to."""
+        async with runtime.sessionmaker() as db:
+            tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
+            found = await reachable_channels_of(
+                runtime, db, caller, tenant.platform if tenant is not None else ""
+            )
+        return [Ref(id=id_, name=name) for id_, name in found.items()]
 
     @router.get(f"{base}/audience")
     async def audience(caller: User, q: str = "") -> Options:  # pyright: ignore[reportUnusedFunction]
@@ -656,7 +692,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.put(f"{base}/{{connection_id}}/preapproved")
     async def set_preapproved(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: PreapprovedBody, caller: Manager
+        connection_id: uuid.UUID, body: PreapprovedBody, caller: User
     ) -> Connection:
         actor = await asker(caller)
         await settle(
@@ -670,7 +706,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.put(f"{base}/{{connection_id}}/tools")
     async def set_tools(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: ToolsBody, caller: Manager
+        connection_id: uuid.UUID, body: ToolsBody, caller: User
     ) -> Connection:
         """Levels by tool name, all or nothing."""
         actor = await asker(caller)
@@ -681,13 +717,25 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.put(f"{base}/{{connection_id}}/outside")
     async def set_outside(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: OutsideBody, caller: Manager
+        connection_id: uuid.UUID, body: OutsideBody, caller: User
     ) -> Connection:
         actor = await asker(caller)
         await settle(
             actor,
             "outside",
             await manage.set_outside(deps().changes, actor, connection_id, outside=body.outside),
+        )
+        return await connection_doc(actor, connection_id)
+
+    @router.put(f"{base}/{{connection_id}}/channels")
+    async def set_channels(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, body: ChannelsBody, caller: User
+    ) -> Connection:
+        actor = await asker(caller)
+        await settle(
+            actor,
+            "channels",
+            await manage.set_only_in(deps().changes, actor, connection_id, channels=body.channels),
         )
         return await connection_doc(actor, connection_id)
 
