@@ -133,6 +133,26 @@ async def test_merged_query_messages_are_absent_from_history(delta: bool) -> Non
     assert "second queued instruction" in result.split("<user_query")[1]
 
 
+@pytest.mark.parametrize("delta", [False, True])
+async def test_bot_history_names_only_posts_with_an_agent_record(delta: bool) -> None:
+    recorded = _make_message(msg_id=1, content="first answer", is_bot=True)
+    unknown = _make_message(msg_id=2, content="unknown answer", is_bot=True)
+    trigger = _make_message(msg_id=3, content="next question")
+    thread = _make_thread([recorded, unknown, trigger])
+
+    async def post_agent(message: discord.Message) -> str | None:
+        return "agent-a" if message.id == recorded.id else None
+
+    if delta:
+        result, _ = await build_delta_xml(
+            thread, trigger, after_message_id=0, post_agent=post_agent
+        )
+    else:
+        result, _ = await build_context_xml(thread, trigger, post_agent=post_agent)
+    assert 'agent="agent-a"' in result
+    assert result.count(' agent="') == 1, "an unrecorded bot post gets no guessed agent"
+
+
 def _make_text_channel(messages: list[discord.Message]) -> discord.TextChannel:
     """Build a mock discord.TextChannel with a history async iterator."""
     channel = MagicMock(spec=discord.TextChannel)

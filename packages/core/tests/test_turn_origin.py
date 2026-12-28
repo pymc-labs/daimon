@@ -576,8 +576,8 @@ def test_responder_account_ties_the_native_mention_to_a_custom_agent() -> None:
         "the controls must say a native mention of the account addresses this responder"
     )
     assert "&lt;" in rendered, "the model must be told how the mention appears once XML-escaped"
-    assert "may have come from a different agent" in rendered, (
-        "the account is shared across agents, so its earlier posts must not be claimed"
+    assert "A bot message with another agent's name was written by that agent" in rendered, (
+        "the account is shared across agents, so its recorded posts keep their author"
     )
 
 

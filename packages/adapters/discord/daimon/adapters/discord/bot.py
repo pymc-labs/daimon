@@ -7335,6 +7335,33 @@ class DaimonBot(commands.Bot):
         # The turn's own status card is already posted and would read as an empty
         # message from the agent right before the query. Earlier turns' cards stay.
         own_card_ids = tuple(i for i in (lifecycle.card_message_id,) if i is not None)
+        post_names: dict[uuid.UUID, str] | None = None
+
+        async def post_agent(msg: discord.Message) -> str | None:
+            nonlocal post_names
+            async with self.runtime.sessionmaker() as session:
+                post = await get_post(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    channel_id=str(msg.channel.id),
+                    message_id=str(msg.id),
+                )
+            if post is None:
+                return None
+            if post_names is None:
+                agents = await list_agents_by_tenant(
+                    self.runtime.anthropic,
+                    tenant_id=tenant_id,
+                    records=self.runtime.sessionmaker,
+                )
+                post_names = {
+                    derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=found.id):
+                    found.metadata.get(MA_METADATA_KEY_NAME) or found.name
+                    for found in agents
+                }
+            return post_names.get(post.agent_id)
+
         if isinstance(message.channel, discord.Thread):
             if prepared.reused and prepared.watermark is not None:
                 user_message, _ = await build_delta_xml(
@@ -7358,6 +7385,7 @@ class DaimonBot(commands.Bot):
                     query_text=content_override,
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
+                    post_agent=post_agent,
                 )
             else:
                 user_message, _ = await build_context_xml(
@@ -7373,6 +7401,7 @@ class DaimonBot(commands.Bot):
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
                     excluded_message_ids=own_card_ids,
+                    post_agent=post_agent,
                 )
         else:
             if isinstance(message.channel, discord.TextChannel):
@@ -7388,6 +7417,7 @@ class DaimonBot(commands.Bot):
                     query_text=content_override,
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
+                    post_agent=post_agent,
                 )
             else:
                 # Forum/voice channels: fall back to raw message content

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import timedelta
 from xml.sax.saxutils import escape, quoteattr
 
@@ -43,6 +43,7 @@ CHANNEL_FILE_LIMIT = 10
 # person asking, so they ride in the shared untrusted envelope. Only the
 # `<user_query>` after it is the request.
 _HISTORY_SOURCE = {"source": "discord"}
+PostAgent = Callable[[discord.Message], Awaitable[str | None]]
 
 # A replied-to message that is not part of the replayed conversation rides in its
 # own `<reply_targets>` block. Its text is bounded so one huge post cannot swamp
@@ -188,6 +189,7 @@ async def _reply_target_lines(
     bot_user_id: int | None,
     bot_display_name: str,
     omit_oversized_image_urls: bool,
+    post_agent: PostAgent | None = None,
 ) -> list[str]:
     """The ``<reply_targets>`` block for replies whose target the context does not show.
 
@@ -242,6 +244,9 @@ async def _reply_target_lines(
                         omit_oversized_image_urls=omit_oversized_image_urls,
                         max_content_chars=REPLY_TARGET_MAX_CHARS,
                         extra_attrs=origin,
+                        agent_name=await post_agent(target)
+                        if post_agent is not None and target.author.bot
+                        else None,
                     ),
                     "discord",
                 )
@@ -373,6 +378,7 @@ def _history_message(
     omit_oversized_image_urls: bool = False,
     max_content_chars: int | None = None,
     extra_attrs: Mapping[str, str] | None = None,
+    agent_name: str | None = None,
 ) -> HistoryMessage:
     """A Discord message as a neutral history message.
 
@@ -428,6 +434,7 @@ def _history_message(
         message_id=str(msg.id),
         reply_to=None if reply_to is None else str(reply_to),
         extra_attrs=extra,
+        agent_name=agent_name,
     )
 
 
@@ -476,6 +483,7 @@ async def _context_xml(
     omit_oversized_image_urls: bool,
     wrapped: bool = True,
     extra_tail: Sequence[str] = (),
+    post_agent: PostAgent | None = None,
 ) -> str:
     """The three builders' shared rendering: history, reply targets, then the request.
 
@@ -490,18 +498,23 @@ async def _context_xml(
         bot_user_id=bot_user_id,
         bot_display_name=bot_display_name,
         omit_oversized_image_urls=omit_oversized_image_urls,
+        post_agent=post_agent,
     )
+    history = [
+        _history_message(
+            message,
+            bot_user_id,
+            bot_display_name=bot_display_name,
+            omit_oversized_image_urls=omit_oversized_image_urls,
+            agent_name=await post_agent(message)
+            if post_agent is not None and message.author.bot
+            else None,
+        )
+        for message in messages
+    ]
     return render_context(
         "discord",
-        [
-            _history_message(
-                m,
-                bot_user_id,
-                bot_display_name=bot_display_name,
-                omit_oversized_image_urls=omit_oversized_image_urls,
-            )
-            for m in messages
-        ],
+        history,
         _request(trigger, bot_user_id, bot_display_name=bot_display_name, query_text=query_text),
         ContextOptions(
             channel_id="",
@@ -535,6 +548,7 @@ async def build_context_xml(
     query_message_ids: Sequence[int] = (),
     query_messages: Sequence[discord.Message] = (),
     excluded_message_ids: Sequence[str] = (),
+    post_agent: PostAgent | None = None,
 ) -> tuple[str, list[discord.Attachment]]:
     """Build XML context from thread history for the turn driver.
 
@@ -612,6 +626,7 @@ async def build_context_xml(
         bot_user_id=bot_user_id,
         bot_display_name=bot_display_name,
         omit_oversized_image_urls=omit_oversized_image_urls,
+        post_agent=post_agent,
     )
     return xml, image_atts
 
@@ -628,6 +643,7 @@ async def build_delta_xml(
     unprompted: bool = False,
     key_names: Sequence[str] = (),
     excluded_message_ids: Sequence[str] = (),
+    post_agent: PostAgent | None = None,
     query_text: str | None = None,
     query_message_ids: Sequence[int] = (),
     query_messages: Sequence[discord.Message] = (),
@@ -675,6 +691,7 @@ async def build_delta_xml(
             query_message_ids=query_message_ids,
             query_messages=query_messages,
             excluded_message_ids=excluded_message_ids,
+            post_agent=post_agent,
         )
 
     after_obj = discord.Object(id=after_message_id)
@@ -715,6 +732,7 @@ async def build_delta_xml(
         bot_user_id=bot_user_id,
         bot_display_name=bot_display_name,
         omit_oversized_image_urls=omit_oversized_image_urls,
+        post_agent=post_agent,
     )
     return xml, image_atts
 
@@ -733,6 +751,7 @@ async def build_channel_context_xml(
     query_text: str | None = None,
     query_message_ids: Sequence[int] = (),
     query_messages: Sequence[discord.Message] = (),
+    post_agent: PostAgent | None = None,
 ) -> tuple[str, list[discord.Attachment]]:
     """Build XML context from parent channel history for a channel-mention turn.
 
@@ -827,6 +846,7 @@ async def build_channel_context_xml(
         bot_user_id=bot_user_id,
         bot_display_name=bot_display_name,
         omit_oversized_image_urls=omit_oversized_image_urls,
+        post_agent=post_agent,
         wrapped=False,
         extra_tail=(
             untrusted_block("recent_channel_files", older_files, _HISTORY_SOURCE)

@@ -538,9 +538,8 @@ def render_turn_origin(
             "\nresponder.mention is the native mention of the account you answer through, "
             "responder.platform_user_id. In thread history and the user query it appears "
             "XML-escaped (< as &lt;, > as &gt;). A message that mentions it is addressed to "
-            "you: never treat it as another agent or bot, and never hand it off for that "
-            "reason. Earlier messages posted by that account may have come from a different "
-            "agent that answered through it then; judge them by what they say."
+            "you: never treat it as another bot. A bot message with another agent's name "
+            "was written by that agent."
         )
     rendered += (
         "\nUse the explicitly requested target when named; otherwise configure the "
