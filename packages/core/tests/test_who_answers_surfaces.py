@@ -10,9 +10,11 @@ from pathlib import Path
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn_hold import RequesterOrg
@@ -338,6 +340,32 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         origin="chat",
     )
     assert unmirrored.agent.name == "space-agent", "live event roles work before membership sync"
+    assert (
+        await current_answer_name(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000002",
+            user_id="new-outside-user",
+            default=deps.deployment_default,
+            event_role_ids=(role,),
+        )
+        == "space-agent"
+    )
+    async with db_session_factory() as session:
+        roster = await load_roster(
+            session,
+            deps.anthropic,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000002",
+            default=deps.deployment_default,
+            requester_id="new-outside-user",
+            event_role_ids=(role,),
+        )
+    assert roster.answering is not None and roster.answering.name == "space-agent"
     stored = await admit(
         deps,
         tenant_id=tenant.id,
@@ -352,3 +380,65 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         own_agent_name="room-agent",
     )
     assert stored.agent.name == "room-agent", "row 0 runs the explicitly stored agent"
+
+
+async def test_unmirrored_person_keeps_room_commands_and_auto_reply_without_a_role_agent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """An unknown membership row cannot hide the room's ordinary answer."""
+    from daimon.core.rule_views import is_thread_turn_refused
+
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000003")
+    room = "720000000000000003"
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(internal_role_ids=("710000000000000002",)),
+    )
+    db_session.add(
+        FeatureValue(
+            tenant_id=tenant.id, tier="workspace", key="audience_hold", value="on", surface="cli"
+        )
+    )
+    await db_session.commit()
+    agent = ma_agent(id="ag_room", name="room-agent", tenant_id=tenant.id)
+    router = MARouter()
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    default = DeploymentDefault(agent_name="room-agent")
+    anthropic = build_fake_anthropic(router.dispatch)
+    assert (
+        await current_answer_name(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000003",
+            user_id="new-member",
+            default=default,
+        )
+        == "room-agent"
+    )
+    async with db_session_factory() as session:
+        roster = await load_roster(
+            session,
+            anthropic,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000003",
+            default=default,
+            requester_id="new-member",
+        )
+    assert roster.answering is not None and roster.answering.name == "room-agent"
+    assert not await is_thread_turn_refused(
+        db_session_factory,
+        anthropic,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id=room,
+        thread_id="730000000000000003",
+        default=default,
+        caller_id="new-member",
+    )

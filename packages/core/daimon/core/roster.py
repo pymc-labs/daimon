@@ -135,6 +135,7 @@ async def load_roster(
     viewer: RuleViewer | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
     requester_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> Roster:
     """Build the tenant's roster, marking whichever agent answers for the caller.
 
@@ -161,6 +162,7 @@ async def load_roster(
                 platform=platform,
                 channel_id=channel_id,
                 user_id=requester_id,
+                event_role_ids=event_role_ids,
             )
             if requester_id is not None
             else None

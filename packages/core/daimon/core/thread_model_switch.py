@@ -88,6 +88,7 @@ async def thread_pick_for(
     channel_id: str,
     thread_id: str,
     platform_user_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> ThreadPick | None:
     """The pick for the agent answering in this conversation; None when none answers.
 
@@ -105,6 +106,7 @@ async def thread_pick_for(
             default=default,
             records=sessionmaker,
             requester_id=platform_user_id,
+            event_role_ids=event_role_ids,
         )
     answering = roster.answering
     if answering is None:

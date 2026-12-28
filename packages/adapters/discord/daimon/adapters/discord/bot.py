@@ -6376,6 +6376,11 @@ class DaimonBot(commands.Bot):
             if isinstance(message.channel, discord.Thread)
             else None,
             caller_id=str(message.author.id),
+            event_role_ids=(
+                tuple(str(role.id) for role in message.author.roles)
+                if isinstance(message.author, discord.Member)
+                else None
+            ),
             default=self.runtime.deployment_default,
             force=False,
         ):

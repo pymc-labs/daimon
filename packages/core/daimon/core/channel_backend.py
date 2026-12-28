@@ -366,6 +366,7 @@ async def answering_agent(
     thread_id: str | None,
     default: DeploymentDefault,
     caller_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> AnsweringAgent | None:
     """The agent that answers here, read locally as admission picks it: the thread's
     private copy or responder, else a Daimon record the name holds, else the name's own
@@ -386,6 +387,7 @@ async def answering_agent(
                 platform=platform,
                 channel_id=channel_id,
                 user_id=caller_id,
+                event_role_ids=event_role_ids,
             )
             if caller_id is not None
             else None

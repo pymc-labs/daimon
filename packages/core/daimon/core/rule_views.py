@@ -440,6 +440,7 @@ async def is_thread_turn_refused(
     thread_id: str,
     default: DeploymentDefault,
     caller_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> bool:
     """Whether admission would refuse a turn in `thread_id` for a rule.
 
@@ -461,6 +462,7 @@ async def is_thread_turn_refused(
                 platform=platform,
                 channel_id=channel_id,
                 user_id=caller_id,
+                event_role_ids=event_role_ids,
             )
             if caller_id is not None
             else None

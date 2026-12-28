@@ -121,6 +121,7 @@ class ParticipationGates:
         channel_id: str,
         thread_id: str,
         caller_id: str,
+        event_role_ids: tuple[str, ...] | None = None,
         candidates: Sequence[ClassifierMessage],
         recent: Callable[[], Awaitable[list[ClassifierMessage]]],
         resolved: ResolvedFeature,
@@ -144,6 +145,7 @@ class ParticipationGates:
             thread_id=thread_id,
             default=self._deployment_default or DeploymentDefault(),
             caller_id=caller_id,
+            event_role_ids=event_role_ids,
         )
         async with self._sessionmaker() as session:
             backend = await effective_thread_backend(
@@ -207,6 +209,7 @@ class ParticipationGates:
             thread_id=thread_id,
             default=self._deployment_default,
             caller_id=caller_id,
+            event_role_ids=event_role_ids,
         ):
             log.info("thread_participation.skipped", reason="agent_refused", thread_id=thread_id)
             return False

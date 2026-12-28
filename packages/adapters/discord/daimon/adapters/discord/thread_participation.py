@@ -90,6 +90,11 @@ class ThreadParticipant:
             channel_id=str(thread.parent_id),
             thread_id=str(thread.id),
             caller_id=str(trigger.author.id),
+            event_role_ids=(
+                tuple(str(role.id) for role in trigger.author.roles)
+                if isinstance(trigger.author, discord.Member)
+                else None
+            ),
             candidates=[
                 ClassifierMessage(
                     author_name=m.author.display_name, content=m.content, is_bot=False

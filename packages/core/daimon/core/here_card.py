@@ -486,6 +486,7 @@ async def load_here_card(
     is_dm: bool = False,
     caller_account_id: uuid.UUID | None,
     requester_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
     resolve_setter_display: Callable[[str], Awaitable[str | None]] | None = None,
     channel_level_only: bool = False,
     visible_channel_ids: Collection[str] | None = None,
@@ -510,6 +511,7 @@ async def load_here_card(
             platform=platform,
             channel_id=channel_id,
             user_id=requester_id,
+            event_role_ids=event_role_ids,
         )
         if requester_id is not None
         else None
@@ -536,6 +538,7 @@ async def load_here_card(
         viewer=viewer,
         records=records,
         requester_id=requester_id,
+        event_role_ids=event_role_ids,
     )
     answering = roster.answering.ma_agent_id if roster.answering is not None else None
     if web is not None:

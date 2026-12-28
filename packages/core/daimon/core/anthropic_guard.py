@@ -134,6 +134,7 @@ async def guard_selfhosted_channel(
     channel_id: str,
     thread_id: str | None,
     caller_id: str | None,
+    event_role_ids: tuple[str, ...] | None = None,
     force: bool = False,
     agent: AnsweringAgent | None = None,
     default: DeploymentDefault | None = None,
@@ -159,6 +160,7 @@ async def guard_selfhosted_channel(
                 thread_id=thread_id,
                 default=default,
                 caller_id=caller_id,
+                event_role_ids=event_role_ids,
             )
         async with sessionmaker() as session:
             backend = await effective_thread_backend(
