@@ -580,6 +580,8 @@ class ReviewRunner:
             enabled = await reviews_on(db, self.settings, ask.tenant_id)
         if not enabled and ask.kind != "stop":
             return await self._finish(ask, "ignored", note="reviews are off")
+        if ask.kind != "stop" and not self.settings.github_reviews.takes(ask.repo_full_name):
+            return await self._finish(ask, "ignored", note="repository is not allowed")
         client = self._client(ask)
         # Asked of GitHub each time: the right to push may be gone since the comment.
         if not await client.can_push(user_id=ask.asker_id, login=ask.asker_login):

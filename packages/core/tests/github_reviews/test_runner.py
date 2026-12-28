@@ -1219,6 +1219,17 @@ async def test_someone_who_cannot_push_gets_silence(world: World, asker: dict[st
     assert not model.orders, "and spends nothing"
 
 
+async def test_queued_review_is_ignored_when_repository_becomes_excluded(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([review_text()])
+    await world.drain(world.runner(model, excluded_repos=("acme/model",)))
+    row = await world.row(ask_id)
+    assert row.state == "ignored" and row.reserved_usd == row.cost_usd == 0
+    assert not model.orders
+    assert not world.github.token_bodies and not world.github.archives_read
+    assert not world.github.reactions and not world.github.comments and not world.github.reviews
+
+
 async def test_someone_who_cannot_push_stops_nothing(world: World) -> None:
     waiting = await world.ask()
     await world.ask("stop", asker_id=8, asker_login="eve")
