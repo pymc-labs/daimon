@@ -1628,6 +1628,32 @@ async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World)
     assert (await world.row(done)).result_url == "https://r/reply", "the record links to it"
 
 
+async def test_line_thread_cleanup_sends_no_delete_after_reviews_switch_off(world: World) -> None:
+    ask_id = await world.ask("question", reply_to=70)
+
+    async def wire(request: httpx.Request) -> httpx.Response:
+        response = world.github(request)
+        if request.method == "POST" and request.url.path.endswith("/pulls/12/comments/70/replies"):
+            async with world.sm.begin() as db:
+                await feature_values.set_feature_value(
+                    db,
+                    tenant_id=world.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="github_reviews",
+                    value="off",
+                    set_by=None,
+                    surface="system",
+                )
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wire)) as http:
+        runner = world.runner(Model(["In the thread."]))
+        runner.http = http
+        await world.drain(runner)
+    assert (await world.row(ask_id)).state == "done"
+    assert world.github.replies and 100 in world.github.comments
+
+
 async def test_finished_answer_keeps_no_question_in_the_ask(world: World) -> None:
     secret = "private question sentinel"
     ask_id = await world.ask("question", question=secret)
@@ -4177,6 +4203,26 @@ async def test_expired_upload_owner_cannot_create_a_run_for_the_new_owner(world:
         )
     assert row.environment_id == "environment-1"
     assert row.cleanup_pending
+
+
+async def test_create_mark_rejects_an_owner_who_lost_the_lease(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert await store.note(db, ask_id, owner=owner, environment_id="environment-1")
+    async with world.sm.begin() as db:
+        with pytest.raises(store.LostLease):
+            await store.mark_create_sent(db, ask_id, owner=uuid.uuid4())
+    assert (await world.row(ask_id)).run_context is None
 
 
 async def test_cleanup_cannot_forget_an_unsettled_run(world: World) -> None:

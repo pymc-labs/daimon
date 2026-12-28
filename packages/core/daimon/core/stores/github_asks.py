@@ -778,7 +778,20 @@ async def mark_create_sent(
             )({"create_sent": True})
         )
     )
-    return bool(cast(CursorResult[Any], updated).rowcount)
+    if cast(CursorResult[Any], updated).rowcount:
+        return True
+    owned = await session.scalar(
+        select(GithubAsk.id)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+        )
+        .with_for_update()
+    )
+    if owned is None:
+        raise LostLease("github ask lease lost")
+    return False
 
 
 async def clear_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> None:
