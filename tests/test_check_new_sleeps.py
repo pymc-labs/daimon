@@ -4,7 +4,6 @@ import os
 import random
 import subprocess
 import sys
-from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -158,6 +157,15 @@ def test_changed_work_argument_keeps_existing_wait(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_multiline_changed_argument_keeps_existing_wait(repo: Path) -> None:
+    old = HEADER + "    await asyncio.wait_for(\n        work(a=1),\n        5,\n    )\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: old.replace("work(a=1)", "work(b=1)")})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_changed_wait_limit_is_new(repo: Path) -> None:
     commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(a=1), 3)\n"})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
@@ -241,7 +249,7 @@ def test_new_work_below_untouched_wait_blames_changed_line(repo: Path) -> None:
     assert f"{TEST}:5:" not in result.stdout
 
 
-def test_non_timing_edits_match_within_each_function(repo: Path) -> None:
+def test_unchanged_wait_does_not_pay_another_function_edit(repo: Path) -> None:
     old = (
         "import asyncio\n"
         "async def test_a():\n    await asyncio.wait_for(work(a=1), 5)\n"
@@ -255,7 +263,8 @@ def test_non_timing_edits_match_within_each_function(repo: Path) -> None:
     )
     commit(repo, {TEST: new})
     result = check(repo, base, blocking=True)
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:5:" in result.stdout
 
 
 def test_new_wait_in_one_function_is_not_paid_by_reindent_in_another(repo: Path) -> None:
@@ -295,6 +304,60 @@ def test_new_function_above_untouched_wait_keeps_its_credit(repo: Path) -> None:
         "    marker()\nasync def test_b():\n    await asyncio.wait_for(step_one(), 5)\n"
     )
     commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:3:" in result.stdout
+
+
+def test_renamed_tests_cannot_pay_new_test_wait(repo: Path) -> None:
+    earlier = "packages/core/tests/test_a_clock.py"
+    wait = "    await asyncio.wait_for(entered.wait(), timeout=5)\n"
+    old = (
+        "import asyncio\n"
+        "async def test_a():\n"
+        + wait
+        + "async def test_b():\n"
+        + wait
+        + "async def test_new():\n"
+        + wait
+    )
+    commit(repo, {TEST: old, earlier: "import asyncio\nasync def test_old():\n" + wait})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\n"
+        "async def test_b():\n"
+        + wait
+        + "async def test_c():\n"
+        + wait
+        + "async def test_d():\n"
+        + wait
+        + "async def test_new():\n    await asyncio.wait_for(alpha(), 5)\n"
+    )
+    commit(repo, {TEST: new, earlier: None})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+
+
+@pytest.mark.parametrize("source", ["file", "function"])
+def test_deleted_identical_wait_cannot_free_untouched_credit(repo: Path, source: str) -> None:
+    earlier = "packages/core/tests/test_a_clock.py"
+    wait = "    await asyncio.wait_for(entered.wait(), timeout=5)\n"
+    old = "import asyncio\nasync def test_a():\n    marker()\n" + wait
+    if source == "file":
+        commit(repo, {TEST: old, earlier: "import asyncio\nasync def test_old():\n" + wait})
+    else:
+        commit(repo, {TEST: old + "async def test_old():\n" + wait})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_a():\n"
+        "    await asyncio.wait_for(new_work(), 5)\n"
+        "    marker()\nasync def test_b():\n" + wait
+    )
+    if source == "file":
+        commit(repo, {TEST: new, earlier: None})
+    else:
+        commit(repo, {TEST: new + "async def test_old():\n    pass\n"})
     result = check(repo, base, blocking=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert f"{TEST}:3:" in result.stdout
@@ -371,7 +434,7 @@ def test_duplicate_is_named_before_a_same_function_edit(repo: Path) -> None:
 
 def test_unpaid_maximizes_matches_against_brute_force() -> None:
     sys.path.insert(0, str(SCRIPT.parent))
-    from check_new_sleeps import Call, pin_untouched, unpaid
+    from check_new_sleeps import Call, unpaid
 
     def edge(left: Call, right: Call) -> bool:
         return left.kind == right.kind and (
@@ -413,7 +476,7 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
     rng = random.Random(217)
     for _ in range(400):
 
-        def call(index: int, *, touched: bool) -> Call:
+        def call(index: int) -> Call:
             return Call(
                 path=rng.choice(("test_a.py", "test_b.py")),
                 line=index + 1,
@@ -422,31 +485,16 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
                 kind=rng.choice(("asyncio.sleep", "asyncio.wait_for")),
                 timing=rng.choice(("1", "5")),
                 scope=(rng.choice(("test_f", "test_h")),),
-                changed_line=index + 1 if touched else None,
             )
 
-        old = [call(index, touched=False) for index in range(rng.randrange(6))]
-        # An untouched call must have existed in the old file.
-        untouched = rng.sample(old, rng.randrange(len(old) + 1))
-        new = [
-            replace(item, line=index + 1, end_line=index + 1)
-            for index, item in enumerate(untouched)
-        ]
-        new.extend(call(index, touched=True) for index in range(rng.randrange(6 - len(new))))
-        rng.shuffle(new)
+        old = [call(index) for index in range(rng.randrange(6))]
+        new = [call(index) for index in range(rng.randrange(6))]
 
         missing = unpaid(old, new)
         assert len(missing) == len(set(missing))
-        assert all(new[index].changed_line is not None for index in missing)
-        remaining_old = [old[index] for index in pin_untouched(old, new)]
-        changed = [item for item in new if item.changed_line is not None]
-        kept = [
-            item
-            for index, item in enumerate(new)
-            if item.changed_line is not None and index not in missing
-        ]
-        assert all_payable(remaining_old, kept), (old, new, missing)
-        assert len(kept) == brute_force(remaining_old, changed), (old, new, missing)
+        kept = [item for index, item in enumerate(new) if index not in missing]
+        assert all_payable(old, kept), (old, new, missing)
+        assert len(missing) == len(new) - brute_force(old, new), (old, new, missing)
 
 
 def test_thousand_identical_waits_match_without_recursion() -> None:
@@ -466,7 +514,6 @@ def test_thousand_identical_waits_match_without_recursion() -> None:
             "asyncio.sleep",
             "1",
             ("test_f",),
-            index + 1,
         )
         for index in range(1000)
     ]
@@ -673,6 +720,17 @@ def test_wait_in_decorator_is_reported(repo: Path) -> None:
     commit(repo, {TEST: "import time\n@mark(time.sleep(1))\ndef test_clock():\n    pass\n"})
     result = check(repo, base, blocking=True)
     assert result.returncode == 1, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "declaration", ["def test_f[T: time.sleep(1)]():", "class TestF[T: time.sleep(1)]:"]
+)
+def test_wait_in_type_parameter_is_reported(repo: Path, declaration: str) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: f"import time\n{declaration}\n    pass\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
 
 
 def test_synchronous_sleep_inside_stopped_clock_is_still_real(repo: Path) -> None:

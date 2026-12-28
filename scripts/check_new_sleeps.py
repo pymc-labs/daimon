@@ -1,8 +1,8 @@
-"""Advise on new test waits: an old wait pays for one new wait only when its exact
-call matches anywhere in the change, or its API and delay or limit match in the
-same file and function.
-Every finding points to an added or edited line, never an untouched line.
-When several identical waits share changed lines, which one is named is not promised.
+"""Advise on new test waits: only a wait on a removed line can pay for one on an added line.
+A removed wait pays when its exact call matches anywhere, or its API and timing
+match in the same file and function.
+Findings name unpaid added waits; when identical waits share changed lines,
+which one is named is not promised.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ _LIMITS = {
     "daimon.testing.eventually.eventually": (None, ("seconds",)),
 }
 _STOPPED_CLOCK = {"daimon.testing.stopped_clock", "daimon.testing.stopped_clock.stopped_clock"}
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,6 @@ class Call:
     kind: str
     timing: str
     scope: tuple[str, ...]
-    changed_line: int | None = None
 
 
 def git(root: Path, *args: str) -> str:
@@ -125,6 +124,8 @@ def scan(path: str, source: str) -> list[Call]:
             # Defaults and decorators run while the function is defined.
             for decorator in node.decorator_list:
                 self.visit(decorator)
+            for parameter in node.type_params:
+                self.visit(parameter)
             self.visit(node.args)
             if node.returns:
                 self.visit(node.returns)
@@ -139,6 +140,8 @@ def scan(path: str, source: str) -> list[Call]:
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             for decorator in node.decorator_list:
                 self.visit(decorator)
+            for parameter in node.type_params:
+                self.visit(parameter)
             for base in node.bases:
                 self.visit(base)
             for keyword in node.keywords:
@@ -147,13 +150,6 @@ def scan(path: str, source: str) -> list[Call]:
             for statement in node.body:
                 self.visit(statement)
             self.scope.pop()
-
-        def visit_Lambda(self, node: ast.Lambda) -> None:
-            self.visit(node.args)
-            self.visit(node.body)
-
-        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-            self.generic_visit(node)
 
         def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
@@ -220,8 +216,11 @@ def read(root: Path, rev: str, path: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
-def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str, list[range]]:
-    ranges: dict[str, list[range]] = {}
+def diff_ranges(
+    root: Path, base: str, head: str, paths: list[str]
+) -> tuple[dict[str, list[range]], dict[str, list[range]]]:
+    removed: dict[str, list[range]] = {}
+    added: dict[str, list[range]] = {}
     for path in paths:
         diff = git(
             root,
@@ -241,14 +240,18 @@ def added_ranges(root: Path, base: str, head: str, paths: list[str]) -> dict[str
         for line in diff.splitlines():
             if not (match := _HUNK.match(line)):
                 continue
-            start = int(match[1])
-            count = int(match[2]) if match[2] is not None else 1
-            if count:
-                ranges.setdefault(path, []).append(range(start, start + count))
-    return ranges
+            for ranges, start_text, count_text in (
+                (removed, match[1], match[2]),
+                (added, match[3], match[4]),
+            ):
+                start = int(start_text)
+                count = int(count_text) if count_text is not None else 1
+                if count:
+                    ranges.setdefault(path, []).append(range(start, start + count))
+    return removed, added
 
 
-def added_line(item: Call, ranges: list[range]) -> int | None:
+def overlap_line(item: Call, ranges: list[range]) -> int | None:
     for lines in ranges:
         first = max(item.line, lines.start)
         if first <= item.end_line and first < lines.stop:
@@ -267,27 +270,8 @@ def priority(previous: Call, item: Call) -> int | None:
     return 2 if previous.exact == item.exact else None
 
 
-def pin_untouched(old: list[Call], new: list[Call]) -> list[int]:
-    """Pair untouched calls once; return the old indexes available to changed calls."""
-    free = [True] * len(old)
-    order = sorted(range(len(new)), key=lambda index: (new[index].path, new[index].line, index))
-    for index in order:
-        if new[index].changed_line is not None:
-            continue
-        choices = sorted(
-            (rank, old_index)
-            for old_index, previous in enumerate(old)
-            if free[old_index] and (rank := priority(previous, new[index])) is not None
-        )
-        if choices:
-            free[choices[0][1]] = False
-    return [index for index, available in enumerate(free) if available]
-
-
 def unpaid(old: list[Call], new: list[Call]) -> list[int]:
-    """Maximize old-call matches for changed calls after pinning untouched calls."""
-    available = pin_untouched(old, new)
-    old = [old[index] for index in available]
+    """Find added calls unpaid by a maximum matching with removed calls."""
 
     edges: list[list[tuple[int, int]]] = []
     for item in new:
@@ -337,13 +321,9 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
 
     for stage in (0, 1, 2):
         for index in order:
-            if new[index].changed_line is not None and matched_old[index] < 0:
+            if matched_old[index] < 0:
                 augment(index, stage)
-    return [
-        index
-        for index, item in enumerate(new)
-        if item.changed_line is not None and matched_old[index] < 0
-    ]
+    return [index for index in range(len(new)) if matched_old[index] < 0]
 
 
 def added(root: Path, base: str, head: str) -> list[Call]:
@@ -354,18 +334,20 @@ def added(root: Path, base: str, head: str) -> list[Call]:
         ).splitlines()
         if is_test(path)
     )
-    old = [item for path in paths for item in scan(path, read(root, base, path))]
-    ranges = added_ranges(root, base, head, paths)
+    removed, added_lines = diff_ranges(root, base, head, paths)
+    old = [
+        item
+        for path in paths
+        for item in scan(path, read(root, base, path))
+        if overlap_line(item, removed.get(path, [])) is not None
+    ]
     new = [
-        replace(item, changed_line=added_line(item, ranges.get(path, [])))
+        replace(item, line=line)
         for path in paths
         for item in scan(path, read(root, head, path))
+        if (line := overlap_line(item, added_lines.get(path, []))) is not None
     ]
-    found = [
-        replace(new[index], line=line)
-        for index in unpaid(old, new)
-        if (line := new[index].changed_line) is not None
-    ]
+    found = [new[index] for index in unpaid(old, new)]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
 
 
