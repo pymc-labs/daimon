@@ -381,7 +381,16 @@ def _tagged(**variants: _Shape) -> _Shape:
 _TEXT = _scalar(str)
 _TIMESTAMP = _scalar(str, datetime)
 _FLAG = _scalar(bool)
-_POLICY_SHAPE = _tagged(always_allow=_object(type=_TEXT), always_ask=_object(type=_TEXT))
+
+
+def _policy_shape(*, custom: bool = False) -> _Shape:
+    policies = {"always_allow": _object(type=_TEXT), "always_ask": _object(type=_TEXT)}
+    if custom:
+        policies["auto"] = _object(type=_TEXT)
+    return _tagged(**policies)
+
+
+_POLICY_SHAPE = _policy_shape()
 _DEFAULT_SHAPE = _object(enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 _CONFIG_SHAPE = _object(name=_TEXT, enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 
@@ -515,7 +524,15 @@ _SESSION_SHAPE = _object(
                     default_config=_DEFAULT_SHAPE,
                     configs=_list(_CONFIG_SHAPE, unique="name", duplicate="duplicate tool configs"),
                 ),
-                custom=_object(type=_TEXT, name=_TEXT, description=_TEXT, input_schema=_opaque),
+                # The tool is removed before an unattended send. Its policy's value
+                # cannot cause a pause, but its shape and other fields stay reviewed.
+                custom=_object(
+                    type=_TEXT,
+                    name=_TEXT,
+                    description=_TEXT,
+                    input_schema=_opaque,
+                    permission_policy=_nullable(_requiring("type", _policy_shape(custom=True))),
+                ),
             )
         ),
     ),
