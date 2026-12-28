@@ -211,6 +211,33 @@ def test_changing_one_tool_changes_the_tools_hash() -> None:
     )
 
 
+def test_custom_tool_reported_default_policy_does_not_change_the_tools_hash() -> None:
+    tool = {
+        "description": "search the corpus",
+        "input_schema": {"type": "object"},
+        "name": "search",
+        "type": "custom",
+    }
+    omitted = BetaManagedAgentsCustomTool.model_validate(tool)
+    reported_default = BetaManagedAgentsCustomTool.model_validate(
+        {**tool, "permission_policy": {"type": "always_allow"}}
+    )
+    null_policy = BetaManagedAgentsCustomTool.model_validate({**tool, "permission_policy": None})
+    assert hash_tools([omitted]) == hash_tools([reported_default])
+    assert hash_tools([null_policy]) == hash_tools([omitted]) == hash_tools([reported_default])
+
+    for policy in ("always_ask", "auto"):
+        restricted = BetaManagedAgentsCustomTool.model_validate(
+            {**tool, "permission_policy": {"type": policy}}
+        )
+        assert hash_tools([omitted]) != hash_tools([restricted])
+
+    changed = BetaManagedAgentsCustomTool.model_validate(
+        {**tool, "description": "search the corpus, including drafts"}
+    )
+    assert hash_tools([reported_default]) != hash_tools([changed])
+
+
 def test_env_hash_matches_the_bytes_the_credential_assembler_produces() -> None:
     tenant_id = uuid.uuid4()
     agent_id = uuid.uuid4()

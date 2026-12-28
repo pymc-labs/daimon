@@ -79,7 +79,10 @@ def main() -> int:
     found = report_errors + problems(needs, counts)
     lines = [f"{suite}: {count}" for suite, count in sorted(counts.items())]
     total = sum(counts.values())
-    lines.append(f"{total} tests ran" if total or found else "no tests selected")
+    if reused := needs["changes"].get("outputs", {}).get("reused"):
+        lines.append(f"tests reused from {reused}")
+    else:
+        lines.append(f"{total} tests ran" if total or found else "no tests selected")
     print("\n".join(lines))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as handle:

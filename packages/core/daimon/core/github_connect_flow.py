@@ -111,8 +111,7 @@ _UNREACHABLE = "Couldn't reach GitHub"
 # call already times out at 20 s, but they run one after another, so many
 # installations or pages could hold the request open indefinitely. 60 s leaves
 # room for large organizations and stays well inside Cloud Run's request timeout
-# (the mcp service sets none, so the platform default of 300 s applies; see the
-# `timeoutSeconds` fallback in .github/workflows/deploy.yml).
+# (the mcp service sets none, so the platform default of 300 s applies).
 INSTALLATIONS_DEADLINE_SECONDS = 60.0
 
 

@@ -11,3 +11,4 @@ packages/**/tests/
 docker-compose.yml
 web/node_modules
 web/dist
+packages/adapters/web/daimon/adapters/web/static/

@@ -1,10 +1,10 @@
 """The first on_ready logs one aggregate event once its boot reconcile is done.
 
-The staging deploy waits on `discord.boot_reconcile_complete` (or
-`discord.boot_reconcile_failed`) before running `daimon defaults verify`, so
-the event must come after the slowest tenant's reconcile, cover every failure
-path and fire once per process. These tests stub the DB calls on_ready makes,
-so they run without Postgres.
+`discord.boot_reconcile_complete` (or `discord.boot_reconcile_failed`) tells an
+operator when every install has the release's defaults, so the event must come
+after the slowest tenant's reconcile, cover every failure path and fire once per
+process. These tests stub the DB calls on_ready makes, so they run without
+Postgres.
 """
 
 from __future__ import annotations

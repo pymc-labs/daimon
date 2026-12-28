@@ -47,7 +47,7 @@ async def main() -> None:
         log.error("slack adapter requires DAIMON_CRYPTO__KEYS for token decryption")
         sys.exit(1)
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
-    configure_logging(settings.log.level)
+    configure_logging(settings.log.level, process="slack")
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
         environment=settings.sentry.environment,
@@ -147,5 +147,9 @@ async def main() -> None:
             await health_server.wait_closed()
 
 
-if __name__ == "__main__":
+def run() -> None:
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

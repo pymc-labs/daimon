@@ -4,15 +4,20 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Every test once a night, also when main reused its results all day: it finds what depends
+  # on the date, on a moving base image or on a suite the plan did not select. It deploys
+  # nothing. GitHub mails a failure to whoever last changed the cron line.
+  schedule:
+    - cron: "41 17 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels that PR's superseded run. Pushes to main
-# and manual runs get a group of their own (the run id), so they are never
+# A new push to a pull request cancels that PR's superseded run. Pushes to main,
+# nightly and manual runs get a group of their own (the run id), so they are never
 # cancelled and never queue behind each other: main's run is the one that
-# publishes the staging candidate and deploys it.
+# deploys staging.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,11 +31,18 @@ concurrency:
 
 jobs:
   # Which jobs and suites this change needs (scripts/ci/plan.py). A pull request
-  # selects by the files it changes; main and manual runs select everything.
+  # selects by the files it changes; main, nightly and manual runs select everything.
+  # A push to main skips the tests that already passed on the same tree in the pull
+  # request (scripts/ci/tested_tree.py).
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # the pull request's run and its jobs
+      pull-requests: read
     outputs:
+      reused: ${{ steps.tested.outputs.run }}
       jobs: ${{ steps.plan.outputs.jobs }}
       suites: ${{ steps.plan.outputs.suites }}
       pytest-db: ${{ steps.plan.outputs.pytest-db }}
@@ -50,10 +62,16 @@ jobs:
           DAIMON_LINT_DENYLIST: ${{ secrets.DAIMON_LINT_DENYLIST }}
           DAIMON_LINT_DENYLIST_REQUIRED: ${{ github.event_name == 'push' && vars.DAIMON_LINT_DENYLIST_REQUIRED || '' }}
         run: bash scripts/lint_designators.sh
+      - id: tested
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/tested_tree.py
       - id: plan
         env:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
-        run: python3 scripts/ci/plan.py tests --base "$BASE"
+          REUSED: ${{ steps.tested.outputs.run }}
+        run: python3 scripts/ci/plan.py tests --base "$BASE" --reused "$REUSED"
 
   # The delivery-flow rules (AGENTS.md, CONTRIBUTING.md), checked on the merge
   # result against its base. No path filter and no `needs`, so it always
@@ -384,7 +402,8 @@ jobs:
 
   # The offline journey end-to-ends (TARGET-V2 J1-J10): each is a user's plain ask
   # driven through the real production path with fake providers. A dedicated, named
-  # job so a broken journey is visible as such, on both backend configurations, and blocks the staging deploy (it is in deploy-gcp's `needs`).
+  # job so a broken journey is visible as such, on both backend configurations, and
+  # blocks production (mark-promotable needs it).
   # Files are found by name, test_j<N>_<what>.py anywhere under packages/ or tests/
   # (the journey end-to-ends, test_j<N>_..._e2e.py, and journey guards such as J1's
   # test_j1_switch_card_guard.py), so a new journey file joins without editing this
@@ -824,7 +843,7 @@ jobs:
   # Pull requests and self-hosted main runs without GCP config exercise the
   # three service Dockerfiles and the compute-session image without publishing
   # images or staging credentials. Hosted main runs build the service
-  # Dockerfiles in docker-publish-candidate instead.
+  # Dockerfiles in deploy.yml instead.
   docker-build:
     needs: changes
     if: (github.event_name != 'push' || github.ref != 'refs/heads/main' || vars.GCP_WIF_PROVIDER == '') && contains(fromJSON(needs.changes.outputs.jobs), 'docker-build')
@@ -832,13 +851,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: daimon
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-daimon')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: Dockerfile
           cache-from: type=gha,scope=daimon
@@ -846,6 +863,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-notebook-host')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/notebook-host/Dockerfile
           cache-from: type=gha,scope=notebook-host
@@ -853,6 +871,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-report-host')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/report-host/Dockerfile
           cache-from: type=gha,scope=report-host
@@ -860,6 +879,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.suites), 'image-compute-session')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/compute-session/Dockerfile
           cache-from: type=gha,scope=compute-session
@@ -891,11 +911,9 @@ jobs:
       DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: Dockerfile
           cache-from: type=gha,scope=daimon
@@ -916,6 +934,17 @@ jobs:
           lib.read_docs("how-daimon-works.md");
           lib.read_docs("features.md");
           lib.read_source("packages/core/daimon/core/self_knowledge.py")'
+      - name: the worker services start from one process
+        # Without settings each one then exits; that they load and fork is what counts here.
+        run: |
+          docker run -d --name workers --init --entrypoint python daimon:smoke docker/services.py \
+            '{"discord": {}, "slack": {}, "teams": {}, "web": {}, "scheduler": {}}'
+          started() { docker logs workers 2>&1 | jq -Rr 'fromjson? | select(.event == "service.start").service' | sort -u | wc -l; }
+          for _ in $(seq 60); do [ "$(started)" -lt 5 ] || break; sleep 1; done
+          docker logs workers
+          [ "$(started)" -eq 5 ]
+          docker exec workers test -e /tmp/loaded
+          docker rm -f workers
       - name: create the test database with the image's alembic
         env:
           PGPASSWORD: daimon
@@ -980,16 +1009,16 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: harness
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/harness/Dockerfile
           cache-from: type=gha,scope=harness
-          cache-to: type=gha,mode=max,scope=harness
+          # Only main writes a build cache: no other branch can read a pull request's, and
+          # its size would push the deploy's out of the repository's quota.
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=harness' || '' }}
           load: true
           tags: daimon-harness:test
       - name: data stack and service imports
@@ -1001,6 +1030,7 @@ jobs:
       - name: pi arm64 archive checksum
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          builder: default
           context: .
           file: apps/harness/Dockerfile
           target: pi
@@ -1063,7 +1093,7 @@ jobs:
           context: .
           file: apps/eval-sandbox/Dockerfile
           cache-from: type=gha,scope=eval-sandbox
-          cache-to: type=gha,mode=max,scope=eval-sandbox
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=eval-sandbox' || '' }}
           load: true
           tags: daimon-eval-sandbox:test
       - name: tools and executors
@@ -1132,131 +1162,24 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
-  # Unique candidate tags are deliberately not the full-SHA tags consumed
-  # by promote.yml. Passing digests pins staging to these exact tested images;
-  # deploy.yml assigns promotable SHA tags only after all staging gates pass.
-  docker-publish-candidate:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: staging
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      daimon-digest: ${{ steps.daimon.outputs.digest }}
-      notebook-digest: ${{ steps.notebook.outputs.digest }}
-      report-digest: ${{ steps.report.outputs.digest }}
-    env:
-      AR_HOST: ${{ vars.GCP_REGION }}-docker.pkg.dev
-      REPO: ${{ vars.GCP_AR_REPO }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOY_SA }}
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-        with:
-          skip_install: true
-      - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker "$AR_HOST" --quiet
-      # Images unchanged since the last staging deploy are not rebuilt; deploy.yml
-      # plans again once it holds the deploy slot and builds anything still missing.
-      - name: Plan the images to build
-        id: plan
-        run: bash scripts/ci/deploy_plan.sh "$REPO-workers" "${{ vars.GCP_ZONE }}"
-      - name: Compute candidate tags
-        id: tags
-        run: |
-          BASE="$AR_HOST/${{ vars.GCP_PROJECT_ID }}/$REPO"
-          TAG="ci-${{ github.run_id }}-${{ github.run_attempt }}"
-          echo "daimon=$BASE/daimon:$TAG" >> "$GITHUB_OUTPUT"
-          echo "notebook=$BASE/notebook-host:$TAG" >> "$GITHUB_OUTPUT"
-          echo "report=$BASE/report-host:$TAG" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.daimon_image == 'true' || steps.plan.outputs.notebook_image == 'true' || steps.plan.outputs.report_image == 'true'
-        with:
-          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
-      - name: Build + push candidate daimon
-        id: daimon
-        if: steps.plan.outputs.daimon_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile
-          tags: ${{ steps.tags.outputs.daimon }}
-          push: true
-          build-args: DAIMON_RELEASE=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=daimon
-          cache-to: type=gha,mode=max,scope=daimon,ignore-error=true
-      - name: Build + push candidate notebook-host
-        id: notebook
-        if: steps.plan.outputs.notebook_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/notebook-host/Dockerfile
-          tags: ${{ steps.tags.outputs.notebook }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=notebook-host
-          cache-to: type=gha,mode=max,scope=notebook-host,ignore-error=true
-      - name: Build + push candidate report-host
-        id: report
-        if: steps.plan.outputs.report_image == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: apps/report-host/Dockerfile
-          tags: ${{ steps.tags.outputs.report }}
-          push: true
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=report-host
-          cache-to: type=gha,mode=max,scope=report-host,ignore-error=true
-
-  # Debounce for staging deploys. It starts with the push, in parallel with the
-  # tests, and deploy-gcp waits for it, so a SHA deploys once its CI passes and
-  # this floor (STAGING_QUIET_MINUTES: default 5, 0 = none, max 30) has elapsed;
-  # the effective window is whichever is longer. deploy.yml's superseded check
-  # then skips every SHA main moved past meanwhile, so a burst of merges deploys
-  # once, from its last commit. Never cancel-in-progress here: a cancelled job
-  # would turn the older main runs "cancelled".
-  staging-quiet:
-    name: Staging quiet window
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - name: wait
-        env:
-          QUIET: ${{ vars.STAGING_QUIET_MINUTES }}
-        run: |
-          minutes="${QUIET:-5}"
-          if ! [[ "$minutes" =~ ^[0-9]+$ ]] || [ "$((10#$minutes))" -gt 30 ]; then
-            echo "::error::STAGING_QUIET_MINUTES must be a whole number from 0 to 30, got '$minutes'."
-            exit 1
-          fi
-          echo "Waiting $minutes minute(s) so a burst of merges deploys once."
-          sleep "$((10#$minutes * 60))"
-
-  deploy-gcp:
+  # A push to main deploys STAGING at once: it does not wait for the tests, so a merge
+  # that breaks staging is reverted or fixed forward. Production deploys only through
+  # promote.yml (workflow_dispatch behind the production reviewer gate), and needs the
+  # tests green (mark-promotable below).
+  deploy-staging:
     name: Deploy to GCP (staging)
-    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline, docker-publish-candidate]
     # vars.GCP_WIF_PROVIDER doubles as the deploy switch: repository variables
     # don't propagate to forks/clones, so a repo with no GCP config skips this
     # job cleanly (green CI) instead of failing at the auth step. Operators
     # enable push-to-main deploys by setting GCP_WIF_PROVIDER, GCP_DEPLOY_SA,
     # and GCP_PROJECT_ID in repo settings — no workflow edit needed. Partial
     # config (provider set, SA/project missing) fails loudly by design.
-    #
-    # A push to main deploys STAGING. Production deploys only through
-    # promote.yml (workflow_dispatch behind the production reviewer gate).
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
+    # Merges take turns, none is cancelled; deploy.yml skips each that main has moved past,
+    # so a burst deploys its first and its last commit.
+    concurrency:
+      group: staging-deploys
+      queue: max
     permissions:
       contents: read
       id-token: write
@@ -1264,7 +1187,40 @@ jobs:
     with:
       environment: staging
       sha: ${{ github.sha }}
-      daimon_digest: ${{ needs.docker-publish-candidate.outputs.daimon-digest }}
-      notebook_digest: ${{ needs.docker-publish-candidate.outputs.notebook-digest }}
-      report_digest: ${{ needs.docker-publish-candidate.outputs.report-digest }}
       selective: true
+
+  # Gives the images that this run deployed and tested the full-SHA tags that promote.yml
+  # trusts. Nothing else writes them.
+  mark-promotable:
+    needs: [deploy-staging, changes, conventions, tests-ran, lint, shard-check, web, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, pytest-notebook-host, pytest-staging-config, mux-standalone, door-standalone, journeys-offline, image-smoke, harness-image, harness-pool, eval-sandbox-image, migration-upgrade]
+    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != '' && needs.deploy-staging.outputs.superseded != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:  # Google accepts only a job of this environment as staging's deployer
+      name: staging
+      deployment: false  # it deploys nothing, so GitHub lists no deployment
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: The deploy and every selected test passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci/promotable.py
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          skip_install: true
+      # The release proposal (scripts/release/proposal.py) finds this step by its name.
+      - name: Mark tested staging images promotable
+        env:
+          SHA: ${{ github.sha }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          REPO: ${{ vars.GCP_AR_REPO }}
+          IMAGES: ${{ needs.deploy-staging.outputs.images }}
+        run: xargs scripts/ci/mark_promotable.sh <<< "$IMAGES"

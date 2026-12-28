@@ -1,9 +1,8 @@
 """Release proposal: what promoting a staging-deployed SHA would ship, and how risky it is.
 
 `tier` is a pure function over a `Span`; everything else gathers facts with `git` and
-`gh` and renders markdown. Prints nothing unless the CI run's staging deploy marked its
-images promotable, the last step after every gate (a superseded or failed deploy proposes
-nothing). Read-only: it never
+`gh` and renders markdown. Prints nothing unless the CI run marked its images promotable
+(a superseded or failed deploy, or a failed test, proposes nothing). Read-only: it never
 dispatches or edits anything. Usage: proposal.py --repo OWNER/NAME --run CI_RUN_ID
 """
 
@@ -28,7 +27,7 @@ CORE_PATTERNS = (
     "*billing*", "*pricing*", "usage_*", "*auth*", "*access*", "*identity*",
     "*vault*", "*purge*", "*erasure*", "privacy*", "tenant_*",
 )  # fmt: skip
-STAGING_JOB, PROMOTABLE_STEP = "Deploy to GCP (staging)", "Mark tested staging images promotable"
+PROMOTABLE_STEP = "Mark tested staging images promotable"
 PRODUCTION_JOB = "Promote to production / Deploy to GCP (production)"
 VERSIONS = "packages/core/alembic/versions/"
 _PR_MERGE = re.compile(r"^Merge pull request #(\d+)")
@@ -82,11 +81,9 @@ def tier(span: Span) -> tuple[str, list[str]]:
 
 
 def promotable(jobs: list[dict]) -> bool:
-    """True when this CI run's staging deploy wrote the tags promote.yml resolves."""
+    """True when this CI run wrote the tags promote.yml resolves."""
     return any(
-        j["name"].startswith(STAGING_JOB)
-        and s["name"] == PROMOTABLE_STEP
-        and s["conclusion"] == "success"
+        s["name"] == PROMOTABLE_STEP and s["conclusion"] == "success"
         for j in jobs
         for s in j.get("steps", [])
     )

@@ -129,23 +129,22 @@ def shares_agent_threads(profile: str) -> bool:
     return backend is not None and backend.shares_agent_threads
 
 
+def import_channel_runtimes() -> None:
+    """Import every provider runtime, in a process that has no event loop yet."""
+    for profile in hosted_profiles():
+        try:
+            hosted_backend(profile)
+        except Exception:  # one broken provider must not stop the process
+            structlog.get_logger().warning("runtime.preload_failed", profile=profile, exc_info=True)
+
+
 async def preload_channel_runtimes() -> None:
     """Install every provider runtime off the event loop before a process serves turns.
 
     Otherwise a provider's first turn imports its SDK on the loop, stalling every turn
     in the process for seconds.
     """
-
-    def install() -> None:
-        for profile in hosted_profiles():
-            try:
-                hosted_backend(profile)
-            except Exception:  # one broken provider must not stop the process
-                structlog.get_logger().warning(
-                    "runtime.preload_failed", profile=profile, exc_info=True
-                )
-
-    await asyncio.to_thread(install)
+    await asyncio.to_thread(import_channel_runtimes)
 
 
 def authorized_channel_deployments(profile: str, tenant_id: str) -> tuple[RuntimeDeployment, ...]:
