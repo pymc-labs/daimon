@@ -99,7 +99,7 @@ def test_settled_job_is_advisory_and_waits_for_clean_work():
         if name != "settled-tests":
             needs = job.get("needs", [])
             assert "settled-tests" not in ([needs] if isinstance(needs, str) else needs)
-    for name in ("tests-ran", "deploy-gcp"):
+    for name in ("tests-ran", "mark-promotable"):
         assert {"pytest-db-settled", "pytest-light-settled"} <= set(jobs[name]["needs"])
 
 

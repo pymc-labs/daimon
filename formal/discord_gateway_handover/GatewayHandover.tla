@@ -200,7 +200,7 @@ HardExitWith(p, serverGone) ==
 
 HardExit(p) == HardExitWith(p, TRUE)
 
-\* docker stop timeout (95 s) then SIGKILL (deploy.yml:372).
+\* docker stop timeout (95 s) then SIGKILL (`--timeout 95` in scripts/ci/refresh_workers.sh).
 KillWith(p, serverGone) ==
            /\ AllowKill /\ ~killSeen /\ Running(p) /\ termed[p]
            /\ phase' = Set(phase, p, "exited")

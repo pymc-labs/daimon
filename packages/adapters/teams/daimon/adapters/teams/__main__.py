@@ -31,7 +31,7 @@ async def main() -> None:
         log.error("teams adapter requires DAIMON_CRYPTO__KEYS for token decryption")
         sys.exit(1)
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
-    configure_logging(settings.log.level)
+    configure_logging(settings.log.level, process="teams")
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
         environment=settings.sentry.environment,
