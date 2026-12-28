@@ -298,6 +298,22 @@ class ReviewRunner:
             url = await self._resolve(
                 saved, self._client(saved), asyncio.Event(), resume=False, saved_delivery=saved
             )
+        except httpx.HTTPStatusError as error:
+            if passing(error):
+                async with self.sm.begin() as db:
+                    await store.release_delivery(db, ask.id, owner=self.owner)
+                raise
+            async with self.sm.begin() as db:
+                await store.finish(
+                    db,
+                    ask.id,
+                    state="failed",
+                    now=self.clock(),
+                    note="GitHub refused the saved result",
+                    owner=self.owner,
+                    delivering=True,
+                )
+            return
         except BaseException:
             async with self.sm.begin() as db:
                 await store.release_delivery(db, ask.id, owner=self.owner)

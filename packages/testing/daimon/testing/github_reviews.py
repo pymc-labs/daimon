@@ -67,6 +67,8 @@ class GitHub:
     archives_read: list[str] = field(default_factory=list[str])
     refuse_lines: bool = False
     refuse_commit: bool = False
+    refuse_posts: bool = False
+    """A documented permanent 403 on creating a review; synthetic test switch."""
     down: bool = False
     fail_posts: int = 0
     review_page_failure: int | None = None
@@ -162,6 +164,8 @@ class GitHub:
                 return httpx.Response(
                     403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}
                 )
+            if self.refuse_posts:
+                return httpx.Response(403, json={"message": "Forbidden"})
             if self.refuse_lines and body["comments"]:
                 return httpx.Response(422, json={"message": "Unprocessable Entity"})
             if self.refuse_commit and "commit_id" in body:

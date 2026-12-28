@@ -3665,3 +3665,17 @@ async def test_excluded_stop_ask_does_not_read_github(world: World) -> None:
     await world.drain(world.runner(Model([]), excluded_repos=("acme/model",)))
     assert (await world.row(ask_id)).state == "ignored"
     assert not world.github.token_bodies and not world.github.reactions
+
+
+async def test_permanent_post_refusal_ends_with_the_paid_result_kept(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.refuse_posts = True
+    model = Model([review_text()])
+    runner = world.runner(model)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "failed" and row.plain_result is not None
+    assert row.cost_usd == Decimal("1.20") and row.reserved_usd == 0
+    assert not world.github.reviews and len(model.orders) == 1
+    await world.drain(runner)
+    assert len(model.orders) == 1 and not world.github.reviews
