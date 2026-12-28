@@ -49,8 +49,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _REQUESTER_ID = "100000000000000001"
 _OTHER_USER_ID = "200000000000000002"
 
-# Matches the default guild_id of _admin_interaction /
-# _member_interaction -- every repo-kind gate test below
+# The default guild_id of _repo_admin_interaction /
+# _repo_member_interaction -- every repo-kind gate test below
 # must agree with this so it lands on the branch it names, not the
 # wrong-guild one.
 _GUILD_ID = 111
