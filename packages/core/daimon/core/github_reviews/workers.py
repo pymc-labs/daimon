@@ -67,6 +67,7 @@ RUN_ID_SAVE_GRACE_S: Final = 5.0
 """Maximum time to finish saving an accepted run id during shutdown."""
 
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
+type Confirmation = Literal["completed", "running", "cancelled", "failed", "unknown"]
 
 
 async def _nothing(*_: object) -> None: ...
@@ -98,6 +99,7 @@ class Answer:
     outcome: Outcome
     text: str
     cost: RunCost
+    confirmed: Confirmation = "completed"
 
 
 class Worker(Protocol):
@@ -202,7 +204,9 @@ class NeonWorker:
                 if create_may_have_started(error):
                     raise
                 raise _unpaid(error) from error
-            return await self._follow(transport, order, environment, str(made["id"]), started)
+            answer = await self._follow(transport, order, environment, str(made["id"]), started)
+            keep_environment = answer.confirmed == "unknown"
+            return answer
         except asyncio.CancelledError:
             keep_environment = create_started
             raise
@@ -327,6 +331,7 @@ class NeonWorker:
             raise NotStarted("the deployment has no Gemini key")
         assert isinstance(transport, EnvironmentTransport)
         unconfirmed = False
+        unknown = False
         missing = False
         initial: dict[str, JsonValue] | None
         try:
@@ -337,10 +342,18 @@ class NeonWorker:
                     initial = {"status": "failed"}
                     missing = True
                 elif error.retryable:
-                    initial = None
+                    unknown = True
+                    return Answer(
+                        "failed",
+                        "",
+                        RunCost(
+                            step=order.step, provider="", model="", native_id="", outcome="failed"
+                        ),
+                        "unknown",
+                    )
                 else:
                     raise
-            return await self._follow(
+            answer = await self._follow(
                 transport,
                 order,
                 environment,
@@ -349,12 +362,14 @@ class NeonWorker:
                 initial=initial,
                 missing=missing,
             )
+            unknown = answer.confirmed == "unknown"
+            return answer
         except CancellationUnconfirmed:
             unconfirmed = True
             raise
         finally:
             task = asyncio.current_task()
-            if not unconfirmed and (task is None or not task.cancelling()):
+            if not unconfirmed and not unknown and (task is None or not task.cancelling()):
                 await self._delete(transport, environment)
 
     async def clear(self, environment: str, run_id: str | None) -> bool:
@@ -512,10 +527,10 @@ class NeonWorker:
                         run_id=run_id,
                         causes=backend_refusal_causes(error),
                     )
-                    run = {"status": "in_progress"}
+                    run = {"status": "unknown"}
                 except TimeoutError:
                     log.warning("github_reviews.poll_timed_out", run_id=run_id)
-                    run = {"status": "in_progress"}
+                    run = {"status": "unknown"}
                 finally:
                     reading = None
                 if run.get("status") not in _GOING:
@@ -547,6 +562,13 @@ class NeonWorker:
             await asyncio.gather(watcher, return_exceptions=True)
         if not run.get("usage"):
             run = {**run, "usage": dict(live)}
+        if run.get("status") == "unknown":
+            return Answer(
+                "failed",
+                "",
+                RunCost(step=order.step, provider="", model="", native_id="", outcome="failed"),
+                "unknown",
+            )
         usage = cast(Mapping[str, JsonValue], run["usage"])
         fresh, cached, output = _tokens(usage)
         status = run.get("status")
@@ -557,7 +579,11 @@ class NeonWorker:
             if status in ("incomplete", "budget_exceeded")
             else "failed"
         )
-        outcome = why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
+        outcome = (
+            "done"
+            if status == "completed" and why == "timed_out"
+            else why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
+        )
         cost = RunCost(
             step=order.step,
             provider=INLINE_REUSE.provider,
@@ -572,7 +598,18 @@ class NeonWorker:
             cost_estimated=not _spent(usage),
             seconds=round(time.monotonic() - started, 1),
         )
-        return Answer(outcome, _last_text(run), cost)
+        confirmed: Confirmation = (
+            "completed"
+            if status == "completed"
+            else "cancelled"
+            if status == "cancelled"
+            else "failed"
+            if status in OUTCOMES
+            else "running"
+            if status in _GOING
+            else "unknown"
+        )
+        return Answer(outcome, _last_text(run), cost, confirmed)
 
     async def _cancel(self, transport: Transport, run_id: str) -> dict[str, JsonValue]:
         """Cancel, and try again while Google still counts the closed stream as attached."""

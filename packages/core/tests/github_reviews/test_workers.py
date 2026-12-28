@@ -269,8 +269,25 @@ async def test_a_retryable_first_resume_read_keeps_the_live_run(
         run("completed", usage=USAGE, steps=SAID),
     ]
     answer = await NeonWorker(google, poll_s=0.01).resume(await order(sm), "environment-1", "run-1")
-    assert (answer.outcome, answer.cost.native_id) == ("done", "run-1")
+    assert answer.confirmed == "unknown"
     assert not google.cancelled and not google.requests
+    assert not google.deleted_environments
+
+
+async def test_a_retryable_followup_read_reports_unknown_without_cleanup(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.reads["run-1"] = [
+        run("in_progress"),
+        ProviderError("overloaded", retryable=True),
+        run("completed", usage=USAGE, steps=SAID),
+    ]
+    answer = await NeonWorker(google, poll_s=0.01).resume(
+        await order(committing_sessionmaker), "environment-1", "run-1"
+    )
+    assert answer.confirmed == "unknown"
+    assert not google.cancelled and not google.deleted_environments
 
 
 async def test_a_gone_provider_run_is_estimated_without_starting_another(
