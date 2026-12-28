@@ -327,6 +327,8 @@ LUNA = ("openrouter/openai/gpt-6-luna", "OpenAI: GPT-6 Luna")
         ("deepseek-v4.1-flash-1214", FLASH),
         (FREE[0], FREE),
         ("deepseek flash free", FREE),
+        ("deepseek v4-1 1214 free", FREE),
+        ("deepseek 4 flash free", FREE),
         ("DeepSeek V4.1", PLAIN),
         (LUNA[1], LUNA),
     ],
@@ -336,7 +338,7 @@ def test_a_self_hosted_model_is_found_by_its_id_its_name_or_its_words(said, mean
     assert catalog_model(said, offer=offer) == ModelRef(provider="selfhosted", id=meant[0])
 
 
-@pytest.mark.parametrize("said", ["deepseek v4.4", "deepseek v1.4 flash"])
+@pytest.mark.parametrize("said", ["deepseek v4.4", "deepseek v1.4 flash", "deepseek 1 flash"])
 def test_a_version_that_is_not_offered_is_not_another_one(said) -> None:
     with pytest.raises(AgentBackendRefused):
         catalog_model(said, offer=_gateway(FLASH))

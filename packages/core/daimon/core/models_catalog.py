@@ -270,6 +270,18 @@ def option_value(value: str) -> str:
 _NAMED_AT_MOST: Final = 8
 
 
+def _has_versions(listed: str, said: str) -> bool:
+    """Whether each version in `said` is one in `listed`, or the start of one: "3" and "3.5"
+    are Aion 3.5, "5" and "3.3" are not. Ids write "3.5-70b" and "3-5" too."""
+
+    def versions(text: str, separators: str) -> list[list[str]]:
+        found = re.findall(rf"\d+(?:[{separators}]\d+)*", text)
+        return [re.findall(r"\d+", version) for version in found]
+
+    known = versions(listed, ".") + versions(listed, ".-")
+    return all(any(v[: len(s)] == s for v in known) for s in versions(said, ".-"))
+
+
 def named_selfhosted_model(value: str, *, offer: ModelOffer | None) -> ModelRef | None:
     """The self-hosted model `value` names: its id or its name, or the only one with all its
     words and its version ("3.3" is not 3.5). None for no such model; raises `AmbiguousModel`
@@ -290,12 +302,11 @@ def named_selfhosted_model(value: str, *, offer: ModelOffer | None) -> ModelRef 
         for m in models
         if key in (name_key(m.name.rpartition(": ")[2]), name_key(m.id.rpartition("/")[2]))
     ]
-    versions = re.findall(r"\d+(?: \d+)*", key)
-    keys = [(m, name_key(f"{m.name} {m.id}")) for m in models]
     fits = exact or [
         m
-        for m, listed in keys
-        if words <= set(listed.split()) and all(f" {v} " in f" {listed} " for v in versions)
+        for m in models
+        if words <= set(name_key(f"{m.name} {m.id}").split())
+        and _has_versions(f"{m.name} {m.id}", said)
     ]
     if len(fits) > 1:
         rest = len(fits) - _NAMED_AT_MOST
