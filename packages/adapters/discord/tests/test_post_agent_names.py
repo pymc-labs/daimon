@@ -18,11 +18,11 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-def _message(number: int, *, bot: bool = True) -> discord.Message:
+def _message(number: int, *, channel: int = 200, bot: bool = True) -> discord.Message:
     return cast(
         discord.Message,
         SimpleNamespace(
-            id=number, channel=SimpleNamespace(id=200), author=SimpleNamespace(bot=bot)
+            id=number, channel=SimpleNamespace(id=channel), author=SimpleNamespace(bot=bot)
         ),
     )
 
@@ -34,12 +34,16 @@ async def test_history_names_two_agents_in_one_batch_and_degrades_without_the_ca
     list_fails: bool,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
-    for number, agent_id in ((1, "agent-a"), (2, "agent-b")):
+    for number, channel, agent_id in (
+        (1, "200", "agent-a"),
+        (2, "200", "agent-b"),
+        (4, "100", "agent-a"),
+    ):
         await record_post(
             db_session,
             tenant_id=tenant.id,
             platform="discord",
-            channel_id="200",
+            channel_id=channel,
             message_id=str(number),
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
         )
@@ -70,10 +74,10 @@ async def test_history_names_two_agents_in_one_batch_and_degrades_without_the_ca
     try:
         async with build_fake_anthropic(router.dispatch) as anthropic:
             names = PostAgentNames(db_session_factory, anthropic, tenant.id)
-            messages = [_message(1), _message(2), _message(3)]
+            messages = [_message(1), _message(2), _message(3), _message(4, channel=100)]
             await names.prepare(messages)
             found = [await names(message) for message in messages]
     finally:
         event.remove(bind.sync_connection, "before_cursor_execute", count_reads)
-    assert reads == 1, "all posts in one channel need one database read"
-    assert found == ([None, None, None] if list_fails else ["Alpha", "Beta", None])
+    assert reads == 2, "the thread and parent each need one database read"
+    assert found == ([None] * 4 if list_fails else ["Alpha", "Beta", None, "Alpha"])

@@ -190,6 +190,8 @@ async def _reply_target_lines(
     bot_display_name: str,
     omit_oversized_image_urls: bool,
     post_agent: PostAgent | None = None,
+    resolved_targets: Mapping[int, discord.Message | discord.DeletedReferencedMessage | None]
+    | None = None,
 ) -> list[str]:
     """The ``<reply_targets>`` block for replies whose target the context does not show.
 
@@ -223,7 +225,11 @@ async def _reply_target_lines(
                         f'<message id={quoteattr(str(target_id))} shown="true"{origin_text}/>'
                     )
                 continue
-            target = await _resolve_reply_target(home, replying)
+            target = (
+                resolved_targets.get(replying.id)
+                if resolved_targets is not None
+                else await _resolve_reply_target(home, replying)
+            )
             if target is None:
                 if composite:
                     body.append(
@@ -491,8 +497,37 @@ async def _context_xml(
     single ``reply_to``: ``query_sources`` maps each request to its target, and
     ``<reply_targets>`` supplies the targets' content.
     """
+    resolved_targets: (
+        dict[int, discord.Message | discord.DeletedReferencedMessage | None] | None
+    ) = None
     if post_agent is not None and (prepare := getattr(post_agent, "prepare", None)) is not None:
-        await prepare(messages)
+        resolved_targets = {}
+        rendered_ids = {message.id for message in messages}
+        query_ids = {message.id for message in queries}
+        for replying in queries:
+            target_id = _reply_target_id(replying)
+            if target_id is None or target_id in rendered_ids or target_id in query_ids:
+                continue
+            try:
+                resolved_targets[replying.id] = await _resolve_reply_target(
+                    thread_or_channel, replying
+                )
+            except Exception:
+                log.warning(
+                    "reply_target.resolve_failed", message_id=str(replying.id), exc_info=True
+                )
+                resolved_targets[replying.id] = None
+        await prepare(
+            [
+                *messages,
+                *(
+                    target
+                    for target in resolved_targets.values()
+                    if target is not None
+                    and not isinstance(target, discord.DeletedReferencedMessage)
+                ),
+            ]
+        )
     tail = await _reply_target_lines(
         thread_or_channel,
         queries,
@@ -501,6 +536,7 @@ async def _context_xml(
         bot_display_name=bot_display_name,
         omit_oversized_image_urls=omit_oversized_image_urls,
         post_agent=post_agent,
+        resolved_targets=resolved_targets,
     )
     history = [
         _history_message(

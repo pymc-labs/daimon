@@ -153,6 +153,29 @@ async def test_bot_history_names_only_posts_with_an_agent_record(delta: bool) ->
     assert result.count(' agent="') == 1, "an unrecorded bot post gets no guessed agent"
 
 
+async def test_history_batches_thread_and_parent_reply_target_before_naming_posts() -> None:
+    history = _make_message(msg_id=1, content="first answer", is_bot=True)
+    parent = _make_message(msg_id=2, channel_id=800, content="earlier answer", is_bot=True)
+    trigger = _make_message(msg_id=3, content="continue", reply_to=parent)
+    thread = _make_thread([history, trigger])
+
+    class Names:
+        def __init__(self) -> None:
+            self.prepared: list[list[int]] = []
+
+        async def prepare(self, messages: list[discord.Message]) -> None:
+            self.prepared.append([message.id for message in messages])
+
+        async def __call__(self, message: discord.Message) -> str | None:
+            assert self.prepared, "all posts are fetched before history is rendered"
+            return "agent-a" if message.author.bot else None
+
+    names = Names()
+    result, _ = await build_context_xml(thread, trigger, post_agent=names)
+    assert names.prepared == [[1, 2]]
+    assert result.count(' agent="agent-a"') == 2
+
+
 def _make_text_channel(messages: list[discord.Message]) -> discord.TextChannel:
     """Build a mock discord.TextChannel with a history async iterator."""
     channel = MagicMock(spec=discord.TextChannel)
