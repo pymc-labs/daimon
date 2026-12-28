@@ -853,7 +853,7 @@ async def test_only_the_private_jobs_own_free_run_reads_a_room_limited_by_hand(
 
 
 @pytest.mark.asyncio
-async def test_a_shared_run_made_private_never_gains_attached_reads(
+async def test_a_shared_run_made_private_cannot_read_limited_rooms(
     monkeypatch: pytest.MonkeyPatch,
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],

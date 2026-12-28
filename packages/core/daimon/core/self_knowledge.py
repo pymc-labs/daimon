@@ -24,11 +24,11 @@ SELF_KNOWLEDGE_HINT: Final = (
     "search_daimon_docs, read_daimon_source and search_daimon_source. Read them before "
     "answering how Daimon works, how to set it up or why it behaves as it does."
 )
+"""The turn controls' note where `self_knowledge` is On: the tools sit behind `search_tools`."""
 PRIVATE_JOB_KNOWLEDGE_HINT: Final = (
     "This release's docs can be read with read_daimon_docs and search_daimon_docs. "
     "Read them before answering how Daimon works, how to set it up or why it behaves as it does."
 )
-"""The turn controls' note where `self_knowledge` is On: the tools sit behind `search_tools`."""
 
 
 def controls_hint(*, on: bool, held: bool, daimon_tools: bool, private: bool = False) -> str | None:
@@ -49,12 +49,12 @@ RUN_CONNECTIONS_HINT: Final = (
     "Some connections may work here: outside tools you can use. If the work needs one, run "
     "what_can_i_use with call_tool."
 )
+"""Where nobody asks (a routine, a helper) or people from outside read: only what needs no
+question, or was allowed for it before, can be used."""
 PRIVATE_JOB_CONNECTIONS_HINT: Final = (
     "Some connections may work here. If the work needs one, call what_can_i_use, "
     "then use_tool only for a listed read."
 )
-"""Where nobody asks (a routine, a helper) or people from outside read: only what needs no
-question, or was allowed for it before, can be used."""
 CONNECTIONS_OFF_HINT: Final = (
     "Connections are off here, so you have no company data and no other outside tools through "
     "them. If a request needs one, say so, and that an admin can turn Connections on."

@@ -15,6 +15,7 @@ import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.mcp_auth import ISOLATED_CLAIM, mint_chat_mcp_token
 from daimon.core.mcp_hold import (
     HOLD_CLAIM,
@@ -39,8 +40,11 @@ from daimon.core.session_seal import (
     format_seal_ids,
     parse_seal_claim,
 )
+from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.mcp_tokens import get_mcp_token
+from daimon.core.stores.routines import get_routine
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -524,3 +528,63 @@ async def test_refreshing_a_mounted_session_credential_keeps_its_seals(
     )
     assert parse_seal_claim(claims[SEAL_CLAIM]) == SEALS, "a refresh never drops the seals"
     assert posts[0]["metadata"][SEAL_METADATA_KEY] == format_seal_ids(SEALS)
+
+
+@pytest.mark.parametrize("started_private", [True, False, None], ids=["private", "shared", "older"])
+async def test_a_routine_start_kind_survives_vault_restore_outside_its_fire(
+    db_session_factory: async_sessionmaker[AsyncSession], started_private: bool | None
+) -> None:
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db, platform="discord")
+        account = await make_account(db, tenant=tenant)
+        routine = await new_routine(
+            db, tenant, created_by_user_id="42", destination_kind="dm", destination_id="42"
+        )
+        if started_private is True:
+            await set_routine_private(db, routine.id)
+        captured = await get_routine(db, routine.id, tenant_id=tenant.id)
+        assert captured is not None and captured.private is bool(started_private)
+    agent_id = uuid.uuid4()
+    async with routine_execution(
+        db_session_factory,
+        tenant.id,
+        routine.id,
+        lifetime_s=3600,
+        started_private=bool(started_private),
+    ):
+        grant = current_intake_execution.get()
+        assert grant is not None
+        async with db_session_factory() as db, db.begin():
+            payload = await chat_mcp_credential(
+                db,
+                account_id=account.id,
+                agent_id=agent_id,
+                jwt_secret=SECRET,
+                public_url=SESSION_URL,
+                now=NOW,
+                chat_session_id=SESSION,
+                routine_execution=grant,
+            )
+    metadata = dict(payload["metadata"])
+    if started_private is None:
+        metadata.pop("daimon_routine_started_private", None)
+    assert metadata.get("daimon_routine_started_private") == (
+        None if started_private is None else "private" if started_private else "shared"
+    )
+    posts: list[dict[str, Any]] = []
+    await refresh_mounted_mcp_vaults(
+        _client(_warm_session_handler("unused", metadata, posts)),
+        vault_ids=["vlt_w"],
+        account_id=account.id,
+        agent_id=agent_id,
+        jwt_secret=SECRET,
+        public_url=URL,
+        now=NOW + dt.timedelta(minutes=55),
+        session_factory=db_session_factory,
+        scope=Scope.legacy_host_authorized(call_site="test_mcp_vault_hold"),
+    )
+    assert len(posts) == 1
+    claims = pyjwt.decode(
+        posts[0]["auth"]["token"], SECRET, algorithms=["HS256"], options={"verify_exp": False}
+    )
+    assert claims.get("routine_started_private") is started_private

@@ -50,12 +50,34 @@ _ROUTINE_KEY, _RUN_KEY, _GRANT_KEY = (
     "daimon_workflow_run_id",
     "daimon_routine_execution",
 )
-EXECUTION_METADATA_KEYS = frozenset({_ROUTINE_KEY, _RUN_KEY, _GRANT_KEY})
+ROUTINE_START_KIND_METADATA_KEY = "daimon_routine_started_private"
+EXECUTION_METADATA_KEYS = frozenset(
+    {_ROUTINE_KEY, _RUN_KEY, _GRANT_KEY, ROUTINE_START_KIND_METADATA_KEY}
+)
 
 
-def execution_metadata(execution: tuple[UUID, UUID]) -> dict[str, str]:
+def execution_metadata(
+    execution: tuple[UUID, UUID], *, started_private: bool | None = None
+) -> dict[str, str]:
     holder = _RUN_KEY if isinstance(execution, WorkflowExecution) else _ROUTINE_KEY
-    return {holder: str(execution[0]), _GRANT_KEY: str(execution[1])}
+    metadata = {holder: str(execution[0]), _GRANT_KEY: str(execution[1])}
+    if not isinstance(execution, WorkflowExecution):
+        kind = routine_start_private(execution) if started_private is None else started_private
+        if kind is not None:
+            metadata[ROUTINE_START_KIND_METADATA_KEY] = "private" if kind else "shared"
+    return metadata
+
+
+def routine_start_kind_from_metadata(metadata: Mapping[str, str]) -> bool | None:
+    """The routine's recorded starting kind; absent on older vault credentials."""
+    kind = metadata.get(ROUTINE_START_KIND_METADATA_KEY)
+    if kind is None:
+        return None
+    if kind == "private":
+        return True
+    if kind == "shared":
+        return False
+    raise ValueError("invalid routine start kind metadata")
 
 
 def execution_from_metadata(metadata: Mapping[str, str]) -> tuple[UUID, UUID] | None:

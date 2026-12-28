@@ -725,11 +725,28 @@ async def test_a_private_run_cannot_widen_when_its_routine_changes_after_placeme
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
 
 
-@pytest.mark.parametrize("change", ["edited", "deleted"])
+@pytest.mark.parametrize("change", ["edited", "deleted", "kind"])
 async def test_a_changed_shared_run_gets_the_same_connection_answer_as_main(
     scene: Scene, change: str
 ) -> None:
-    routine = await _routine(scene, "u-ana")
+    routine = await _routine(scene, "u-ana", destination="dm" if change == "kind" else "channel")
+    if change == "kind":
+        await scene.allow()
+        async with scene.sessions.begin() as session:
+            await session.execute(
+                text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+            )
+            await store.create_connection(
+                session, tenant_id=scene.turns.tenant.id, key="library", name="Library",
+                sign_in="none", url="https://library.example.com/mcp", signed_server=None,
+                added_by=scene.turns.ana.id,
+            )  # fmt: skip
+        [door] = door_settings("records").mcp_identity.doors
+        entry = door.model_dump(mode="json")
+        entry["channel_scoped"] = False
+        entry["door"]["tools"] = [["list_issues", "read"]]
+        identity = McpIdentitySettings.model_validate({"servers": [entry]})
+        scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
     async with _routine_run(scene, routine) as run:
         async with scene.sessions.begin() as session:
             if change == "edited":
@@ -737,8 +754,13 @@ async def test_a_changed_shared_run_gets_the_same_connection_answer_as_main(
                     text("UPDATE routines SET trigger_message = 'Edited' WHERE id = :id"),
                     {"id": routine},
                 )
-            else:
+            elif change == "deleted":
                 await session.execute(text("DELETE FROM routines WHERE id = :id"), {"id": routine})
+            else:
+                await set_routine_private(session, routine)
+        if change == "kind":
+            found = await connection_use.look(scene.turns.runtime, run)
+            assert found.sources == [], "neither the attached nor the owner's room read is gained"
         assert await scene.call("what_can_i_use", identity=run) == rule.TRY_AGAIN
         assert await scene.call("find_tools", {"query": "tracker"}, identity=run) == (
             "No tool matches. Try other words.\n\n" + rule.TRY_AGAIN
