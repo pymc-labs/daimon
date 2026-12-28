@@ -176,7 +176,12 @@ async def test_a_routine_s_fire_keeps_the_owner_and_room_it_began_with(
     runtime = cast(Any, SimpleNamespace(session_factory=db_session_factory, settings=None))
 
     async with routine_execution(
-        db_session_factory, tenant.id, routine.id, lifetime_s=60, revision=revision_of(began)
+        db_session_factory,
+        tenant.id,
+        routine.id,
+        lifetime_s=60,
+        started_private=False,
+        revision=revision_of(began),
     ):
         grant = current_intake_execution.get()
         assert grant is not None

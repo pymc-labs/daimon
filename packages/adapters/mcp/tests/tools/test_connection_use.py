@@ -725,6 +725,32 @@ async def test_a_private_run_cannot_widen_when_its_routine_changes_after_placeme
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
 
 
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+async def test_a_changed_shared_run_gets_the_same_connection_answer_as_main(
+    scene: Scene, change: str
+) -> None:
+    routine = await _routine(scene, "u-ana")
+    async with _routine_run(scene, routine) as run:
+        async with scene.sessions.begin() as session:
+            if change == "edited":
+                await session.execute(
+                    text("UPDATE routines SET trigger_message = 'Edited' WHERE id = :id"),
+                    {"id": routine},
+                )
+            else:
+                await session.execute(text("DELETE FROM routines WHERE id = :id"), {"id": routine})
+        assert await scene.call("what_can_i_use", identity=run) == rule.TRY_AGAIN
+        assert await scene.call("find_tools", {"query": "tracker"}, identity=run) == (
+            "No tool matches. Try other words.\n\n" + rule.TRY_AGAIN
+        )
+        with pytest.raises(ToolError) as refused:
+            await scene.call("use_tool", READ, identity=run)
+        assert str(refused.value) == rule.TRY_AGAIN
+        assert scene.server.called == []
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+
+
 async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:
     """Tracker is shared with Ben, whose one yes for it lets his routine use it."""
     turns = scene.turns

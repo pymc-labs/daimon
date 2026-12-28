@@ -2461,7 +2461,7 @@ async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypat
 
     async def execute():
         async with lead_intake.routine_execution(
-            unavailable, fleet.tenant_id, fleet.routine.id, lifetime_s=60
+            unavailable, fleet.tenant_id, fleet.routine.id, lifetime_s=60, started_private=False
         ):
             assert case == "cleanup"
 
@@ -2849,7 +2849,9 @@ async def test_shutdown_retires_only_the_interrupted_execution(fleet):
     await fleet.parked(fleet.world.reached_send.event, "bound turn")
     execution = await live_execution(fleet)
     sm = sessions(fleet)
-    async with routine_execution(sm, fleet.tenant_id, fleet.routine.id, lifetime_s=60):
+    async with routine_execution(
+        sm, fleet.tenant_id, fleet.routine.id, lifetime_s=60, started_private=False
+    ):
         peer = current_intake_execution.get()
         assert peer is not None and peer[1] != execution[0]
         await fleet.interrupt("cancel")

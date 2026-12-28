@@ -92,7 +92,11 @@ async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Aski
     asking = await live_asker(runtime, auth)
     if asking is None:
         raise ToolError(NOT_AN_AGENT)
-    if auth.routine_id is not None and not asking.turn.place.known:
+    if (
+        auth.routine_id is not None
+        and auth.routine_started_private is not False
+        and not asking.turn.place.known
+    ):
         raise ToolError(RUN_UNAVAILABLE)
     return runtime.connections, asking
 

@@ -2629,3 +2629,32 @@ async def test_only_a_private_jobs_report_is_sent_without_link_previews(
     await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
     [message] = sent
     assert message.get("suppress_embeds", "as before") == (True if private else "as before")
+
+
+async def test_a_private_flip_without_revision_stops_delivery(harness: Harness) -> None:
+    row = await _private_row(harness)
+    harness.upstream.scripts = [answer("private result")]
+    await harness.fire(row)
+    pending = await harness.reload(row)
+    assert pending is not None and pending.delivery_payload
+    sent: list[dict[str, Any]] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        async with harness.factory.begin() as session:
+            await session.execute(
+                text("UPDATE routines SET private = false WHERE id = :id"), {"id": row.id}
+            )
+        changed = await harness.reload(row)
+        assert changed is not None and changed.updated_at == pending.updated_at
+
+        class _Dm:
+            async def send(self, **message: Any) -> None:
+                sent.append(message)
+
+        return _Dm()
+
+    async def no_channel(_channel: int) -> object:
+        raise AssertionError("a private routine never posts to a channel")
+
+    await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
+    assert not sent

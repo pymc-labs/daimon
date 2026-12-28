@@ -1115,14 +1115,19 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
 
 def test_every_production_routine_grant_binds_its_starting_kind() -> None:
     """Both credential minters read the fire context; every production binder must set it."""
-    root = Path(__file__).resolve().parents[1] / "daimon" / "core"
+    root = Path(__file__).resolve().parents[2]
     found: list[str] = []
-    for path in root.rglob("*.py"):
+    for path in root.glob("*/daimon/**/*.py"):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            if not isinstance(node, ast.Call):
                 continue
-            if node.func.id not in {"bind_routine_execution", "routine_execution"}:
+            name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            )
+            if name not in {"bind_routine_execution", "routine_execution"}:
                 continue
             found.append(f"{path.relative_to(root)}:{node.lineno}")
             assert any(k.arg == "started_private" for k in node.keywords), found[-1]

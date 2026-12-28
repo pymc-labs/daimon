@@ -1134,8 +1134,8 @@ async def bind_routine_execution(
     execution_id: UUID,
     *,
     lifetime_s: float,
+    started_private: bool,
     revision: RevisionReader | None = None,
-    started_private: bool | None = None,
 ) -> AsyncIterator[None]:
     """Issue a known grant and bind it to the turn. Its caller owns retirement. `revision`
     reads the routine's revision in the transaction that writes the grant: one connection, and
@@ -1180,8 +1180,8 @@ async def routine_execution(
     routine_id: UUID,
     *,
     lifetime_s: float,
+    started_private: bool,
     revision: RevisionReader | None = None,
-    started_private: bool | None = None,
 ) -> AsyncIterator[None]:
     """A standalone routine grant. Dispatched fires retire it with their outcome."""
     identity = uuid4()
