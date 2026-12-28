@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -306,8 +308,14 @@ class TestBuildContextXml:
         that exact keyword shape directly, because test_orchestration.py mocks the
         builders wholesale and cannot see a missed keyword at that call site.
         """
+        alpha = _make_message(msg_id=1, content="Alpha said this", is_bot=True)
+        beta = _make_message(msg_id=2, content="Beta said this", is_bot=True)
+        unknown = _make_message(msg_id=3, content="unrecorded", is_bot=True)
         trigger = _make_message(msg_id=10, content="recover this thread")
-        thread = _make_thread([trigger])
+        thread = _make_thread([alpha, beta, unknown, trigger])
+
+        async def post_agent(message: discord.Message) -> str | None:
+            return {1: "Alpha", 2: "Beta"}.get(message.id)
 
         result, _ = await build_context_xml(
             thread,
@@ -317,12 +325,36 @@ class TestBuildContextXml:
             bot_display_name="daimon",
             omit_oversized_image_urls=True,
             is_admin=True,
+            post_agent=post_agent,
         )
 
         assert 'is_admin="true"' in result, (
             "the dead-session recovery reseed path must carry is_admin exactly as the "
             "ordinary turn it replaces does"
         )
+        assert 'agent="Alpha"' in result and 'agent="Beta"' in result
+        assert 'agent="unrecorded"' not in result
+        source = Path(__file__).resolve().parents[1] / "daimon/adapters/discord/bot.py"
+        tree = ast.parse(source.read_text())
+        reseed = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_reseed_user_message"
+        )
+        calls = [
+            node
+            for node in ast.walk(reseed)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "build_context_xml"
+        ]
+        assert len(calls) == 1
+        assert any(
+            keyword.arg == "post_agent"
+            and isinstance(keyword.value, ast.Name)
+            and keyword.value.id == "post_agent"
+            for keyword in calls[0].keywords
+        ), "dead-session recovery must name recorded bot authors"
 
     @pytest.mark.asyncio
     async def test_build_context_xml_channel_id_is_parent_channel_id(self) -> None:

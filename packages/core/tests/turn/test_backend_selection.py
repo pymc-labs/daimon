@@ -32,6 +32,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_config,
 )
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_router import build_turn_router
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ResourceRef, Revision, ThreadRef
@@ -222,7 +223,7 @@ async def selector_host(
             await prepare_openai(
                 ProviderPreparationRequest(
                     deps,
-                    admission(),
+                    replace(admission(), agent=ma_agent(id="ag_parity_test", name="test-agent")),
                     SCOPE,
                     TENANT,
                     "slack",

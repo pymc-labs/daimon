@@ -284,11 +284,11 @@ async def test_effort_only_keeps_the_pickers_agent_and_old_rows_change_no_answer
             )
             assert applied.model_override == "claude-haiku-5-5"
 
-    # Filling only the attribution column changes no responder or model.
+    # An attribution-only write cannot claim a model choice made before ownership existed.
     async with db_session_factory.begin() as session:
         await set_thread_model(session, **old, agent_id=second)
     async with db_session_factory() as session:
-        assert await get_thread_model_agent(session, **old) == second
+        assert await get_thread_model_agent(session, **old) is None
         assert await get_thread_model(session, **old) == "claude-haiku-5-5"
         after = await apply_thread_model(
             session,
