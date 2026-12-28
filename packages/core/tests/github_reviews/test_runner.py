@@ -3556,6 +3556,30 @@ async def test_shutdown_at_plain_result_commit_keeps_the_paid_answer(world: Worl
     assert row.delivery_payload is None and not world.github.reviews
 
 
+async def test_erased_lost_preparation_keeps_its_charge_marker(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.mark_create_sent(db, ask_id, owner=owner, needs_environment=False)
+    world.now += store.LEASE + timedelta(seconds=1)
+    async with world.sm.begin() as db:
+        await store.take_lost(db, now=world.now)
+        await store.forget_person(db, github_user_id=5)
+    row = await world.row(ask_id)
+    assert row.note == "the process running it went away"
+    assert row.run_context == {"create_sent": True}
+
+
 async def test_saved_result_recovers_when_new_run_slots_are_full(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([]), max_running=1)

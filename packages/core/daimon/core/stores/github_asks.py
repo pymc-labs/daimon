@@ -899,7 +899,10 @@ async def forget_person(session: AsyncSession, *, github_user_id: int) -> None:
             delivery_result_state=None,
             delivery_expires_at=None,
             findings=None,
-            note=None,
+            note=case(
+                (GithubAsk.note == "the process running it went away", GithubAsk.note),
+                else_=None,
+            ),
         )
     )
 
