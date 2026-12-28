@@ -3235,7 +3235,7 @@ class McpIdentitySettings(BaseModel):
             "Set connection to true on a signed server to make it a connection in each of its "
             "workspaces, which it must then name: admins check its tools and share it, and each "
             "call is signed for the person who asks. Set answers_per_person to false as well if "
-            "it answers everyone alike. "
+            "it answers everyone alike: earlier records and rules then show its tools' names. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."

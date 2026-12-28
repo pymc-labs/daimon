@@ -18,6 +18,7 @@ from sqlalchemy import (
     and_,
     case,
     delete,
+    false,
     func,
     literal,
     literal_column,
@@ -282,20 +283,21 @@ async def list_recent(
 
 
 async def list_tool_names(
-    session: AsyncSession, *, tenant_id: uuid.UUID, limit: int = 200
-) -> list[tuple[str, str | None]]:
-    """The distinct tools the workspace's events name, alphabetically, each with the connection it
-    was used on (`connection:<id>`), if any."""
-    scope = SecurityAuditEvent.scope
-    connection = case((scope.startswith("connection:"), scope))
+    session: AsyncSession, *, tenant_id: uuid.UUID, scoped: str, limit: int = 200
+) -> list[tuple[str, bool, str | None]]:
+    """The distinct tools the workspace's events name, alphabetically, each with whether it was
+    for the operation `scoped`, and then the event's scope."""
+    event = SecurityAuditEvent
+    of = func.coalesce(event.operation == scoped, false())
+    scope = case((of, event.scope))
     rows = await session.execute(
-        select(SecurityAuditEvent.tool_name, connection)
-        .where(SecurityAuditEvent.tenant_id == tenant_id)
+        select(event.tool_name, of, scope)
+        .where(event.tenant_id == tenant_id)
         .distinct()
-        .order_by(SecurityAuditEvent.tool_name, connection)
+        .order_by(event.tool_name, of, scope)
         .limit(limit)
     )
-    return [(name, found) for name, found in rows]
+    return [(name, is_scoped, found) for name, is_scoped, found in rows]
 
 
 async def count_tidy_events(

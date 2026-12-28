@@ -538,8 +538,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         elif not actor.admin:
             raise _refusal(ADMIN_ONLY)
         found = await calls.recent(
-            deps(),
+            runtime.sessionmaker,
             actor.person,
+            deps=runtime.call_deps,
             connection=conn,
             account_id=person,
             limit=_CALLS_SHOWN,

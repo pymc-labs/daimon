@@ -14,6 +14,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import connection_messages as messages_tool
 from daimon.adapters.mcp.tools import connections as tool
+from daimon.adapters.mcp.tools import workflows as workflow_tools
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
@@ -404,6 +405,47 @@ async def test_an_admin_is_told_of_no_tool_a_server_lists_for_another_person(sce
     assert "read_pay" not in repr((shown, used)) and "u-ben" not in repr(shown)
 
 
+async def test_in_a_room_an_agent_tells_only_what_a_server_lists_there(scene: Scene) -> None:
+    """Ben's agent reads his tools to him in private; others read what it says in a room."""
+    server = PeopleServer(
+        [listed_tool("find_page", reads=True), listed_tool("read_pay", reads=True)],
+        only={"read_pay": "u-ben"}, private={"read_pay"},
+    )  # fmt: skip
+    records = await share_people_server(
+        scene.runtime.session_factory, make_settings(), tenant_id=scene.tenant_id, server=server
+    )
+    scene.set_up(connections=records.deps, settings=records.deps.settings)
+    turns, runtime = scene.turns, scene.runtime
+    await turns.feature("workflows", "on")
+    spec = {
+        "schema": "daimon.workflow/v1", "name": "Pay", "start": "a",
+        "defaults": {"agent": "analyst"},
+        "nodes": {
+            "a": {"kind": "action", "tool": "records/read_pay", "next": "f"},
+            "f": {"kind": "finish"},
+        },
+    }  # fmt: skip
+    ben = turns.auth(turns.ben.id, platform_user_id="u-ben")
+    own = replace(ben, chat_agent_id=None, chat_session_id=None)
+    made = await workflow_tools._create_workflow_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, own, name="Pay", template=None, spec=spec
+    )
+
+    async def told(grant: str, *, dm: bool) -> tuple[bool, list[str]]:
+        """Whether it shows him the tool, and what a check of his workflow finds wrong."""
+        await turns.turn(turns.ben, dm=dm, chat_session_id=grant)
+        turn = replace(ben, chat_session_id=grant)
+        shown = await tool.show_connection_impl(runtime, turn, "records")
+        assert "find_page" in repr(shown), shown
+        checked = await workflow_tools._validate_workflow_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, turn, uuid.UUID(made["id"]), spec
+        )
+        return "read_pay" in repr(shown), [e["code"] for e in checked["errors"]]
+
+    assert await told("g-dm", dm=True) == (True, [])
+    assert await told("g-room", dm=False) == (False, ["unknown_tool"])
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack"])
 async def test_the_list_says_where_to_connect(scene: Scene, platform: str) -> None:
     member = replace(scene.member, platform=platform)
@@ -494,6 +536,7 @@ async def test_the_record_names_the_agent_beside_the_person(
                 platform_user_id=user,
                 tool_name=f"docs/{name}",
                 operation=calls.OPERATION,
+                scope="connection:removed-since",
                 outcome="allowed",
                 reason="ran",
             )

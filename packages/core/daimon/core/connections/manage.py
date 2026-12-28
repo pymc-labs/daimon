@@ -48,7 +48,7 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
-from daimon.core.connections.review import INSTRUCTIONS, Listed, tool_notes
+from daimon.core.connections.review import INSTRUCTIONS, Listed, kept_notes
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
@@ -485,7 +485,7 @@ async def set_tools(
         if (refusal := await tools_refusal(session, deps.identity, conn, levels)) is not None:
             return refusal
         if lists_per_person(conn):
-            found = [note for note in tool_notes(listed) if note.name in levels]
+            found = [note for note in kept_notes(conn, listed) if note.name in levels]
             if levels.keys() - {note.name for note in found}:
                 return Refused(_NOT_LISTED)
             await store.note_tools(

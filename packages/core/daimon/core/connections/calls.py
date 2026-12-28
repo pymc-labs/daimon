@@ -70,11 +70,14 @@ from daimon.core.connections.upstream import (
 from daimon.core.connector_relay import ToolsCache, token_fingerprint
 from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_identity import RELAY_PATH
 from daimon.core.mcp_rpc import McpStatusError
+from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError
 from daimon.core.private_job import attached_reads, private_use
 from daimon.core.stores import connection_run_asks
 from daimon.core.stores import connections as store
+from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
 from pydantic import JsonValue
@@ -333,38 +336,63 @@ _NO_TOOL: Final = frozenset({"read_skill", "read_knowledge"})
 
 @dataclass(frozen=True, slots=True)
 class ToolNames:
-    """How a reader is shown the tools that records name. `seen` holds, for each connection that
-    lists tools per person, the names this reader may read, by its scope and by its key."""
+    """How a reader is shown the tools that records and rules name. `seen` holds, for each
+    connection that lists tools per person, the names this reader may read, by its scope, its
+    address and each name it has or had. `alike` are the keys of the other connections."""
 
     seen: Mapping[str, Collection[str]]
+    alike: Collection[str]
 
-    def shown(self, name: str, scope: str | None) -> str:
-        """A record's `connection/tool`, with `UNNAMED` for a tool the reader is not shown."""
+    def used(self, name: str, scope: str | None) -> str:
+        """A recorded use's `connection/tool`, with `UNNAMED` for a tool the reader is not shown.
+        A use that reached no connection has the name its caller typed, however spelled: its tool
+        is named only where that is the key of a connection that lists the same for everyone."""
         key, _, tool = name.partition("/")
-        seen = self.seen.get(key if scope is None else scope)
-        named = seen is None or tool in seen or tool in _NO_TOOL
-        return name if named else f"{key}/{UNNAMED}"
+        named = key in self.alike if scope is None else self._reads(tool, scope)
+        return name if named or tool in _NO_TOOL else f"{key}/{UNNAMED}"
+
+    def ruled(self, name: str, address: str = "") -> str:
+        """The same for a tool rule's `server/tool`, about the server at `address`; `*` is every
+        tool."""
+        key, _, tool = name.partition("/")
+        return name if tool == "*" or self._reads(tool, key, _at(address)) else f"{key}/{UNNAMED}"
+
+    def _reads(self, tool: str, *places: str) -> bool:
+        return all(tool in self.seen[place] for place in places if place in self.seen)
+
+
+def _at(address: str) -> str:
+    """An address as `ToolNames` compares it: of one Daimon relays a signed server at, the path."""
+    return "".join(canonical_mcp_url(address).rpartition(f"{RELAY_PATH}/")[1:])
 
 
 async def tool_names(
-    conns: Sequence[ConnectionRow], *, reader: tuple[CallDeps, Caller] | None = None
+    conns: Sequence[ConnectionRow],
+    *,
+    moves: Sequence[MoveRow] = (),
+    reader: tuple[CallDeps, Caller] | None = None,
 ) -> ToolNames:
     """`ToolNames` for a `reader`, who reads the names their own listing has, or for a record that
-    is read without one, which then names none of them."""
+    is read without one, which then names none of them. `moves` give the names agents had for a
+    connection, which a rule may still use."""
     theirs = [conn for conn in conns if lists_per_person(conn)]
     listed: Sequence[Sequence[review.Listed]] = [()] * len(theirs)
     if reader is not None:
         listed = await asyncio.gather(*(own_listing(*reader, conn) for conn in theirs))
     seen: dict[str, Collection[str]] = {}
     for conn, tools in zip(theirs, listed, strict=True):
-        seen[_scope(conn.id)] = seen[conn.key] = {note.name for note in review.tool_notes(tools)}
-    return ToolNames(seen)
+        words = {m.name for m in moves if conn.id in (m.connection_id, m.own_connection_id)}
+        names = {note.name for note in review.tool_notes(tools)}
+        at = (_at(conn.url), f"{RELAY_PATH}/{conn.signed_server}")
+        seen |= dict.fromkeys((_scope(conn.id), *at, conn.key, *words), names)
+    return ToolNames(seen, {conn.key for conn in conns if not lists_per_person(conn)})
 
 
 async def recent(
-    deps: CallDeps,
+    sessions: Sessions,
     reader: Caller,
     *,
+    deps: CallDeps | None,
     connection: ConnectionRow | None = None,
     account_id: uuid.UUID | None = None,
     limit: int = 100,
@@ -372,9 +400,9 @@ async def recent(
     """The latest recorded uses in a workspace, newest first, of one connection, by whatever name
     it was used, and one person where given. A use that reached none counts by its key,
     only since the connection was added, as one removed before may have had the key. A tool is
-    named as the `reader` may read it (`tool_names`)."""
+    named as the `reader` may read it (`tool_names`), which only `deps` can ask."""
     tenant_id = reader.tenant_id if isinstance(reader, Person) else reader.turn.place.tenant_id
-    async with deps.upstream.sessions() as session:
+    async with sessions() as session:
         conns = (
             await store.list_connections(session, tenant_id=tenant_id)
             if connection is None
@@ -389,10 +417,10 @@ async def recent(
             since=None if connection is None else connection.created_at,
             account_id=account_id,
         )
-    names = await tool_names(conns, reader=(deps, reader))
+    names = await tool_names(conns, reader=None if deps is None else (deps, reader))
     found: list[Call] = []
     for row in rows:
-        key, _, tool = names.shown(row.tool_name, row.scope).partition("/")
+        key, _, tool = names.used(row.tool_name, row.scope).partition("/")
         ran = row.outcome == "allowed"
         why = None if ran else _WHY.get(row.reason, "It did not run")
         found.append(
@@ -673,25 +701,28 @@ async def _tool_rows(
 
 
 async def own_listing(
-    deps: CallDeps, caller: Caller, conn: ConnectionRow
+    deps: CallDeps, caller: Caller, of: Reach | ConnectionRow, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
     """What a server that lists tools per person (`lists_per_person`) lists for the caller here
     and now, its instructions too. Nothing where they may not have it asked or it does not answer:
     then nobody can say which tools are theirs. Nothing for any other server either, whose tools
-    are the same for everyone and stored. Nothing is recorded."""
-    if not lists_per_person(conn):
+    are the same for everyone and stored. `of` is how the caller reaches it, else it is looked up;
+    `patient` is `_listed`'s. Nothing is recorded."""
+    if not lists_per_person(of.connection if isinstance(of, Reach) else of):
         return ()
     try:
-        return await _listed(deps, caller, let_in(await _reach(deps, caller, conn.key)))
+        reach = of if isinstance(of, Reach) else await _reach(deps, caller, of.key)
+        return await _listed(deps, caller, let_in(reach), patient=patient)
     except Stop:
         return ()
 
 
 async def own_tools(
-    deps: CallDeps, caller: Caller, conn: ConnectionRow
+    deps: CallDeps, caller: Caller, of: Reach | ConnectionRow, *, patient: bool = False
 ) -> list[store.ConnectionToolRow]:
     """`own_listing` as tools with their levels, those an admin turned off included."""
-    return await _tool_rows(deps, conn, await own_listing(deps, caller, conn))
+    conn = of.connection if isinstance(of, Reach) else of
+    return await _tool_rows(deps, conn, await own_listing(deps, caller, of, patient=patient))
 
 
 async def list_tools(

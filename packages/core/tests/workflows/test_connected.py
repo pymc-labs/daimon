@@ -494,23 +494,23 @@ async def _of_people(
 
 
 @pytest.mark.parametrize(
-    ("caller", "publisher", "down", "codes"),
+    ("caller", "publisher", "only", "down", "codes"),
     [
-        ("owner", "owner", False, []),
-        ("other", "other", False, ["unknown_tool"]),
-        ("other", "other", True, []),
-        ("other", "owner", False, []),
+        ("owner", "owner", "u1", False, []),
+        ("other", "other", "u1", False, ["unknown_tool"]),
+        ("other", "other", "u1", True, []),
+        ("other", "owner", "u2", False, []),
     ],
     ids=["listed for them", "not listed for them", "no answer", "published by somebody else"],
 )
 async def test_publishing_tells_nobody_what_a_server_lists_for_another(
-    db_session: AsyncSession, caller: str, publisher: str, down: bool, codes: list[str]
+    db_session: AsyncSession, caller: str, publisher: str, only: str, down: bool, codes: list[str]
 ) -> None:
     """Where the caller may not read it, the step says so when it runs."""
     nodes = _action("records/search", {"q": "x"})
     nodes["a"]["next"] = "f"
     flow_nodes = nodes | {"f": {"kind": "finish"}}
-    world, records, _, other = await _of_people(db_session, flow_nodes, search="u1")
+    world, records, _, other = await _of_people(db_session, flow_nodes, search=only)
     who = {"owner": world.owner, "other": other}
     assert isinstance(records.server, PeopleServer)
     records.server.down = down
@@ -550,3 +550,20 @@ async def test_a_step_runs_what_the_server_lists_for_its_person_and_signs_its_wo
     assert said.allow is runs_, said
     assert isinstance(records.server, PeopleServer)
     assert records.server.workflows == {str(world.workflow_id)}, "no call passes for a private chat"
+
+
+async def test_a_step_runs_once_the_server_that_failed_a_listing_is_back(
+    db_session: AsyncSession,
+) -> None:
+    """Its first call failed on the listing, and the next does not find that remembered."""
+    world, records, tools, _ = await _of_people(db_session, _step(tools=["records/search"]))
+    assert isinstance(records.server, PeopleServer)
+    use = _use("search", q="x")
+    use = use.model_copy(update={"input": use.input | {"connection": "records"}})
+
+    records.server.down = True
+    (refused,), _ = await _decide(world, tools, use)
+    records.server.down = False
+    (said,), _ = await _decide(world, tools, use)
+
+    assert not refused.allow and said.allow, (refused, said)

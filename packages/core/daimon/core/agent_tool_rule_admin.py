@@ -8,16 +8,20 @@ or cleared; they count either way.
 
 from __future__ import annotations
 
+import asyncio
+
 from daimon.core.agent_admin import require_admin
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
-from daimon.core.connections.calls import CallDeps, own_tools
+from daimon.core.connections.calls import CallDeps, own_tools, tool_names
 from daimon.core.connections.model import lists_per_person
 from daimon.core.connections.people import person_of
 from daimon.core.connections.review import INSTRUCTIONS
+from daimon.core.connections.rule_names import as_shown, key_of
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as connection_store
 from pydantic import BaseModel, ConfigDict
 
@@ -50,9 +54,10 @@ def _doc(row: store.AgentToolRule, *, active: bool) -> AgentRule:
 
 
 async def list_agent_rules(
-    deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: str, enabled: bool
+    deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: str, enabled: bool, calls: CallDeps
 ) -> list[AgentRule]:
-    """The agent's rules that hold in every channel; `active` is whether each one counts."""
+    """The agent's rules that hold in every channel; `active` is whether each one counts. Each is
+    named as `actor` may read it (`tool_names`)."""
     require_admin(actor, "Tool rules")
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     async with deps.session_factory() as session:
@@ -60,11 +65,16 @@ async def list_agent_rules(
             session, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
         )
         urls = await connection_urls(session, tenant_id=actor.tenant_id)
-        return [
-            _doc(r, active=rule_counts(urls, r.server_url, tool_safety=enabled))
-            for r in rows
-            if r.channel_id is None
-        ]
+        person = await person_of(session, actor.tenant_id, actor.account_id)
+        conns = await connection_store.list_connections(session, tenant_id=actor.tenant_id)
+        moves = await connection_moves.list_moves(session, tenant_id=actor.tenant_id)
+    reader = None if person is None else (calls, person)
+    names = await tool_names(conns, moves=moves, reader=reader)
+    return [
+        _doc(as_shown(r, names), active=rule_counts(urls, r.server_url, tool_safety=enabled))
+        for r in rows
+        if r.channel_id is None
+    ]
 
 
 async def connection_choices(
@@ -84,13 +94,12 @@ async def connection_choices(
             for conn in conns
             if not (conn.withdrawn or lists_per_person(conn))
         }
+    if person is not None:
+        own = [conn for conn in conns if lists_per_person(conn) and not conn.withdrawn]
+        listed = await asyncio.gather(*(own_tools(calls, person, conn) for conn in own))
+        noted |= {conn.id: tools for conn, tools in zip(own, listed, strict=True)}
     for conn in conns:
-        if conn.withdrawn:
-            continue
-        if lists_per_person(conn):
-            tools = [] if person is None else await own_tools(calls, person, conn)
-        else:
-            tools = noted[conn.id]
+        tools = noted.get(conn.id, [])
         names = sorted({t.name for t in tools if t.level != "none" and t.name != INSTRUCTIONS})
         found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
     return found
@@ -113,11 +122,14 @@ async def set_agent_rule(
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Tool rules")
     async with deps.session_factory.begin() as session:
+        key = await key_of(
+            session, tool, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
+        )
         existing = await store.get_rule(
             session,
             tenant_id=actor.tenant_id,
             agent_id=target.agent.id,
-            tool_key=tool,
+            tool_key=key,
             channel_id=None,
         )
         url: str | None
@@ -126,7 +138,7 @@ async def set_agent_rule(
                 existing.server_url
                 if existing is not None and rule is None
                 else await tool_server_url(
-                    session, tenant_id=actor.tenant_id, agent=target.agent, tool_key=tool
+                    session, tenant_id=actor.tenant_id, agent=target.agent, tool_key=key
                 )
             )
         except ChannelChangeRefused as exc:
@@ -142,7 +154,7 @@ async def set_agent_rule(
                 tenant_id=actor.tenant_id,
                 agent_id=target.agent.id,
                 agent_name=target.agent.name,
-                tool_key=tool,
+                tool_key=key,
                 channel_id=None,
                 server_url=url,
                 rule=rule,
@@ -156,4 +168,4 @@ async def set_agent_rule(
                 "This rule changed since you opened it. Reload and try again.", kind="stale"
             ) from exc
         await audited(session, target.agent.name)
-    return _doc(row, active=True)
+    return _doc(row.model_copy(update={"tool_key": tool}), active=True)

@@ -151,7 +151,8 @@ def behind_of(
 ) -> BehindOf:
     """`BehindOf` for a step under its own `policy`. The server is not asked: the call itself
     checks the tool again, as it is listed then. Only one that lists tools per person is, with
-    `calls` and as the run, as nothing else says what a tool of the run's person does."""
+    `calls` and as the run, as nothing else says what a tool of the run's person does, and for
+    as long as the call itself waits for it."""
 
     async def behind(call: ToolCall) -> Behind | str:
         agent_id = await agent_of()
@@ -168,7 +169,7 @@ def behind_of(
         arguments = cast("dict[str, object]", sent) if isinstance(sent, dict) else {}
         if lists_per_person(reach.connection):
             runner = ByAgent(turn, inner_verdict(sm, policy, turn))
-            rows = [] if calls is None else await own_tools(calls, runner, reach.connection)
+            rows = [] if calls is None else await own_tools(calls, runner, reach, patient=True)
             if not rows:
                 return no_answer(reach.connection).text
         else:

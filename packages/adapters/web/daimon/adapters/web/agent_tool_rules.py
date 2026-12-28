@@ -15,6 +15,7 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_tool_rule_admin
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_tool_rule_admin import AgentRule, RuleChoice
+from daimon.core.audit_trail import RULE_CHANGED
 from daimon.core.channel_settings import connection_urls
 from daimon.core.stores.agent_tool_rules import Rule, Scope
 from fastapi import APIRouter
@@ -54,6 +55,7 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
                 actor=actor_of(caller),
                 ma_agent_id=agent_id,
                 enabled=switched_on(),
+                calls=call_deps(runtime),
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
@@ -78,7 +80,7 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
                 scope=body.scope,
                 expected_revision=body.expected_revision,
                 enabled=switched_on(),
-                audited=recorded(runtime, caller, "Changed tool rule", body.tool),
+                audited=recorded(runtime, caller, RULE_CHANGED, body.tool),
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc

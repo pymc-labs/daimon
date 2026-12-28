@@ -149,7 +149,7 @@ async def agent_client(
     db = {"url": "postgresql+asyncpg://u:p@h/db"}
     settings = extra.pop("settings", None) or Settings(_env_file=None, database=db)  # pyright: ignore[reportCallIssue, reportArgumentType]
     web = extra.pop("web", None) or web_settings()
-    anthropic = build_fake_anthropic(agents.router.dispatch)
+    anthropic = extra.pop("anthropic", build_fake_anthropic(agents.router.dispatch))
     if extra.pop("with_turns", False):
         # A switch reads the agent's source through the turn machinery.
         environment = ma_environment(tenant_id=tenant_id)

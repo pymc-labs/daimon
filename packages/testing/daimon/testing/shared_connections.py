@@ -142,9 +142,11 @@ class FakeServer:
 @dataclass
 class PeopleServer(FakeServer):
     """An operator's signed server that answers per person: a tool named in `only` is listed for
-    that user id alone, and the instructions name who they are for. `down` answers nothing."""
+    that user id alone, one in `private` never where others read the answer, and the instructions
+    name who they are for. `down` answers nothing."""
 
     only: dict[str, str] = field(default_factory=dict[str, str])
+    private: set[str] = field(default_factory=set[str])
     down: bool = False
     workflows: set[str | None] = field(default_factory=set[str | None])
     """The `workflow` claim of each request."""
@@ -160,7 +162,9 @@ class PeopleServer(FakeServer):
         if message["method"] == "initialize":
             result: dict[str, Any] = {"instructions": f"instructions for {user}"}
         elif message["method"] == "tools/list":
-            result = {"tools": [t for t in self.tools if self.only.get(t["name"], user) == user]}
+            theirs = [t for t in self.tools if self.only.get(t["name"], user) == user]
+            shared = claims.get("channel") is not None
+            result = {"tools": [t for t in theirs if not (shared and t["name"] in self.private)]}
         else:
             return await super().__call__(request)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})

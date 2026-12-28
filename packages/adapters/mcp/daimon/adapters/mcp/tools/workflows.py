@@ -21,10 +21,12 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.adapters.mcp.tools._live_asker import live_asker, reader_of
 from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
 from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.connections.calls import ByAgent
 from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
 from daimon.core.routine_service import PlacementUnchecked
@@ -72,6 +74,11 @@ def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
         admin=auth.admin_for(),
         external=auth.is_external_agent or auth.hold is not None or auth.client,
     )
+
+    async def reader() -> ByAgent | None:
+        deps = runtime.connections
+        return None if deps is None else reader_of(deps, await live_asker(runtime, auth))
+
     return Env(
         sm=runtime.session_factory,
         settings=runtime.settings,
@@ -82,6 +89,7 @@ def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
         environments=tenant_environments(runtime.client, auth.tenant_id, runtime.session_factory),
         destinations=_destinations(runtime, auth),
         connections=runtime.connections,
+        reader=reader,
     )
 
 

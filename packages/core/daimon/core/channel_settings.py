@@ -50,6 +50,7 @@ from daimon.core.channel_environments import (
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel, may_set_channel_skills
 from daimon.core.config import Settings
+from daimon.core.connections.rule_names import key_of
 from daimon.core.errors import StaleChannelValue
 from daimon.core.models_catalog import catalog_model
 from daimon.core.permissions import channel_rule, with_channel_rule
@@ -326,6 +327,13 @@ async def set_tool_rule(
     if actor.subject.via_agent_key or not decision:
         raise refusal_for(decision)
     async with sessionmaker.begin() as session:
+        tool_key = await key_of(
+            session,
+            tool_key,
+            tenant_id=actor.tenant_id,
+            agent_id=agent.id,
+            channel_id=channel_id,
+        )
         existing = await tool_rules.get_rule(
             session,
             tenant_id=actor.tenant_id,

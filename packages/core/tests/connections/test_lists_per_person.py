@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from daimon.core import audit_trail
@@ -15,16 +15,19 @@ from daimon.core.agent_servers import reached_by
 from daimon.core.agent_tool_rule_admin import connection_choices
 from daimon.core.authz import Subject
 from daimon.core.call_place import CallPlace
-from daimon.core.connections import calls, manage
+from daimon.core.connections import calls, declared, manage, review
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Actor, Done, Person, Refused
 from daimon.core.connections.turn_line import _titles  # pyright: ignore[reportPrivateUsage]
 from daimon.core.connections.views import detail
+from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
+from daimon.core.stores.security_audit import append_event
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_connections import (
     PeopleServer,
     SharedConnection,
+    moved_row,
     share_people_server,
     tool,
 )
@@ -80,6 +83,15 @@ async def office(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> O
             sessions, people[0], connection_key="records", connection_id=records.conn.id,
             tool=name, reason="ran",
         )  # fmt: skip
+    # Refused before any connection was reached, so kept as she typed them.
+    for key in ("records", "Records", "rec0rds"):
+        await calls.record(sessions, people[0], connection_key=key, tool=PAY, reason="not_shared")
+    async with sessions.begin() as session:
+        await append_event(
+            session, tenant_id=tenant.id, account_id=people[0].account_id, agent_id=None,
+            platform=None, platform_user_id=None, tool_name="Records/share", outcome="allowed",
+            operation="connection_shared", reason="done",
+        )  # fmt: skip
     return Office(records, server, people[0], people[1])
 
 
@@ -108,11 +120,12 @@ async def workflow_editor(office: Office, who: Person) -> object:
 
 
 async def record_of_uses(office: Office, who: Person) -> object:
-    return await calls.recent(office.records.deps, who, connection=office.records.conn)
+    records = office.records
+    return await calls.recent(records.sessions, who, deps=records.deps, connection=records.conn)
 
 
 async def record_of_the_workspace(office: Office, who: Person) -> object:
-    return await calls.recent(office.records.deps, who)
+    return await calls.recent(office.records.sessions, who, deps=office.records.deps)
 
 
 READERS: list[Reader] = [
@@ -153,11 +166,29 @@ async def test_what_no_single_person_reads_names_no_such_tool(office: Office) ->
     assert isinstance(use, AgentUse), use
     titles = await _titles(sessions, settings, use, tenant_id=conn.tenant_id)
 
-    assert "records/tool not shown" in repr(page), page
+    assert {row.kind for row in page} == {
+        "records/tool not shown", "Records/tool not shown", "rec0rds/tool not shown",
+        "Records/share",
+    }, "a use's tool is masked however its connection was spelled, and nothing else"  # fmt: skip
     shown = repr((page, kinds, titles))
     assert not [secret for secret in SECRETS if secret in shown], shown
     assert named == [], "a guessed name finds nothing"
     assert "records" in titles
+
+
+async def test_a_rule_names_no_such_tool_by_whatever_name_or_address_an_agent_has_it(
+    office: Office,
+) -> None:
+    conn = office.records.conn
+    before = moved_row(tenant_id=conn.tenant_id, connection_id=conn.id, name="old")
+    names = await calls.tool_names([conn], moves=[before])
+    relayed = "https://daimon.example.com/mcp-identity/records"
+
+    for key, address in (
+        ("records", ""), ("old", ""), ("own", conn.url), ("own", f"{conn.url}/"), ("own", relayed),
+    ):  # fmt: skip
+        assert names.ruled(f"{key}/{PAY}", address) == f"{key}/tool not shown", (key, address)
+    assert names.ruled(f"docs/{PAY}", "https://docs.example.com/mcp") == f"docs/{PAY}"
 
 
 def _turn(who: Person) -> AgentTurn:
@@ -215,3 +246,39 @@ async def test_an_unset_read_runs_and_an_unset_change_asks_first(office: Office)
     assert isinstance(change, Refused) and "make_change" in change.text, change
     assert isinstance(his, Refused), "the server did not list it for him"
     assert [name for name, _ in server.calls] == ["new_read"]
+
+
+async def test_only_levels_are_stored_and_stay_once_it_answers_everyone_alike(
+    office: Office,
+) -> None:
+    """Everyone reads what is stored of a server that lists the same for everyone."""
+    records, conn = office.records, office.records.conn
+    sessions, ids = records.sessions, {"tenant_id": conn.tenant_id, "connection_id": conn.id}
+
+    async def stored() -> dict[str, tuple[store.Level | None, bool]]:
+        async with sessions() as session:
+            rows = await store.list_tools(session, **ids)
+        return {row.name: (row.level, bool(row.snapshot)) for row in rows}
+
+    listed = await calls.own_listing(records.deps, office.ana, conn)
+    ana = Actor(office.ana, admin=True)
+    await manage.set_tools(records.deps.changes, ana, conn.id, {PAY: "none"}, listed=listed)
+    async with sessions.begin() as session:  # a server agents had before, listed the first time
+        await connection_moves.save(session, moved_row(name="records", **ids))
+        await store.set_approve_until(session, **ids, until=datetime.now(UTC) + timedelta(days=1))
+        moved = await store.get_connection(session, **ids)
+        assert moved is not None
+        first = [each for each in listed if each["name"] == SHARED]
+        await review.note_listing(session, moved, first)
+    before = await stored()
+    identity = records.deps.upstream.identity
+    alike = [each.model_copy(update={"answers_per_person": False}) for each in identity.servers]
+    await declared.refresh(sessions, identity.model_copy(update={"servers": alike}))
+
+    level, _ = before[SHARED]
+    assert level is not None and before[PAY] == ("none", False)
+    assert before == {
+        SHARED: (level, False), PAY: ("none", False),
+        RAISE: (None, True), review.INSTRUCTIONS: (None, True),
+    }, "a level is stored with no words; the rest is an earlier release's"  # fmt: skip
+    assert await stored() == {SHARED: (level, False), PAY: ("none", False)}

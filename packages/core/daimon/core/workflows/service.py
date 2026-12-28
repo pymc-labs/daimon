@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -20,7 +20,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
-from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.declared import declared_policy
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -155,6 +155,8 @@ class Env:
     #: How to ask a server that lists tools per person for the caller's; none means a step's
     #: tool on one is checked only when it runs.
     connections: CallDeps | None = None
+    #: The agent that shows the answer, where one does: that server then lists what it lists there.
+    reader: Callable[[], Awaitable[ByAgent | None]] | None = None
 
 
 class Patch(BaseModel):
@@ -265,8 +267,9 @@ async def _servers(
     if not agents:
         return {}
     calls = env.connections if account_id == env.who.account_id else None
+    reader = None if calls is None or env.reader is None else await env.reader()
     reached = await reached_by(
-        env.sm, tenant_id=env.who.tenant_id, account_id=account_id, calls=calls
+        env.sm, tenant_id=env.who.tenant_id, account_id=account_id, calls=calls, reader=reader
     )
     return {agent.id: usable_by(agent, reached) for agent in agents}
 

@@ -20,12 +20,16 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final, Literal
 
-from daimon.core.connections.calls import UNNAMED, ToolNames, tool_names
+from daimon.core.connections.calls import OPERATION, UNNAMED, ToolNames, tool_names
+from daimon.core.connections.rule_names import rule_names
 from daimon.core.cursor import Cursor
 from daimon.core.stores import connections, security_audit, web_audit
 from daimon.core.stores.domain import WebAuditRow
 from daimon.core.stores.security_audit import SecurityAuditRow
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: The web action whose detail is the key of a tool rule.
+RULE_CHANGED: Final = "Changed tool rule"
 
 type AuditSource = Literal["web", "security"]
 
@@ -94,7 +98,14 @@ async def _read_web(
         since=query.since,
         until=query.until,
     )
-    return [AuditEntry("web", r.id, r.at, r.actor_account_id, r.action, r) for r in rows]
+    names = await rule_names(session, tenant_id=tenant_id)
+    shown = [
+        r.model_copy(update={"detail": names.ruled(r.detail)})
+        if r.action == RULE_CHANGED and r.detail is not None
+        else r
+        for r in rows
+    ]
+    return [AuditEntry("web", r.id, r.at, r.actor_account_id, r.action, r) for r in shown]
 
 
 async def _read_security(
@@ -115,7 +126,12 @@ async def _read_security(
         until=query.until,
     )
     names = await _names(session, tenant_id)
-    shown = [r.model_copy(update={"tool_name": names.shown(r.tool_name, r.scope)}) for r in rows]
+    shown = [
+        r.model_copy(update={"tool_name": names.used(r.tool_name, r.scope)})
+        if r.operation == OPERATION
+        else r
+        for r in rows
+    ]
     return [
         AuditEntry("security", r.id, r.occurred_at, r.account_id, r.tool_name, r)
         for r in shown
@@ -130,8 +146,8 @@ async def _names(session: AsyncSession, tenant_id: uuid.UUID) -> ToolNames:
 
 async def _security_kinds(session: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
     names = await _names(session, tenant_id)
-    found = await security_audit.list_tool_names(session, tenant_id=tenant_id)
-    shown = dict.fromkeys(names.shown(name, scope) for name, scope in found)
+    found = await security_audit.list_tool_names(session, tenant_id=tenant_id, scoped=OPERATION)
+    shown = dict.fromkeys(names.used(name, scope) if use else name for name, use, scope in found)
     return [name for name in shown if not name.endswith(f"/{UNNAMED}")]
 
 

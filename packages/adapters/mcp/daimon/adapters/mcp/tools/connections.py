@@ -20,7 +20,7 @@ from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._channel_target import resolve_channel
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.adapters.mcp.tools._live_asker import Asking, live_asker, reader_of
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools.agents import require_agent_setup_change
 from daimon.adapters.mcp.tools.connection_use import NOT_SET_UP
@@ -33,7 +33,6 @@ from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import calls, manage, review, views, words
 from daimon.core.connections.access import on_the_team_in
-from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     UNKNOWN,
@@ -41,7 +40,7 @@ from daimon.core.connections.agent_use import (
     ask_in_person,
     shown_in,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Caller
+from daimon.core.connections.calls import CallDeps, Caller
 from daimon.core.connections.manage_card import BOTH_WAYS, CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -249,12 +248,8 @@ async def _shown(
 
 
 def _reader(deps: CallDeps, actor: Actor, asking: Asking | None) -> Caller:
-    """Who a server that answers per person is told is reading: the agent where it was asked, as
-    a room reads the answer, else the person."""
-    if asking is None:
-        return actor.person
-    policy = deps.settings.tool_safety
-    return ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    """The agent that shows the answer (`reader_of`), else the person."""
+    return reader_of(deps, asking) or actor.person
 
 
 async def _entry(
@@ -542,8 +537,9 @@ async def list_connection_calls_impl(
         (target,) = await _targets(runtime, auth, people=(person,), everyone=False, space=None)
         account_id = target.person_id
     recent = await calls.recent(
-        deps,
+        runtime.session_factory,
         _reader(deps, actor, asking),
+        deps=deps,
         connection=conn,
         account_id=account_id,
         limit=_CALLS_SHOWN,

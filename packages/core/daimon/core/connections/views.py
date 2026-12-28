@@ -262,7 +262,7 @@ async def detail(
             skills_knowledge.list_skills(deps, asker, reach),
             skills_knowledge.list_knowledge(deps, asker, reach),
         )
-        theirs = await calls.own_tools(deps, asker, conn) if own else []
+        theirs = await calls.own_tools(deps, asker, reach) if own else []
         note = _asked_note(conn, offered, visible, knowledge)
     signed_in = await _signed_in(deps, person, conn, asked=unasked is None)
 

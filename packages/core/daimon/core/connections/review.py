@@ -122,6 +122,13 @@ def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
     ]
 
 
+def kept_notes(conn: ConnectionRow, listed: Sequence[Listed]) -> list[ToolNote]:
+    """`tool_notes` of tools that get a level: for a server that lists tools per person
+    (`lists_per_person`) without their words, which are no one else's to read."""
+    notes = tool_notes(listed)
+    return [replace(note, snapshot={}) for note in notes] if lists_per_person(conn) else notes
+
+
 def level_of(row: ConnectionToolRow) -> Level:
     """What an admin set for the tool, else the default for what it does."""
     return row.level or ("full" if row.kind == "read" else "ask")
@@ -248,7 +255,7 @@ async def _keep_as_found(
                 session,
                 tenant_id=conn.tenant_id,
                 connection_id=conn.id,
-                listed=tool_notes([tool]),
+                listed=kept_notes(conn, [tool]),
             )
             await store.set_level(
                 session,
@@ -285,6 +292,7 @@ __all__ = [
     "Listed",
     "as_listed",
     "instructions",
+    "kept_notes",
     "level_of",
     "note_listing",
     "offered",
