@@ -42,6 +42,93 @@ async def test_two_processes_share_the_minute_limit(
     )
 
 
+async def test_two_in_flight_calls_cannot_clear_or_shorten_a_limit(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    assert await admit(sessions, 4110, background=False, conditional=False, now=NOW) == 1
+    assert await admit(sessions, 4110, background=False, conditional=False, now=NOW) == 1
+    await observe(
+        sessions,
+        4110,
+        httpx.Response(429, headers={"retry-after": "120"}),
+        limited=True,
+        now=NOW,
+    )
+    await observe(sessions, 4110, httpx.Response(200), limited=False, now=NOW)
+    await observe(
+        sessions,
+        4110,
+        httpx.Response(429, headers={"retry-after": "15"}),
+        limited=True,
+        now=NOW,
+    )
+    async with sessions() as session:
+        row = await session.get(GitHubInstallationBudget, 4110)
+        assert row is not None
+        assert row.blocked_until == NOW + timedelta(seconds=120)
+        assert row.refusals == 2
+        assert row.minute_sent == 2, "both admitted calls count even when one fails"
+    assert (
+        await admit(
+            sessions, 4110, background=False, conditional=False, now=NOW + timedelta(seconds=119)
+        )
+        == 0
+    )
+    assert (
+        await admit(
+            sessions, 4110, background=False, conditional=False, now=NOW + timedelta(seconds=120)
+        )
+        == 1
+    )
+    await observe(
+        sessions, 4110, httpx.Response(200), limited=False, now=NOW + timedelta(seconds=120)
+    )
+    async with sessions() as session:
+        row = await session.get(GitHubInstallationBudget, 4110)
+        assert row is not None and row.blocked_until is None and row.refusals == 0
+
+
+async def test_zero_remaining_uses_reset_and_the_twenty_percent_floor_is_strict(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    assert await admit(sessions, 4111, background=False, conditional=False, now=NOW) == 1
+    reset = int((NOW + timedelta(minutes=40)).timestamp())
+    await observe(
+        sessions,
+        4111,
+        httpx.Response(
+            200,
+            headers={
+                "x-ratelimit-limit": "1000",
+                "x-ratelimit-remaining": "200",
+                "x-ratelimit-reset": str(reset),
+            },
+        ),
+        limited=False,
+        now=NOW,
+    )
+    assert await admit(sessions, 4111, background=False, conditional=False, now=NOW) == 0
+    assert await admit(sessions, 4111, background=True, conditional=True, now=NOW) == 0
+    await observe(
+        sessions,
+        4111,
+        httpx.Response(
+            429,
+            headers={
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": str(reset),
+            },
+        ),
+        limited=True,
+        now=NOW,
+    )
+    async with sessions() as session:
+        row = await session.get(GitHubInstallationBudget, 4111)
+        assert row is not None and row.blocked_until == NOW + timedelta(minutes=40)
+
+
 async def test_hour_floor_and_out_of_order_observations(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -127,8 +214,21 @@ async def test_refusals_without_a_deadline_double_the_wait(
     later = NOW + timedelta(seconds=60)
     assert await admit(sessions, 4104, background=False, conditional=False, now=later) == 1
     await observe(sessions, 4104, response, limited=True, now=later)
-    assert await next_admission(
-        sessions, 4104, background=False, conditional=False, now=later
-    ) == later + timedelta(seconds=120)
+    assert (
+        await next_admission(sessions, 4104, background=True, conditional=False, now=later) is None
+    ), "a background pass skips a block longer than one minute"
+    async with sessions() as session:
+        row = await session.get(GitHubInstallationBudget, 4104)
+        assert row is not None and row.blocked_until == later + timedelta(seconds=120)
     await observe(sessions, 4104, httpx.Response(200), limited=False, now=later)
-    assert await admit(sessions, 4104, background=False, conditional=False, now=later) == 1
+    assert await admit(sessions, 4104, background=False, conditional=False, now=later) == 0
+    assert (
+        await admit(
+            sessions,
+            4104,
+            background=False,
+            conditional=False,
+            now=later + timedelta(seconds=120),
+        )
+        == 1
+    )

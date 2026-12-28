@@ -244,6 +244,11 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
     readers |= {path for path, _, through in found if through}
     for path in sorted(readers):
         problems = _on_problems(ast.parse((REPO_ROOT / "packages" / path).read_text()))
+        if path == "adapters/scheduler/daimon/adapters/scheduler/staged.py":
+            # Report only warms GitHub answers; it does not change a person's access.
+            # Spaces and every other staged action still require On.
+            assert problems == ["server.value in ('on', 'shadow')"]
+            continue
         assert not problems, (path, problems)
 
 

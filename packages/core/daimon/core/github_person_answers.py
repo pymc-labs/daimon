@@ -126,6 +126,8 @@ class GitHub:
                 background=self._background,
                 conditional=conditional,
             )
+            if retry_at is None:
+                raise Stop
             await asyncio.sleep(max(0.01, (retry_at - datetime.now(UTC)).total_seconds()))
         async with _SEMAPHORE:
             response = await self._http.request(
@@ -139,7 +141,7 @@ class GitHub:
             raise Stop
         return response
 
-    async def _token(self, installation_id: int) -> str:
+    async def _token(self, installation_id: int, *, conditional: bool) -> str:
         async with self._token_lock:
             if installation_id in self._tokens:
                 return self._tokens[installation_id]
@@ -154,6 +156,7 @@ class GitHub:
                 "POST",
                 f"/app/installations/{installation_id}/access_tokens",
                 headers={**_HEADERS, "Authorization": f"Bearer {jwt}"},
+                conditional=conditional,
                 json={"permissions": {"metadata": "read"}},
             )
             response.raise_for_status()
@@ -165,7 +168,8 @@ class GitHub:
             return token
 
     async def get(self, installation_id: int, path: str, *, etag: str | None = None) -> Reply:
-        headers = {**_HEADERS, "Authorization": f"Bearer {await self._token(installation_id)}"}
+        token = await self._token(installation_id, conditional=etag is not None)
+        headers = {**_HEADERS, "Authorization": f"Bearer {token}"}
         if etag:
             headers["If-None-Match"] = etag
         response = await self._send(
@@ -343,7 +347,7 @@ async def _fill(
                 try:
                     await _ask(sessions, tenant_id, github, item, now)
                 except Stop:
-                    return
+                    continue
                 except (httpx.HTTPError, LookupError, ValueError):
                     _log.warning("github_person.answer_unavailable", repo_id=item.repo_id)
                 finally:
@@ -379,33 +383,33 @@ async def ensure(
     key = (asyncio.get_running_loop(), tenant_id, agent_id, account)
     task = _fills.get(key)
     instant = now or datetime.now(UTC)
-    if task is not None and task.done():
-        _fills.pop(key, None)
-        task = None
     if task is None and (ended := _finished.get(key)) is not None and instant - ended < _PAIR_PAUSE:
         return
     if task is None:
         started = asyncio.get_running_loop().time()
-        task = asyncio.create_task(
-            _fill(
-                sessions,
-                config,
-                tenant_id,
-                agent_id,
-                account,
-                background=background,
-                http=http,
-                now=instant,
-            )
-        )
-        _fills[key] = task
 
-        def finished(done: asyncio.Task[None]) -> None:
-            if _fills.get(key) is done:
-                _fills.pop(key, None)
+        async def run_fill() -> None:
+            try:
+                await _fill(
+                    sessions,
+                    config,
+                    tenant_id,
+                    agent_id,
+                    account,
+                    background=background,
+                    http=http,
+                    now=instant,
+                )
+            finally:
                 _finished[key] = instant + timedelta(
                     seconds=asyncio.get_running_loop().time() - started
                 )
+                _fills.pop(key, None)
+
+        task = asyncio.create_task(run_fill())
+        _fills[key] = task
+
+        def finished(done: asyncio.Task[None]) -> None:
             if not done.cancelled() and (error := done.exception()) is not None:
                 _log.warning("github_person.fill_failed", error=str(error))
 
@@ -429,6 +433,7 @@ async def reach_for_request(
     wait: float | None = PERSON_WAIT,
     *,
     evaluate: Literal["live", "on"] = "live",
+    http: httpx.AsyncClient | None = None,
 ) -> github_access.RequestReach:
     """Mark the real switch, ask GitHub, then read the access held for this request."""
     async with sessions.begin() as session:
@@ -443,9 +448,12 @@ async def reach_for_request(
         asker,
         mode=mode if evaluate == "live" else "on",
         wait=wait,
+        http=http,
     )
     async with sessions.begin() as session:
         reach = await github_access.request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=asker, evaluate=evaluate
         )
+    # The reader may see another mode (or a new On epoch) after the fill's wait.
+    epoch = await person_access_epoch(sessions, tenant_id, agent_id, reach.mode)
     return replace(reach, epoch=epoch)

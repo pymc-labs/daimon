@@ -13,6 +13,7 @@ from daimon.core._models import (
     AgentGitHubGrant,
     AgentGitHubGrantDraft,
     AgentGitHubGrantRemoval,
+    GitHubAccountAccess,
     GitHubAppInstallation,
     TenantGitHubRepo,
 )
@@ -28,7 +29,7 @@ from daimon.core.stores.github_person_identity import resolve as resolve_identit
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, delete, or_, select, text, true
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -351,6 +352,39 @@ class RequestReach:
     identity: GitHubIdentity | None
     withheld: int
     would: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] | None = None
+
+
+async def warm_answer_candidates(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[set[uuid.UUID], dict[tuple[uuid.UUID, uuid.UUID | None], datetime]]:
+    """Agents with live grants and the oldest held answer for each person."""
+    agents = set(
+        await session.scalars(
+            select(AgentGitHubGrant.agent_id)
+            .where(AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True))
+            .distinct()
+        )
+    )
+    oldest: dict[tuple[uuid.UUID, uuid.UUID | None], datetime] = {
+        (agent_id, account_id): fresh_until
+        for agent_id, account_id, fresh_until in await session.execute(
+            select(
+                AgentGitHubGrant.agent_id,
+                GitHubAccountAccess.account_id,
+                func.min(GitHubAccountAccess.fresh_until),
+            )
+            .join(
+                GitHubAccountAccess,
+                and_(
+                    GitHubAccountAccess.tenant_id == AgentGitHubGrant.tenant_id,
+                    GitHubAccountAccess.repo_id == AgentGitHubGrant.repo_id,
+                ),
+            )
+            .where(AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True))
+            .group_by(AgentGitHubGrant.agent_id, GitHubAccountAccess.account_id)
+        )
+    }
+    return agents, oldest
 
 
 @overload

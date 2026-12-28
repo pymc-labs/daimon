@@ -82,29 +82,30 @@ async def next_admission(
     background: bool,
     conditional: bool,
     now: datetime | None = None,
-) -> datetime:
-    """The latest deadline currently keeping one more call out."""
+) -> datetime | None:
+    """The next short wait, or None when this pass must skip the call."""
     instant = now or datetime.now(UTC)
     async with sessions() as session:
         row = await session.get(GitHubInstallationBudget, installation_id)
     if row is None:
         return instant
     deadlines = [instant]
-    if row.blocked_until is not None and row.blocked_until > instant:
-        deadlines.append(row.blocked_until)
-    if row.minute_start + timedelta(seconds=60) > instant and row.minute_sent >= (
-        300 if background else 600
-    ):
-        deadlines.append(row.minute_start + timedelta(seconds=60))
-    floor = 0.2 if conditional or not background else 0.5
     if (
         row.hour_reset_at is not None
         and row.hour_reset_at > instant
         and row.hour_limit is not None
         and row.hour_remaining is not None
-        and row.hour_remaining <= row.hour_limit * floor
+        and row.hour_remaining * 10 <= row.hour_limit * (2 if conditional or not background else 5)
     ):
-        deadlines.append(row.hour_reset_at)
+        return None
+    if row.blocked_until is not None and row.blocked_until > instant:
+        if row.blocked_until > instant + timedelta(seconds=60):
+            return None
+        deadlines.append(row.blocked_until)
+    if row.minute_start + timedelta(seconds=60) > instant and row.minute_sent >= (
+        300 if background else 600
+    ):
+        deadlines.append(row.minute_start + timedelta(seconds=60))
     return max(deadlines)
 
 
@@ -166,7 +167,8 @@ async def observe(
                 )
         if limited:
             row.refusals += 1
-            row.blocked_until = _retry_deadline(response, instant, row.refusals - 1)
-        else:
+            deadline = _retry_deadline(response, instant, row.refusals - 1)
+            row.blocked_until = max(row.blocked_until, deadline) if row.blocked_until else deadline
+        elif row.blocked_until is None or row.blocked_until <= instant:
             row.refusals = 0
             row.blocked_until = None

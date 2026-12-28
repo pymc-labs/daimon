@@ -59,6 +59,17 @@ async def probe(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     ),
                 }
+                if name == "owner_private" and response.headers.get("etag"):
+                    unchanged = await http.get(
+                        f"{API}{path}",
+                        headers={**headers, "If-None-Match": response.headers["etag"]},
+                    )
+                    results["unchanged_status"] = unchanged.status_code
+            outside = await http.get(
+                f"{API}/repositories/{args.outside_repo}/collaborators/{args.owner}/permission",
+                headers=headers,
+            )
+            results["outside_installation_status"] = outside.status_code
             listing = await http.get(
                 f"{API}/installation/repositories?per_page=100&page=1", headers=headers
             )
@@ -88,6 +99,7 @@ def main() -> None:
         "installation",
         "private-repo",
         "public-repo",
+        "outside-repo",
         "owner",
         "unrelated",
         "unknown",

@@ -1,5 +1,12 @@
 {
-  "source": "observed",
+  "source": {
+    "permission_200": "observed",
+    "unknown_login_status": "observed",
+    "outside_installation_status": "documented; probe written, not run",
+    "unchanged_status": "documented; probe written, not run",
+    "listing_fields": "observed",
+    "revoke_status": "documented; probe written, not run"
+  },
   "permission_200": {
     "permission": "none",
     "role_name": "",

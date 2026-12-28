@@ -8,7 +8,7 @@ from daimon.core._models import GitHubAccessQueue
 from daimon.core.stores import github_user_access as store
 from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 28, 12, tzinfo=UTC)
 
@@ -61,6 +61,73 @@ async def test_due_answers_keep_an_etag_only_for_the_same_github_account(
         soon=NOW + timedelta(minutes=30),
     )
     assert other.etag is None and other.login == "account-two"
+
+
+async def test_a_slower_fill_cannot_replace_newer_answers_or_visibility(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+    due = DueAnswer(person.id, 6101, 9001, "account-one", 'W/"old"', 4401)
+    later = NOW + timedelta(minutes=1)
+    async with sessions.begin() as session:
+        await store.put_answer(
+            session,
+            tenant_id=tenant.id,
+            due=due,
+            login="account-one",
+            level="read",
+            etag='W/"new"',
+            now=later,
+            fresh_until=later + timedelta(minutes=75),
+        )
+        await store.put_visibility(
+            session,
+            tenant_id=tenant.id,
+            visibility={6102: "private", 6101: "private"},
+            now=later,
+            fresh_until=later + timedelta(minutes=75),
+        )
+    async with sessions.begin() as session:
+        await store.put_answer(
+            session,
+            tenant_id=tenant.id,
+            due=due,
+            login="account-one",
+            level="write",
+            etag='W/"old"',
+            now=NOW,
+            fresh_until=NOW + timedelta(minutes=75),
+        )
+        await store.keep_answer(
+            session,
+            tenant_id=tenant.id,
+            due=DueAnswer(person.id, 6101, 9001, "account-one", 'W/"new"', 4401),
+            now=NOW,
+            fresh_until=NOW + timedelta(minutes=75),
+        )
+        await store.put_visibility(
+            session,
+            tenant_id=tenant.id,
+            visibility={6101: "public", 6102: "public"},
+            now=NOW,
+            fresh_until=NOW + timedelta(minutes=75),
+        )
+    async with sessions() as session:
+        answers, facts = await store.load(
+            session,
+            tenant_id=tenant.id,
+            accounts={person.id: 9001},
+            repo_ids=(6101, 6102),
+        )
+    assert answers[(person.id, 6101)].level == "read"
+    assert answers[(person.id, 6101)].checked_at == later
+    assert {repo: fact.visibility for repo, fact in facts.items()} == {
+        6101: "private",
+        6102: "private",
+    }
 
 
 async def test_erasure_removes_held_answers_and_the_old_queue(db_session: AsyncSession) -> None:

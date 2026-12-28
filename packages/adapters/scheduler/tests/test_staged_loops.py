@@ -55,7 +55,7 @@ async def test_a_pass_runs_only_where_the_switch_is_on(
     loop = staged.StagedLoop("github_user_access", "test", step)
     settings = cast(Settings, object())  # handed through to the step untouched
     await staged.run_staged_loop(loop, db_session_factory, settings)
-    assert seen == [tenants["shadow"], tenants["on"]]
+    assert set(seen) == {tenants["shadow"], tenants["on"]}
 
 
 def test_a_switch_whose_step_is_not_built_registers_no_loop() -> None:

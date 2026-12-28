@@ -183,6 +183,7 @@ async def put_answer(
                 GitHubAccountAccess.repo_id,
             ],
             set_=values,
+            where=GitHubAccountAccess.checked_at <= new.excluded.checked_at,
         )
     )
 
@@ -204,6 +205,7 @@ async def keep_answer(
             GitHubAccountAccess.repo_id == due.repo_id,
             GitHubAccountAccess.github_user_id == due.github_user_id,
             GitHubAccountAccess.etag == due.etag,
+            GitHubAccountAccess.checked_at <= now,
         )
         .values(checked_at=now, fresh_until=fresh_until)
     )
@@ -229,7 +231,7 @@ async def put_visibility(
             "fresh_until": fresh_until,
             "wanted_at": now,
         }
-        for repo_id, value in visibility.items()
+        for repo_id, value in sorted(visibility.items())
     ]
     new = insert(GitHubRepoFacts).values(rows)
     await session.execute(
@@ -240,5 +242,6 @@ async def put_visibility(
                 "checked_at": new.excluded.checked_at,
                 "fresh_until": new.excluded.fresh_until,
             },
+            where=GitHubRepoFacts.checked_at <= new.excluded.checked_at,
         )
     )

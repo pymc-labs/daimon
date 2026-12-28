@@ -13,9 +13,7 @@ import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core import github_person_answers
 from daimon.core._models import (
-    AgentGitHubGrant,
     GitHubAccessRequest,
-    GitHubAccountAccess,
     GitHubRouterSession,
     ThreadSession,
 )
@@ -25,7 +23,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import StagedSwitch, github_person_mode, switch_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, staged_switches
-from sqlalchemy import and_, func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -53,15 +51,7 @@ async def keep_warm(
     """Fill active people's answers; each HTTP response lands in its own transaction."""
     since = datetime.now(UTC) - timedelta(hours=24)
     async with sessions.begin() as session:
-        agent_ids = set(
-            await session.scalars(
-                select(AgentGitHubGrant.agent_id)
-                .where(
-                    AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True)
-                )
-                .distinct()
-            )
-        )
+        agent_ids, oldest = await github_access.warm_answer_candidates(session, tenant_id=tenant_id)
         recent = list(
             await session.execute(
                 select(
@@ -100,25 +90,6 @@ async def keep_warm(
                 )
             )
         )
-        oldest = {
-            (agent_id, account_id): fresh_until
-            for agent_id, account_id, fresh_until in await session.execute(
-                select(
-                    AgentGitHubGrant.agent_id,
-                    GitHubAccountAccess.account_id,
-                    func.min(GitHubAccountAccess.fresh_until),
-                )
-                .join(
-                    GitHubAccountAccess,
-                    and_(
-                        GitHubAccountAccess.tenant_id == AgentGitHubGrant.tenant_id,
-                        GitHubAccountAccess.repo_id == AgentGitHubGrant.repo_id,
-                    ),
-                )
-                .where(AgentGitHubGrant.tenant_id == tenant_id)
-                .group_by(AgentGitHubGrant.agent_id, GitHubAccountAccess.account_id)
-            )
-        }
         modes = {
             agent_id: await github_person_mode(session, tenant_id, agent_id)
             for agent_id in agent_ids

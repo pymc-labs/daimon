@@ -6,21 +6,27 @@ import ast
 from pathlib import Path
 
 CORE = Path(__file__).parents[1] / "daimon" / "core"
+ROOT = Path(__file__).parents[3]
 ANSWERS = CORE / "github_person_answers.py"
 
 
-def test_switch_mark_has_one_caller_in_core() -> None:
+def test_switch_mark_has_one_caller_in_product_code() -> None:
     callers: set[str] = set()
-    for path in CORE.rglob("*.py"):
+    paths = [*CORE.rglob("*.py"), *(ROOT / "packages/adapters").glob("*/daimon/**/*.py")]
+    for path in paths:
         tree = ast.parse(path.read_text())
         if any(
             isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "person_access_epoch"
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "person_access_epoch"
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "person_access_epoch"
+            )
             for node in ast.walk(tree)
         ):
-            callers.add(str(path.relative_to(CORE)))
-    assert callers == {"github_person_answers.py"}
+            callers.add(str(path.relative_to(ROOT)))
+    assert callers == {"packages/core/daimon/core/github_person_answers.py"}
 
 
 def test_all_answer_http_calls_use_the_admission_gate() -> None:

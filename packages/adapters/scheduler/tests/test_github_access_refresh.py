@@ -13,10 +13,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.scheduler import staged
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import external_ids, thread_sessions
+from daimon.core.stores import external_ids, github_user_access, thread_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -96,6 +97,8 @@ async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_wh
         tenant = await make_tenant(session)
         recent = await make_account(session, tenant=tenant)
         old = await make_account(session, tenant=tenant)
+        newer = await make_account(session, tenant=tenant)
+        waiting = await make_account(session, tenant=tenant)
         agent_name = "agent-example"
         agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_name)
         await make_github_app_installation(
@@ -120,25 +123,63 @@ async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_wh
             """),
             {"tenant": tenant.id, "agent": agent_id},
         )
-        for account, number, login in ((recent, 9001, "account-one"), (old, 9002, "account-two")):
+        for account, number, login in (
+            (recent, 9001, "account-one"),
+            (old, 9002, "account-two"),
+            (newer, 9003, "account-three"),
+            (waiting, 9004, "account-four"),
+        ):
             await external_ids.link(
                 session,
                 tenant_id=tenant.id,
                 account_id=account.id,
                 tie=ExternalId("github", str(number), "imported", label=login),
             )
-            await thread_sessions.create_thread_session(
-                session,
-                tenant_id=tenant.id,
-                platform="discord",
-                thread_id=uuid.uuid4().hex,
-                account_id=account.id,
-                ma_session_id=uuid.uuid4().hex,
-                ma_agent_id=agent_name,
-            )
+            if account is not waiting:
+                await thread_sessions.create_thread_session(
+                    session,
+                    tenant_id=tenant.id,
+                    platform="discord",
+                    thread_id=uuid.uuid4().hex,
+                    account_id=account.id,
+                    ma_session_id=uuid.uuid4().hex,
+                    ma_agent_id=agent_name,
+                )
         await session.execute(
             text("UPDATE thread_sessions SET last_turn_at = :old WHERE account_id = :account"),
             {"old": datetime.now(UTC) - timedelta(days=2), "account": old.id},
+        )
+        for account, number, minutes, login in (
+            (recent, 9001, 5, "account-one"),
+            (newer, 9003, 10, "account-three"),
+        ):
+            await github_user_access.put_answer(
+                session,
+                tenant_id=tenant.id,
+                due=DueAnswer(account.id, 6101, number, login, None, 4401),
+                login=login,
+                level="read",
+                etag=None,
+                now=datetime.now(UTC) - timedelta(hours=1),
+                fresh_until=datetime.now(UTC) + timedelta(minutes=minutes),
+            )
+        await session.execute(
+            text("""
+                INSERT INTO github_access_requests
+                    (id, tenant_id, requester_account_id, requester_platform_user_id,
+                     platform, parent_channel_id, thread_id, agent_id, ma_agent_id,
+                     agent_name, repo_names, expires_at)
+                VALUES (:id, :tenant, :account, 'waiting', 'discord', 'channel', 'waiting',
+                        :agent, :ma_agent, 'Agent', '[]'::jsonb, :expires)
+            """),
+            {
+                "id": uuid.uuid4(),
+                "tenant": tenant.id,
+                "account": waiting.id,
+                "agent": agent_id,
+                "ma_agent": agent_name,
+                "expires": datetime.now(UTC) + timedelta(hours=1),
+            },
         )
         await set_feature_value(
             session,
@@ -150,14 +191,31 @@ async def test_an_agent_only_switch_visits_recent_people_and_report_only_logs_wh
             surface="cli",
         )
     api = GitHubUsers(
-        logins={9001: "account-one", 9002: "account-two"},
+        logins={
+            9001: "account-one",
+            9002: "account-two",
+            9003: "account-three",
+            9004: "account-four",
+        },
         installations={4401: {6101: "private"}},
         permissions={},
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+
+        async def step(
+            maker: async_sessionmaker[AsyncSession], settings: Settings, chosen: uuid.UUID
+        ) -> None:
+            await staged.keep_warm(maker, settings, chosen, http=http)
+
         with structlog.testing.capture_logs() as logs:
-            await staged.keep_warm(sessions, _settings(), tenant.id, http=http)
+            await staged.run_staged_loop(
+                staged.StagedLoop("github_user_access", "test", step), sessions, _settings()
+            )
     asks = [path for _, path, _ in api.seen if "/collaborators/" in path]
-    assert len(asks) == 1 and "account-one" in asks[0]
+    assert len(asks) == 3
+    assert [
+        next(name for name in ("account-one", "account-three", "account-four") if name in path)
+        for path in asks
+    ] == ["account-one", "account-three", "account-four"]
     would = [entry for entry in logs if entry["event"] == "github_user_access.would"]
-    assert len(would) == 1 and would[0]["withheld"] == 1
+    assert len(would) == 2 and all(entry["withheld"] == 1 for entry in would)
