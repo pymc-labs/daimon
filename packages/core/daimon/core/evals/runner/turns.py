@@ -90,7 +90,6 @@ from daimon.core.output_delivery import DeliverableFile, sweep_outputs
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import (
-    access_policy,
     context_providers,
     identity,
     scoped_config_write,
@@ -531,12 +530,6 @@ class EvalTurns:
         self._items[request.item_id] = item
         channel = channel_ref(tenant_id, request.case.surface.platform, name)
         async with deps.sessionmaker.begin() as session:
-            policy = await access_policy.load_access_policy(session, tenant_id=tenant_id)
-            if provider not in policy.enabled_backends:
-                # The eval workspace runs whichever backends its arms name.
-                await access_policy.set_access_policy(session, tenant_id=tenant_id,
-                    policy=policy.model_copy(update={"enabled_backends": (
-                        *policy.enabled_backends, provider)}))  # fmt: skip
             revision = await set_channel_backend(session, channel, BackendConfig(
                 backend=provider, profile=profile, model=live.model,
             ))  # fmt: skip

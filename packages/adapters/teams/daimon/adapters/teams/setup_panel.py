@@ -86,6 +86,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     read_picker,
     set_effort,
+    set_hosts,
 )
 from daimon.core.models_catalog import (
     ModelChoice,
@@ -183,6 +184,7 @@ _MODEL_OPS = frozenset(
         "backend_back",
         "backend_again",
         "effort_set",
+        "hosts_set",
     }
 )
 
@@ -791,6 +793,20 @@ class SetupPanel:
                 await audit("denied", done.reason)
                 return refused(done)
             await audit("allowed", "effort_set")
+            return await details()
+        if op == "hosts_set":
+            refusal = await set_hosts(
+                service,
+                edit,
+                actor=who,
+                agent_name=name,
+                value=str(data.get("hosts_pick") or ""),
+                admin=admin,
+            )
+            if refusal is not None:
+                await audit("denied", refusal.reason)
+                return refused(refusal)
+            await audit("allowed", "hosts_set")
             return await details()
         if not value:
             return toast("That pick is no longer on the card.\nChoose a model again.")

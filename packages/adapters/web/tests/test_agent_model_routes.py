@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 from daimon.core.models_catalog import list_model_choices
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,6 +14,8 @@ from .agent_support import agent_client as _client
 from .agent_support import agent_people as _people
 from .agent_support import make_admin as _admin
 from .agent_support import sign_in_token as _token
+
+pytestmark = pytest.mark.usefixtures("provider_keys")
 
 _OPENAI = "openai:gpt-6-astra"
 
@@ -29,7 +32,9 @@ async def _moved_draft(client: httpx.AsyncClient, agents: Agents) -> None:
 
 
 async def test_the_web_catalog_is_the_core_catalog(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every model the editor lists is one core offers this workspace, and no other,
     self-hosted ones included."""
@@ -38,9 +43,7 @@ async def test_the_web_catalog_is_the_core_catalog(
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
     await test_admin_routes._seed_selfhosted(db_session_factory, owner.tenant_id, "gw/a")  # pyright: ignore[reportPrivateUsage]
-    settings = await provider_choice(
-        db_session_factory, owner, ("anthropic", "openai", "selfhosted")
-    )
+    settings = provider_choice(monkeypatch, "openai")
     offer = await make_backend_service(
         db_session_factory, settings.turn, capture_source=NO_CAPTURE
     ).model_offer(owner.tenant_id)
@@ -57,12 +60,14 @@ async def test_the_web_catalog_is_the_core_catalog(
 
 
 async def test_a_provider_apply_lands_with_no_consent(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The apply switches with nothing accepted; an older client's consent fields are ignored."""
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     token = await _token(db_session_factory, owner)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True
@@ -81,12 +86,14 @@ async def test_a_provider_apply_lands_with_no_consent(
 
 
 async def test_a_preview_of_a_model_not_offered_is_refused(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A provider the workspace has not allowed has no preview, and says who can help."""
+    """A provider the deployment has no key for has no preview, and says who can help."""
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic",))
+    settings = provider_choice(monkeypatch)
     token = await _token(db_session_factory, owner)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True

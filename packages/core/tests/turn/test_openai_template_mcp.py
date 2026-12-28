@@ -469,7 +469,6 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
             db,
             request.tenant_id,
             attached=("reports",),
-            enabled_backends=("anthropic", "openai", "gemini"),
         )
     await _tie_address(certified_room)
 

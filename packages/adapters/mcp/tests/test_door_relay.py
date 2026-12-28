@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
+from itertools import product
 from threading import Timer
 from time import time
 from types import SimpleNamespace
@@ -52,6 +53,7 @@ from daimon.testing.hang_limit import hang_limit
 from daimon_door import Door, MemorySpentIds
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy import event, exc, text
@@ -810,34 +812,40 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     assert len(wire.calls) == 1, "the read beside it still works"
 
 
-@pytest.mark.parametrize("profile", [PERSISTENT_WORKSPACE, INLINE_REUSE])
+_HOSTED_CASES = (
+    "room",
+    "private",
+    "stopped",
+    "shared",
+    "held",
+    "sealed",
+    "routine",
+    "source-unavailable",
+    "own-url",
+    "missing-mention",
+    "withdrawn-room",
+    "withdrawn-private",
+    "parallel",
+    "unscoped-relay",
+    "scoped-relay",
+)
+#: The same turns' calls through the server's connection: the same answers and records. A
+#: harness has no other way there.
+_BY_CONNECTION = tuple(
+    f"{case} by connection"
+    for case in (
+        *("room", "private", "stopped", "shared", "held", "sealed", "routine"),
+        *("source-unavailable", "missing-mention", "withdrawn-room", "parallel"),
+    )
+)
+
+
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
 @pytest.mark.parametrize(
-    "case",
+    ("profile", "case"),
     [
-        "room",
-        "private",
-        "stopped",
-        "shared",
-        "held",
-        "sealed",
-        "routine",
-        "source-unavailable",
-        "own-url",
-        "missing-mention",
-        "withdrawn-room",
-        "withdrawn-private",
-        "parallel",
-        "unscoped-relay",
-        "scoped-relay",
-        # The same turns' calls through the server's connection: the same answers and records.
-        *(
-            f"{case} by connection"
-            for case in (
-                *("room", "private", "stopped", "shared", "held", "sealed", "routine"),
-                *("source-unavailable", "missing-mention", "withdrawn-room", "parallel"),
-            )
-        ),
+        *product((PERSISTENT_WORKSPACE, INLINE_REUSE), (*_HOSTED_CASES, *_BY_CONNECTION)),
+        *product((LOOP,), _BY_CONNECTION),
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
@@ -928,7 +936,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
             records=setup.sessions,
         )
         ma_agent_id = record.id
-        assert ma_agent_id.startswith("dm_agent_")
+        assert ma_agent_id.startswith("sh_agent_" if profile is LOOP else "dm_agent_")
         agent_id = derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=ma_agent_id)
         preparation = SimpleNamespace(
             platform="discord",
@@ -1051,20 +1059,35 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 await revoke_origin_read_stamp(
                     db, origin_id=origin.id, expected_binding=stamp, hosted=True
                 )
-            token = await mint_agent_mcp_token(
-                db,
-                account_id=origin.account_id,
-                tenant_id=origin.tenant_id,
-                agent_id=agent_id,
-                label="offline provider turn",
-                secret=SECRET.encode(),
-                now=now,
-                ttl_days=0.005,
-                chat_execution=True,
-                surface="provider_turn",
-                hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
-                seal_ids=(GENERAL,) if case == "sealed" else (),
-            )
+            hold = TurnHold("discord", GENERAL, False) if case == "held" else None
+            seal_ids = (GENERAL,) if case == "sealed" else ()
+            if profile is LOOP:
+                token, _, _ = await mint_chat_mcp_token(
+                    db,
+                    account_id=origin.account_id,
+                    agent_id=agent_id,
+                    secret=SECRET.encode(),
+                    now=now,
+                    ttl=timedelta(minutes=7),
+                    hold=hold,
+                    seal_ids=seal_ids,
+                    anthropic_disabled=True,
+                )
+            else:
+                token = await mint_agent_mcp_token(
+                    db,
+                    account_id=origin.account_id,
+                    tenant_id=origin.tenant_id,
+                    agent_id=agent_id,
+                    label="offline provider turn",
+                    secret=SECRET.encode(),
+                    now=now,
+                    ttl_days=0.005,
+                    chat_execution=True,
+                    surface="provider_turn",
+                    hold=hold,
+                    seal_ids=seal_ids,
+                )
         origin_token = current_execution_origin_id.set(origin.id)
         try:
             return await bind_execution_session(
@@ -1167,7 +1190,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
         async def send(body):
             nonlocal tool_calls
             tool_calls += body["method"] == "tools/call"
-            if connection and body["method"] == "tools/call":
+            if connection and (body["method"] == "tools/call" or profile is LOOP):
                 access = await verifier.verify_token(token)
                 raw = json.dumps(body).encode()
                 answer = await relay.answer("tools", access.claims, body, raw, connection=True)

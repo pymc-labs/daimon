@@ -10,6 +10,7 @@ from typing import cast
 
 import httpx
 import pytest
+from daimon.testing.hang_limit import hang_limit
 from daimon_harness import relay as relay_module
 from daimon_harness import service
 from daimon_harness.codex_adapter import CodexModelAdapter
@@ -65,6 +66,7 @@ async def test_health_lists_only_working_capabilities(
     assert (await client.get("/v0/healthz")).json()["capabilities"] == [
         "command_limit",
         "deny_message",
+        "events_wait",
         "file_parts",
         "keys_file",
         "open_events",
@@ -200,6 +202,28 @@ async def test_cancel_and_active_session_conflict(
     assert events[-1].data["outcome"] == "interrupted"
     assert sum(e.type == "turn_ended" for e in events) == 1
     assert (await client.post("/v0/turns/turn-1/cancel")).json() == {"cancelled": False}
+
+
+async def test_a_held_events_read_answers_at_the_next_event(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, model, _ = harness
+    path = "/v0/sessions/session-1/events"
+    async with hang_limit("the held reads"):
+        stream = asyncio.create_task(client.post("/v0/turns", json=turn("wait")))
+        await model.started.wait()
+        last = (await client.get(path)).json()["events"][-1]["seq"]
+        held = [
+            asyncio.create_task(client.get(path, params={"after_seq": last, "wait_s": 5}))
+            for _ in range(2)
+        ]
+        assert not (await asyncio.wait(held, timeout=0.1))[0]  # sleep-ok: held, not answered
+        await client.post("/v0/turns/turn-1/cancel")
+        for read in await asyncio.gather(*held):
+            assert read.json()["events"], "woken by the event, not by the end of the wait"
+        end = stream_events(await stream)[-1].seq
+        done = await client.get(path, params={"after_seq": end, "wait_s": 5})
+    assert done.json() == {"events": [], "complete": True}
 
 
 @pytest.mark.parametrize(
@@ -585,6 +609,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
             "command_limit",
             "deny_message",
+            "events_wait",
             "file_parts",
             "keys_file",
             "open_events",
@@ -661,7 +686,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"command_limit", "file_parts", "keys_file", "open_events", "repositories"}
-    base |= {"deny_message", "search_tools", "workspace"}
+    base |= {"deny_message", "events_wait", "search_tools", "workspace"}
     pi = base | {
         "cost_limit",
         "effort",
@@ -672,7 +697,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
         "providers",
         "complete",
     }
-    assert capabilities("pi", only_openrouter) == pi
+    assert capabilities("pi", only_openrouter) == pi | {"hosts"}, "it takes chosen hosts"
     assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
     for loop in ("agents_sdk", "codex"):
         assert capabilities(loop, both) == base | {"providers", "complete"}

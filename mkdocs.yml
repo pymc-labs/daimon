@@ -19,6 +19,7 @@ nav:
       - Self-hosting: self-hosting.md
       - Model providers: providers.md
       - Self-hosted harness: self-hosted-harness.md
+      - Who runs a model: model-hosts.md
       - Operations: operations.md
       - Switch day: switch-day.md
       - Operator tokens: operator-tokens.md

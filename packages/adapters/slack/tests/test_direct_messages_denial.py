@@ -44,10 +44,10 @@ def test_a_dm_provider_refusal_names_its_cause_and_fix() -> None:
     settings.slack.bot_display_name = "daimon"
     text = _error_message(
         AdmissionDenied(
-            reason="backend_unsupported", cause="provider_not_allowed", provider="gemini"
+            reason="backend_unsupported", cause="provider_not_configured", provider="gemini"
         ),
         settings=settings,
         team_id="T1",
     )
-    assert text.startswith("Gemini isn't turned on for this workspace.")
+    assert text.startswith("Gemini isn't set up on this Daimon install yet.")
     assert "channel" not in text

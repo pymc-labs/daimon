@@ -49,6 +49,7 @@ from mux.contracts.events import Event, TextPart, TurnEndedPayload
 from mux.contracts.ids import PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.resources import Agent, ProviderBinding, SessionSpec, ToolSpec
 from mux.drivers.selfhosted import SelfHostedDriver, TurnOptions, harness_turn_id
+from mux.drivers.selfhosted.wire import HostRule
 from mux.errors import ContinuityLost, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.state.store import binding_slot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -231,17 +232,24 @@ class SelfHostedLongJobPort:
         if model is None or agent_id is None:
             raise WorkerVanished("Long jobs are not available for this agent")
         tariff: SelfhostedTariff | None = None
+        hosts: HostRule | None = None
         async with self.sm() as db:
             if not pinned:
                 setup = await selfhosted_catalog.get_setup(db, tenant_id=job.tenant_id)
             else:
                 try:
                     turn = await load_turn_setup(
-                        db, job.tenant_id, model, settings=self.settings, now=self.clock()
+                        db,
+                        job.tenant_id,
+                        model,
+                        agent_id=job.agent_id,
+                        settings=self.settings,
+                        now=self.clock(),
                     )
                 except AdmissionDenied as exc:
                     raise WorkerVanished("The job's model is no longer offered here") from exc
                 setup, tariff = turn.setup, SelfhostedTariff.offered(turn.model, turn.setup)
+                hosts = turn.hosts
         if setup is None or (setup.agent_id, setup.environment_id) != (
             agent_id,
             job.environment_id,
@@ -274,7 +282,7 @@ class SelfHostedLongJobPort:
             max_tool_calls=5,
             deadline_s=left,
             # The harness counts model cost alone: `over_limit` adds infrastructure.
-            turn=TurnOptions(max_cost_usd=self.limit_usd(job), command_s=left),
+            turn=TurnOptions(max_cost_usd=self.limit_usd(job), command_s=left, hosts=hosts),
         )
         records = resource_scope(tenant_id=str(job.tenant_id))
         spec = SessionSpec(

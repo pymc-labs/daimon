@@ -65,12 +65,12 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
-## Signed servers on OpenAI and Gemini
+## Signed servers on other providers
 
-An agent on OpenAI or Gemini uses a
+An agent on OpenAI, Gemini or a self-hosted model uses a
 [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) while the
 `mcp_connector_relay` feature is on. Daimon checks the reply's own credential and signs
-inside Daimon, so neither the provider nor the model gets the signature. Claude's rules
+inside Daimon, so no provider, harness or model gets the signature. Claude's rules
 apply, and these are stricter:
 
 - The server must name the agent in `agents`. Without a list it stays closed there.
@@ -84,8 +84,8 @@ apply, and these are stricter:
   asked, in that place; every rule is checked again when it runs. An unattended run makes
   only the calls its rules allow.
 
-Self-hosted agents can't use these servers. `daimon mcp signed-pairs` lists each agent and
-server, and whether the pair opens on OpenAI or Gemini, or in private chats only. It only reads.
+`daimon mcp signed-pairs` lists each agent and server, and whether the pair opens off
+Claude, or in private chats only. It only reads.
 
 ## Data servers in rooms
 

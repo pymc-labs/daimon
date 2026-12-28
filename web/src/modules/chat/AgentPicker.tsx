@@ -4,6 +4,7 @@ import { useState } from "react"
 import { AgentAvatar } from "@/components/common"
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { modelLabel } from "@/lib/format"
 import type { AgentRef } from "@/lib/types"
 
 const chip = "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium"
@@ -38,7 +39,7 @@ export function AgentPicker({ agents, value, onChange }: { agents: AgentRef[]; v
                     <span className="block truncate text-sm font-medium">{a.name}</span>
                     <span className="block truncate text-xs text-muted-foreground">{a.description}</span>
                   </span>
-                  <span className="mt-0.5 shrink-0 text-xs text-faint">{a.model}</span>
+                  <span className="mt-0.5 shrink-0 text-xs text-faint">{modelLabel(a.model)}</span>
                   {a.id === value.id && <Check className="mt-0.5" />}
                 </CommandItem>
               ))}

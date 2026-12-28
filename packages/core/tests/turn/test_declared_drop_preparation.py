@@ -41,7 +41,6 @@ from mux.contracts.resources import Agent
 from mux.profiles import backend_selection
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
-from ..test_agent_backend import enable
 from ..test_agent_backend import owned as owned
 
 
@@ -238,6 +237,7 @@ async def switched_request(owned, request):
             transfer=None,
             deadline=now + timedelta(seconds=30),
             now=lambda: now,
+            openai_environment_id="env_ready" if backend == "openai" else None,
         )
         if params.get("keys"):  # a saved agent key, so the source needs a keys file
             from daimon.core.stores.agent_files import put_agent_file
@@ -279,7 +279,6 @@ async def switched_request(owned, request):
             return await capture_preparation_source(request, fresh=True)
 
         service = AgentBackendService(sessions, enabled=True, capture_source=capture)
-        await enable(service, source, actor)
         await service.preview(source, backend)
         accepted = await service.set_backend(
             source,
@@ -1826,7 +1825,7 @@ async def test_agent_origin_openai_host_preserves_its_switch_before_paid_request
 
 
 @pytest.mark.parametrize(
-    ("refusal", "cause"), [("revision_busy", "preparation_busy"), ("backend_not_allowed", None)]
+    ("refusal", "cause"), [("revision_busy", "preparation_busy"), ("provider_not_configured", None)]
 )
 async def test_a_race_asks_for_a_retry_and_nothing_asks_to_confirm(monkeypatch, refusal, cause):
     """A setup changed since admission clears on retry; no refusal asks to confirm a switch."""

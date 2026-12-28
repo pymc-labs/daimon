@@ -22,6 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.registry import BACKEND_NAMES
 from daimon.core.platform_words import WORDS
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     accounts,
     connector_tokens,
@@ -42,7 +43,6 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
 from daimon.testing.factories import (
-    enable_all_providers,
     make_account,
     make_platform_principal,
     make_tenant,
@@ -76,6 +76,8 @@ from .conftest import (
     sign_in,
     web_settings,
 )
+
+pytestmark = pytest.mark.usefixtures("provider_keys")
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _SESSION = "__Host-daimon_web"
@@ -312,7 +314,6 @@ async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
         async with rig.factory.begin() as db:
             tenant = await tenants.get_tenant(db, ws.tenant_id)
             assert tenant is not None
-            await enable_all_providers(db, tenant=tenant)
 
         preview = (await client.get("/api/profile/delete")).json()
         _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
@@ -812,6 +813,8 @@ async def test_web_delete_preview_failure_is_explicit(
     monkeypatch: pytest.MonkeyPatch,
     disappears: bool,
 ) -> None:
+    for env in DEFAULT_KEY_ENV.values():
+        monkeypatch.delenv(env, raising=False)
     async with committed_rig.open(enrolled=True) as (client, ws):
         if disappears:
             read = privacy_module.read_only_snapshot

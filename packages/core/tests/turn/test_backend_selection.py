@@ -11,13 +11,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from daimon.core import channel_backend
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import AgentSettings
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
 from daimon.core.stores import mux_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.admission import admit_impl
 from daimon.core.turn.errors import AdmissionDenied
@@ -85,7 +84,9 @@ def unrunnable(monkeypatch, provider):
 
 
 @pytest.fixture(params=["memory", "postgres"])
-async def selector_host(db_preflight, db_session_factory, db_clean, request, initial_backend):
+async def selector_host(
+    db_preflight, db_session_factory, db_clean, request, initial_backend, provider_keys
+):
     try:
         require_owned_sessionmaker(db_session_factory)
     except ValueError:
@@ -100,11 +101,6 @@ async def selector_host(db_preflight, db_session_factory, db_clean, request, ini
             db, tenant=tenant, agent_name="test-agent", environment_name="test-env"
         )
         await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal(100))
-        await set_access_policy(
-            db,
-            tenant_id=TENANT,
-            policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai", "gemini")),
-        )
         if initial_backend is not None:
             await channel_backend.set_channel_backend(
                 db,
@@ -383,11 +379,12 @@ async def test_default_binding_ignores_an_ineligible_new_setting_but_new_thread_
     assert binding is not None and binding.native_refs["session"] == first.ma_session_id
 
 
-async def test_removed_provider_allowlist_refuses_an_existing_native_binding(selector_host):
+async def test_a_provider_no_longer_configured_refuses_its_native_binding(
+    selector_host, monkeypatch
+):
     host = selector_host
     binding = await host.store.get_binding(host.slot)
-    async with host.sessions.begin() as db:
-        await set_access_policy(db, tenant_id=TENANT, policy=TenantAccessPolicy())
+    monkeypatch.delenv(DEFAULT_KEY_ENV[REVISION.backend])
     before = (len(host.wire.requests), len(host.calls))
     with capture_logs() as logs, pytest.raises(AdmissionDenied, match="backend_unsupported"):
         await host.prepare("thread")

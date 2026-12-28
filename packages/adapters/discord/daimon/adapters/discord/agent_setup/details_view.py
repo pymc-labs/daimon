@@ -71,6 +71,7 @@ from daimon.core.model_switch import (
     panel_edit_deps,
     pick_or_refusal,
     set_effort,
+    set_hosts,
 )
 from daimon.core.models_catalog import option_value
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
@@ -285,17 +286,18 @@ def build_details_container(
         max_chars=LAYOUT_TEXT_BUDGET - reserved - _LIST_TEXT_RESERVE,
     )
 
-    container.add_item(discord.ui.TextDisplay(fixed_texts[0]))
-    if routing_text:
-        container.add_item(discord.ui.TextDisplay(routing_text))
+    # Each display costs a component, and the panel must stay inside Discord's 40 with the
+    # model picker and picture, so the heading and the routing line share one, and the
+    # facts under them share another.
+    head = 1 + bool(routing_text)
+    container.add_item(discord.ui.TextDisplay("\n".join(fixed_texts[:head])))
     setup_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
     setup_row.add_item(
         discord.ui.Button(label=setup_target_label(details.name), style=discord.ButtonStyle.primary)
     )
     container.add_item(setup_row)
     container.add_item(hairline())
-    for text in fixed_texts[1 + bool(routing_text) :]:
-        container.add_item(discord.ui.TextDisplay(text))
+    container.add_item(discord.ui.TextDisplay("\n".join(fixed_texts[head:])))
     for name, body in list_bodies.items():
         container.add_item(
             _list_item(
@@ -328,17 +330,14 @@ def build_details_container(
                     style=discord.ButtonStyle.secondary,
                 )
             )
-            container.add_item(avatar_row)
-        if is_admin:
-            details_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
-            details_row.add_item(
+            avatar_row.add_item(
                 discord.ui.Button(
                     label="Details",
                     custom_id=AVATAR_DETAILS_ID,
                     style=discord.ButtonStyle.secondary,
                 )
             )
-            container.add_item(details_row)
+            container.add_item(avatar_row)
     container.add_item(hairline())
     return container
 
@@ -470,7 +469,9 @@ class DetailsView(PanelViewBase):
         if state.model_picker is not None and state.model_picker.choices:
             picker = state.model_picker
             matches = picker.limited(SELECT_LIMIT, state.model_query)
-            container.add_item(discord.ui.TextDisplay("**Model**"))
+            container.add_item(
+                discord.ui.TextDisplay("**Model and effort**" if picker.efforts else "**Model**")
+            )
             if matches:
                 model_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
                 select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
@@ -513,8 +514,23 @@ class DetailsView(PanelViewBase):
                     self._on_effort_select, select=effort_select
                 )
                 effort_row.add_item(effort_select)
-                container.add_item(discord.ui.TextDisplay("**Effort**"))
                 container.add_item(effort_row)
+            if picker.hosts:
+                host_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                host_select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
+                    placeholder=f"Who may run it: {picker.hosts_now}"[:150],
+                    options=[
+                        discord.SelectOption(
+                            label=option.label, value=option.value, default=option.chosen
+                        )
+                        for option in picker.hosts
+                    ],
+                )
+                host_select.callback = functools.partial(  # type: ignore[method-assign]
+                    self._on_host_select, select=host_select
+                )
+                host_row.add_item(host_select)
+                container.add_item(host_row)
 
         nav_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
         back_button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
@@ -681,6 +697,31 @@ class DetailsView(PanelViewBase):
             await self.swap_to(interaction, self._details_view(refusal=done))
             return
         await self._backend_audit(interaction, outcome="allowed", reason="effort_set")
+        await self._reload_after_switch(interaction)
+
+    async def _on_host_select(
+        self,
+        interaction: discord.Interaction,
+        *,
+        select: discord.ui.Select[discord.ui.LayoutView],
+    ) -> None:
+        if not await self._model_allowed(interaction):
+            return
+        await interaction.response.defer()
+        service, edit, actor, admin = await self._model_deps(interaction)
+        refusal = await set_hosts(
+            service,
+            edit,
+            actor=actor,
+            agent_name=self.details.name,
+            value=select.values[0],
+            admin=admin,
+        )
+        if refusal is not None:
+            await self._backend_audit(interaction, outcome="denied", reason=refusal.reason)
+            await self.swap_to(interaction, self._details_view(refusal=refusal))
+            return
+        await self._backend_audit(interaction, outcome="allowed", reason="hosts_set")
         await self._reload_after_switch(interaction)
 
     async def _on_review_again(self, interaction: discord.Interaction) -> None:

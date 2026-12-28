@@ -44,7 +44,12 @@
     "``required_capabilities`` (a channel that can't give one refuses the turn).",
     "Pass both together; an omitted one returns to the default. ``effort``",
     "(low, medium or high) sets the reasoning effort on OpenAI and Gemini; the",
-    "agent keeps its own effort unless you pass one. To change only",
+    "agent keeps its own effort unless you pass one. ``hosts`` names the companies",
+    "that may run a self-hosted model (\"only Cerebras\": [\"Cerebras\"]; \"any host\":",
+    "[\"any\"]) and ``hosts_keep_no_data`` holds it to hosts that keep no data, by the",
+    "gateway's own word. Every reply of the agent then obeys, and a model they don't",
+    "run is refused; an unknown name returns the choices. Loosen it only when the",
+    "person asks. Say \"host\", never \"provider routing\" or \"ZDR\". To change only",
     "settings, pass the agent's current target_backend and model."
   ],
   "parameters": {
@@ -103,6 +108,31 @@
           {
             "maxLength": 2000,
             "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "hosts": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "hosts_keep_no_data": {
+        "anyOf": [
+          {
+            "type": "boolean"
           },
           {
             "type": "null"

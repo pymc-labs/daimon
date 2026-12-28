@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { api } from "@/lib/api"
-import { shortDate, usd } from "@/lib/format"
+import { modelLabel, shortDate, usd } from "@/lib/format"
 import { useChatAgents, usePaged } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 import { LoadMore, QueryState } from "@/components/QueryState"
@@ -156,7 +156,7 @@ export function NewInvite() {
                         <Checkbox checked={picked.includes(a.id)} onCheckedChange={(c) => setPicked((p) => (c ? [...p, a.id] : p.filter((x) => x !== a.id)))} />
                         <AgentAvatar src={a.avatar} name={a.name} className="size-5" />
                         {a.name}
-                        <span className="ml-auto text-xs text-muted-foreground">{a.model}</span>
+                        <span className="ml-auto text-xs text-muted-foreground">{modelLabel(a.model)}</span>
                       </label>
                     ))}
                   </div>

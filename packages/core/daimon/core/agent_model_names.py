@@ -20,13 +20,30 @@ from mux.profiles import (
 )
 from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS, RETIRED_MODELS
 
+#: How makers of open models write their names where capitalizing the word gets it wrong.
+_WRITTEN = {"deepseek": "DeepSeek", "glm": "GLM", "gpt": "GPT", "minimax": "MiniMax", "oss": "OSS"}
+
+
+def _gateway_model_name(model_id: str) -> str:
+    """The model's own name, without its gateway and maker: "openrouter/z-ai/glm-5.3-flash"
+    is "GLM 5.3 Flash"."""
+    name, _, variant = model_id.rsplit("/", 1)[-1].partition(":")
+    words = [
+        _WRITTEN.get(word) or (word.upper() if re.fullmatch(r"[a-z]?\d+[bk]", word) else word)
+        for word in name.split("-")
+    ]
+    said = " ".join(word[:1].upper() + word[1:] for word in words if word)
+    return f"{said} ({variant})" if variant else said
+
 
 def model_name(model: ModelRef) -> str:
-    """The name people say: "Claude Opus 5.5", "GPT-6 Astra", "Gemini 4 Carbon"."""
+    """The name people say: "Claude Opus 5.5", "GPT-6 Astra", "DeepSeek V4.1 Flash"."""
     from daimon.core.constants import MODEL_DISPLAY_NAMES
 
     if model.id in MODEL_DISPLAY_NAMES:
         return "Claude " + MODEL_DISPLAY_NAMES[model.id]
+    if "/" in model.id:
+        return _gateway_model_name(model.id)
     words: list[str] = []
     for word in model.id.split("-"):
         if word.isdigit() and words and words[-1][-1:].isdigit():

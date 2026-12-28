@@ -155,7 +155,7 @@ def test_self_hosted_refuses_a_web_agent_without_the_tenants_offer() -> None:
     from daimon.core.stores.domain import TenantBackendPolicy
 
     policy = TenantBackendPolicy(
-        tenant_id=uuid.uuid4(), revision="1", enabled_backends=("anthropic", "selfhosted")
+        tenant_id=uuid.uuid4(), revision="1", providers=("anthropic", "selfhosted")
     )
     for model in (None, "gateway/model"):
         with pytest.raises(AgentBackendRefused, match="model not selectable"):

@@ -729,6 +729,7 @@ async def _selfhosted_mount(source: AgentSpec, relayed: Collection[str]) -> Any:
         environments=none,
         authorization=none,
         model="m",
+        hosts=None,
         price=none,
         infrastructure_usd=none,
         tools_resolver=cast(Any, resolve),

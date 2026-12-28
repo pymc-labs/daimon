@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api } from "@/lib/api"
-import { channelLabel } from "@/lib/format"
+import { channelLabel, modelLabel } from "@/lib/format"
 import { useGroups } from "@/lib/hooks"
 import { AgentDm } from "./DirectMessages"
 import { dmText } from "./dm"
@@ -90,7 +90,7 @@ function AccessTable({ data }: { data: AgentAccess[] }) {
                 <span className="flex items-center gap-2.5">
                   <AgentAvatar src={a.agent.avatar} name={a.agent.name} />
                   <span className="font-medium">{a.agent.name}</span>
-                  <span className="text-muted-foreground max-lg:hidden">{a.agent.model}</span>
+                  <span className="text-muted-foreground max-lg:hidden">{modelLabel(a.agent.model)}</span>
                 </span>
               </TableCell>
               <TableCell>
@@ -122,7 +122,7 @@ function AccessBody({ a, save, saveDm }: { a: AgentAccess; save: (b: Partial<Age
       <PanelHead
         avatar={<AgentAvatar src={a.agent.avatar} name={a.agent.name} className="size-10 rounded-lg text-sm" />}
         title={a.agent.name}
-        subtitle={a.agent.model}
+        subtitle={modelLabel(a.agent.model)}
       />
       <PanelSection>
         {a.fixed_to ? (

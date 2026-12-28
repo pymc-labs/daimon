@@ -45,8 +45,8 @@ async def open_host_memory(
     personal: bool,
 ) -> HostMemory:
     """The turn's memory store, refused where a Claude session would mount none."""
-    # A provider turn's routine reads memory under the rules below, by its own thread.
-    if (auth.routine_id is not None and not auth.no_confirmation_surface) or auth.is_external_agent:
+    # A hosted turn's routine reads memory under the rules below, by its own thread.
+    if (auth.routine_id is not None and not auth.daimon_builtins) or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
     selfhosted = auth.anthropic_disabled
     if not selfhosted and not auth.no_confirmation_surface:

@@ -88,9 +88,15 @@ class Provider:
     defaults: ModelFields = ModelFields()
     web_search_tool: Mapping[str, JsonValue] | None = None  # appended to `tools` by the relay
     web_search_price: str | None = None  # USD per search for a model that lists none
+    # Upstream model id -> the effort sent when nobody asks for one ("none": no thinking).
+    quiet_efforts: Mapping[str, str] = field(default_factory=dict[str, str])
     # The path under `base_url` that answers `GET ?id=<generation id>` with what a request
     # cost, in OpenRouter's `/generation` shape: asked when a stream ends without usage.
     usage_lookup: str | None = None
+    # It takes OpenRouter's `provider` field, which holds a request to chosen hosts, and lists
+    # them at `/models/<id>/endpoints` and `/endpoints/zdr`; its `x-session-id` header keeps a
+    # conversation on one of them.
+    host_choice: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,7 @@ def openrouter() -> Provider:
         web_search_tool={"type": "openrouter:web_search"},
         web_search_price=GATEWAY_SEARCH_CEILING,
         usage_lookup="generation",
+        host_choice=True,
     )
 
 
@@ -160,6 +167,8 @@ class FileProvider(BaseModel):
     defaults: ModelFields | None = None
     web_search_tool: dict[str, JsonValue] | None = None
     web_search_price: str | None = None
+    host_choice: bool = False
+    quiet_efforts: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def one_model_source(self) -> Self:
