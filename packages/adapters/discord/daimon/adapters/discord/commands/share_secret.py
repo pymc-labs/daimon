@@ -325,7 +325,24 @@ class ShareSecretCog(commands.Cog):
         cleaned = words.clean_label(label)
         agent_id = None
         if tenant_id is not None:
-            agent_id = await channel_agent_id(runtime, tenant_id, str(interaction.channel_id))
+            channel = interaction.channel
+            channel_id = (
+                channel.parent_id if isinstance(channel, discord.Thread) else interaction.channel_id
+            )
+            if channel_id is not None:
+                roles = (
+                    tuple(str(role.id) for role in interaction.user.roles)
+                    if isinstance(interaction.user, discord.Member)
+                    else None
+                )
+                agent_id = await channel_agent_id(
+                    runtime,
+                    tenant_id,
+                    str(channel_id),
+                    thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
+                    requester_id=str(interaction.user.id),
+                    role_ids=roles,
+                )
         if tenant_id is None:
             refusal = words.OFF
         elif recipient.bot:

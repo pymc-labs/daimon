@@ -243,7 +243,7 @@ from daimon.core.stores.tenants import (
     list_tenants_by_platform,
     set_provision_status,
 )
-from daimon.core.stores.thread_agent_bindings import get_binding, update_lifecycle
+from daimon.core.stores.thread_agent_bindings import update_lifecycle
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
     clear_active_turn_if_message_id,
@@ -3477,7 +3477,7 @@ class DaimonBot(commands.Bot):
         `per_agent` reads it for the agent a thread is bound to, where one is."""
         # A thread's setting lives under its parent channel; its own id is no channel.
         channel = message.channel
-        agent_id = await self._message_agent(channel, tenant_id) if per_agent else None
+        agent_id = await self._message_agent(message, tenant_id) if per_agent else None
         if isinstance(channel, discord.Thread):
             place = FeaturePlace.of(
                 tenant_id, "discord", str(channel.parent_id), str(channel.id), agent_id=agent_id
@@ -3488,27 +3488,23 @@ class DaimonBot(commands.Bot):
             await place_feature(self.runtime.sessionmaker, self.runtime.settings, place, key)
         ).on
 
-    async def _message_agent(self, channel: object, tenant_id: uuid.UUID) -> str | None:
-        """The agent answering in a channel or thread, for a read before admission names the
-        agent; None when not known yet."""
-        if not isinstance(channel, discord.Thread):
-            channel_id = getattr(channel, "id", None)
-            if channel_id is None:
-                return None
-            return await channel_agent_id(self.runtime, tenant_id, str(channel_id))
-        try:
-            async with self.runtime.sessionmaker() as session:
-                binding = await get_binding(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="discord",
-                    parent_channel_id=str(channel.parent_id),
-                    thread_id=str(channel.id),
-                )
-        except SQLAlchemyError:
-            log.warning("thread_agent.read_failed", exc_info=True)
-            return None
-        return None if binding is None else binding.responder_ma_agent_id
+    async def _message_agent(self, message: discord.Message, tenant_id: uuid.UUID) -> str | None:
+        """The agent this message's author will ask, before admission."""
+        channel = message.channel
+        channel_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+        roles = (
+            tuple(str(role.id) for role in message.author.roles)
+            if isinstance(message.author, discord.Member)
+            else None
+        )
+        return await channel_agent_id(
+            self.runtime,
+            tenant_id,
+            str(channel_id),
+            thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
+            requester_id=str(message.author.id),
+            role_ids=roles,
+        )
 
     async def _answers_bot(self, message: discord.Message, guild_id: str) -> bool:
         """Whether a bot's mention is answered: a QA driver's always (with its auto-approve),

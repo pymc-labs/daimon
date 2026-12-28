@@ -16,13 +16,18 @@ async def person_for_request(
     platform: str,
     channel_id: str | None,
     user_id: str,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> Person:
     """Use recorded membership and standing for a per-request lookup."""
     from daimon.core.channel_audience import audience_mode, person_standing
     from daimon.core.features.snapshot import FeaturePlace
     from daimon.core.stores.workspace_members import member_role_ids
 
-    roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
+    roles = (
+        event_role_ids
+        if event_role_ids is not None
+        else await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
+    )
     if (
         platform != "discord"
         or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id)) != "on"
@@ -30,7 +35,9 @@ async def person_for_request(
         return Person(True, frozenset(roles or ()))
     if roles is None:
         return Person(None, None)
-    standing = await person_standing(session, tenant_id=tenant_id, user_id=user_id)
+    standing = await person_standing(
+        session, tenant_id=tenant_id, user_id=user_id, event_role_ids=event_role_ids
+    )
     return Person(
         None if standing == "unknown" else standing == "internal",
         frozenset(roles),
