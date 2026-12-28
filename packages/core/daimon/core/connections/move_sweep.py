@@ -47,6 +47,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens, identity, routines, watches, workflows
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connections import ConnectionRow, Level
+from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.tenants import background_tenant_ids
 from daimon.core.workflows.catalog import agent_key
 from daimon.core.workflows.lanes import agent_of
@@ -197,6 +198,13 @@ async def list_moved(deps: CallDeps) -> bool:
                             connection_id=connection_id,
                             sign_in=look.sign_in,
                         )
+                        if look.sign_in == "person":  # nobody's own account is opened by the move
+                            await store.set_outside(
+                                session, tenant_id=tenant_id, connection_id=conn.id, outside=False
+                            )
+                            await store.set_only_in(
+                                session, tenant_id=tenant_id, connection_id=conn.id, channels=None
+                            )
                     if look.listed is not None:
                         await review.note_listing(session, conn, look.listed, now=now)
                 if look.needs is not None:
@@ -344,6 +352,12 @@ class Planned:
     people: frozenset[str] | None
     """Who may use it, by platform user id: those who could ask the agent. None is everyone
     here; nobody where it cannot be told, so an admin shares it."""
+    only_in: tuple[str, ...] | None
+    """The channels it would be kept to where people from outside read, by name, or by id where
+    Daimon knows none; None is anywhere, and then nobody from outside reads where it works."""
+    left_out: tuple[str, ...]
+    """The channels people from outside read where it answered before and another agent answers
+    now, named as `only_in` is: it is not kept to them, and so does not work there."""
     waits: bool
     """The agent keeps it for now: who could ask the agent cannot be said yet."""
     sign_in_again: tuple[str, ...]
@@ -480,6 +494,12 @@ async def _planned(
             for account_id in (saved.lost if saved.sign_in == "person" else ())
         ]
         stops = await _stops(place, agent, asked, saved)
+        names = await get_channel_names(
+            session,
+            tenant_id=tenant_id,
+            platform=place.tenant.platform,
+            channel_ids=sorted((asked.only_in or frozenset()) | asked.left_out),
+        )
     if server.declared is not None:  # only a call for a person can ask it
         look = Look(None, "signed")
     else:
@@ -511,6 +531,14 @@ async def _planned(
     loses_nothing = server.declared in in_spaces or (
         look.sign_in == "person" and saved.sign_in != "person"
     )
+    # Nobody's own account, and nothing that is kept to its Spaces, is kept to channels.
+    signed = {each.name: each for each in deps.settings.mcp_identity.servers}
+    never_kept = look.sign_in == "person" or (
+        server.declared is not None
+        and (server.declared in in_spaces or signed[server.declared].answers_per_person)
+    )
+    named = [names.get(channel) or channel for channel in asked.only_in or ()]
+    left = [names.get(channel) or channel for channel in asked.left_out]
     return Planned(
         tenant_id=tenant_id,
         agent_name=agent.name,
@@ -520,6 +548,10 @@ async def _planned(
         own=bool(saved.holders) and look.sign_in not in ("person", "signed"),
         tools=tools,
         people=asked.people,
+        only_in=None
+        if never_kept or not place.on_claude or asked.only_in is None
+        else tuple(sorted(named)),
+        left_out=() if never_kept or not place.on_claude else tuple(sorted(left)),
         waits=wait,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)

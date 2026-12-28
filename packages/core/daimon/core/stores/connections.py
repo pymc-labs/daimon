@@ -58,6 +58,7 @@ class ConnectionRow(BaseModel):
     paused_by: uuid.UUID | None = None
     preapproved: bool = False
     outside: bool = False
+    only_in: tuple[str, ...] | None = None
     answers_per_person: bool = False
     kept_to_spaces: bool = False
     withdrawn: bool = False
@@ -195,6 +196,13 @@ async def _update_connection(
     return _changed(result)
 
 
+async def rename(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, name: str
+) -> bool:
+    """Call the connection something else; its key stays."""
+    return await _update_connection(session, tenant_id, connection_id, name=name)
+
+
 async def rename_key(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, key: str
 ) -> bool:
@@ -322,6 +330,19 @@ async def set_outside(
             session, connection_id=connection_id, outside=True
         )
     return await _update_connection(session, tenant_id, connection_id, outside=outside)
+
+
+async def set_only_in(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    channels: Collection[str] | None,
+) -> bool:
+    """Keep the connection to these channels, or with None let it work anywhere again. An empty
+    list is no channel, never anywhere. Checks nothing: the request does."""
+    value = None if channels is None else sorted(set(channels))
+    return await _update_connection(session, tenant_id, connection_id, only_in=value)
 
 
 async def add_share(

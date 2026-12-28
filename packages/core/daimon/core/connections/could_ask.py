@@ -21,7 +21,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles, is_invoker_allowed
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.channel_audience import audience_mode, channels_with_outsiders, settled_audience
+from daimon.core.channel_audience import connection_audience
 from daimon.core.channel_post_check import (
     SLACK_API,
     PlatformUnreadable,
@@ -40,7 +40,8 @@ from daimon.core.channel_visibility import (
 )
 from daimon.core.config import TeamsSettings
 from daimon.core.connections.calls import CallDeps
-from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.member_reloads import MemberState
 from daimon.core.permissions import (
     WEB_PLACE_ID,
@@ -49,12 +50,15 @@ from daimon.core.permissions import (
     channel_permissions,
     run_refusal,
 )
-from daimon.core.stores import workspace_members
+from daimon.core.scope import DeploymentDefault, pick_agent
+from daimon.core.stores import turn_outcomes, workspace_members
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import list_platform_user_ids
-from daimon.core.stores.audience_facts import list_channel_facts, settle_facts
+from daimon.core.stores.audience_facts import settle_facts
 from daimon.core.stores.discord_raw_facts import RawFacts, raw_facts_in
 from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.platform_names import get_channel_row
+from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.core.teams_destination import BOT_SCOPE
@@ -80,9 +84,12 @@ class CouldAsk:
     """`people` (platform user ids) could ask the agent; None is everyone here. `ready` False
     says that this may still change: something could not be read, and then `people` is nobody, or
     the member list that "everyone here" is read from was never loaded. `channels` are those the
-    agent is kept to, each with the people who read it (None: everyone here). People from outside
-    read the answer in some channel where it can be asked (`outside`), and ask it themselves in
-    `guest_channels`."""
+    agent is kept to, each with the people who read it (None: everyone here). Where people from
+    outside read one of the channels it goes on in (`outside`), what it uses stays in `only_in`:
+    those it is kept to, or, where it can be asked anywhere, those it answered in before and is
+    the one that answers today, team channels too; None is anywhere. `left_out` are channels
+    people from outside read where it answered and another agent answers now: they are not in
+    `only_in`. They ask it themselves in `guest_channels`."""
 
     people: frozenset[str] | None = None
     ready: bool = True
@@ -91,6 +98,8 @@ class CouldAsk:
     )
     guest_channels: frozenset[str] = frozenset()
     outside: bool = False
+    only_in: frozenset[str] | None = None
+    left_out: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,12 +186,25 @@ async def _read(
         if people is not None and rights.home is None:  # an admin may ask it anywhere
             async with sessions() as session:
                 people |= await _admins(session, tenant)
-    outsiders = await _with_outsiders(sessions, tenant, policy, rights, rooms if kept else None)
-    guests = frozenset[str]() if limited or not kept else outsiders
-    if limited or (guests and people is None):
-        # Everyone here plus the switch would open it in every channel people from outside read.
+    if limited:
         team = await chat.team()
         people = _within_limits(policy, roles, team, team.keys() if people is None else people)
+    left_out: frozenset[str] = frozenset()
+    async with sessions() as session:
+        if not kept:
+            answered = [
+                room
+                for room in await _answered_in(session, tenant, str(agent.id))
+                if _runs(policy, rights, room)
+            ]
+            # Where another agent answers now, an old answer opens nothing: the channel may be
+            # another client's.
+            default = parse_deployment_default(deps.settings.defaults_root)
+            rooms = await _still_answering(session, tenant, answered, names, default)
+            left_out = await _with_outsiders(
+                session, tenant, [room for room in answered if room not in rooms]
+            )
+        outsiders = await _with_outsiders(session, tenant, rooms)
     return CouldAsk(
         people,
         ready,
@@ -190,8 +212,10 @@ async def _read(
             channel: readers if people is None else people if readers is None else readers & people
             for channel, readers in channels.items()
         },
-        guest_channels=guests,
-        outside=bool(outsiders) and (kept or people is None),
+        guest_channels=outsiders if kept and not limited else frozenset(),
+        outside=bool(outsiders),
+        only_in=frozenset(room.channel for room in rooms) if outsiders else None,
+        left_out=left_out,
     )
 
 
@@ -260,41 +284,59 @@ async def _admins(session: AsyncSession, tenant: TenantRow) -> frozenset[str]:
     return frozenset(user_id for user_id, state in states.items() if state.is_admin)
 
 
-async def _with_outsiders(
-    sessions: async_sessionmaker[AsyncSession],
+async def _answered_in(session: AsyncSession, tenant: TenantRow, agent_id: str) -> list[_Room]:
+    """The channels the agent answered somebody in, as far back as turns are kept."""
+    ours = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+    rooms: list[_Room] = []
+    for channel_id in await turn_outcomes.list_channels_answered_in(
+        session,
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        agent_ids=(agent_id, str(ours)),
+    ):
+        row = await get_channel_row(
+            session, tenant_id=tenant.id, platform=tenant.platform, channel_id=channel_id
+        )
+        # In Teams the parent is a team, which no rule names.
+        category = row.parent_id if row and tenant.platform == "discord" else None
+        rooms.append(_Room(channel_id, category=category))
+    return rooms
+
+
+async def _still_answering(
+    session: AsyncSession,
     tenant: TenantRow,
-    policy: TenantAccessPolicy,
-    rights: AgentPermissions,
-    kept: Sequence[_Room] | None,
+    rooms: Sequence[_Room],
+    names: Collection[str | None],
+    default: DeploymentDefault,
+) -> list[_Room]:
+    """The rooms where the agent, by any of its names, is the one that answers today."""
+    workspace, channels = await list_propagations_for_tenant(session, tenant_id=tenant.id)
+    rows = {row.channel_id: row for row in channels}
+    return [
+        room
+        for room in rooms
+        if pick_agent(rows.get(room.channel), workspace, default)[0] in {n for n in names if n}
+    ]
+
+
+async def _with_outsiders(
+    session: AsyncSession, tenant: TenantRow, rooms: Sequence[_Room]
 ) -> frozenset[str]:
-    """The channels where the agent can be asked and people from outside read, as far as Daimon
-    knows; `kept` are the only ones it can be asked in, where it is kept to some."""
-    platform, found = tenant.platform, set[str]()
-    async with sessions() as session:
-        if kept is not None:
-            for room in kept:
-                audience = await settled_audience(
-                    session,
-                    tenant_id=tenant.id,
-                    platform=platform,
-                    channel_id=room.channel,
-                    wait=True,
-                    thread_id=room.id if room.parent else None,
-                    public_thread=room.public_thread,
-                )
-                if audience.contained and audience.known:
-                    found.add(room.channel)
-            return frozenset(found)
-        if (
-            platform == "discord"
-            and await audience_mode(session, FeaturePlace(tenant.id, platform)) == "on"
-        ):
-            facts = await list_channel_facts(session, tenant_id=tenant.id)
-            rooms = [_Room(f.channel_id, f.parent_id) for f in facts if f.contained]
-        else:
-            shared = await channels_with_outsiders(session, tenant_id=tenant.id, platform=platform)
-            rooms = [_Room(channel) for channel in shared]
-    return frozenset(room.channel for room in rooms if _runs(policy, rights, room))
+    """The channels of `rooms` that people from outside read, as far as Daimon knows."""
+    found = set[str]()
+    for room in rooms:
+        audience = await connection_audience(
+            session,
+            tenant_id=tenant.id,
+            platform=tenant.platform,
+            channel_id=room.channel,
+            thread_id=room.id if room.parent else None,
+            public_thread=room.public_thread,
+        )
+        if audience.contained and audience.known:
+            found.add(room.channel)
+    return frozenset(found)
 
 
 def _chat_of(

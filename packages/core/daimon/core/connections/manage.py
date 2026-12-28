@@ -3,8 +3,9 @@
 Each function takes an `Actor` and answers with an outcome a route or a chat tool can show:
 `Done` or `Refused` (plain words ending in what to do). Everything applies at once. Whoever added
 a connection manages it, and so do admins: they share it, stop sharing it, pause and remove it.
-Only an admin says what a tool may do, whether everyone may use it without a question, and whether
-people from outside may.
+Whoever has an admin's power over it (`rules_over`: an admin, and whoever added it while on the
+team) also says what a tool may do, whether everyone may use it without a question, whether
+people from outside may and which channels it works in.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.access import (
     agent_share_refusal,
@@ -26,7 +28,6 @@ from daimon.core.connections.access import (
 )
 from daimon.core.connections.declared import looks_declared, mixes_alphabets, within
 from daimon.core.connections.model import (
-    ADMIN_ONLY,
     GONE,
     NOT_YOURS,
     Actor,
@@ -42,6 +43,7 @@ from daimon.core.connections.model import (
     keys_missing,
     manages,
     may_resume,
+    power_refusal,
 )
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
@@ -79,6 +81,7 @@ log = structlog.get_logger(__name__)
 ConnectionStatus = Literal["ready", "needs_key", "paused", "withdrawn"]
 
 SPACES_ONLY: Final = "This connection can only be shared with a Space."
+OUTSIDE_TOO: Final = "Shared. People from outside can use it too, where they read."
 ONLY_THE_TEAM: Final = "Only the team can share with everyone. Ask an admin."
 ADMIN_PAUSED: Final = "An admin paused this connection. Ask an admin to turn it on again."
 _BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
@@ -293,7 +296,7 @@ async def share_in(
         space_id=space_id,
         requested_by=me,
     )
-    return Done("Shared.", share=row)
+    return Done(OUTSIDE_TOO if audience == "everyone" and conn.outside else "Shared.", share=row)
 
 
 async def _space_entry(
@@ -341,14 +344,14 @@ async def unshare(deps: Deps, actor: Actor, share_id: uuid.UUID) -> Outcome:
 async def set_preapproved(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, *, preapproved: bool
 ) -> Outcome:
-    """Let everyone who has the connection use it without being asked first, or stop. Admins
-    only. Whoever said yes themselves is still not asked again."""
-    if not actor.admin:
-        return Refused(ADMIN_ONLY)
+    """Let everyone who has the connection use it without being asked first, or stop. Whoever
+    said yes themselves is still not asked again."""
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
+        if (refusal := power_refusal(actor, conn)) is not None:
+            return refusal
         await store.set_preapproved(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, preapproved=preapproved
         )
@@ -358,64 +361,114 @@ async def set_preapproved(
 
 
 _OUTSIDE_AUDIT: Final = "connection_outside"
-NOT_TEAM_WIDE: Final = "Share this connection with everyone here first."
+_ONLY_IN_AUDIT: Final = "connection_only_in"
+
+
+async def _audit(
+    session: AsyncSession, actor: Actor, conn: ConnectionRow, kind: str, reason: str, *, ok: bool
+) -> None:
+    person = actor.person
+    await append_event(
+        session,
+        tenant_id=conn.tenant_id,
+        account_id=person.account_id,
+        agent_id=None,
+        platform=person.platform,
+        platform_user_id=person.platform_user_id,
+        tool_name=kind,
+        operation=kind,
+        outcome="allowed" if ok else "denied",
+        reason=reason,
+        scope=f"connection:{conn.id}",
+    )
 
 
 async def set_outside(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, *, outside: bool
 ) -> Outcome:
-    """Let people from outside the team use the connection where they read, or stop. Only an
-    admin decides, and only while everyone here has it: it goes off when that share ends.
-    Each try is audited."""
+    """Let the connection be used where people from outside the team read, or stop. Those who
+    have it use it there; people from outside only where everyone here has it. Each try is
+    audited."""
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
-        if conn.kept_to_spaces:
-            return Refused(SPACES_ONLY)
-        team_wide = any(s.audience == "everyone" for s in await shares_of(session, conn))
-        changed = actor.admin and (team_wide or not outside)
-        if changed:
+        refusal = power_refusal(actor, conn)
+        if refusal is None and conn.kept_to_spaces:
+            refusal = Refused(SPACES_ONLY)
+        everyone = False
+        if refusal is None:
             await store.set_outside(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, outside=outside
             )
+            everyone = any(s.audience == "everyone" for s in await shares_of(session, conn))
             conn = await _connection(session, actor, connection_id) or conn
-        person = actor.person
-        await append_event(
-            session,
-            tenant_id=conn.tenant_id,
-            account_id=person.account_id,
-            agent_id=None,
-            platform=person.platform,
-            platform_user_id=person.platform_user_id,
-            tool_name=_OUTSIDE_AUDIT,
-            operation=_OUTSIDE_AUDIT,
-            outcome="allowed" if changed else "denied",
-            reason=("on" if outside else "off")
-            if changed
-            else ("not_team_wide" if actor.admin else "not_admin"),
-            scope=f"connection:{conn.id}",
-        )
-    if not actor.admin:
-        return Refused(ADMIN_ONLY)
-    if not changed:
-        return Refused(NOT_TEAM_WIDE)
-    can = "can now" if outside else "can no longer"
-    return Done(f"People from outside {can} use {conn.name}.", connection=conn)
+        reason = "not_allowed" if refusal else "on" if outside else "off"
+        await _audit(session, actor, conn, _OUTSIDE_AUDIT, reason, ok=refusal is None)
+    if refusal is not None:
+        return refusal
+    if not outside:
+        return Done(f"{conn.name} is closed to people from outside.", connection=conn)
+    return Done(
+        f"{conn.name} can be used where people from outside read."
+        + (" It is shared with everyone here, so they can use it too." if everyone else ""),
+        connection=conn,
+    )
+
+
+ANYWHERE: Final = "It works in every channel again."
+
+
+async def set_only_in(
+    deps: Deps, actor: Actor, connection_id: uuid.UUID, *, channels: Collection[str] | None
+) -> Outcome:
+    """Keep the connection to these channels and their threads, or with None let it work
+    anywhere again. Taking off the last channel leaves it in none: only None widens it. Private
+    chats, the web app and coding tools are no channels, so this changes nothing there. Each try
+    is audited."""
+    async with deps.sessions.begin() as session:
+        conn = await _connection(session, actor, connection_id)
+        if conn is None:
+            return Refused(GONE)
+        tenant = await get_tenant(session, conn.tenant_id)
+        platform = "" if tenant is None else tenant.platform
+        kept: list[str] = []
+        refusal = power_refusal(actor, conn)
+        if refusal is None:
+            try:
+                kept = [normalize_channel_id(platform, each) for each in channels or ()]
+            except InvalidChannelId:
+                refusal = Refused("That is not a channel id. Name the channels by their ids.")
+        if refusal is None:
+            await store.set_only_in(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                channels=None if channels is None else kept,
+            )
+        reason = "not_allowed" if refusal else "anywhere" if channels is None else "kept"
+        await _audit(session, actor, conn, _ONLY_IN_AUDIT, reason, ok=refusal is None)
+    if refusal is not None:
+        return refusal
+    if channels is None:
+        return Done(ANYWHERE)
+    if not kept:
+        return Done(f"{conn.name} works in no channel now. Name channels to let it work again.")
+    return Done(f"{conn.name} works only in the channels you named.")
 
 
 async def set_tools(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, levels: Mapping[str, Level]
 ) -> Outcome:
-    """An admin says what tools may do, by name: all of them, or nothing where one is refused. It
-    holds for the name, whatever its server says of the tool later. Nobody else changes a level,
-    not even to tighten it."""
-    if not actor.admin:
-        return Refused(ADMIN_ONLY)
+    """Whoever has an admin's power over the connection says what tools may do, by name: all of
+    them, or nothing where one is refused. It holds for the name, whatever its server says of the
+    tool later. Nobody else changes a level, not even to tighten it."""
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
+        if (refusal := power_refusal(actor, conn)) is not None:
+            return refusal
         if (refusal := await tools_refusal(session, deps.identity, conn, levels)) is not None:
             return refusal
         for name, level in levels.items():

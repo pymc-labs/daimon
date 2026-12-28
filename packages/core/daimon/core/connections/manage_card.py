@@ -16,6 +16,7 @@ from typing import Final
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_github import agent_name_of
+from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
 from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
 from daimon.core.connections import manage, views
@@ -28,6 +29,7 @@ from daimon.core.connections.model import (
     AdminKind,
     Refused,
     manages,
+    power_refusal,
 )
 from daimon.core.connections.people import (
     NO_SPACE_MEMBERS,
@@ -40,7 +42,7 @@ from daimon.core.connections.words import LEVEL
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores.connections import ConnectionRow, Level
-from daimon.core.stores.platform_names import KnownName, get_user_names
+from daimon.core.stores.platform_names import KnownName, get_channel_names, get_user_names
 from daimon.core.stores.spaces import space_ids
 from daimon.core.tool_safety import ToolCall
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -52,13 +54,20 @@ WHICH_AGENT: Final = (
     "Nothing was done."
 )
 NO_SPACE: Final = "No Space has that name. Check the name."
-NOTHING_NAMED: Final = "Say what to change: tools, preapproved, paused or outside."
+NOTHING_NAMED: Final = (
+    "Say what to change: tools, preapproved, paused, outside, channels or anywhere."
+)
+BOTH_WAYS: Final = "Name the channels, or say anywhere, not both."
+NOT_A_CHANNEL: Final = "That is not a channel id. Name the channels by their ids."
 CHOOSE: Final = "Choose who to share with."
 WHICH_ADMINS: Final = "Say which admins."
 _FROM_A_CODING_TOOL: Final = "They can use it from their coding tool."
 _OUTSIDE: Final = (
-    "It also works in rooms that people from outside read, and anyone there can use it."
+    "It also works in rooms that people from outside read, for the people who have it."
 )
+_OUTSIDE_EVERYONE: Final = " Everyone here has it, so people from outside can use it there too."
+_ANYWHERE: Final = "It works in every channel again."
+_NO_CHANNEL: Final = "It works in no channel."
 _NOT_OUTSIDE: Final = "It stops working in rooms that people from outside read."
 _PREAPPROVED: Final = "Nobody is asked before it is used for them."
 _NOT_PREAPPROVED: Final = "Each person is asked once before it is used for them."
@@ -79,6 +88,8 @@ class _Change(_Input):
     preapproved: bool | None = None
     paused: bool | None = None
     outside: bool | None = None
+    channels: tuple[str, ...] | None = None
+    anywhere: bool = False
 
 
 class _Remove(_Input):
@@ -166,6 +177,22 @@ class _Reading:
             said.append(f"the Space {_words(sent.space)}")
         return said or Refused(CHOOSE)
 
+    async def is_for_everyone(self, conn: ConnectionRow) -> bool:
+        async with self.sessions() as session:
+            return any(s.audience == "everyone" for s in await shares_of(session, conn))
+
+    async def channels(self, ids: Sequence[str]) -> list[str] | Refused:
+        """The channels by the names Daimon knows them by, or by their ids."""
+        try:
+            wanted = [normalize_channel_id(self.platform, each) for each in ids]
+        except InvalidChannelId:
+            return Refused(NOT_A_CHANNEL)
+        async with self.sessions() as session:
+            names = await get_channel_names(
+                session, tenant_id=self.tenant_id, platform=self.platform, channel_ids=wanted
+            )
+        return [_words(names.get(each) or each) for each in dict.fromkeys(wanted)]
+
     async def holders(self, conn: ConnectionRow) -> str:
         """Who has the connection today: what a change to it changes for them."""
         async with self.sessions() as session:
@@ -210,10 +237,13 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
         return conn
-    if (sent.tools, sent.preapproved, sent.outside) != (None, None, None) and not on.actor.admin:
-        return Refused(ADMIN_ONLY)
-    if (sent.tools, sent.preapproved, sent.paused, sent.outside) == (None, None, None, None):
+    powers = (sent.tools, sent.preapproved, sent.outside, sent.channels, sent.anywhere or None)
+    if powers != (None,) * 5 and (refusal := power_refusal(on.actor, conn)) is not None:
+        return refusal
+    if (*powers, sent.paused) == (None,) * 6:
         return Refused(NOTHING_NAMED)
+    if sent.anywhere and sent.channels is not None:
+        return Refused(BOTH_WAYS)
     if sent.outside is not None and conn.kept_to_spaces:
         return Refused(manage.SPACES_ONLY)
     lines: list[str] = []
@@ -232,7 +262,17 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
             "Nobody can use it until it is resumed." if sent.paused else "It can be used again."
         )
     if sent.outside is not None:
-        lines.append(_OUTSIDE if sent.outside else _NOT_OUTSIDE)
+        everyone = sent.outside and await on.is_for_everyone(conn)
+        lines.append(
+            _OUTSIDE + _OUTSIDE_EVERYONE if everyone else _OUTSIDE if sent.outside else _NOT_OUTSIDE
+        )
+    if sent.anywhere:
+        lines.append(_ANYWHERE)
+    if sent.channels is not None:
+        said = await on.channels(sent.channels)
+        if isinstance(said, Refused):
+            return said
+        lines.append(f"It works only in: {', '.join(said)}." if said else _NO_CHANNEL)
     name = _name(conn.name)
     return _card(f"Change {name}?", f"{name} not changed", [*lines, await on.holders(conn)])
 
@@ -258,7 +298,10 @@ async def _share(on: _Reading, sent: _Share) -> ConnectionCard | Refused:
     if isinstance(who, Refused):
         return who
     name = _name(conn.name)
-    return _card(f"Share {name}?", f"{name} not shared", [f"With: {', '.join(who)}."])
+    lines = [f"With: {', '.join(who)}."]
+    if conn.outside and sent.everyone:
+        lines.append("People from outside can use it too, where they read.")
+    return _card(f"Share {name}?", f"{name} not shared", lines)
 
 
 async def _share_agent(on: _Reading, sent: _ShareAgent) -> ConnectionCard | Refused:
