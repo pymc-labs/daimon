@@ -127,7 +127,7 @@ async def set_thread_model(
     changes: dict[str, object] = {"updated_at": func.now()}
     if model is not None:
         changes |= {"model": model, "provider": stored}
-    if agent_id is not None:
+    if model is not None and agent_id is not None:
         changes["agent_id"] = agent_id
     if reset_effort or effort is not None:
         changes["effort"] = chosen_effort

@@ -59,6 +59,7 @@ from daimon.core.turn.prepare import (
     CONTINUED,
     PreparedTurn,
     ProviderPreparationRequest,
+    record_provider_answer_change,
 )
 from daimon.core.turn.provider_env import turn_env_file
 from daimon.core.turn.replace_binding import (
@@ -82,7 +83,7 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import starts_over
+from daimon.core.who_answers import answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -864,9 +865,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             ),
             reasons=reasons,
             crossed_space=space_label.changed
-            or starts_over(
-                old.native_refs.get(ANSWERS_REF, old.native_refs.get("agent")), current.agent.id
-            ),
+            or answering_agent_changed(old.native_refs, current.agent.id),
             create=successor,
             now=request.now(),
             model_id=runtime.model,
@@ -883,9 +882,14 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             ),
         )
 
+    answer_changed = binding is not None and answering_agent_changed(
+        binding.native_refs, current.agent.id
+    )
     decision = (
         None
         if binding is None
+        else ReplaceSession(reasons=("agent_identity",))
+        if answer_changed
         else binding_decision(
             recorded_facts(binding, environment=True),
             BindingFacts(
@@ -916,6 +920,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
+            answer_changed = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
@@ -999,6 +1004,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         total_ms=elapsed_ms(started),
         stage_ms=stage_ms,
     )
+    if answer_changed:
+        await record_provider_answer_change(request)
     return PreparedTurn(
         admission=current,
         ma_session_id=ref.id,

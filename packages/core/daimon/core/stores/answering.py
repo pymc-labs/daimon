@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING
 
+from daimon.core.features.staged import switch_on
 from daimon.core.scope import (
     ChannelConfigRow,
     DeploymentDefault,
@@ -12,9 +14,12 @@ from daimon.core.scope import (
     answering_agent_pin,
 )
 from daimon.core.spaces import SpaceSpec
-from daimon.core.stores.access_policy import load_access_policy, spaces_on
+from daimon.core.stores.access_policy import compiled_spaces, load_access_policy
 from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.channel_audience import AudienceMode, Standing
 
 
 def setup_from_rows(
@@ -86,6 +91,8 @@ async def person_for_request(
     channel_id: str | None,
     user_id: str,
     event_role_ids: tuple[str, ...] | None = None,
+    known_standing: Standing | None = None,
+    mode: AudienceMode | None = None,
 ) -> Person:
     """Use recorded membership and standing for a per-request lookup."""
     from daimon.core.channel_audience import audience_mode, person_standing
@@ -99,12 +106,13 @@ async def person_for_request(
     )
     if (
         platform != "discord"
-        or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id)) != "on"
+        or (mode or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id)))
+        != "on"
     ):
         return Person(True, frozenset(roles or ()))
     if roles is None:
         return Person(None, None)
-    standing = await person_standing(
+    standing = known_standing or await person_standing(
         session, tenant_id=tenant_id, user_id=user_id, event_role_ids=event_role_ids
     )
     return Person(
@@ -130,17 +138,21 @@ async def answering(
     spaces: tuple[SpaceSpec, ...] = ()
     if (
         person is not None
-        and person.internal is False
+        and person.internal is not True
         and place.platform == "discord"
-        and await spaces_on(session, tenant_id)
+        and await switch_on(session, tenant_id, "spaces")
     ):
-        from daimon.core.spaces import spaces_of
-
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        enabled = spaces_of(
-            {"spaces": policy.spaces, "excluded_room_ids": policy.excluded_room_ids}
-        )
+        enabled = compiled_spaces(policy)
         spaces = tuple(enabled.values())
+    if (
+        person is not None
+        and (person.internal is None or person.role_ids is None)
+        and not any(space.agent for space in spaces)
+    ):
+        # Without a role-chosen agent, missing mirrored roles cannot change the
+        # old room/default answer. A role rule remains fail-closed above.
+        person = None
     return who_answers(
         place,
         person,

@@ -37,6 +37,7 @@ from daimon.core.turn.prepare import (
     ContinuityOutcome,
     PreparedTurn,
     ProviderPreparationRequest,
+    record_provider_answer_change,
 )
 from daimon.core.turn.provider_env import PATH, turn_env_file
 from daimon.core.turn.replace_binding import (
@@ -58,7 +59,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import starts_over
+from daimon.core.who_answers import answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -367,16 +368,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             old=old,
             reasons=reasons,
             crossed_space=space_label.changed
-            or starts_over(
-                old.binding.native_refs.get("answers", old.binding.native_refs.get("agent")),
-                admission.agent.id
-                if "answers" in old.binding.native_refs
-                else (
-                    deployment.native_agent.ref.id
-                    if deployment.native_agent is not None
-                    else old.binding.native_refs.get("agent")
-                ),
-            ),
+            or answering_agent_changed(old.binding.native_refs, admission.agent.id),
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -388,9 +380,14 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         return replacement.binding, replacement.continuity
 
+    answer_changed = prior is not None and answering_agent_changed(
+        prior.native_refs, admission.agent.id
+    )
     decision = (
         None
         if prior is None
+        else ReplaceSession(reasons=("agent_identity",))
+        if answer_changed
         else binding_decision(
             replace(recorded_facts(prior), environment=prior.native_refs.get(SETUP_REF, "")),
             # Gemini records no model or scope ref: those follow config_revision. Its plan
@@ -424,6 +421,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if carried is not None:
             continuity = carried.continuity
+            answer_changed = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         binding = await created(era)
         try:
@@ -546,6 +544,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, checked_price(observation))
         return True
 
+    if answer_changed:
+        await record_provider_answer_change(request)
     return PreparedTurn(
         admission=replace(current, backend_revision=config),
         ma_session_id=session_ref.id,

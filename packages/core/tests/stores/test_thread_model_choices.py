@@ -61,6 +61,7 @@ async def test_effort_change_keeps_the_models_agent(db_session: AsyncSession) ->
         platform="discord",
         thread_id="thread",
         effort="high",
+        agent_id=uuid.uuid4(),
     )
     stored = await db_session.scalar(
         select(ThreadModelSetting).where(ThreadModelSetting.tenant_id == tenant.id)

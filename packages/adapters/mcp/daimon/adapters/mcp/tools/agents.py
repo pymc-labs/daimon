@@ -54,7 +54,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     require_unsealed_agent,
     resolve_setup_agent,
 )
-from daimon.core import agent_editing, channel_backend
+from daimon.core import agent_editing, agent_fork, channel_backend
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
@@ -1479,7 +1479,7 @@ async def _fork_agent_impl(
                 raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
     except AgentDiscardFailedError as exc:
         raise ToolError(str(exc)) from exc
-    queue_agent_face(
+    agent_fork.queue_agent_face(
         runtime.session_factory,
         tenant_id=auth.tenant_id,
         agent_name=new_name,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -125,3 +126,12 @@ def starts_over(
     return recorded != now or (
         was_outside is not None and outside is not None and was_outside != outside
     )
+
+
+def answering_agent_changed(native_refs: Mapping[str, str], now: str) -> bool:
+    """Only a recorded answer can prove a provider binding belongs to another agent.
+
+    Bindings written before answer identity was stored keep their old reuse and
+    carry-over behavior. Provider-native agent refs are not answer identities.
+    """
+    return "answers" in native_refs and starts_over(native_refs["answers"], now)

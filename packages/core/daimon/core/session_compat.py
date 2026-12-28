@@ -37,6 +37,7 @@ from daimon.core.session_snapshot import (
     token_scope_identity,
     token_scope_parts,
 )
+from daimon.core.who_answers import answering_agent_changed
 
 type ChangeReason = Literal[
     "agent_identity",
@@ -181,7 +182,10 @@ def identity_change_reasons(
     """Every identity-axis field that differs, in a fixed, user-facing order."""
     excluded = () if now is None else valid_unavailable_repo_urls(recorded, now=now)
     checks: tuple[tuple[bool, ChangeReason], ...] = (
-        (recorded.ma_agent_id != desired.ma_agent_id, "agent_identity"),
+        (
+            answering_agent_changed({"answers": recorded.ma_agent_id}, desired.ma_agent_id),
+            "agent_identity",
+        ),
         (
             recorded.model_id != desired.model_id
             or recorded.model_speed != desired.model_speed

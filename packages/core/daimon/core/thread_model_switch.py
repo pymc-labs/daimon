@@ -322,6 +322,7 @@ async def _keep(
         )
     note = f"This conversation runs on {shown.label} from the next reply."
     if shown.model.provider != shown.before:
+        note = f"{pick.agent.name}'s replies here run on {shown.label} from the next reply."
         note += " Earlier messages carry over."
     note = " ".join((note, *shown.lines()))
     return ThreadModelChange(model_id=shown.model.id, note=note)

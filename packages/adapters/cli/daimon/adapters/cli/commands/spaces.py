@@ -1752,7 +1752,7 @@ def spaces_check_command(
                 selector=_selector(ctx, tenant, guild),
                 path=path,
                 full=full,
-                anthropic=getattr(rt, "anthropic", None),
+                anthropic=rt.anthropic,
             )
 
     run_cli(run(), console=console)
@@ -1787,7 +1787,7 @@ def spaces_apply_command(
                 why=why,
                 approved_by=approved_by,
                 os_user=settings.cli.local_user,
-                anthropic=getattr(rt, "anthropic", None),
+                anthropic=rt.anthropic,
             )
 
     run_cli(run(), console=console)

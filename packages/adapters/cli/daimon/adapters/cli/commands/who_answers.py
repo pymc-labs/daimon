@@ -91,6 +91,12 @@ async def inspect_answer(
         else:
             person = None
         web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
+        if (
+            web_settings is not None
+            and web_settings.default_agent is not None
+            and web_settings.default_agent not in by_id
+        ):
+            return "The configured web agent is not available."
         answer = await answering(
             session,
             tenant_id=tenant_id,
@@ -115,10 +121,11 @@ async def inspect_answer(
             return f'Row {answer.row}: agent "{answer.agent_name}" is not available.'
         subject = build_subject(
             is_admin=False,
-            platform_user_id=user,
+            client=person is not None and person.internal is False,
+            # A role preview is a hypothetical member, never a live identity.
+            platform_user_id=user or ("role-preview" if roles else None),
             role_ids=tuple(person.role_ids or ()) if person else (),
             verified_membership=person.internal is not None if person else None,
-            membership_fresh=person is not None and person.internal is not None,
         )
         surface = {
             "room": Surface.CHANNEL,
@@ -149,6 +156,7 @@ async def inspect_answer(
             platform="discord",
             agent=dm_agent_of(chosen, answer.agent_name),
             subject=subject,
+            groups=frozenset(person.role_ids or ()) if person else frozenset(),
         ):
             return f'Row {answer.row}: agent "{answer.agent_name}" answers; DM access refused.'
         return f'Row {answer.row}: agent "{answer.agent_name}" answers.'

@@ -43,7 +43,7 @@ from daimon.core.turn.replace_binding import (
     read_turns,
 )
 from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
-from daimon.core.who_answers import starts_over
+from daimon.core.who_answers import answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -77,6 +77,7 @@ class CarriedOver:
     continuity: ContinuityOutcome
     mounts: tuple[ResourceBinding, ...] = ()
     space_binding: str | None = None
+    answer_changed: bool = False
 
 
 async def thread_predecessor(
@@ -369,11 +370,12 @@ async def carry_on_adoption(
     predecessor = await thread_predecessor(request, store, slot) if request.reuse_existing else None
     if predecessor is None:
         return None
-    if space_binding_changed(
-        predecessor.native_refs.get("space_binding"), request.space_binding
-    ) or (
-        SESSION_REF in predecessor.native_refs
-        and starts_over(predecessor.native_refs.get("answers"), request.admission.agent.id)
+    answer_changed = SESSION_REF in predecessor.native_refs and answering_agent_changed(
+        predecessor.native_refs, request.admission.agent.id
+    )
+    if (
+        space_binding_changed(predecessor.native_refs.get("space_binding"), request.space_binding)
+        or answer_changed
     ):
         return CarriedOver(
             continuity=ContinuityOutcome(
@@ -382,6 +384,7 @@ async def carry_on_adoption(
                 crossed_space=True,
             ),
             space_binding=request.space_binding,
+            answer_changed=answer_changed,
         )
     return await carry_over(
         request,

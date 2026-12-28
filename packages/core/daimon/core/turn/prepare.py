@@ -126,6 +126,7 @@ from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
+from daimon.core.who_answers import answering_agent_changed
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
@@ -981,6 +982,45 @@ async def create_ma_session(
         raise
 
 
+async def record_changed_answer_notices(
+    db: AsyncSession,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+) -> None:
+    """Tell a replacement agent what changed, whichever provider runs its next turn."""
+    notices = [RESPONDER_CHANGED_NOTICE]
+    if (
+        admission.model_override is None
+        and admission.backend_thread_id is None
+        and await get_thread_choice(db, tenant_id=tenant_id, platform=platform, thread_id=thread_id)
+        is not None
+    ):
+        notices.append(MODEL_RESTART_NOTICE)
+    await record_agent_notices(
+        db,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        agent_id=admission.agent.id,
+        texts=notices,
+    )
+
+
+async def record_provider_answer_change(request: ProviderPreparationRequest) -> None:
+    """Store the same notice after a non-Claude provider publishes its new binding."""
+    async with request.deps.sessionmaker.begin() as db:
+        await record_changed_answer_notices(
+            db,
+            request.admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+        )
+
+
 async def insert_mapping(
     db: AsyncSession,
     created: CreatedSession,
@@ -1046,23 +1086,8 @@ async def insert_mapping(
             and predecessor.ma_agent_id is not None
             and predecessor.ma_agent_id != admission.agent.id
         ):
-            notices = [RESPONDER_CHANGED_NOTICE]
-            if (
-                admission.model_override is None
-                and admission.backend_thread_id is None
-                and await get_thread_choice(
-                    db, tenant_id=tenant_id, platform=platform, thread_id=thread_id
-                )
-                is not None
-            ):
-                notices.append(MODEL_RESTART_NOTICE)
-            await record_agent_notices(
-                db,
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=admission.agent.id,
-                texts=notices,
+            await record_changed_answer_notices(
+                db, admission, tenant_id=tenant_id, platform=platform, thread_id=thread_id
             )
     return FreshSession(
         ma_session_id=created.ma_session_id,
@@ -1777,9 +1802,22 @@ async def bind_session_impl(
             if predecessor is None:
                 return None
 
-            if space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding):
+            answer_changed = answering_agent_changed(predecessor.native_refs, current.agent.id)
+            if (
+                space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding)
+                or answer_changed
+            ):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
+                    if answer_changed:
+                        async with deps.sessionmaker.begin() as db:
+                            await record_changed_answer_notices(
+                                db,
+                                current,
+                                tenant_id=tenant_id,
+                                platform=platform,
+                                thread_id=thread_id,
+                            )
                     return ContinuityOutcome(
                         state="replaced",
                         predecessor_session_id=predecessor.native_refs.get("session"),

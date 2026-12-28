@@ -209,17 +209,43 @@ async def test_steering_reads_the_current_answer_for_the_queued_writer(
     assert changed == "agent-b"
 
 
-async def test_unknown_requester_does_not_get_the_room_agent(db_session: AsyncSession) -> None:
+async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_an_agent(
+    db_session: AsyncSession,
+) -> None:
     tenant = await make_tenant(db_session)
+    context = ScopeContext(
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="room",
+        requester_present=True,
+    )
     config = await resolve(
         db_session,
-        context=ScopeContext(
-            tenant_id=tenant.id,
-            platform="discord",
-            channel_id="room",
-            requester_present=True,
-        ),
+        context=context,
         default=DeploymentDefault(agent_name="deployment-agent"),
+    )
+    assert config.agent_name == "deployment-agent"
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {
+                    "outside": {
+                        "rooms": ["720000000000000001"],
+                        "guest_roles": ["710000000000000001"],
+                        "agent": "outside-agent",
+                    }
+                }
+            )
+        ),
+    )
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    await db_session.flush()
+    config = await resolve(
+        db_session, context=context, default=DeploymentDefault(agent_name="deployment-agent")
     )
     assert config.agent_name is None
 

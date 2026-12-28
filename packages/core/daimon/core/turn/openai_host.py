@@ -50,6 +50,7 @@ from daimon.core.turn.prepare import (
     CONTINUED,
     PreparedTurn,
     ProviderPreparationRequest,
+    record_provider_answer_change,
 )
 from daimon.core.turn.provider_env import PATH, EnvFile, turn_env_file
 from daimon.core.turn.replace_binding import (
@@ -71,7 +72,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import starts_over
+from daimon.core.who_answers import answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -680,9 +681,14 @@ async def _prepare_with_runtime(
         env_sha256=env.sha256 if env is not None else "",
         space_binding=request.space_binding,
     )
+    answer_changed = binding is not None and answering_agent_changed(
+        binding.native_refs, current.agent.id
+    )
     decision = (
         None
         if binding is None
+        else ReplaceSession(reasons=("agent_identity",))
+        if answer_changed
         else binding_decision(
             recorded_facts(binding),
             desired,
@@ -759,10 +765,7 @@ async def _prepare_with_runtime(
             ),
             reasons=decision.reasons,
             crossed_space=space_label.changed
-            or starts_over(
-                old.native_refs.get("answers", old.native_refs.get("agent")),
-                current.agent.id if "answers" in old.native_refs else spec.agent.id,
-            ),
+            or answering_agent_changed(old.native_refs, current.agent.id),
             create=successor,
             now=request.now(),
             model_id=revision.model or "",
@@ -793,6 +796,7 @@ async def _prepare_with_runtime(
         planned = spec
         if carried is not None:
             continuity = carried.continuity
+            answer_changed = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
             if carried.mounts:
                 planned = spec.model_copy(update={"resources": (*spec.resources, *carried.mounts)})
@@ -816,6 +820,8 @@ async def _prepare_with_runtime(
             store, slot, binding, request.space_binding, now=request.now()
         )
         backend = driver(runtime, revision, request.scope, binding)
+    if answer_changed:
+        await record_provider_answer_change(request)
     assert native is not None and backend is not None
     if native.state == "terminated":
         raise ContinuityLost(binding.id, ("OpenAI session terminated",))

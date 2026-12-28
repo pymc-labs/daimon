@@ -1402,6 +1402,18 @@ async def _admit_gates(
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
+        from daimon.core.stores.answering import person_for_request
+
+        asking = await person_for_request(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=external_user_id,
+            event_role_ids=standing.event_role_ids if standing is not None else None,
+            known_standing=person if platform == "discord" and mode == "on" else None,
+            mode=mode,
+        )
         scope = ScopeContext(
             account_id=account_id,
             tenant_id=tenant_id,
@@ -1409,12 +1421,8 @@ async def _admit_gates(
             platform=platform,
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
-            requester_internal=(
-                requester_org is RequesterOrg.HOST
-                if platform == "discord" and mode == "on" and helper is None
-                else True
-            ),
-            requester_role_ids=subject.role_ids,
+            requester_internal=asking.internal,
+            requester_role_ids=tuple(asking.role_ids) if asking.role_ids is not None else None,
             requester_present=True,
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)

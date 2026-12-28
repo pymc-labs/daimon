@@ -380,7 +380,6 @@ EXEMPT: dict[str, str] = {
     "get_web_person": _READS,
     "github_connect": _CARD,
     "grant_admin": _TENANT,
-    "hand_off_task": _TURN,
     "issue_visitor_link": _TENANT,
     "lead_intake_decide": _OWN,
     "lead_intake_get": _READS,
@@ -794,7 +793,7 @@ async def test_every_tool_is_swept_or_exempt(
     assert not set(OWN_PLACE_ONLY) & (set(SWEPT) | set(EXEMPT))
     assert live == set(SWEPT) | set(EXEMPT) | set(OWN_PLACE_ONLY), (
         "new tools: sweep them or list them in EXEMPT with a reason",
-        sorted(live - set(SWEPT) - set(EXEMPT)),
+        sorted(live - set(SWEPT) - set(EXEMPT) - set(OWN_PLACE_ONLY)),
         "gone tools",
         sorted((set(SWEPT) | set(EXEMPT) | set(OWN_PLACE_ONLY)) - live),
     )

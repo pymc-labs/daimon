@@ -511,11 +511,10 @@ async def test_admin_list_tools_returns_meta_tools(
     )
 
 
-CONTINUITY_TOOL_NAMES = ("hand_off_task", "start_fresh_task")
-"""Handing a task over and starting fresh: untagged, like the chat-removal
-tools. Any member who can post in a thread may do either — the blast radius is
-that one thread — so they must be discoverable by a non-admin session, and,
-being untagged, must stay out of a narrowed agent-chat session's tools/list."""
+CONTINUITY_TOOL_NAMES = ("start_fresh_task",)
+"""Starting fresh is untagged, like the chat-removal tools. Any member who
+can post in a thread may start it fresh, so it remains discoverable by a
+non-admin session and absent from a narrowed agent-chat session's tools/list."""
 
 
 @pytest.mark.parametrize("tool_name", CONTINUITY_TOOL_NAMES)

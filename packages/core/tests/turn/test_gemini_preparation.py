@@ -190,6 +190,28 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
     assert not host.transport.requests and not host.ancillary.requests
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_gemini_checks_recorded_answer_before_inline_session_reuse(host: Host, recorded: str | None) -> None:
+    await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare(host)
+    assert next_turn.reused is (recorded is None)
+    if recorded is not None:
+        assert next_turn.continuity.crossed_space
+
+
 @pytest.mark.parametrize("final_space", ["south", ""])
 @pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_gemini_adopts_room_space_without_losing_its_session(

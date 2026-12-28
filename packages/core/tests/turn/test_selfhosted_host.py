@@ -474,6 +474,28 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(composed, recorded):
+    request, _, store, _ = composed
+    first = await prepare_selfhosted(request)
+    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id)
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_selfhosted(request)
+    assert (next_turn.session_ref == first.session_ref) is (recorded is None)
+    if recorded is not None:
+        assert next_turn.continuity.crossed_space
+
+
 AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
 AGENT_SERVER_DOWN = "Daimon's agent server isn't available right now."
 CERTIFICATE_NOTICE = (

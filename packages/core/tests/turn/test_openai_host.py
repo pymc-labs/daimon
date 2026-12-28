@@ -564,6 +564,28 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert moved.continuity.crossed_space
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_openai_checks_recorded_answer_before_native_session_reuse(composed, recorded):
+    request, _, store, _, _ = composed
+    await prepare_openai(request)
+    slot = Slot(thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id)
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_openai(request)
+    assert next_turn.reused is (recorded is None)
+    if recorded is not None:
+        assert next_turn.continuity.crossed_space
+
+
 @pytest.mark.parametrize("moved", [False, True])
 async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_changed(composed, moved):
     """A Slack DM asks for a new session on every message."""

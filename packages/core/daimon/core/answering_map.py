@@ -20,10 +20,11 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
+from daimon.core.features.staged import switch_on
 from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ChannelConfigRow, ConfigTier, DeploymentDefault, TenantConfigRow
-from daimon.core.spaces import SpaceSpec, spaces_of
-from daimon.core.stores.access_policy import load_access_policy, spaces_on
+from daimon.core.spaces import SpaceSpec
+from daimon.core.stores.access_policy import compiled_spaces, load_access_policy
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.thread_agent_bindings import list_active_setup_bindings_for_tenant
@@ -267,9 +268,9 @@ async def load_answering_map(
         session, tenant_id=tenant_id, platform=platform
     )
     applied_spaces: tuple[SpaceSpec, ...] = ()
-    if platform == "discord" and await spaces_on(session, tenant_id):
+    if platform == "discord" and await switch_on(session, tenant_id, "spaces"):
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        applied_spaces = tuple(spaces_of({"spaces": policy.spaces}).values())
+        applied_spaces = tuple(compiled_spaces(policy).values())
     answering = build_answering_map(
         tenant=tenant_row,
         channels=channel_rows,
