@@ -156,12 +156,21 @@ async def _docs_connection(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
 
 CASES: dict[str, Setup] = {
     "github queued ask": _github_queued,
-    "github delivery": _github_delivery,
     "connection run ask": _run_ask,
     "publish request card": _publish_request,
     "lead intake notices": _lead_intake,
     "ready workflow step": _ready_step,
 }
+
+
+async def test_archived_github_delivery_is_taken_only_for_terminal_resolution(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    archived, claim = await _github_delivery(db_session)
+    await set_provision_status(db_session_factory, tenant_id=archived, archive=True)
+    db_session.expire_all()
+    assert archived in await claim(db_session), "the resolver must discard the saved post"
+    # The real-row runner table checks that this claim stops the ask without a GitHub read or post.
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -256,7 +265,7 @@ _CORE = Path(__file__).parents[1] / "daimon" / "core"
 # decides. A query that is given an argument to narrow it is not found; the explicit names in
 # _FILTERED cover the claims whose arguments still let them reach across workspaces.
 _FILTERED = {
-    "stores/github_asks.py": ["queued", "deliveries"],
+    "stores/github_asks.py": ["queued"],
     "stores/github_access_requests.py": ["claim_due_expiry_group"],
     "stores/github_connect_notices.py": ["claim_next"],
     "stores/channel_budgets.py": ["list_alert_budgets"],
@@ -286,6 +295,14 @@ _FILTERED = {
 _NO_POST = "closes, counts or deletes old rows; posts and runs nothing"
 _FINISHES = "finishes work already running or posted (a lease, a budget, a child run); a run that is not advanced stays as it is, and a finished one leaves the batch"
 _EXEMPT: dict[tuple[str, str], str] = {
+    (
+        "stores/github_asks.py",
+        "deliveries",
+    ): "the leased resolver discards archived saved posts before any GitHub read or post",
+    (
+        "stores/github_asks.py",
+        "take_lost",
+    ): "recovers existing work into the leased resolver, which stops archived asks without a post",
     (
         "stores/github_asks.py",
         "pending_cleanup",
