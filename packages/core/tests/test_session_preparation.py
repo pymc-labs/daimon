@@ -1372,9 +1372,9 @@ async def test_a_new_key_is_swapped_into_the_live_session_without_replacing_it(
         rows = await list_agent_files(session, tenant_id=tenant.id, agent_id=agent_uuid)
     refreshed = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert refreshed is not None and refreshed.effective_config is not None
-    assert refreshed.effective_config.env_sha256 == hash_env_bytes(assemble_env_bytes(rows)), (
-        "the row must record the secrets the session now mounts, or the next bind redoes it"
-    )
+    assert refreshed.effective_config.env_sha256 == hash_env_bytes(
+        assemble_env_bytes(rows, github="keep")
+    ), "the row must record the secrets the session now mounts, or the next bind redoes it"
     assert refreshed.id == row.id, "an in-place refresh is the same row, not a new one"
 
 

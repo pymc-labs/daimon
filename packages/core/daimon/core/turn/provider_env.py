@@ -50,7 +50,7 @@ async def agent_env_file(
     rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
     if not rows:
         return None
-    body = assemble_env_bytes(rows, github)
+    body = assemble_env_bytes(rows, github=github)
     return EnvFile(body=body, sha256=hash_env_bytes(body))
 
 

@@ -29,11 +29,7 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import BotIdentity
-from daimon.core.github_key_policy import (
-    GITHUB_TOKEN_VALUE,
-    PERSON_GITHUB_KEY_NAMES,
-    legacy_reserved_github_name,
-)
+from daimon.core.github_key_policy import legacy_reserved_github_name, personal_github_key
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
 from daimon.core.stores.agent_files import list_agent_files
@@ -65,11 +61,7 @@ def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
     """Names withheld from one keys file; never expose or log their values."""
     if github != "person":
         return {row.key for row in rows if legacy_reserved_github_name(row.key)}
-    return {
-        row.key
-        for row in rows
-        if row.key in PERSON_GITHUB_KEY_NAMES or GITHUB_TOKEN_VALUE.search(row.content)
-    }
+    return {row.key for row in rows if personal_github_key(row.key, row.content)}
 
 
 def github_repo_script_bytes() -> bytes:
@@ -142,7 +134,7 @@ async def upload_github_repo_helpers_and_mount(
 ENV_REQUIREMENT_PREFIX = "agent-env:"
 
 
-def assemble_env_bytes(rows: list[AgentFileRow], github: GitHubKeyMode = "keep") -> bytes:
+def assemble_env_bytes(rows: list[AgentFileRow], *, github: GitHubKeyMode) -> bytes:
     """Pure: build .env byte content from secret rows.
 
     Returns empty bytes for empty rows (caller decides whether to skip upload).
@@ -198,7 +190,7 @@ async def upload_env_file(
     file_id = await _upload_disposable(
         anthropic,
         session_factory,
-        content=assemble_env_bytes(rows, github),
+        content=assemble_env_bytes(rows, github=github),
         mount_path=_MOUNT_PATH,
         ttl_hours=ttl_hours,
         secret_values=[row.content for row in rows],

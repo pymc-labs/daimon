@@ -79,6 +79,7 @@ from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.features.staged import GITHUB_PERSON_ACCESS_KEY, github_person_on
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
@@ -672,10 +673,12 @@ async def run_turn_impl(
         else None
     )
 
+    person_access_on = False
+
     async def _assemble_session() -> BetaManagedAgentsSession:
         from daimon.core.door_selection import eligible_agent_doors, is_room_routine
 
-        nonlocal fragments, memory_on
+        nonlocal fragments, memory_on, person_access_on
         scope = resource_scope(
             tenant_id=str(tenant_id),
             account_id=str(account_id),
@@ -750,9 +753,13 @@ async def run_turn_impl(
             toolset, identity = await place_session(session_factory, feature_settings, place, agent)
             memory_on = toolset.memory_on
             features = await resolve_features(
-                session_factory, feature_settings, place, keys=("origin_fragments",)
+                session_factory,
+                feature_settings,
+                place,
+                keys=("origin_fragments", GITHUB_PERSON_ACCESS_KEY),
             )
             fragments = features.on("origin_fragments")
+            person_access_on = github_person_on(features)
         in_room = (
             origin == "routine"
             and routine_id is not None
@@ -1090,8 +1097,14 @@ async def run_turn_impl(
             ),
         ):
             key_notice = (
-                await github_key_notice_for(session_factory, tenant_id, agent_uuid)
-                if session_factory is not None and agent_uuid is not None
+                await github_key_notice_for(
+                    session_factory,
+                    tenant_id,
+                    agent_uuid
+                    or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+                    access_on=True,
+                )
+                if person_access_on and session_factory is not None and session_id is None
                 else None
             )
             key_notice_prefix = (

@@ -48,7 +48,7 @@ async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(
     env = await provider_env.agent_env_file(
         committing_sessionmaker, tenant_id=tenant.id, agent_id=AGENT
     )
-    assert env is not None and env.body == assemble_env_bytes(rows)
+    assert env is not None and env.body == assemble_env_bytes(rows, github="keep")
     assert env.sha256 == hash_env_bytes(env.body)
     assert "s3cret" not in repr(env), "the value never reaches a log line"
     async with committing_sessionmaker.begin() as session:

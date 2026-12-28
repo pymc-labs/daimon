@@ -51,9 +51,9 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
+    GitHubKeyMode,
     github_repo_map_sha256,
     github_repo_script_sha256,
-    key_mode,
     upload_env_and_mount,
     upload_git_identity_and_mount,
     upload_github_repo_helpers_and_mount,
@@ -90,6 +90,7 @@ from daimon.core.github_app_session import (
     resolve_bot_identity,
     revoke_app_access,
 )
+from daimon.core.github_key_policy import legacy_reserved_github_name
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
@@ -396,6 +397,7 @@ async def project_session_resources(
     legacy_memory_servers: tuple[str, ...] = (),
     mcp_settings: McpSettings | None = None,
     agent_github_app: GithubAppSettings | None = None,
+    github_mode: GitHubKeyMode = "app",
     hide_personal_for: uuid.UUID | None = None,
     requester_is_headless: bool = False,
     app_session_unmapped: bool = False,
@@ -435,12 +437,20 @@ async def project_session_resources(
     if caller_vault and account_id is None:
         raise ScopeViolation("source-preparation", "caller vault has no authorized account")
     async with session_factory() as session:
-        key_rows = await agent_files.list_agent_files(
+        github = github_mode if app_mode else "keep"
+        keys = await agent_files.list_agent_file_revisions(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
-        keys = [(row.key, row.updated_at) for row in key_rows]
-        github = await key_mode(session, tenant_id, agent_uuid) if app_mode else "keep"
-        withheld = withheld_keys(key_rows, github)
+        withheld = (
+            withheld_keys(
+                await agent_files.list_agent_files(
+                    session, tenant_id=tenant_id, agent_id=agent_uuid
+                ),
+                github,
+            )
+            if github == "person"
+            else {key for key, _ in keys if legacy_reserved_github_name(key)}
+        )
         credentials = (
             await credential_store.list_credential_revisions(
                 session, tenant_id=tenant_id, agent_id=agent_uuid

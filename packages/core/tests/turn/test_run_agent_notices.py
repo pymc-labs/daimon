@@ -11,16 +11,23 @@ from typing import Any
 import pytest
 from daimon.core._models import ThreadSession
 from daimon.core.errors import TurnError
+from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn import run as run_module
-from daimon.core.turn.agent_notices import GITHUB_KEY_RESTART_NOTICE, LOST_WORKSPACE_NOTICE
+from daimon.core.turn.admission import place_features
+from daimon.core.turn.agent_notices import (
+    GITHUB_KEY_RESTART_NOTICE,
+    LOST_WORKSPACE_NOTICE,
+    github_key_notice_for,
+)
 from daimon.core.turn.driver import SEND_ATTEMPTED
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import McpServerFailure, TurnState
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant, make_thread_session
+from daimon.testing.ma_models import ma_agent
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -46,10 +53,23 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
     async def reseed() -> str:
         return "again"
 
-    off, off_reseed = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        db_session_factory, tenant.id, agent_id, "hello", reseed
+    off_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    off, off_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        off_notice, "hello", reseed
     )
     assert off == "hello" and off_reseed is reseed
+
+    async with db_session_factory.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="shadow",
+            set_by=None,
+            surface="cli",
+        )
+    assert await github_key_notice_for(db_session_factory, tenant.id, agent_id) is None
 
     async with db_session_factory.begin() as db:
         await set_feature_value(
@@ -62,12 +82,9 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
             surface="cli",
         )
 
-    message, recovery = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        "hello",
-        reseed,
+    notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    message, recovery = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        notice, "hello", reseed
     )
     assert "CUSTOM_KEY" in message and "hello" in message
     assert "ghs_" not in message
@@ -77,14 +94,44 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
             text("DELETE FROM agent_files WHERE tenant_id=:tenant AND agent_id=:agent"),
             {"tenant": tenant.id, "agent": agent_id},
         )
-    empty, same_reseed = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        "hello",
-        reseed,
+    empty_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    empty, same_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        empty_notice, "hello", reseed
     )
     assert empty == "hello" and same_reseed is reseed
+
+
+async def test_github_key_notice_database_failure_does_not_stop_turn() -> None:
+    assert (
+        await github_key_notice_for(
+            async_sessionmaker(), uuid.uuid4(), uuid.uuid4(), access_on=True
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(("mode", "expected"), (("off", False), ("shadow", False), ("on", True)))
+async def test_prepared_turn_feature_snapshot_carries_personal_github_mode(
+    db_session_factory: async_sessionmaker[AsyncSession], mode: str, expected: bool
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+    deps = SimpleNamespace(sessionmaker=db_session_factory, settings=None)
+    snapshot = await place_features(
+        deps,  # pyright: ignore[reportArgumentType]
+        FeaturePlace.of(tenant.id, "discord", "room", agent_id="agent-example"),
+        ma_agent(id="agent-example", tenant_id=str(tenant.id), name="Example"),
+    )
+    assert (snapshot.value("github_user_access") == "on") is expected
 
 
 async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
@@ -123,11 +170,14 @@ async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
         deps,  # pyright: ignore[reportArgumentType]
         prepared,  # pyright: ignore[reportArgumentType]
         user_message="hi",
+        extra_notices=("CUSTOM_KEY is unavailable",),
         **kwargs,
     )
     assert first.startswith("<daimon_notices>") and first.endswith("</daimon_notices>\n\nhi"), (
         "the notices lead the person's message"
     )
+    assert first.count("<daimon_notices>") == 1
+    assert "CUSTOM_KEY is unavailable" in first and "dropped" in first
     assert (await first_reseed()).endswith("</daimon_notices>\n\nhi again"), (
         "a session recovered mid-turn is told too"
     )

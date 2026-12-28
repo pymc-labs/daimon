@@ -7,12 +7,22 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import Settings
 from daimon.core.credential_env import withheld_keys
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.shared_threads import bound_shared_owners
+from daimon.core.stores import github_person_identity, github_user_access, user_skills
 from daimon.core.stores.agent_files import list_agent_files
-from daimon.core.stores.github_access import agent_repository_inventory
+from daimon.core.stores.github_access import (
+    agent_repository_inventory,
+    warm_answer_candidates,
+    warm_session_candidates,
+)
+from daimon.core.stores.github_installation_budget import hour_limits
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -45,6 +55,8 @@ async def report_agent(
     agent_id: uuid.UUID,
     agent_name: str,
     agent_ref: str | None = None,
+    *,
+    http: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Use the request reader for each person; never put key values in the result."""
     now = datetime.now(UTC)
@@ -59,6 +71,8 @@ async def report_agent(
                 {"tenant": tenant_id},
             )
         )
+        account_set = set(accounts)
+        pairings = await github_person_identity.list_pairings(session, tenant_id=tenant_id)
         routines = (
             await session.execute(
                 text("""
@@ -78,6 +92,7 @@ async def report_agent(
                 text("""
             SELECT jti, account_id FROM mcp_tokens
             WHERE tenant_id = :tenant AND agent_id = :agent AND kind = 'agent'
+                AND surface IS NULL AND (purpose IS NULL OR purpose = 'coding')
                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > :now)
             ORDER BY created_at
         """),
@@ -97,73 +112,47 @@ async def report_agent(
             .scalars()
             .all()
         )
+        owners = await bound_shared_owners(session, tenant_id=tenant_id)
         shared_threads = int(
             (
                 await session.scalar(
                     text("""
-            SELECT count(*) FROM thread_sessions
+            SELECT count(DISTINCT (platform, channel_id, thread_id)) FROM thread_sessions
             WHERE tenant_id = :tenant AND ma_agent_id = :agent
-                AND account_id IS NULL AND last_turn_at >= :since
+                AND (account_id IS NULL OR account_id::text = ANY(:owners))
+                AND last_turn_at >= :since
         """),
                     {
                         "tenant": tenant_id,
                         "agent": native_agent_id,
+                        "owners": sorted(owners),
                         "since": now - timedelta(days=30),
                     },
                 )
             )
             or 0
         )
-        active_people = int(
-            (
-                await session.scalar(
-                    text("""
-            SELECT count(DISTINCT account_id) FROM thread_sessions
-            WHERE tenant_id = :tenant AND ma_agent_id = :agent
-                AND account_id IS NOT NULL AND last_turn_at >= :since
-        """),
-                    {
-                        "tenant": tenant_id,
-                        "agent": native_agent_id,
-                        "since": now - timedelta(days=1),
-                    },
-                )
-            )
-            or 0
+        eligible, _ = await warm_answer_candidates(session, tenant_id=tenant_id)
+        recent, routers, requests = await warm_session_candidates(
+            session, tenant_id=tenant_id, since=now - timedelta(days=1), now=now
         )
+        active: dict[uuid.UUID, set[uuid.UUID]] = {}
+        for ma_agent_id, account_id, _ in recent:
+            candidate = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
+            if candidate in eligible and account_id is not None and account_id in account_set:
+                active.setdefault(candidate, set()).add(account_id)
+        for candidate, account_id, _ in routers:
+            if candidate in eligible and account_id is not None and account_id in account_set:
+                active.setdefault(candidate, set()).add(account_id)
+        for candidate, account_id in requests:
+            if candidate in eligible and account_id is not None and account_id in account_set:
+                active.setdefault(candidate, set()).add(account_id)
+        active_people = len(active.get(agent_id, set()))
         saved = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-        private_skills = list(
-            await session.scalars(
-                text("""
-            SELECT DISTINCT source_repo_url FROM user_skills
-            WHERE tenant_id = :tenant AND agent_name = :agent
-                AND source = 'repo' AND source_repo_url <> ''
-                AND EXISTS (
-                    SELECT 1 FROM tenant_github_repos r
-                    JOIN github_repo_facts f ON f.tenant_id = r.tenant_id AND f.repo_id = r.repo_id
-                    WHERE r.tenant_id = user_skills.tenant_id
-                        AND lower(regexp_replace(source_repo_url, '\\.git/?$', '')) =
-                            lower('https://github.com/' || r.repo_full_name)
-                        AND f.visibility = 'private'
-                )
-        """),
-                {"tenant": tenant_id, "agent": agent_name},
-            )
+        skill_rows = await user_skills.list_user_skills_for_agent_name(
+            session, tenant_id=tenant_id, agent_name=agent_name
         )
         installation_ids = sorted({repo.installation_id for _, repo in inventory})
-        budgets = (
-            (
-                await session.execute(
-                    text("""
-            SELECT installation_id, hour_limit FROM github_installation_budget
-            WHERE installation_id = ANY(:ids)
-        """),
-                    {"ids": installation_ids},
-                )
-            ).all()
-            if installation_ids
-            else ()
-        )
 
     people: list[dict[str, Any]] = []
     not_checked: list[str] = []
@@ -180,6 +169,7 @@ async def report_agent(
             mode="on",
             wait=None,
             background=True,
+            http=http,
         )
         on_reach = await reach_for_request(
             sessions,
@@ -190,6 +180,7 @@ async def report_agent(
             account_id,
             wait=0,
             evaluate="on",
+            http=http,
         )
         live_reach = await reach_for_request(
             sessions,
@@ -199,6 +190,7 @@ async def report_agent(
             agent_id,
             account_id,
             wait=0,
+            http=http,
         )
         account = str(account_id)
         if on_reach.state == "no_tie":
@@ -210,6 +202,7 @@ async def report_agent(
         people.append(
             {
                 "account_id": account,
+                "person_ref": account,
                 "github_account": on_reach.identity.login if on_reach.identity else None,
                 "state": on_reach.state,
                 "today": _counts(today),
@@ -217,11 +210,67 @@ async def report_agent(
                 "losses": _losses(today, on) if on_reach.settled else [],
             }
         )
+    for pairing in pairings:
+        if pairing.account_id is not None:
+            continue
+        ref = f"{pairing.platform}:{pairing.platform_user_id}"
+        if ref in not_checked:
+            continue
+        not_checked.append(ref)
+        people.append(
+            {
+                "account_id": None,
+                "person_ref": ref,
+                "github_account": pairing.login,
+                "state": "pending_account",
+                "today": None,
+                "on": None,
+                "losses": [],
+            }
+        )
     cold_fill_seconds = round(time.monotonic() - cold_started, 3)
-    limits: dict[int, int | None] = {
-        int(row[0]): int(row[1]) if row[1] is not None else None for row in budgets
+    async with sessions() as session:
+        limits = await hour_limits(session, installation_ids)
+        _, facts = await github_user_access.load(
+            session,
+            tenant_id=tenant_id,
+            accounts={},
+            repo_ids={repo.repo_id for _, repo in inventory},
+        )
+        warm_answers: dict[int, set[tuple[uuid.UUID, int]]] = {}
+        for candidate, people_for_agent in active.items():
+            if (
+                candidate != agent_id
+                and await github_person_mode(session, tenant_id, candidate) != "on"
+            ):
+                continue
+            for _, repo in await agent_repository_inventory(
+                session, tenant_id=tenant_id, agent_id=candidate
+            ):
+                warm_answers.setdefault(repo.installation_id, set()).update(
+                    (person, repo.repo_id) for person in people_for_agent
+                )
+    answers_by_installation = {
+        installation_id: len(warm_answers.get(installation_id, set()))
+        for installation_id in installation_ids
     }
-    answers_to_keep_warm = active_people * len(inventory)
+    answers_to_keep_warm = sum(answers_by_installation.values())
+    repo_ids = {repo.repo_full_name.casefold(): repo.repo_id for _, repo in inventory}
+    private_skills: set[str] = set()
+    unknown_skills: set[str] = set()
+    for skill in skill_rows:
+        if skill.source != "repo" or not skill.source_repo_url:
+            continue
+        url = skill.source_repo_url.rstrip("/")
+        if url.endswith(".git"):
+            url = url[:-4]
+        name = url.removeprefix("https://github.com/").casefold()
+        repo_id = repo_ids.get(name) if url.startswith("https://github.com/") else None
+        fact = facts.get(repo_id) if repo_id is not None else None
+        if fact is None or fact.fresh_until <= datetime.now(UTC):
+            unknown_skills.add(skill.source_repo_url)
+        elif fact.visibility == "private":
+            private_skills.add(skill.source_repo_url)
     cold_capacity = {
         installation_id: limit // 2 if limit is not None else None
         for installation_id, limit in limits.items()
@@ -249,13 +298,15 @@ async def report_agent(
         "shared_threads_last_30_days": shared_threads,
         "withheld_keys": sorted(withheld_keys(saved, "person")),
         "private_repository_skills": sorted(private_skills),
+        "private_repository_skills_not_checked": sorted(unknown_skills),
         "multiple_installations": len(installation_ids) > 1,
         "installation_hour_limits": limits,
         "load": {
             "active_people_last_day": active_people,
             "answers_to_keep_warm": answers_to_keep_warm,
+            "answers_to_keep_warm_by_installation": answers_by_installation,
             "warm_capacity_45_minutes": 13500,
-            "over_warm_capacity": answers_to_keep_warm > 13500,
+            "over_warm_capacity": any(n > 13500 for n in answers_by_installation.values()),
             "cold_capacity_per_hour": cold_capacity,
             "cold_fill_seconds": cold_fill_seconds,
         },

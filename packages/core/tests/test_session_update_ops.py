@@ -279,7 +279,7 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
 
     async with db_session_factory() as session:
         rows = await list_agent_files(session, tenant_id=tenant.id, agent_id=agent_uuid)
-    assert result.snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows)), (
+    assert result.snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows, github="keep")), (
         "the snapshot must record the hash of the bytes now mounted"
     )
     assert result.snapshot.env_resource_id is not None, (

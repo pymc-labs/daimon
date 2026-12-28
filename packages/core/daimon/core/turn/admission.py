@@ -127,6 +127,7 @@ from daimon.core.features.snapshot import (
     place_feature,
     resolve_features,
 )
+from daimon.core.features.staged import GITHUB_PERSON_ACCESS_KEY
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import (
     MAResolverMissError,
@@ -3751,6 +3752,7 @@ _TURN_FEATURE_KEYS: Final = tuple(
             *HISTORY_KEYS,
             *LIMIT_KEYS,
             *CHAT_KEYS,
+            GITHUB_PERSON_ACCESS_KEY,
             # Read with the rest, so the output gate asks the database nothing more.
             "audience_hold",
         )

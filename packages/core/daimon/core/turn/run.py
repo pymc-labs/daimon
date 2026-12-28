@@ -44,6 +44,7 @@ from daimon.core.continuity.continuation import (
 from daimon.core.errors import TurnError
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.features.snapshot import deployment_on
+from daimon.core.features.staged import github_person_on
 from daimon.core.handoff_context import (
     render_lost_workspace_framing,
     render_previous_session,
@@ -277,7 +278,7 @@ from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _JOB_ALLOWLIST = frozenset({ServerTool("daimon-mcp", "get_long_job")})
 
@@ -1618,15 +1619,12 @@ CROSSED_SPACE_NOTICE = (
 _LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
-async def _with_person_key_notice(
-    sessions: async_sessionmaker[AsyncSession],
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
+def _with_person_key_notice(
+    notice: str | None,
     user_message: str,
     reseed_user_message: Callable[[], Awaitable[str]],
 ) -> tuple[str, Callable[[], Awaitable[str]]]:
     """Tell this turn which saved GitHub keys its own keys file withheld."""
-    notice = await github_key_notice_for(sessions, tenant_id, agent_id)
     if notice is None:
         return user_message, reseed_user_message
     block = render_agent_notices((notice,))
@@ -1647,6 +1645,7 @@ async def _with_agent_notices(
     user_message: str,
     reseed_user_message: Callable[[], Awaitable[str]],
     now: datetime,
+    extra_notices: tuple[str, ...] = (),
 ) -> tuple[str, Callable[[], Awaitable[str]], list[str]]:
     """The message and its recovery reseed after what Daimon has to tell the agent.
 
@@ -1673,6 +1672,7 @@ async def _with_agent_notices(
         log.warning("turn.agent_notices_take_failed", error=type(error).__name__)
         taken, restarted = [], False
     notices = [text for text in taken if text not in _LOSS_NOTICES]
+    notices.extend(extra_notices)
     if restarted:
         notices.append(GITHUB_KEY_RESTART_NOTICE)
         taken = [*taken, GITHUB_KEY_RESTART_NOTICE]
@@ -1826,12 +1826,16 @@ async def run_prepared_turn(
     send_succeeded: list[bool] = []
     taken_notices: list[str] = []
     omitted_summary: list[str] = []
-    user_message, reseed_user_message = await _with_person_key_notice(
-        deps.sessionmaker,
-        tenant_id,
-        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
-        user_message,
-        reseed_user_message,
+    features = getattr(prepared.admission, "features", None)
+    key_notice = (
+        await github_key_notice_for(
+            deps.sessionmaker,
+            tenant_id,
+            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
+            access_on=True,
+        )
+        if github_person_on(features)
+        else None
     )
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
@@ -1863,6 +1867,11 @@ async def run_prepared_turn(
             user_message=user_message,
             reseed_user_message=reseed_user_message,
             now=now(),
+            extra_notices=(key_notice,) if key_notice is not None else (),
+        )
+    else:
+        user_message, reseed_user_message = _with_person_key_notice(
+            key_notice, user_message, reseed_user_message
         )
     chat = origin in _CHAT_RENDERED_ORIGINS
     crossings = (

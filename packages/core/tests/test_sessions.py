@@ -2660,12 +2660,15 @@ async def test_source_projection_refuses_changed_source_before_database_or_nativ
 async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     db_preflight, db_committing_engine, monkeypatch
 ):
+    import inspect
+
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.sessions import project_session_resources
     from daimon.testing.db import require_owned_sessionmaker
     from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
+    from sqlalchemy import event
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     require_owned_sessionmaker(sessions)
@@ -2677,6 +2680,7 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         await new_agent_file(
             db, tenant, agent_id=identity, key="SOURCE_KEY", content="private-env-value"
         )
+        await new_agent_file(db, tenant, agent_id=identity, key="gh_pat", content="older-token")
         credential = await upsert_credential(
             db,
             tenant_id=tenant.id,
@@ -2694,7 +2698,56 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         source = await load_backend_agent(
             client, sessions, tenant_id=tenant.id, agent_name="source", actual_agent=agent
         )
-        projected = await project_session_resources(
+        statements: list[str] = []
+
+        def record_sql(_conn, _cursor, statement, _params, _context, _many):
+            statements.append(statement)
+
+        event.listen(db_committing_engine.sync_engine, "before_cursor_execute", record_sql)
+        try:
+            projected = await project_session_resources(
+                source,
+                agent=agent,
+                environment=ma_environment(tenant_id=str(tenant.id)),
+                session_factory=sessions,
+                tenant_id=tenant.id,
+                agent_uuid=identity,
+                account_id=account.id,
+                resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+                memory_read_only=True,
+                fernet=build_multifernet((Fernet.generate_key().decode(),)),
+                mcp_settings=McpSettings(
+                    public_url=HttpUrl("https://mcp.example.test/mcp"),
+                    jwt_secret=SecretStr("test-jwt"),
+                ),
+                tool_safety=OPEN_TOOL_SAFETY,
+            )
+        finally:
+            event.remove(db_committing_engine.sync_engine, "before_cursor_execute", record_sql)
+    assert not any("agent_files.content" in sql for sql in statements)
+    assert "key_mode(" not in inspect.getsource(project_session_resources), (
+        "the projection must use its prepared mode without querying the switch again"
+    )
+    assert {
+        resource.credential_ref
+        for resource in projected.resource_requirements
+        if resource.credential_ref is not None
+    } == {
+        f"agent-env:{tenant.id}:{identity}:SOURCE_KEY",
+        f"agent-env:{tenant.id}:{identity}:gh_pat",
+        f"agent-mcp:{credential.id}",
+        f"caller-mcp:{tenant.id}:{account.id}:{identity}",
+    }
+    assert projected.repository_sources == ()
+    assert len(projected.resource_generations) == 3
+    for output in (repr(projected), projected.model_dump_json()):
+        assert "private-env-value" not in output and "private-ciphertext" not in output
+        assert "owned-repo-credential" not in output and "SOURCE_KEY" not in output
+    assert not transport.requests and not transport.violations
+
+    monkeypatch.undo()
+    async with transport.client() as client:
+        personal = await project_session_resources(
             source,
             agent=agent,
             environment=ma_environment(tenant_id=str(tenant.id)),
@@ -2704,27 +2757,16 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
             account_id=account.id,
             resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
             memory_read_only=True,
-            fernet=build_multifernet((Fernet.generate_key().decode(),)),
-            mcp_settings=McpSettings(
-                public_url=HttpUrl("https://mcp.example.test/mcp"), jwt_secret=SecretStr("test-jwt")
-            ),
             tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="person",
         )
-    assert {
+    personal_keys = {
         resource.credential_ref
-        for resource in projected.resource_requirements
+        for resource in personal.resource_requirements
         if resource.credential_ref is not None
-    } == {
-        f"agent-env:{tenant.id}:{identity}:SOURCE_KEY",
-        f"agent-mcp:{credential.id}",
-        f"caller-mcp:{tenant.id}:{account.id}:{identity}",
     }
-    assert projected.repository_sources == ()
-    assert len(projected.resource_generations) == 2
-    for output in (repr(projected), projected.model_dump_json()):
-        assert "private-env-value" not in output and "private-ciphertext" not in output
-        assert "owned-repo-credential" not in output and "SOURCE_KEY" not in output
-    assert not transport.requests and not transport.violations
+    assert f"agent-env:{tenant.id}:{identity}:gh_pat" not in personal_keys
+    assert f"agent-env:{tenant.id}:{identity}:SOURCE_KEY" in personal_keys
 
 
 async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(

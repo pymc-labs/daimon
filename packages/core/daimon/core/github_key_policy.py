@@ -17,6 +17,19 @@ GITHUB_TOKEN_VALUE: Final = re.compile(
 )
 
 
+def normalise_github_key_name(name: str) -> str:
+    """Use one spelling for comparisons while keeping the stored name intact."""
+    return name.upper()
+
+
 def legacy_reserved_github_name(name: str) -> bool:
     """The two names that storage and every key-file mode have always excluded."""
-    return name.upper() in LEGACY_RESERVED_GITHUB_KEYS
+    return normalise_github_key_name(name) in LEGACY_RESERVED_GITHUB_KEYS
+
+
+def personal_github_key(name: str, value: str) -> bool:
+    """Match a GitHub key by case-insensitive name or token-shaped value."""
+    return (
+        normalise_github_key_name(name) in PERSON_GITHUB_KEY_NAMES
+        or GITHUB_TOKEN_VALUE.search(value) is not None
+    )

@@ -270,7 +270,7 @@ async def _replace_env_file(
 
     return snapshot.model_copy(
         update={
-            "env_sha256": hash_env_bytes(assemble_env_bytes(rows, github)),
+            "env_sha256": hash_env_bytes(assemble_env_bytes(rows, github=github)),
             "env_file_id": file_id,
             "env_resource_id": added.id,
         }

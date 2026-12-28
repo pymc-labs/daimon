@@ -14,9 +14,11 @@ import uuid
 from collections.abc import Sequence
 from xml.sax.saxutils import escape
 
+import structlog
 from daimon.core.credential_env import key_mode, withheld_keys
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.turn.state import McpServerFailure
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -38,6 +40,7 @@ _REASON = {
     "mcp_connection_failed_error": "could not be reached",
     "mcp_authentication_failed_error": "rejected its credentials",
 }
+_log = structlog.get_logger(__name__)
 
 DELIVERY_UNKNOWN_NOTICE = (
     "Tell the person you couldn’t tell what happened to their previous request. "
@@ -133,13 +136,23 @@ def github_withheld_keys_notice(names: Sequence[str]) -> str | None:
 
 
 async def github_key_notice_for(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, agent_id: uuid.UUID
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *,
+    access_on: bool | None = None,
 ) -> str | None:
     """The key notice for this agent's next turn, scoped to its own saved rows."""
-    async with sessions() as session:
-        if await key_mode(session, tenant_id, agent_id) != "person":
-            return None
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    if access_on is False:
+        return None
+    try:
+        async with sessions() as session:
+            if access_on is None and await key_mode(session, tenant_id, agent_id) != "person":
+                return None
+            rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    except SQLAlchemyError as error:
+        _log.warning("turn.github_key_notice_failed", error=type(error).__name__)
+        return None
     return github_withheld_keys_notice(tuple(withheld_keys(rows, "person")))
 
 

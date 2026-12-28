@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 
+import httpx
 import pytest
-from daimon.adapters.cli.commands.github import _pair_target, _pairing_line, github_app
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.adapters.cli.commands.github import (
+    _pair_target,
+    _pairing_line,
+    github_app,
+    render_people_reports,
+)
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import github_person_identity
+from daimon.core.shared_threads import shared_owner, shared_slot
+from daimon.core.stores import (
+    github_person_identity,
+    github_router_sessions,
+    mux_state,
+    user_skills,
+)
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_user_access import DueAnswer, put_answer, put_visibility
-from daimon.testing.builders import new_agent_file
+from daimon.testing.builders import new_agent_file, new_thread_session
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -25,7 +41,11 @@ from daimon.testing.factories import (
     make_tenant_github_repo,
     mark_principal_foreign,
 )
-from pydantic import PostgresDsn
+from daimon.testing.github_api import GitHubUsers
+from mux.contracts.resources import ProviderBinding
+from mux.profiles import MANAGED_AGENTS
+from pydantic import PostgresDsn, SecretStr
+from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
@@ -37,6 +57,150 @@ def test_people_report_command_accepts_tenant_agent_and_json() -> None:
     assert "--tenant" in result.output
     assert "--agent" in result.output
     assert "--json" in result.output
+
+
+def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> None:
+    report = {
+        "agent": "[prod]",
+        "agent_id": "agent",
+        "people": [{"person_ref": "[member]", "today": {}, "on": {}, "losses": []}],
+        "not_checked_yet": [],
+        "load": {"over_warm_capacity": True},
+    }
+    report.update(
+        dict.fromkeys(
+            (
+                "no_github_account",
+                "routines",
+                "agent_keys",
+                "workspace_workflow_run_as_accounts",
+                "workflow_run_as_scope",
+                "shared_threads_last_30_days",
+                "withheld_keys",
+                "private_repository_skills",
+                "private_repository_skills_not_checked",
+                "multiple_installations",
+                "installation_hour_limits",
+            ),
+            [],
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=30, color_system=None)
+    render_people_reports(console, [report], as_json=True)
+    assert json.loads(output.getvalue()) == [report]
+    output = StringIO()
+    render_people_reports(
+        Console(file=output, width=30, color_system=None), [report], as_json=False
+    )
+    assert "[prod]" in output.getvalue() and "[member]" in output.getvalue()
+    assert "over what this installation can keep warm" in " ".join(output.getvalue().split())
+
+
+async def test_first_people_report_reads_facts_its_check_just_fetched(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=person.id,
+            platform="discord",
+            platform_user_id="member",
+            github_user_id=9001,
+            login="member-gh",
+            made_by=person.id,
+        )
+        await make_github_app_installation(
+            session,
+            installation_id=4401,
+            account_login="example",
+            repo_full_names=["example/repo"],
+            github_repo_full_names=["example/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6101,
+            full_name="example/repo",
+            installation_id=4401,
+        )
+        await session.execute(
+            text("""
+                INSERT INTO agent_github_grants
+                    (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+                VALUES (:tenant, :agent, 6101, 'read', 'read')
+            """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+        await user_skills.upsert_user_skill(
+            session,
+            tenant_id=tenant.id,
+            principal_id=person.id,
+            agent_name="Example",
+            name="repo-skill",
+            source_repo_url="https://github.com/example/repo",
+            source_repo_branch="main",
+            source_path="SKILL.md",
+            content_hash="sample-hash",
+            anthropic_id=None,
+            anthropic_latest_version=None,
+        )
+        await user_skills.upsert_user_skill(
+            session,
+            tenant_id=tenant.id,
+            principal_id=person.id,
+            agent_name="Example",
+            name="unchecked-skill",
+            source_repo_url="https://github.com/example/unseen",
+            source_repo_branch="main",
+            source_path="SKILL.md",
+            content_hash="sample-hash-2",
+            anthropic_id=None,
+            anthropic_latest_version=None,
+        )
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    app = GithubAppSettings(
+        app_id="1001",
+        private_key=SecretStr(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode()
+        ),
+    )
+    config = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": app,
+        }
+    )
+    api = GitHubUsers(
+        logins={9001: "member-gh"},
+        installations={4401: {6101: "private"}},
+        permissions={(6101, 9001): "read"},
+        hour_limit=12500,
+        remaining=12500,
+        hour_reset_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        result = await report_agent(
+            committing_sessionmaker,
+            config,
+            None,
+            tenant.id,
+            agent_id,
+            "Example",
+            "agent-example",
+            http=http,
+        )
+    assert result["installation_hour_limits"] == {4401: 12500}
+    assert result["private_repository_skills"] == ["https://github.com/example/repo"]
+    assert result["private_repository_skills_not_checked"] == ["https://github.com/example/unseen"]
 
 
 async def test_report_lists_unseen_person_and_withheld_key_without_secret(
@@ -69,6 +233,16 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
             login="unchecked-gh",
             made_by=admin.id,
         )
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=None,
+            platform="discord",
+            platform_user_id="before-first-message",
+            github_user_id=803,
+            login="pending-gh",
+            made_by=admin.id,
+        )
         await make_platform_principal(
             session,
             tenant=tenant,
@@ -89,18 +263,87 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
             account=person,
             agent_id=str(agent_id),
         )
+        internal = await make_mcp_token(
+            session, tenant=tenant, account=person, agent_id=str(agent_id)
+        )
+        await session.execute(
+            text("UPDATE mcp_tokens SET purpose='internal' WHERE jti=:jti"),
+            {"jti": internal.jti},
+        )
+        provider_turn = await make_mcp_token(
+            session, tenant=tenant, account=person, agent_id=str(agent_id)
+        )
+        await session.execute(
+            text("UPDATE mcp_tokens SET surface='provider_turn' WHERE jti=:jti"),
+            {"jti": provider_turn.jti},
+        )
+        slot = shared_slot(tenant.id, "discord", "shared-room", "shared-thread")
+        owner = shared_owner(slot)
+        await mux_state.put_binding(
+            session,
+            ProviderBinding(
+                id=str(owner),
+                thread=slot.thread,
+                provider=MANAGED_AGENTS.provider,
+                profile=MANAGED_AGENTS.profile_id,
+                native_refs={"session": "shared-session"},
+                generation=1,
+                config_revision=1,
+            ),
+            expected_generation=0,
+        )
+        shared = await new_thread_session(
+            session,
+            tenant_id=tenant.id,
+            thread_id="shared-thread",
+            ma_session_id="shared-session",
+            ma_agent_id="agent-example",
+            channel_id="shared-room",
+            account_id=owner,
+        )
+        await session.execute(
+            text("UPDATE thread_sessions SET last_turn_at=:now WHERE id=:id"),
+            {"now": now, "id": shared.id},
+        )
+        replaced_shared = await new_thread_session(
+            session,
+            tenant_id=tenant.id,
+            thread_id="shared-thread",
+            ma_session_id="shared-session-replacement",
+            ma_agent_id="agent-example",
+            channel_id="shared-room",
+            account_id=owner,
+        )
+        await session.execute(
+            text("UPDATE thread_sessions SET last_turn_at=:now WHERE id=:id"),
+            {"now": now, "id": replaced_shared.id},
+        )
+        await github_router_sessions.create(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            account_id=unchecked.id,
+            expires_at=now + timedelta(hours=2),
+        )
         await make_github_app_installation(
             session,
             installation_id=4401,
             account_login="example",
-            repo_full_names=["example/repo"],
-            github_repo_full_names=["example/repo"],
+            repo_full_names=["example/repo", "example/other"],
+            github_repo_full_names=["example/repo", "example/other"],
         )
         await make_tenant_github_repo(
             session,
             tenant_id=tenant.id,
             repo_id=6101,
             full_name="example/repo",
+            installation_id=4401,
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6103,
+            full_name="example/other",
             installation_id=4401,
         )
         await session.execute(
@@ -111,6 +354,37 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
         """),
             {"tenant": tenant.id, "agent": agent_id},
         )
+        other_agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-other")
+        await session.execute(
+            text("""
+                INSERT INTO agent_github_grants
+                    (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+                VALUES (:tenant, :agent, 6103, 'read', 'read')
+            """),
+            {"tenant": tenant.id, "agent": other_agent},
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("agent", agent_id="agent-other"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        for ma_agent_id in ("agent-example", "agent-other"):
+            active_thread = await new_thread_session(
+                session,
+                tenant_id=tenant.id,
+                thread_id=f"active-{ma_agent_id}",
+                ma_session_id=f"session-{ma_agent_id}",
+                ma_agent_id=ma_agent_id,
+                account_id=person.id,
+            )
+            await session.execute(
+                text("UPDATE thread_sessions SET last_turn_at=:now WHERE id=:id"),
+                {"now": now, "id": active_thread.id},
+            )
         await new_agent_file(
             session, tenant, agent_id=agent_id, key="GH_ENTERPRISE_TOKEN", content="ghs_" + "a" * 20
         )
@@ -131,6 +405,27 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
             now=now,
             fresh_until=now + timedelta(minutes=75),
         )
+        await user_skills.upsert_user_skill(
+            session,
+            tenant_id=tenant.id,
+            principal_id=person.id,
+            agent_name="Example",
+            name="repo-skill",
+            source_repo_url="https://github.com/example/repo",
+            source_repo_branch="main",
+            source_path="SKILL.md",
+            content_hash="sample-hash",
+            anthropic_id=None,
+            anthropic_latest_version=None,
+        )
+        await session.execute(
+            text("""
+                INSERT INTO github_installation_budget
+                    (installation_id, minute_start, minute_sent, hour_limit, refusals)
+                VALUES (4401, :now, 0, 12500, 0)
+            """),
+            {"now": now},
+        )
     config = Settings.model_validate(
         {
             "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
@@ -144,11 +439,23 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
     assert by_person[str(person.id)]["on"]["read"] == 1
     assert by_person[str(person.id)]["losses"] == ["example/repo: write to read"]
     assert str(unchecked.id) in result["not_checked_yet"]
+    assert "discord:before-first-message" in result["not_checked_yet"]
+    assert (
+        next(
+            row for row in result["people"] if row["person_ref"] == "discord:before-first-message"
+        )["losses"]
+        == []
+    )
     assert by_person[str(unchecked.id)]["on"] is None
     assert by_person[str(unchecked.id)]["losses"] == []
     assert result["withheld_keys"] == ["GH_ENTERPRISE_TOKEN"]
     assert result["routines"] == [{"id": str(routine.id), "name": None, "owner": str(person.id)}]
     assert result["agent_keys"] == [{"id": str(token.jti), "maker": str(person.id)}]
+    assert result["shared_threads_last_30_days"] == 1
+    assert result["load"]["active_people_last_day"] == 2
+    assert result["load"]["answers_to_keep_warm_by_installation"] == {4401: 3}
+    assert result["installation_hour_limits"] == {4401: 12500}
+    assert result["private_repository_skills"] == ["https://github.com/example/repo"]
     assert result["workflow_run_as_scope"] == (
         "Workflow run-as accounts cover the workspace because runs do not record which agent answered."
     )

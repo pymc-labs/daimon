@@ -11,10 +11,21 @@ from __future__ import annotations
 import uuid
 from typing import Final, Literal, get_args
 
+from daimon.core.features.snapshot import FeatureSnapshot
 from sqlalchemy.ext.asyncio import AsyncSession
 
 StagedSwitch = Literal["spaces", "github_user_access"]
 STAGED_SWITCHES: Final[tuple[StagedSwitch, ...]] = get_args(StagedSwitch)
+GITHUB_PERSON_ACCESS_KEY: Final[StagedSwitch] = "github_user_access"
+
+
+def github_person_on(snapshot: FeatureSnapshot | None) -> bool:
+    """Whether the resolved switch is On; Report only behaves as Off."""
+    return (
+        snapshot is not None
+        and GITHUB_PERSON_ACCESS_KEY in snapshot.features
+        and snapshot.value(GITHUB_PERSON_ACCESS_KEY) == "on"
+    )
 
 
 async def github_person_mode(

