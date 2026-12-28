@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -21,6 +22,7 @@ from daimon.core._models import (
 )
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.github_person_epoch import person_access_epoch
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import (
     external_ids,
@@ -42,7 +44,7 @@ from daimon.testing.factories import (
 from daimon.testing.github_api import GitHubUsers
 from daimon.testing.hang_limit import hang_limit
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime.now(UTC).replace(microsecond=0)
@@ -123,10 +125,24 @@ async def test_switch_off_keeps_the_existing_grants_without_asking_github(
     def refuse(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"GitHub was called while Off: {request.method}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
-        reach = await reach_for_request(
-            committing_sessionmaker, _settings(), None, tenant, agent, person, http=http
-        )
+    engine = committing_sessionmaker.kw["bind"]
+    statements: list[str] = []
+
+    def observe_statement(
+        connection: object, cursor: object, statement: str, *args: object
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", observe_statement)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+            reach = await reach_for_request(
+                committing_sessionmaker, _settings(), None, tenant, agent, person, http=http
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", observe_statement)
+    assert not any(re.search(r"\b(INSERT|UPDATE|DELETE)\b", query, re.I) for query in statements)
+    assert not any("pg_advisory_xact_lock" in query for query in statements)
     assert reach.mode == "off" and reach.epoch is None
     assert [(repo.repo_id, level) for _, repo, level in reach.rows] == [
         (repo.repo_id, "write") for _, repo in inventory
@@ -188,6 +204,74 @@ async def test_switch_flip_during_fill_returns_matching_mode_and_epoch(
     async with committing_sessionmaker() as session:
         mark = await session.get(GitHubPersonSwitch, (tenant, agent))
     assert (mark is not None) == (after == "on")
+
+
+@pytest.mark.parametrize("before,after", [("off", "on"), ("on", "off")])
+async def test_switch_flip_while_epoch_lock_is_held_uses_the_latest_mode(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], before: str, after: str
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+
+    async def set_mode(mode: str) -> None:
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=mode,
+                set_by=None,
+                surface="cli",
+            )
+
+    await set_mode(before)
+    original = await person_access_epoch(committing_sessionmaker, tenant, agent, "on")
+    assert original is not None
+    waiting = asyncio.Event()
+    engine = committing_sessionmaker.kw["bind"]
+
+    def saw_lock(connection: object, cursor: object, statement: str, *args: object) -> None:
+        if "pg_advisory_xact_lock" in statement:
+            waiting.set()
+
+    async with committing_sessionmaker.begin() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"github-person:{tenant}:{agent}"},
+        )
+        event.listen(engine.sync_engine, "before_cursor_execute", saw_lock)
+        try:
+            request = asyncio.create_task(
+                reach_for_request(
+                    committing_sessionmaker,
+                    _settings(GithubAppSettings()),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                )
+            )
+            async with hang_limit("request to wait for the epoch lock"):
+                await waiting.wait()
+            await set_feature_value(
+                holder,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=after,
+                set_by=None,
+                surface="cli",
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", saw_lock)
+    reach = await request
+    assert reach.mode == after
+    async with committing_sessionmaker() as session:
+        mark = await session.get(GitHubPersonSwitch, (tenant, agent))
+    if after == "on":
+        assert mark is not None and reach.epoch == mark.on_since.isoformat() == original
+    else:
+        assert mark is None and reach.epoch is None
 
 
 async def test_a_fill_keeps_permissions_and_visibility(

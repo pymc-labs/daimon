@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from daimon.core._models import GitHubAccessQueue
+from daimon.core._models import GitHubAccessQueue, GitHubRepoFacts
 from daimon.core.stores import github_user_access as store
 from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.factories import make_account, make_tenant
@@ -128,6 +128,29 @@ async def test_a_slower_fill_cannot_replace_newer_answers_or_visibility(
         6101: "private",
         6102: "private",
     }
+
+
+async def test_visibility_populates_a_legacy_row_without_a_check_time(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    db_session.add(GitHubRepoFacts(tenant_id=tenant.id, repo_id=6101, wanted_at=NOW))
+    await db_session.flush()
+    await store.put_visibility(
+        db_session,
+        tenant_id=tenant.id,
+        visibility={6101: "public"},
+        now=NOW,
+        fresh_until=NOW + timedelta(minutes=75),
+    )
+    _, facts = await store.load(
+        db_session,
+        tenant_id=tenant.id,
+        accounts={},
+        repo_ids=(6101,),
+    )
+    assert facts[6101].visibility == "public"
+    assert facts[6101].checked_at == NOW
 
 
 async def test_erasure_removes_held_answers_and_the_old_queue(db_session: AsyncSession) -> None:

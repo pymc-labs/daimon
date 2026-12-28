@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import GitHubAccessQueue, GitHubAccountAccess, GitHubRepoFacts
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -242,6 +242,9 @@ async def put_visibility(
                 "checked_at": new.excluded.checked_at,
                 "fresh_until": new.excluded.fresh_until,
             },
-            where=GitHubRepoFacts.checked_at <= new.excluded.checked_at,
+            where=or_(
+                GitHubRepoFacts.checked_at.is_(None),
+                GitHubRepoFacts.checked_at <= new.excluded.checked_at,
+            ),
         )
     )
