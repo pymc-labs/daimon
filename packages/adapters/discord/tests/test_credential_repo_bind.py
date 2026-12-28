@@ -338,6 +338,7 @@ async def test_unacked_refusal_uses_response_send_message(
 
     assert refused is True
     interaction.response.send_message.assert_called_once()
+    assert interaction.response.send_message.call_args.kwargs.get("ephemeral") is True
     interaction.followup.send.assert_not_called()
 
 
@@ -360,6 +361,7 @@ async def test_acked_refusal_uses_followup_send(
     assert refused is True
     interaction.response.send_message.assert_not_called()
     interaction.followup.send.assert_called_once()
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
 
 
 @pytest.mark.parametrize(
