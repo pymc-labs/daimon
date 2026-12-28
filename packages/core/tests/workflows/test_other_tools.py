@@ -20,7 +20,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolVerdict
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
-from daimon.core.workflows import always_allow, inbox, run_views, runs, waits
+from daimon.core.workflows import always_allow, inbox, run_views, runs, step_tools, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import StepWork
@@ -159,11 +159,15 @@ async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any,
 
     async def asks(lane: Lane, work: StepWork, message: str) -> None:
         got.extend(await _tries(lane, _call(id=1)))
+        with pytest.raises(step_tools.StepRefused, match="asks are still open"):
+            await completes(None)(lane, work, message)
 
     async def again(lane: Lane, work: StepWork, message: str) -> None:
         got.append(ToolConfirmationResult(allow=False, deny_message=message))
-        got.extend(await _tries(lane, _call(id=1), _call(id=1), _call(id=2)))
-        await completes(None)(lane, work, message)
+        tried = await _tries(lane, _call(id=1), _call(id=1), _call(id=2))
+        got.extend(tried)
+        if not any(r.deny_message == ASKED for r in tried):  # else the step waits once more
+            await completes(None)(lane, work, message)
 
     lane = Lane(world, [asks, again])
     await _drive(world, run.id, lane)
