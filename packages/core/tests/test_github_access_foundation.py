@@ -209,7 +209,9 @@ async def test_grants_are_live_immediately(
 
 @pytest.mark.asyncio
 async def test_live_readers_use_one_statement_across_many_grants(db_session: AsyncSession) -> None:
+    from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.github_panel import load_grants_panel, load_request_grants_panel
+    from daimon.core.stores.access_policy import set_access_policy
 
     tenant_id, agent_id, asker = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
@@ -238,6 +240,7 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
                 repo_id=100 + n,
                 baseline_access="read",
                 ceiling_access="read",
+                is_working_repo=n == 0,
             )
         )
     await db_session.flush()
@@ -263,6 +266,52 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
             event.remove(connection.sync_connection, "before_cursor_execute", capture)
         assert len(rows) == 25
         assert len(statements) == 1
+    working = await github_access.request_repositories(
+        db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker, working_only=True
+    )
+    assert [grant.repo_id for grant, _ in working] == [100]
+    member_panel = await load_request_grants_panel(
+        db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+    )
+    assert [repo.repo_id for repo in member_panel.repos] == list(range(100, 125))
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy(agent_rules={"pinned": AgentRule(runs_in=("channel",))}),
+    )
+    pinned = await load_request_grants_panel(
+        db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker, agent_name="pinned"
+    )
+    assert pinned.repos == (), "a pinned agent hides server-wide confirmations"
+    db_session.add(
+        TenantGitHubRepo(
+            tenant_id=tenant_id,
+            repo_id=500,
+            owner_id=1,
+            installation_id=77,
+            repo_full_name="example/ungranted",
+            max_access="read",
+            authorized_by_github_user_id=2,
+            status="active",
+        )
+    )
+    await db_session.flush()
+    for selected_agent, expected_rows, expected_statements in (
+        (uuid.uuid4(), 0, 1),
+        (agent_id, 25, 2),
+    ):
+        statements.clear()
+        event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            listed = await github_access.list_agent_repos(
+                db_session, tenant_id=tenant_id, agent_id=selected_agent
+            )
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", capture)
+        assert len(listed) == expected_rows
+        assert len(statements) == expected_statements
+        if expected_rows:
+            assert " IN " in statements[-1], "confirmation read is limited to the granted IDs"
     installation = await db_session.get(GitHubAppInstallation, 77)
     assert installation is not None
     installation.suspended_at = datetime.now(UTC)
@@ -271,7 +320,7 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
     member_panel = await load_request_grants_panel(
         db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
     )
-    assert len(manager_panel.repos) == 25
+    assert sum(repo.live_ceiling is not None for repo in manager_panel.repos) == 25
     assert member_panel.repos == ()
 
 

@@ -28,9 +28,13 @@ DIRECT_GRANT_STORES = {
 INVENTORY_PROJECTION_CALLERS = {
     "packages/core/daimon/core/agent_github.py": "manager-only agent GitHub endpoint",
     "packages/core/daimon/core/github_connect_flow.py": "grant setup and confirmation",
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py": (
+        "manager repository counts"
+    ),
 }
 PLATFORM_INVENTORY_GATES = {
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py",
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py",
     "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
     "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
 }
@@ -75,9 +79,13 @@ UNKNOWN_ASKERS = {
         1,
         "Slack details loader must carry the viewing account",
     ),
+    (
+        "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
+        "AGENT_DETAILS",
+    ): (1, "read-only panel click has no account when no principal exists"),
     ("packages/adapters/teams/daimon/adapters/teams/setup_panel.py", "AGENT_DETAILS"): (
-        1,
-        "Teams details loader must carry the viewing account",
+        2,
+        "Teams details and member panel use a known account or typed unknown",
     ),
 }
 

@@ -10,8 +10,10 @@ from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.native_admins import AdminCaller, load_live_subject, read_stored_admin
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.github_access import (
     SERVER_WIDE_GRANT_MESSAGE,
+    Asker,
     InstallationLimitError,
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
@@ -61,10 +63,20 @@ def may_read_grant_inventory(*, manages: bool, has_person: bool = True) -> bool:
 
 
 async def load_request_grants_panel(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, asker: uuid.UUID
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    asker: Asker,
+    agent_name: str | None = None,
 ) -> GrantsPanel:
     """Show a member only repositories available to that request."""
     rows = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    if agent_name is not None:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        rule = policy.agent_rules.get(agent_name)
+        if rule is not None and rule.runs_in is not None:
+            rows = [(grant, repo) for grant, repo in rows if repo.scope_agent_id == agent_id]
     repos = tuple(
         RepoChoice(
             repo_id=repo.repo_id,
@@ -77,7 +89,7 @@ async def load_request_grants_panel(
             live_baseline=grant.baseline_access,
             live_ceiling=grant.ceiling_access,
         )
-        for grant, repo in rows
+        for grant, repo in sorted(rows, key=lambda row: row[1].repo_id)
     )
     return GrantsPanel(
         repos=repos,

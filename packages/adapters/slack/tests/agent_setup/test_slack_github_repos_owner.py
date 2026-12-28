@@ -15,6 +15,7 @@ from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
+from daimon.core.stores.identity import find_platform_principal
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -108,6 +109,25 @@ async def test_a_member_gets_no_link(monkeypatch: pytest.MonkeyPatch, runtime) -
     connect, sync = await _open(monkeypatch, runtime, user="U-MEMBER")
     connect.assert_not_awaited()
     sync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_only_repo_click_does_not_create_a_person(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _open(monkeypatch, runtime, user="U-NEW")
+    async with db_session_factory() as session:
+        assert (
+            await find_platform_principal(
+                session,
+                tenant_id=derive_tenant_uuid(platform="slack", workspace_id=_TEAM),
+                platform="slack",
+                external_id="U-NEW",
+            )
+            is None
+        )
 
 
 @pytest.mark.asyncio

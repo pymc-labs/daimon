@@ -261,12 +261,20 @@ async def repo_for_agent(
 
 
 async def list_authorized_repos(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID | None = None
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID | None = None,
+    repo_ids: set[int] | None = None,
 ) -> list[AuthorizedRepo]:
     """Server-wide repos, or with `agent_id` the ones that agent may use, one row per repo."""
     rows = await session.scalars(
         select(TenantGitHubRepo)
-        .where(TenantGitHubRepo.tenant_id == tenant_id, _visible_to(agent_id))
+        .where(
+            TenantGitHubRepo.tenant_id == tenant_id,
+            _visible_to(agent_id),
+            TenantGitHubRepo.repo_id.in_(repo_ids) if repo_ids is not None else true(),
+        )
         .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id.is_(None))
     )
     picked: dict[int, AuthorizedRepo] = {}
@@ -350,6 +358,7 @@ async def agent_repository_inventory(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     raw_grants: Literal[False] = False,
+    working_only: bool = False,
 ) -> list[tuple[AgentGrant, AuthorizedRepo]]: ...
 
 
@@ -359,6 +368,7 @@ async def agent_repository_inventory(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     raw_grants: bool = False,
+    working_only: bool = False,
 ) -> list[AgentGrant] | list[tuple[AgentGrant, AuthorizedRepo]]:
     """The agent's grants, including unavailable rows when management needs them."""
     if raw_grants:
@@ -383,6 +393,7 @@ async def agent_repository_inventory(
             AgentGitHubGrant.tenant_id == tenant_id,
             AgentGitHubGrant.agent_id == agent_id,
             AgentGitHubGrant.app_visible.is_(True),
+            AgentGitHubGrant.is_working_repo.is_(True) if working_only else true(),
             repo.status == "active",
             text(
                 installation_covers_repo_sql(
@@ -390,6 +401,8 @@ async def agent_repository_inventory(
                 )
             ),
         )
+        .order_by(AgentGitHubGrant.repo_id)
+        .limit(1 if working_only else None)
     )
     return [
         (AgentGrant.model_validate(grant), AuthorizedRepo.model_validate(authorized))
@@ -398,10 +411,18 @@ async def agent_repository_inventory(
 
 
 async def request_repositories(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, asker: Asker
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    asker: Asker,
+    working_only: bool = False,
 ) -> list[tuple[AgentGrant, AuthorizedRepo]]:
     """The request's live repositories; requester levels are not fetched yet."""
-    return await agent_repository_inventory(session, tenant_id=tenant_id, agent_id=agent_id)
+    rows = await agent_repository_inventory(
+        session, tenant_id=tenant_id, agent_id=agent_id, working_only=working_only
+    )
+    return rows
 
 
 async def active_grant_for_repo(
@@ -447,7 +468,14 @@ async def list_agent_repos(
     grants = await agent_repository_inventory(
         session, tenant_id=tenant_id, agent_id=agent_id, raw_grants=True
     )
-    authorized = await list_authorized_repos(session, tenant_id=tenant_id, agent_id=agent_id)
+    if not grants:
+        return []
+    authorized = await list_authorized_repos(
+        session,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        repo_ids={grant.repo_id for grant in grants},
+    )
     by_id = {row.repo_id: row for row in authorized}
     result: list[AgentRepo] = []
     for grant in grants:

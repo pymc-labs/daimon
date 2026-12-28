@@ -170,15 +170,9 @@ async def turn_memory_state(
             tenant_id=tenant_id,
             agent_id=agent_id,
             asker=asker_or_unknown(account_id, AskerNotKnown.REPOSITORY_MEMORY),
+            working_only=True,
         )
-        working = min(
-            (
-                (grant.repo_id, repo.repo_full_name)
-                for grant, repo in grants
-                if grant.is_working_repo
-            ),
-            default=None,
-        )
+        working = (grants[0][0].repo_id, grants[0][1].repo_full_name) if grants else None
         repo, rows, previous_sha256 = await turn_entries(
             session,
             tenant_id=tenant_id,
