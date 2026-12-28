@@ -2,6 +2,12 @@
   "description": [
     "Create a recurring routine; owner DMs run as unattended live-DM turns.",
     "",
+    "Where private jobs are supported, set `private=true` for a job that reads the owner's mail,",
+    "calendar and tasks,",
+    "named document outlines, sheets, slide outlines or closed rooms. It reports",
+    "only to the owner.",
+    "Confirm: \"This is a private job: it reads what you can read and reports only to you. It cannot message other people or use the web.\"",
+    "",
     "Legacy: prefer the workflow tools (list_workflows, run_workflow).",
     "",
     "Owner-DM routines are scheduled live-DM turns, using the owner's normal",
@@ -115,6 +121,10 @@
           }
         ],
         "default": null
+      },
+      "private": {
+        "default": false,
+        "type": "boolean"
       },
       "timezone": {
         "type": "string"

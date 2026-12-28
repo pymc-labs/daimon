@@ -670,6 +670,8 @@ class ChannelReadPolicy:
     platform: str = ""
     #: Whether the turn is a private job's run with its proof (`routine_approval.private_run`).
     private_run: bool = False
+    #: Whether the calling run started as a private job, even without read proof.
+    private_job: bool = False
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -813,6 +815,23 @@ class ChannelReadPolicy:
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
             raise ChannelReadRefused(_OWN_AGENTS_MSG)
+        if (
+            decision.reason == "not_a_reader"
+            and caller_checked
+            and self.origin is not None
+            and self.origin.own_dm_reach
+            and not self.origin.attended
+            and not self.private_run
+            and not self.private_job
+            and not any(
+                i in self.policy.excluded_room_ids
+                for i in (channel_id, parent_channel_id)
+                if i is not None
+            )
+        ):
+            from daimon.core.private_job import SHARED_JOB_HINT
+
+            raise ChannelReadRefused(SHARED_JOB_HINT)
         raise ChannelReadRefused(_inside_msg(self.platform))
 
 
@@ -892,6 +911,7 @@ async def load_read_policy(
     if auth.platform == "slack":
         # A Slack thread's rule is keyed by its channel_id:thread_ts form.
         inside.add(f"{origin.parent_channel_id}:{origin.thread_id}")
+    private_run, private_job = await _routine_privacy(runtime, auth)
     return ChannelReadPolicy(
         policy,
         frozenset(inside),
@@ -900,18 +920,19 @@ async def load_read_policy(
         origin_place=turn_origin_place(origin),
         subject=mcp_subject(auth),
         platform=auth.platform or "",
-        private_run=await _in_private_run(runtime, auth),
+        private_run=private_run,
+        private_job=private_job,
     )
 
 
-async def _in_private_run(runtime: McpRuntime, auth: AuthIdentity) -> bool:
-    """Whether the credential is a private job's run with its proof."""
+async def _routine_privacy(runtime: McpRuntime, auth: AuthIdentity) -> tuple[bool, bool]:
+    """Whether the placed run is private, with and without its read proof."""
     if auth.routine_id is None or auth.execution_id is None:
-        return False
+        return False, False
     from daimon.adapters.mcp.tools._call_place import call_place
 
     place = await call_place(runtime, auth)
-    return place.known and place.private_run
+    return place.known and place.private_run, place.known and place.private_job
 
 
 async def require_within_hold(

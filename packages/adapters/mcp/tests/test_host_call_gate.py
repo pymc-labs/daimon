@@ -29,6 +29,8 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
 from daimon.adapters.mcp.tools.artifacts import register_artifact_tools, upload_url_impl
 from daimon.adapters.mcp.tools.repo_memory import register_repo_memory_tools
+from daimon.adapters.mcp.tools.routines import register_routines_tools
+from daimon.adapters.mcp.tools.schedules import register_schedule_tools
 from daimon.adapters.mcp.tools.secret_shares import register_secret_share_tools
 from daimon.core import host_calls, routine_approval, tool_safety
 from daimon.core.access_policy import TenantAccessPolicy
@@ -60,6 +62,7 @@ from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.repo_memory import new_entry
+from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules, web_people
 from daimon.core.stores import artifact_pages as pages
@@ -72,6 +75,7 @@ from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.reach_tallies import lock_tally, save_tally
 from daimon.core.stores.repo_memory import list_entries, save_entry
+from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import (
@@ -163,6 +167,8 @@ class Rig:
     user: str | None = _USER
     #: What `_attach` built: the server's page tools are the real ones, on this.
     runtime: McpRuntime | None = None
+    real_routines: bool = False
+    real_schedules: bool = False
 
     @property
     def posted(self) -> list[tuple[str, str, str]]:
@@ -209,6 +215,10 @@ class Rig:
             register_artifact_tools(server, self.runtime)
             register_secret_share_tools(server, self.runtime)
             register_repo_memory_tools(server, self.runtime)
+            if self.real_routines:
+                register_routines_tools(server, self.runtime)
+            if self.real_schedules:
+                register_schedule_tools(server, self.runtime)
         for name in self.extra:
             field = CONFIRMED_DAIMON_TOOLS.get(name)
             properties = {} if field is None else {field: {"type": "string"}}
@@ -402,6 +412,7 @@ def _attach(
         settings=settings,
         client=build_fake_anthropic(router.dispatch),
         resolver_cache=ResolverCache(),
+        deployment_default=DeploymentDefault(),
         fernet=build_multifernet((_KEY,)),
         teams_client=rig.wires.teams_client,
         slack_http=rig.wires.slack_http,
@@ -1354,6 +1365,310 @@ _PERSON_CALLS: dict[str, dict[str, Any]] = {
     "repo_memory_delete": {"name": "note"},
 }
 _REPO = 17
+
+_PRIVATE_CALLS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    "create_routine": ({"private": True}, {"private": False}),
+    "update_routine": ({"private": False}, {}),
+    "schedule": ({"private": True}, {"private": False}),
+    "schedules": ({"set": {"private": True}}, {"set": {"do": "digest"}}),
+}
+
+
+_PRIVATE_SPELLINGS: tuple[object, ...] = ("true", "false", "True", 1, 0, "1", "yes", "on", "off")
+
+
+def _real_private_args(tool: str, row_id: uuid.UUID, value: object) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "create_routine": {
+            "agent_name": "Researcher",
+            "cron_expr": "0 9 * * *",
+            "timezone": "UTC",
+            "trigger_message": "digest",
+            "destination_kind": "dm",
+        },
+        "update_routine": {"routine_id": str(row_id)},
+        "schedule": {"do": "digest", "every": "0 9 * * *", "timezone": "UTC", "deliver": "dm"},
+        "schedules": {"action": "change", "id": str(row_id)},
+    }[tool]
+    if tool == "schedules":
+        args["set"] = {"private": value}
+    else:
+        args["private"] = value
+    return args
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "update_routine", "schedule", "schedules"])
+@pytest.mark.parametrize("value", _PRIVATE_SPELLINGS, ids=repr)
+@pytest.mark.parametrize("start", ["helper", "page", "continuation"])
+async def test_non_boolean_private_save_from_non_person_turn_has_no_card(
+    rig: Rig, tool: str, value: object, start: str
+) -> None:
+    async with rig.sessions.begin() as session:
+        row = await create_routine(
+            session,
+            tenant_id=rig.tenant_id,
+            created_by_user_id=_USER,
+            agent_id=_MA_AGENT,
+            agent_name="Researcher",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="digest",
+            destination_kind="dm",
+            source_provenance_known=True,
+        )
+    started_by = "chat" if start == "helper" else "page" if start == "page" else "confirmed_call"
+    rig = await _on(
+        rig,
+        "discord",
+        started_by=started_by,
+        helper_of=rig.turn.id if start == "helper" else None,
+    )
+    rig.real_routines = rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    with pytest.raises(ToolError) as refused:
+        await _call(rig, rig.identity(), tool, _real_private_args(tool, row.id, value))
+    assert ("You are helping another agent" if start == "helper" else "Only a person") in str(
+        refused.value
+    )
+    assert await _cards(rig) == [] and rig.posted == []
+
+
+@pytest.mark.parametrize("start", ["helper", "page", "continuation"])
+async def test_schedules_none_private_from_non_person_turn_has_no_card(
+    rig: Rig, start: str
+) -> None:
+    started_by = "chat" if start == "helper" else "page" if start == "page" else "confirmed_call"
+    rig = await _on(
+        rig,
+        "discord",
+        started_by=started_by,
+        helper_of=rig.turn.id if start == "helper" else None,
+    )
+    rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, "schedules", "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    with pytest.raises(ToolError) as refused:
+        await _call(
+            rig,
+            rig.identity(),
+            "schedules",
+            {"action": "change", "id": str(uuid.uuid4()), "set": {"private": None}},
+        )
+    assert ("You are helping another agent" if start == "helper" else "Only a person") in str(
+        refused.value
+    )
+    assert await _cards(rig) == [] and rig.posted == []
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "schedule"])
+@pytest.mark.parametrize("start", ["helper", "page", "continuation"])
+async def test_create_none_private_from_non_person_turn_has_no_card(
+    rig: Rig, tool: str, start: str
+) -> None:
+    started_by = "chat" if start == "helper" else "page" if start == "page" else "confirmed_call"
+    rig = await _on(
+        rig,
+        "discord",
+        started_by=started_by,
+        helper_of=rig.turn.id if start == "helper" else None,
+    )
+    rig.real_routines = rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    with pytest.raises(ToolError) as refused:
+        await _call(rig, rig.identity(), tool, _real_private_args(tool, uuid.uuid4(), None))
+    assert ("You are helping another agent" if start == "helper" else "Only a person") in str(
+        refused.value
+    )
+    assert await _cards(rig) == [] and rig.posted == []
+
+
+async def test_update_none_private_keeps_the_ordinary_card(rig: Rig) -> None:
+    rig = await _on(rig, "discord", started_by="page")
+    rig.real_routines = True
+    await _tie_agent(rig)
+    await _set_rule(rig, "update_routine", "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+
+    assert await _call(
+        rig,
+        rig.identity(),
+        "update_routine",
+        _real_private_args("update_routine", uuid.uuid4(), None),
+    ) == host_calls.waiting_text("the person who asked")
+    assert len(await _cards(rig)) == 1 and len(rig.posted) == 1
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "update_routine", "schedule", "schedules"])
+@pytest.mark.parametrize("value", _PRIVATE_SPELLINGS, ids=repr)
+async def test_owners_non_boolean_private_argument_is_refused_by_real_tool(
+    rig: Rig, tool: str, value: object
+) -> None:
+    async with rig.sessions.begin() as session:
+        row = await create_routine(
+            session,
+            tenant_id=rig.tenant_id,
+            created_by_user_id=_USER,
+            agent_id=_MA_AGENT,
+            agent_name="Researcher",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="digest",
+            destination_kind="dm",
+            source_provenance_known=True,
+        )
+    rig.real_routines = rig.real_schedules = True
+    _attach(rig, host_call_gate="on")
+    with pytest.raises(ToolError, match="`private`.*true or false.*Nothing was changed"):
+        await _call(rig, rig.identity(), tool, _real_private_args(tool, row.id, value))
+    async with rig.sessions() as session:
+        saved = await get_routine(session, row.id, tenant_id=rig.tenant_id)
+    assert saved is not None and not saved.private
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "schedule"])
+@pytest.mark.parametrize("include_false", [True, False])
+async def test_shared_create_keeps_its_card_with_false_or_absent_private(
+    rig: Rig, tool: str, include_false: bool
+) -> None:
+    rig.real_routines = rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    args = _real_private_args(tool, uuid.uuid4(), False)
+    if not include_false:
+        del args["private"]
+    assert await _call(rig, rig.identity(), tool, args) == host_calls.waiting_text(
+        "the person who asked"
+    )
+    card = await _card(rig)
+    assert card.tool_name == tool and len(rig.posted) == 1
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "update_routine", "schedule", "schedules"])
+async def test_web_chat_private_change_refused_before_card(rig: Rig, tool: str) -> None:
+    rig.turn = await _web_turn(rig, rig.account_id, uuid.uuid4())
+    rig.real_routines = rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    with pytest.raises(
+        ToolError,
+        match="A private job is made in your chat app, not on the web. Ask there.",
+    ):
+        await _call(rig, rig.identity(), tool, _real_private_args(tool, uuid.uuid4(), True))
+    assert await _cards(rig) == [] and rig.posted == []
+
+
+@pytest.mark.parametrize("tool", ["create_routine", "update_routine", "schedule", "schedules"])
+async def test_web_chat_shared_change_keeps_its_card(rig: Rig, tool: str) -> None:
+    rig.turn = await _web_turn(rig, rig.account_id, uuid.uuid4())
+    rig.real_routines = rig.real_schedules = True
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    args = _real_private_args(tool, uuid.uuid4(), True)
+    if tool == "schedules":
+        args["set"] = {"do": "digest"}
+    else:
+        del args["private"]
+    assert await _call(rig, rig.identity(), tool, args) == host_calls.waiting_text(
+        "the person who asked"
+    )
+    assert (await _card(rig)).tool_name == tool
+
+
+@pytest.mark.parametrize("tool", _PRIVATE_CALLS)
+@pytest.mark.parametrize("start", ["helper", "page", "continuation"])
+async def test_private_save_from_a_turn_no_person_started_never_posts_a_card(
+    rig: Rig, tool: str, start: str
+) -> None:
+    started_by = "chat" if start == "helper" else "page" if start == "page" else "confirmed_call"
+    rig = await _on(
+        rig,
+        "discord",
+        started_by=started_by,
+        helper_of=rig.turn.id if start == "helper" else None,
+    )
+    rig.extra = (tool,)
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    private, shared = _PRIVATE_CALLS[tool]
+
+    with pytest.raises(ToolError) as refused:
+        await _call(rig, rig.identity(), tool, private)
+    assert ("You are helping another agent" if start == "helper" else "Only a person") in str(
+        refused.value
+    )
+    assert await _cards(rig) == [] and rig.posted == [] and rig.ran == []
+
+    assert await _call(rig, rig.identity(), tool, shared) == host_calls.waiting_text(
+        "the person who asked"
+    )
+    assert (await _card(rig)).tool_name == tool and len(rig.posted) == 1
+
+
+@pytest.mark.parametrize("tool", _PRIVATE_CALLS)
+@pytest.mark.parametrize("approved_private", [True, False])
+async def test_a_persons_private_save_card_runs_exactly_the_approved_call(
+    rig: Rig, tool: str, approved_private: bool
+) -> None:
+    rig.extra = (tool,)
+    await _tie_agent(rig)
+    await _set_rule(rig, tool, "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    private, shared = _PRIVATE_CALLS[tool]
+    approved, changed = (private, shared) if approved_private else (shared, private)
+
+    assert await _call(rig, rig.identity(), tool, approved) == host_calls.waiting_text(
+        "the person who asked"
+    )
+    card = await _card(rig)
+    assert await _press(rig, card)
+    identity = await _credential(rig, card.id)
+    with pytest.raises(ToolError, match=MISMATCH_TEXT):
+        await _call(rig, identity, tool, changed)
+    assert rig.ran == [], "the approved card cannot change its private argument"
+    assert await _call(rig, identity, tool, approved) == f"{tool} done"
+    assert rig.ran == [(tool, approved, card.id)]
+    assert (await _card(rig)).status == "applied"
+
+
+async def test_an_owners_approved_private_switch_saves_the_real_routine(rig: Rig) -> None:
+    async with rig.sessions.begin() as session:
+        row = await create_routine(
+            session,
+            tenant_id=rig.tenant_id,
+            created_by_user_id=_USER,
+            agent_id=_MA_AGENT,
+            agent_name="Researcher",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="digest",
+            destination_kind="dm",
+            source_provenance_known=True,
+        )
+    rig.real_routines = True
+    await _set_rule(rig, "update_routine", "ask", None)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on")
+    args = {"routine_id": str(row.id), "private": True}
+
+    assert await _call(rig, rig.identity(), "update_routine", args) == host_calls.waiting_text(
+        "the person who asked"
+    )
+    card = await _card(rig)
+    assert await _press(rig, card)
+    await _wake(rig)
+
+    async with rig.sessions() as session:
+        saved = await get_routine(session, row.id, tenant_id=rig.tenant_id)
+    assert saved is not None and saved.private
+    assert (await _card(rig)).status == "applied"
 
 
 async def _bind_repo(session: AsyncSession, rig: Rig) -> None:

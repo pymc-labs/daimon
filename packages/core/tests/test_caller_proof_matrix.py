@@ -31,6 +31,7 @@ from daimon.core.fire.subject import Subject
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.permissions import ChannelPermissions
 from daimon.core.place_decision import History, Off, Operation
+from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon_door import LiveCaller, Person, Placed
@@ -55,6 +56,7 @@ REFUSAL_CODES = {
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE: "unsupported_run_personal_google",
     REFUSE_UNVERIFIED_PRIVATE_CHAT: "unverified_private_chat",
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION: "unverified_routine_destination",
+    SHARED_JOB_HINT: "unsupported_run_personal_google",
 }
 
 
@@ -374,7 +376,12 @@ def test_a_live_dm_may_use_personal_google_and_a_room_or_an_unproven_run_may_not
     assert proof.person == ACCOUNT
     _refused(LIVE_ROOM, REFUSE_PERSONAL_GOOGLE_IN_ROOM, tool=tool)
     _refused(LIVE_CHANNEL, REFUSE_PERSONAL_GOOGLE_IN_ROOM, tool=tool)
-    for routine in (ROUTINE_DM, ROUTINE_THREAD, ROUTINE_CHANNEL):
+    _refused(
+        ROUTINE_DM,
+        SHARED_JOB_HINT if tool in RUN_MAY_READ else REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+        tool=tool,
+    )
+    for routine in (ROUTINE_THREAD, ROUTINE_CHANNEL):
         _refused(routine, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=tool)
 
 

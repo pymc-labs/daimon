@@ -207,6 +207,7 @@ def routine_rollback_document(
                 ),
                 "routine_id": str(row.id),
                 "agent_name": row.agent_name,
+                "private": row.private,
                 "cron_expr": row.cron_expr,
                 "timezone": row.timezone,
                 "enabled": enabled,

@@ -482,6 +482,88 @@ async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks
 
 
 @pytest.mark.parametrize(
+    ("helper", "words"),
+    [
+        (True, "You are helping another agent, so you can't do this. Tell it what is needed."),
+        (False, "Only a person in this conversation can do this, not a routine."),
+    ],
+    ids=["helper", "page-or-continuation"],
+)
+async def test_core_session_refuses_a_helper_private_change_before_any_card(
+    helper: bool, words: str
+) -> None:
+    from daimon.core.turn.approvals import admitted_person_change
+
+    prompts: list[ConfirmationPrompt] = []
+
+    async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        return "approved"
+
+    posture = chat_tool_confirmation(
+        ToolSafetyPolicy(enabled=True, agent_rules=True),
+        requester_platform_user_id="U1",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        confirmed_tools=frozenset({"create_routine"}),
+        daimon_rules=True,
+        rules_for=lambda _call: asyncio.sleep(0, result=ResolvedAgentToolRule(rule="ask")),
+        person_call_for=lambda call: admitted_person_change(
+            call, platform="discord", human_invocation=False, helper=helper
+        ),
+    )
+    private = ToolCall(
+        tool_use_id="private", server_name=DAIMON_SERVER_NAME,
+        tool_name="create_routine", input={"private": True},
+    )  # fmt: skip
+    shared = private.model_copy(update={"tool_use_id": "shared", "input": {"private": False}})
+
+    blocked = await posture.decide(private)
+    assert not blocked.allow
+    assert blocked.deny_message == words
+    assert prompts == []
+    assert (await posture.decide(shared)).allow
+    assert len(prompts) == 1
+
+
+async def test_core_web_private_change_refuses_before_any_card() -> None:
+    from daimon.core.turn.approvals import admitted_person_change
+
+    prompts: list[ConfirmationPrompt] = []
+
+    async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        return "approved"
+
+    posture = chat_tool_confirmation(
+        ToolSafetyPolicy(enabled=True, agent_rules=True),
+        requester_platform_user_id="U1",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        confirmed_tools=frozenset({"create_routine"}),
+        daimon_rules=True,
+        rules_for=lambda _call: asyncio.sleep(0, result=ResolvedAgentToolRule(rule="ask")),
+        person_call_for=lambda call: admitted_person_change(
+            call, platform="web", human_invocation=True, helper=False
+        ),
+    )
+    private = ToolCall(
+        tool_use_id="private", server_name=DAIMON_SERVER_NAME,
+        tool_name="create_routine", input={"private": True},
+    )  # fmt: skip
+    shared = private.model_copy(update={"tool_use_id": "shared", "input": {"private": False}})
+
+    blocked = await posture.decide(private)
+    assert not blocked.allow
+    assert (
+        blocked.deny_message == "A private job is made in your chat app, not on the web. Ask there."
+    )
+    assert prompts == []
+    assert (await posture.decide(shared)).allow
+    assert len(prompts) == 1
+
+
+@pytest.mark.parametrize(
     ("said", "now", "denied"),
     [
         (("guest 1",), PagePublishDecision(True, "Votes", "", True), PAGE_OPENS_WIDER),

@@ -34,6 +34,7 @@ from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TO
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.private_job import tools_digest
+from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
@@ -641,7 +642,7 @@ async def start_fire(setup, *, digest, private=True, now=None, minutes=5):
     )
 
 
-@pytest.mark.parametrize("change", ["nothing", "email", "list"])
+@pytest.mark.parametrize("change", ["nothing", "email", "list", "switch"])
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
 async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
     read_setup, monkeypatch, change: str
@@ -661,13 +662,16 @@ async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
         return
     if change == "email":
         await _tie_address(setup.room)
-    else:
+    elif change == "list":
         async with setup.sessions.begin() as db:
             claim = credential.routine_execution
             await record_tools_digest(db, routine.tenant_id, *claim, "other")
+    else:
+        async with setup.sessions.begin() as db:
+            assert await update_routine(db, routine.id, tenant_id=routine.tenant_id, private=False)
     with pytest.raises(door_decision.ReadRefused) as refused:
         await decision.confirm_release(by)
-    assert refused.value.reason == "changed"
+    assert refused.value.reason == ("access" if change == "switch" else "changed")
 
 
 def _with_own_google(settings):
@@ -739,9 +743,13 @@ async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup,
 @pytest.mark.parametrize(
     ("case", "tool", "message"),
     [
-        ("shared", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
-        ("shared", "google_doc_outline", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
-        ("shared, list noted", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared", "google_mail_find", SHARED_JOB_HINT),
+        ("shared", "google_doc_outline", SHARED_JOB_HINT),
+        ("shared, list noted", "google_mail_find", SHARED_JOB_HINT),
+        ("shared", "new_file_read", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared, expired", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared, host clock ahead", "google_mail_find", SHARED_JOB_HINT),
+        ("shared, held", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
         ("list not noted", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
         ("list not noted", "google_doc_outline", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
         ("started shared", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
@@ -770,11 +778,16 @@ async def test_every_other_run_is_refused_personal_tools(
     if case != "no company email":
         await _tie_address(setup.room, how="self" if case == "own email" else "imported")
     digest = tools_digest(_with_own_google(setup.request["settings"]))
+    expired_at = None
+    if case.endswith("expired"):
+        async with setup.sessions() as db:
+            expired_at = await setup.clock.read(db)
     routine, credential = await start_fire(
         setup,
         digest=None if case in ("shared", "list not noted") else digest,
         private=not case.startswith("shared"),
-        minutes=-1 if case == "expired" else 5,
+        now=expired_at,
+        minutes=-1 if case.endswith("expired") or case == "shared, host clock ahead" else 5,
     )
     if case == "edited":
         async with setup.sessions.begin() as db:
@@ -782,7 +795,7 @@ async def test_every_other_run_is_refused_personal_tools(
                 db, routine.id, tenant_id=routine.tenant_id, trigger_message="Other",
                 edited_by=ASKER,
             )  # fmt: skip
-    elif case == "held":
+    elif case.endswith("held"):
         credential = replace(credential, hold=TurnHold("discord", GENERAL, client=False))
     elif case == "no private session":
         credential = replace(credential, session_kind=None)

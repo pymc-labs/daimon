@@ -5,13 +5,17 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from inspect import signature
 
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import OPEN_ACCESS_POLICY, AgentRule, TenantAccessPolicy
 from daimon.core.authz import Place, Subject, build_subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.private_job import tools_digest
+from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.routine_service import (
     NOT_FOUND,
     CallView,
@@ -21,6 +25,7 @@ from daimon.core.routine_service import (
     RoutineChange,
     RoutineEnv,
     RoutineRefused,
+    RoutineSource,
     create_routine,
     delete_routine,
     destination_channel_of,
@@ -31,15 +36,27 @@ from daimon.core.routine_service import (
     update_routine,
 )
 from daimon.core.rule_views import RuleViewer
+from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import RoutineDestinationKind
+from daimon.core.stores.lead_intake import record_tools_digest
 from daimon.core.stores.routines import claim_due_fireable
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import new_routine_execution
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.config import BackendConfig
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def test_routine_save_has_no_unused_web_marker() -> None:
+    from daimon.core.stores.routines import update_routine as store_update_routine
+
+    assert "on_web" not in RoutineCaller.__dataclass_fields__
+    assert "by_owner_on_web" not in signature(store_update_routine).parameters
 
 
 def _client(tenant_id: uuid.UUID, *names: str) -> AsyncAnthropic:
@@ -111,6 +128,284 @@ def _new(**overrides: object) -> NewRoutine:
 async def _tenant(db_session: AsyncSession) -> uuid.UUID:
     tenant = await make_tenant(db_session, platform="slack")
     return tenant.id
+
+
+async def test_private_job_requires_its_owner_private_chat(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    tenant_id = tenant.id
+    with pytest.raises(RoutineRefused, match="A private job reports to your private chat"):
+        await create_routine(
+            _env(committing_sessionmaker, tenant_id),
+            replace(_caller(tenant_id), platform="discord", attended_owner=True),
+            _new(private=True, destination_kind="channel", destination_id="room"),
+        )
+
+
+@pytest.mark.parametrize("platform", ["slack", "teams"])
+async def test_private_job_save_on_chat_app_without_private_delivery_uses_plain_words(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    platform: str,
+) -> None:
+    tenant = await make_tenant(db_session, platform=platform)
+    await db_session.commit()
+    env = _env(committing_sessionmaker, tenant.id)
+    owner = replace(_caller(tenant.id, "42"), platform=platform, attended_owner=True)
+    with pytest.raises(RoutineRefused, match="This chat app cannot deliver a private job"):
+        await create_routine(env, owner, _new(private=True, destination_kind="dm"))
+    shared = await create_routine(env, owner, _new())
+    with pytest.raises(RoutineRefused, match="This chat app cannot deliver a private job"):
+        await update_routine(
+            env, owner, shared.id, RoutineChange(private=True, destination_kind="dm")
+        )
+
+
+async def test_owner_switches_private_job_and_bad_changes_are_refused(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await db_session.commit()
+    tenant_id = tenant.id
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    async def destination(*_args: object) -> Placement:
+        return Placement(channel_id="123")
+
+    env = _env(
+        committing_sessionmaker,
+        tenant_id,
+        resolve_source=source,
+        resolve_destination=destination,
+    )
+    owner = replace(_caller(tenant_id, "42"), platform="discord", attended_owner=True)
+    shared = await create_routine(env, owner, _new(destination_kind="dm"))
+    assert not shared.private
+
+    private = await update_routine(env, owner, shared.id, RoutineChange(private=True))
+    assert private.private
+    with pytest.raises(RoutineRefused, match="Only the owner can make or switch a private job"):
+        await update_routine(
+            env, replace(owner, attended_owner=False), shared.id, RoutineChange(private=False)
+        )
+    with pytest.raises(RoutineRefused, match="Only the owner"):
+        await update_routine(
+            env,
+            replace(
+                owner, subject=build_subject(is_admin=True, platform_user_id="43"), is_admin=True
+            ),
+            shared.id,
+            RoutineChange(private=False),
+        )
+    with pytest.raises(RoutineRefused, match="A private job reports to your private chat"):
+        await update_routine(
+            env,
+            owner,
+            shared.id,
+            RoutineChange(destination_kind="channel", destination_id="123"),
+        )
+    shared_again = await update_routine(
+        env,
+        owner,
+        shared.id,
+        RoutineChange(private=False, destination_kind="channel", destination_id="123"),
+    )
+    assert not shared_again.private
+    assert shared_again.destination_kind == "channel"
+
+
+async def test_private_job_refuses_an_agent_on_another_provider(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_daimon"),
+        local=1,
+        backend="openai",
+        model="gpt-5.5",
+        profile="openai.persistent_workspace",
+        digest="openai",
+        previous_local=None,
+        agent_name="daimon",
+        preview_digest="openai",
+    )
+    await db_session.commit()
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    env = _env(committing_sessionmaker, tenant.id, resolve_source=source)
+    owner = replace(_caller(tenant.id, "42"), platform="discord", attended_owner=True)
+    with pytest.raises(RoutineRefused, match="A private job needs an agent on Claude"):
+        await create_routine(env, owner, _new(destination_kind="dm", private=True))
+
+
+@pytest.mark.parametrize(
+    ("source_backend", "agent_backend", "allowed"),
+    [("anthropic", "openai", False), ("openai", "anthropic", True)],
+)
+async def test_private_save_uses_the_agents_backend_not_its_source_channel(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    source_backend: str,
+    agent_backend: str,
+    allowed: bool,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    pin = (
+        BackendConfig()
+        if source_backend == "anthropic"
+        else BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    )
+    await set_channel_backend(db_session, channel_ref(tenant.id, "discord", "source"), pin)
+    if agent_backend == "openai":
+        await agent_backends.put_revision(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_daimon"),
+            local=1,
+            backend="openai",
+            model="gpt-5.5",
+            profile="openai.persistent_workspace",
+            digest="openai",
+            previous_local=None,
+            agent_name="daimon",
+            preview_digest="openai",
+        )
+    await db_session.commit()
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    env = _env(committing_sessionmaker, tenant.id, resolve_source=source)
+    owner = replace(_caller(tenant.id, "42"), platform="discord", attended_owner=True)
+    if allowed:
+        assert (await create_routine(env, owner, _new(destination_kind="dm", private=True))).private
+    else:
+        with pytest.raises(RoutineRefused, match="A private job needs an agent on Claude"):
+            await create_routine(env, owner, _new(destination_kind="dm", private=True))
+
+
+async def test_private_job_can_pause_after_its_agent_moves_to_another_provider(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await db_session.commit()
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    env = _env(committing_sessionmaker, tenant.id, resolve_source=source)
+    owner = replace(_caller(tenant.id, "42"), platform="discord", attended_owner=True)
+    row = await create_routine(env, owner, _new(destination_kind="dm", private=True))
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_daimon"),
+        local=1,
+        backend="openai",
+        model="gpt-5.5",
+        profile="openai.persistent_workspace",
+        digest="openai",
+        previous_local=None,
+        agent_name="daimon",
+        preview_digest="openai",
+    )
+    await db_session.commit()
+    paused = await update_routine(env, owner, row.id, RoutineChange(enabled=False))
+    assert not paused.enabled and paused.private
+    for change in (
+        RoutineChange(trigger_message="another task"),
+        RoutineChange(cron_expr="0 10 * * *"),
+        RoutineChange(enabled=True),
+    ):
+        with pytest.raises(RoutineRefused, match="A private job needs an agent on Claude"):
+            await update_routine(env, owner, row.id, change)
+    with pytest.raises(RoutineRefused, match="A private job needs an agent on Claude"):
+        await set_enabled(env, owner, row.id, enabled=True)
+
+
+async def test_private_job_can_pause_with_an_invalid_saved_destination(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await db_session.commit()
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    env = _env(committing_sessionmaker, tenant.id, resolve_source=source)
+    owner = replace(_caller(tenant.id, "42"), platform="discord", attended_owner=True)
+    row = await create_routine(env, owner, _new(destination_kind="dm", private=True))
+    await db_session.execute(
+        text("UPDATE routines SET destination_kind = NULL, destination_id = NULL WHERE id = :id"),
+        {"id": row.id},
+    )
+    await db_session.commit()
+    paused = await update_routine(env, owner, row.id, RoutineChange(enabled=False))
+    assert not paused.enabled and paused.private and paused.destination_kind is None
+
+
+@pytest.mark.parametrize(
+    "started_private", [True, False], ids=["private to shared", "shared to private"]
+)
+async def test_switch_during_a_run_keeps_the_starting_read_kind(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    started_private: bool,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await db_session.commit()
+
+    async def source(*_args: object) -> RoutineSource:
+        return RoutineSource(channel_id="source")
+
+    env = _env(committing_sessionmaker, tenant.id, resolve_source=source)
+    owner = replace(_caller(tenant.id, "42"), platform="discord", attended_owner=True)
+    row = await create_routine(env, owner, _new(destination_kind="dm", private=started_private))
+    execution = await new_routine_execution(
+        db_session,
+        tenant_id=tenant.id,
+        routine_id=row.id,
+        revision=await revision_now(db_session, row),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    if started_private:
+        assert await record_tools_digest(
+            db_session, tenant.id, row.id, execution, tools_digest(None)
+        )
+    assert (
+        await private_run(db_session, None, row, execution, started_private=started_private)
+        is started_private
+    )
+    await db_session.commit()
+    changed = await update_routine(env, owner, row.id, RoutineChange(private=not started_private))
+    assert changed.private is not started_private
+    assert not await private_run(
+        db_session, None, changed, execution, started_private=started_private
+    )
+    next_execution = await new_routine_execution(
+        db_session,
+        tenant_id=tenant.id,
+        routine_id=row.id,
+        revision=await revision_now(db_session, changed),
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    if changed.private:
+        assert await record_tools_digest(
+            db_session, tenant.id, row.id, next_execution, tools_digest(None)
+        )
+    assert (
+        await private_run(
+            db_session, None, changed, next_execution, started_private=changed.private
+        )
+        is changed.private
+    )
 
 
 def test_destination_channel_by_platform() -> None:

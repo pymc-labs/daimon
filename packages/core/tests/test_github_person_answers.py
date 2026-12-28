@@ -1,0 +1,863 @@
+"""Request-time GitHub answers, including the default switch-off path."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.core._models import (
+    Account,
+    AccountGitHubLink,
+    AgentGitHubGrant,
+    GitHubInstallationBudget,
+    GitHubPersonSwitch,
+    GitHubUserLink,
+    TenantGitHubRepo,
+)
+from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.github_person_epoch import person_access_epoch
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import (
+    external_ids,
+    github_access,
+    github_installation_budget,
+    github_user_access,
+)
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.external_ids import ExternalId
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_user_access import DueAnswer
+from daimon.testing.eventually import eventually
+from daimon.testing.factories import (
+    make_account,
+    make_github_app_installation,
+    make_tenant,
+    make_tenant_github_repo,
+)
+from daimon.testing.github_api import GitHubUsers
+from daimon.testing.hang_limit import hang_limit
+from pydantic import PostgresDsn, SecretStr
+from sqlalchemy import event, func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+NOW = datetime.now(UTC).replace(microsecond=0)
+INSTALLATION = 4401
+REPOS = (6101, 6102)
+_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+APP = GithubAppSettings(
+    app_id="1001",
+    private_key=SecretStr(
+        _KEY.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode()
+    ),
+)
+
+
+def _settings(app: GithubAppSettings = APP) -> Settings:
+    url = PostgresDsn("postgresql+asyncpg://u:p@localhost/d")
+    return Settings.model_validate({"database": DatabaseSettings(url=url), "github_app": app})
+
+
+async def _world(
+    sessions: async_sessionmaker[AsyncSession], *, repos: int = 2, linked: bool = True
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        if linked:
+            await external_ids.link(
+                session,
+                tenant_id=tenant.id,
+                account_id=person.id,
+                tie=ExternalId("github", "9001", "imported", label="account-one"),
+            )
+        names = [f"example/repo-{number}" for number in range(repos)]
+        await make_github_app_installation(
+            session,
+            installation_id=INSTALLATION,
+            account_login="example",
+            repo_full_names=names,
+            github_repo_full_names=names,
+        )
+        for number, name in enumerate(names):
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant.id,
+                repo_id=REPOS[0] + number,
+                full_name=name,
+                installation_id=INSTALLATION,
+            )
+            session.add(
+                AgentGitHubGrant(
+                    tenant_id=tenant.id,
+                    agent_id=agent_id,
+                    repo_id=REPOS[0] + number,
+                    baseline_access="write",
+                    ceiling_access="write",
+                    is_working_repo=False,
+                )
+            )
+        await session.flush()
+    return tenant.id, agent_id, person.id
+
+
+@pytest.mark.asyncio
+async def test_switch_off_keeps_the_existing_grants_without_asking_github(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        inventory = await github_access.agent_repository_inventory(
+            session, tenant_id=tenant, agent_id=agent
+        )
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"GitHub was called while Off: {request.method}")
+
+    engine = committing_sessionmaker.kw["bind"]
+    statements: list[str] = []
+
+    def observe_statement(
+        connection: object, cursor: object, statement: str, *args: object
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", observe_statement)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+            reach = await reach_for_request(
+                committing_sessionmaker, _settings(), None, tenant, agent, person, http=http
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", observe_statement)
+    assert not any(re.search(r"\b(INSERT|UPDATE|DELETE)\b", query, re.I) for query in statements)
+    assert not any("pg_advisory_xact_lock" in query for query in statements)
+    assert reach.mode == "off" and reach.epoch is None
+    assert [(repo.repo_id, level) for _, repo, level in reach.rows] == [
+        (repo.repo_id, "write") for _, repo in inventory
+    ]
+    async with committing_sessionmaker() as session:
+        assert await session.scalar(select(func.count()).select_from(GitHubInstallationBudget)) == 0
+
+
+@pytest.mark.parametrize("before,after", [("off", "on"), ("on", "off")])
+async def test_switch_flip_during_fill_returns_matching_mode_and_epoch(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], before: str, after: str
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+
+    async def set_mode(mode: str) -> None:
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=mode,
+                set_by=None,
+                surface="cli",
+            )
+
+    await set_mode(before)
+    release = asyncio.Event()
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "read"},
+        release=release,
+    )
+
+    async def started() -> bool:
+        return api.permission_started > 0
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        running = asyncio.create_task(
+            reach_for_request(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                wait=None,
+                evaluate="on" if before == "off" else "live",
+                http=http,
+            )
+        )
+        assert await eventually(started)
+        await set_mode(after)
+        release.set()
+        reach = await running
+    assert reach.mode == after
+    assert (reach.epoch is not None) == (after == "on")
+    async with committing_sessionmaker() as session:
+        mark = await session.get(GitHubPersonSwitch, (tenant, agent))
+    assert (mark is not None) == (after == "on")
+
+
+@pytest.mark.parametrize("before,after", [("off", "on"), ("on", "off")])
+async def test_switch_flip_while_epoch_lock_is_held_uses_the_latest_mode(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], before: str, after: str
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+
+    async def set_mode(mode: str) -> None:
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=mode,
+                set_by=None,
+                surface="cli",
+            )
+
+    await set_mode(before)
+    original = await person_access_epoch(committing_sessionmaker, tenant, agent, "on")
+    assert original is not None
+    waiting = asyncio.Event()
+    engine = committing_sessionmaker.kw["bind"]
+
+    def saw_lock(connection: object, cursor: object, statement: str, *args: object) -> None:
+        if "pg_advisory_xact_lock" in statement:
+            waiting.set()
+
+    async with committing_sessionmaker.begin() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"github-person:{tenant}:{agent}"},
+        )
+        event.listen(engine.sync_engine, "before_cursor_execute", saw_lock)
+        try:
+            request = asyncio.create_task(
+                reach_for_request(
+                    committing_sessionmaker,
+                    _settings(GithubAppSettings()),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                )
+            )
+            async with hang_limit("request to wait for the epoch lock"):
+                await waiting.wait()
+            await set_feature_value(
+                holder,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=after,
+                set_by=None,
+                surface="cli",
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", saw_lock)
+    reach = await request
+    assert reach.mode == after
+    async with committing_sessionmaker() as session:
+        mark = await session.get(GitHubPersonSwitch, (tenant, agent))
+    if after == "on":
+        assert mark is not None and reach.epoch == mark.on_since.isoformat() == original
+    else:
+        assert mark is None and reach.epoch is None
+
+
+async def test_a_fill_keeps_permissions_and_visibility(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "write", (6102, 9001): "read"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    async with committing_sessionmaker() as session:
+        answers, facts = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert {repo: answer.level for (_, repo), answer in answers.items()} == {
+        6101: "write",
+        6102: "read",
+    }
+    assert {repo: fact.visibility for repo, fact in facts.items()} == {
+        6101: "private",
+        6102: "public",
+    }
+    assert len(api.seen) == 4, "one token, one listing page, two permission calls"
+
+
+async def test_background_skips_cold_hour_floor_and_refreshes_conditional_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=3)
+    async with committing_sessionmaker.begin() as session:
+        await make_github_app_installation(
+            session,
+            installation_id=4402,
+            account_login="another",
+            repo_full_names=["example/repo-2"],
+            github_repo_full_names=["example/repo-2"],
+        )
+        await session.execute(
+            update(TenantGitHubRepo)
+            .where(
+                TenantGitHubRepo.tenant_id == tenant,
+                TenantGitHubRepo.repo_id == 6103,
+            )
+            .values(installation_id=4402)
+        )
+        await github_user_access.put_answer(
+            session,
+            tenant_id=tenant,
+            due=DueAnswer(person, 6101, 9001, "account-one", None, INSTALLATION),
+            login="account-one",
+            level="read",
+            etag='W/"held"',
+            now=NOW,
+            fresh_until=NOW + timedelta(minutes=20),
+        )
+    assert (
+        await github_installation_budget.admit(
+            committing_sessionmaker,
+            INSTALLATION,
+            background=False,
+            conditional=False,
+        )
+        == 1
+    )
+    reset_at = datetime.now(UTC) + timedelta(minutes=50)
+    await github_installation_budget.observe(
+        committing_sessionmaker,
+        INSTALLATION,
+        httpx.Response(
+            200,
+            headers={
+                "x-ratelimit-limit": "1000",
+                "x-ratelimit-remaining": "400",
+                "x-ratelimit-reset": str(int(reset_at.timestamp())),
+            },
+        ),
+        limited=False,
+    )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "private"}, 4402: {6103: "private"}},
+        permissions={(6101, 9001): "write", (6103, 9001): "read"},
+        remaining=1000,
+        hour_limit=1000,
+        hour_reset_at=reset_at,
+    )
+
+    async def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"background fill tried to sleep {seconds} seconds")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "sleep", no_sleep)
+            await ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                background=True,
+                http=http,
+            )
+    paths = [path for _, path, _ in api.seen]
+    assert len([path for path in paths if "/access_tokens" in path]) == 2
+    assert len([path for path in paths if "/collaborators/" in path]) == 2
+    assert any("/6101/" in path for path in paths)
+    assert any("/6103/" in path for path in paths)
+    assert not any("/6102/" in path for path in paths)
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session,
+            tenant_id=tenant,
+            accounts={person: 9001},
+            repo_ids=(6101, 6102, 6103),
+        )
+    assert answers[(person, 6101)].level == "write"
+    assert (person, 6102) not in answers
+    assert answers[(person, 6103)].level == "read"
+
+
+async def test_reach_uses_held_answers_and_marks_each_switch_on(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "write", (6102, 9001): "read"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+
+    async def set_mode(value: str) -> None:
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+    await set_mode("on")
+    first = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert first.mode == "on" and first.settled and first.epoch is not None
+    assert [(repo.repo_id, level) for _, repo, level in first.rows] == [
+        (6101, "write"),
+        (6102, "read"),
+    ]
+    async with committing_sessionmaker.begin() as session:
+        unlinked = Account(tenant_id=tenant)
+        session.add(unlinked)
+        await session.flush()
+        unlinked_id = unlinked.id
+    no_tie = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        unlinked_id,
+    )
+    assert no_tie.state == "no_tie"
+    assert [(repo.repo_id, level) for _, repo, level in no_tie.rows] == [(6102, "read")]
+    again = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert again.epoch == first.epoch
+    await set_mode("off")
+    off = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert off.mode == "off" and off.epoch is None
+    evaluated = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+        evaluate="on",
+    )
+    assert evaluated.mode == "off" and evaluated.epoch is None
+    assert [(repo.repo_id, level) for _, repo, level in evaluated.rows] == [
+        (6101, "write"),
+        (6102, "read"),
+    ]
+    await set_mode("on")
+    later = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert later.epoch is not None and later.epoch != first.epoch
+
+
+async def test_unchanged_answer_uses_etag_and_a_renamed_account_is_rechecked(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "write", (6102, 9001): "read"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+        before = api.remaining
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW + timedelta(minutes=50),
+        )
+        assert any(etag and "/collaborators/" in path for _, path, etag in api.seen)
+        assert api.remaining == before - 2, "the token and listing cost quota; 304 answers do not"
+        api.logins = {9001: "account-new", 9002: "account-one"}
+        api.permissions[(6101, 9001)] = "read"
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW + timedelta(minutes=100),
+        )
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert answers[(person, 6101)].level == "read"
+    assert any("/user/9001" in path for _, path, _ in api.seen)
+
+
+async def test_a_failed_call_leaves_the_held_answer_until_it_lapses(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "write"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+        api.failed_paths.add("/repositories/6101/collaborators/account-one/permission")
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW + timedelta(minutes=50),
+        )
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert answers[(person, 6101)].level == "write"
+    assert answers[(person, 6101)].fresh_until == NOW + timedelta(minutes=75)
+
+
+async def test_two_fills_share_ten_concurrent_calls(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, first = await _world(committing_sessionmaker, repos=243)
+    async with committing_sessionmaker.begin() as session:
+        second_row = Account(tenant_id=tenant)
+        session.add(second_row)
+        await session.flush()
+        second = second_row.id
+        await external_ids.link(
+            session,
+            tenant_id=tenant,
+            account_id=second,
+            tie=ExternalId("github", "9002", "imported", label="account-two"),
+        )
+    release = asyncio.Event()
+    at_capacity = asyncio.Event()
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101 + n: "private" for n in range(243)}},
+        permissions={},
+        release=release,
+        at_capacity=at_capacity,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        fills = [
+            asyncio.create_task(
+                ensure(
+                    committing_sessionmaker,
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    account,
+                    mode="on",
+                    wait=None,
+                    http=http,
+                    now=NOW,
+                )
+            )
+            for account in (first, second)
+        ]
+        async with hang_limit("ten concurrent permission calls"):
+            await at_capacity.wait()
+        assert api.most_in_flight == 10
+        release.set()
+        async with hang_limit("both fills"):
+            await asyncio.gather(*fills)
+    permissions = [path for _, path, _ in api.seen if "/collaborators/" in path]
+    listings = [path for _, path, _ in api.seen if "/installation/repositories" in path]
+    tokens = [path for _, path, _ in api.seen if "/access_tokens" in path]
+    assert len(permissions) == 486
+    assert len(listings) <= 6
+    assert len(tokens) == 2
+
+
+async def test_two_callers_join_one_fill_and_a_short_wait_keeps_landed_answers(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=20)
+    release = asyncio.Event()
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101 + n: "private" for n in range(20)}},
+        permissions={},
+        release=release,
+        block_after=5,
+    )
+
+    async def landed() -> bool:
+        async with committing_sessionmaker() as session:
+            answers, _ = await github_user_access.load(
+                session,
+                tenant_id=tenant,
+                accounts={person: 9001},
+                repo_ids=range(6101, 6121),
+            )
+            return 0 < len(answers) < 20
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await asyncio.gather(
+            *(
+                ensure(
+                    committing_sessionmaker,
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                    mode="on",
+                    wait=0,
+                    http=http,
+                    now=NOW,
+                )
+                for _ in range(2)
+            )
+        )
+        assert await eventually(landed), "the task keeps writing after the callers stop waiting"
+        release.set()
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+        before = len(api.seen)
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW + timedelta(seconds=30),
+        )
+        assert len(api.seen) == before
+    assert len([path for _, path, _ in api.seen if "/collaborators/" in path]) == 20
+    assert len([path for _, path, _ in api.seen if "/access_tokens" in path]) == 1
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_missing_or_broken_github_sign_in_gets_visibility_without_permissions(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    broken: bool,
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, linked=False)
+    if broken:
+        async with committing_sessionmaker.begin() as session:
+            session.add(
+                GitHubUserLink(
+                    github_user_id=9001,
+                    login="account-one",
+                    encrypted_access_token=b"encrypted",
+                    access_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    status="broken",
+                )
+            )
+            await session.flush()
+            session.add(
+                AccountGitHubLink(
+                    account_id=person,
+                    github_user_id=9001,
+                    platform="discord",
+                    platform_user_id="account-one",
+                    verified_via="discord_oauth",
+                )
+            )
+    api = GitHubUsers(
+        logins={},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    assert not any("/collaborators/" in path for _, path, _ in api.seen)
+    async with committing_sessionmaker() as session:
+        _, facts = await github_user_access.load(
+            session, tenant_id=tenant, accounts={}, repo_ids=REPOS
+        )
+    assert facts[6102].visibility == "public"
+
+
+async def test_a_rate_limited_token_mint_stops_the_fill_before_any_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={},
+        retry_after="60",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    assert len(api.seen) == 1 and "/access_tokens" in api.seen[0][1]
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert answers == {}
+
+
+async def test_an_account_github_no_longer_knows_gets_no_access(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert {answer.level for answer in answers.values()} == {"none"}
+    assert any("/user/9001" in path for _, path, _ in api.seen)

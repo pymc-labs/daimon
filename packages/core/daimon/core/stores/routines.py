@@ -22,9 +22,15 @@ from daimon.core._models import (
     Tenant,
     Workflow,
 )
+from daimon.core.channel_backend import agent_native_provider
 from daimon.core.cron import next_slot_at_or_after
 from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
+from daimon.core.private_job_words import (
+    PRIVATE_PROVIDER_REFUSAL,
+    private_destination_refusal,
+    private_platform_refusal,
+)
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
 from daimon.core.stores import connection_run_asks, locked_batch_ids
@@ -148,6 +154,32 @@ async def link_source_routine(
     return row
 
 
+async def _private_can_run(
+    session: AsyncSession,
+    *,
+    tenant_id: _uuid.UUID,
+    owner: str | None,
+    agent_id: str,
+    agent_name: str,
+    destination_kind: RoutineDestinationKind | None,
+    destination_id: str | None,
+) -> None:
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        raise StoreError("Routine tenant no longer exists.")
+    if refusal := private_platform_refusal(tenant.platform):
+        raise StoreError(refusal)
+    if destination_kind != "dm" or destination_id != owner:
+        raise StoreError(private_destination_refusal(destination_id))
+    if (
+        await agent_native_provider(
+            session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+        )
+        is not None
+    ):
+        raise StoreError(PRIVATE_PROVIDER_REFUSAL)
+
+
 async def create_routine(
     session: AsyncSession,
     *,
@@ -170,11 +202,26 @@ async def create_routine(
     source_channel_id: str | None = None,
     source_provenance_known: bool | None = None,
     name: str | None = None,
+    private: bool = False,
 ) -> RoutineRow:
     """`channel_id` is the channel the routine's spend counts against (see `Routine`);
     `made_in_channel_id` the one it was created from."""
     if catch_up_policy not in ("skip", "run-once"):
         raise StoreError("catch_up_policy must be skip or run-once")
+    if private:
+        await _private_can_run(
+            session,
+            tenant_id=tenant_id,
+            owner=created_by_user_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            destination_kind=destination_kind,
+            destination_id=(
+                created_by_user_id
+                if destination_kind == "dm" and destination_id is None
+                else destination_id
+            ),
+        )
     destination_id = await _resolve_destination(
         session, tenant_id, destination_kind, destination_id, created_by_user_id
     )
@@ -211,6 +258,7 @@ async def create_routine(
         source_thread_id=source_thread_id,
         source_channel_id=source_channel_id,
         source_provenance_known=source_provenance_known,
+        private=private,
     )
     session.add(orm)
     await session.flush()
@@ -304,6 +352,7 @@ async def update_routine(
     channel_id: str | None = None,
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
+    private: bool | None = None,
 ) -> RoutineRow | None:
     """PATCH: `None` leaves a field alone. A destination is set as a pair, with
     the `channel_id` it resolves to; `clear_destination=True` removes the pair
@@ -331,26 +380,12 @@ async def update_routine(
         destination_id = await _resolve_destination(
             session, tenant_id, destination_kind, destination_id, current.created_by_user_id
         )
-        if destination_kind == "dm":
-            if not current.source_provenance_known:
-                raise StoreError(
-                    "Recreate the routine from the channel or thread to get DM delivery."
-                )
-            await validate_dm_source(
-                session, tenant_id, current.source_channel_id, current.source_thread_id
-            )
+        if destination_kind == "dm" and not current.source_provenance_known:
+            raise StoreError("Recreate the routine from the channel or thread to get DM delivery.")
         values.update(
             destination_kind=destination_kind,
             destination_id=destination_id,
             channel_id=current.channel_id if destination_kind == "dm" else channel_id,
-        )
-    # Metadata-only edits must also respect a seal added after conversion.
-    if current.destination_kind == "dm" and not clear_destination and destination_kind is None:
-        await validate_dm_source(
-            session,
-            tenant_id,
-            current.source_channel_id,
-            current.source_thread_id,
         )
     if catch_up_policy is not None:
         if catch_up_policy not in ("skip", "run-once"):
@@ -373,6 +408,8 @@ async def update_routine(
         values["name"] = name.strip() or None
     if next_fire_at is not None:
         values["next_fire_at"] = next_fire_at
+    if private is not None and private != current.private:
+        values["private"] = private
     if not values:
         return current
 
@@ -414,6 +451,11 @@ async def _save_routine_edit(
     """
     if keep_owner and set(values) != {"trigger_message"}:
         raise ValueError("keep_owner changes trigger_message and nothing else")
+    pause_only = (
+        values.get("enabled") is False
+        and set(values) <= {"enabled", "next_fire_at"}
+        and values.get("next_fire_at") is None
+    )
     if "enabled" in values:
         values.update(
             handback_paused_at=None,
@@ -446,6 +488,24 @@ async def _save_routine_edit(
         values["private"] = False
     if expected_updated_at is not None and current.updated_at != expected_updated_at:
         raise StoreError("Routine changed while being edited; reload it and try again.")
+    proposed = current.model_copy(update=values)
+    if (
+        proposed.private
+        and proposed.destination_kind == "dm"
+        and not pause_only
+        and not proposed.source_provenance_known
+    ):
+        raise StoreError("Recreate the routine from the channel or thread to get DM delivery.")
+    if proposed.destination_kind == "dm" and not pause_only:
+        await validate_dm_source(
+            session, current.tenant_id, current.source_channel_id, current.source_thread_id
+        )
+    if proposed.private and not pause_only:
+        await _private_can_run(
+            session, tenant_id=proposed.tenant_id, owner=proposed.created_by_user_id,
+            agent_id=proposed.agent_id, agent_name=proposed.agent_name,
+            destination_kind=proposed.destination_kind, destination_id=proposed.destination_id,
+        )  # fmt: skip
     if (
         authority_transferred
         or current.destination_kind == "dm"
@@ -641,10 +701,6 @@ async def operator_reword_routine(
         )
     if trigger_message == current.trigger_message:
         raise StoreError(f"{routine_id}: the new prompt is the current one. Nothing was changed.")
-    if current.destination_kind == "dm":
-        await validate_dm_source(
-            session, tenant_id, current.source_channel_id, current.source_thread_id
-        )
     operator_id = f"operator:{operator.strip()}"
     row = await _save_routine_edit(
         session,

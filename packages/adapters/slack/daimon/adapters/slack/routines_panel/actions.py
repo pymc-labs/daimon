@@ -43,7 +43,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.posted_controls.routines import apply_routine_action
@@ -209,17 +209,25 @@ async def handle_routine_action(runtime: SlackRuntime, payload: dict[str, Any]) 
                     )
                     return can_manage_routine(row, user_id=user_id, is_admin=is_admin)
 
-                result = await apply_routine_action(
-                    session,
-                    routine_id,
-                    tenant_id=tenant_id,
-                    op=action_value,
-                    allowed=allowed,
-                    load=get_routine,
-                    pause=pause_routine,
-                    resume=resume_routine,
-                    now=lambda: datetime.now(UTC),
-                )
+                try:
+                    result = await apply_routine_action(
+                        session,
+                        routine_id,
+                        tenant_id=tenant_id,
+                        op=action_value,
+                        allowed=allowed,
+                        load=get_routine,
+                        pause=pause_routine,
+                        resume=resume_routine,
+                        now=lambda: datetime.now(UTC),
+                    )
+                except StoreError as exc:
+                    await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel_id or user_id,
+                        user=user_id,
+                        **notice_fields(str(exc)),
+                    )
+                    return
                 if result != "changed":
                     text = (
                         "This routine no longer exists."
