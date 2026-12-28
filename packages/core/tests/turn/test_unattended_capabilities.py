@@ -19,6 +19,7 @@ from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
 from daimon.core.features.model_input import builtin_enabled
 from daimon.core.mux_backend import platform_scope
+from daimon.core.private_job import private_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     ToolCall,
@@ -35,6 +36,7 @@ from daimon.core.turn.unattended_capabilities import (
     ENTRY_POINT_POLICY,
     SKILL_READER,
     ServerTool,
+    StepTools,
     UnattendedEntryPoint,
     capability_posture,
     constrain_capabilities,
@@ -43,14 +45,21 @@ from daimon.core.turn.unattended_capabilities import (
     unattended_entry_point,
 )
 from daimon.testing import ma_agent
-from daimon.testing.ma_sessions import session_turn_sse
+from daimon.testing.ma_sessions import (
+    FakeSessionsState,
+    make_fake_sessions_handler,
+    session_turn_sse,
+)
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon.testing.turn_leg import LEG_SCOPE
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
+    combine_handlers,
     json_body,
+    make_fake_ma_handler,
     send_events_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -267,6 +276,7 @@ async def _drive(
     policy: ToolSafetyPolicy | None = None,
     public_url: str | None = None,
     routine_sandbox_tools: bool = False,
+    step_tools: StepTools | None = None,
 ) -> tuple[_Provider, Any]:
     provider = _Provider(snapshot)
     policy = policy or ToolSafetyPolicy(enabled=True)
@@ -282,6 +292,7 @@ async def _drive(
                 tenant_id=None,
                 entry_point=entry_point,
                 routine_sandbox_tools=routine_sandbox_tools,
+                step_tools=step_tools,
             )
         ):
             result = await run_turn(
@@ -392,6 +403,156 @@ async def test_routine_opt_in_keeps_builtins_on_the_wire(entry_point: Unattended
     assert all(t["type"] != "custom" for t in agent["tools"])
     root_mcp = next(t for t in agent["tools"] if t["type"] == "mcp_toolset")
     assert not _can_run_without_decider(root_mcp, "create_issue")
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["routine", "private_job"])
+@pytest.mark.parametrize("policy", ["always_allow", "always_ask", "auto"])
+async def test_custom_tool_session_runs_without_its_tool(private: bool, policy: str) -> None:
+    ma = FakeMAState()
+    client = build_fake_anthropic(
+        combine_handlers(
+            make_fake_sessions_handler(FakeSessionsState(ma=ma)), make_fake_ma_handler(ma)
+        )
+    )
+    try:
+        agent = await client.beta.agents.create(
+            name="custom-tool-agent",
+            model="claude-sonnet-4-6",
+            tools=cast(
+                Any,
+                [
+                    {
+                        "type": "custom",
+                        "name": "local_fn",
+                        "description": "local",
+                        "input_schema": {"type": "object"},
+                        "permission_policy": {"type": policy},
+                    }
+                ],
+            ),
+        )
+        session = await client.beta.sessions.create(agent=agent.id, environment_id="env_test")
+        assert session.agent.tools[0].model_dump(mode="json")["permission_policy"] == {
+            "type": policy
+        }
+        provider, result = await _drive(
+            session, "routine", step_tools=private_tools(builtins=False) if private else None
+        )
+        assert not isinstance(result, AdmissionDenied)
+        assert result.error is None
+        assert provider.at_send
+        assert all(tool["type"] != "custom" for tool in provider.at_send[0]["tools"])
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("field", ["tool", "policy", "policy_type"])
+def test_unknown_custom_tool_field_is_refused(field: str) -> None:
+    tool: dict[str, Any] = {
+        "type": "custom",
+        "name": "local_fn",
+        "description": "local",
+        "input_schema": {"type": "object"},
+        "permission_policy": {"type": "always_allow"},
+    }
+    if field == "tool":
+        tool["future_field"] = True
+        path = r"session\.agent\.tools\.2\.future_field"
+    else:
+        if field == "policy":
+            tool["permission_policy"]["future_field"] = True
+            path = r"session\.agent\.tools\.2\.permission_policy\.future_field"
+        else:
+            tool["permission_policy"]["type"] = "future"
+            path = r"session\.agent\.tools\.2\.permission_policy\.type"
+    session = _mutated(lambda raw: raw["agent"]["tools"].append(tool))
+    with pytest.raises(AdmissionDenied, match=path):
+        require_allowed_capabilities(session)
+
+
+@pytest.mark.parametrize("policy", [None, "absent"])
+def test_custom_tool_without_a_policy_is_reviewed(policy: str | None) -> None:
+    tool: dict[str, Any] = {
+        "type": "custom",
+        "name": "local_fn",
+        "description": "local",
+        "input_schema": {"type": "object"},
+    }
+    if policy is None:
+        tool["permission_policy"] = None
+    session = _mutated(lambda raw: raw["agent"]["tools"].append(tool))
+    require_allowed_capabilities(session)
+
+
+def test_custom_tool_policy_requires_a_type() -> None:
+    session = _mutated(
+        lambda raw: raw["agent"]["tools"].append(
+            {
+                "type": "custom",
+                "name": "local_fn",
+                "description": "local",
+                "input_schema": {"type": "object"},
+                "permission_policy": {},
+            }
+        )
+    )
+    with pytest.raises(AdmissionDenied, match=r"session\.agent\.tools\.2\.permission_policy\.type"):
+        require_allowed_capabilities(session)
+
+
+@pytest.mark.parametrize("path", ["narrowed_by_wake", "narrowed_by_private_job"])
+async def test_a_narrowed_custom_tool_session_can_be_given_its_tools_back(path: str) -> None:
+    ma = FakeMAState()
+    client = build_fake_anthropic(
+        combine_handlers(
+            make_fake_sessions_handler(FakeSessionsState(ma=ma)), make_fake_ma_handler(ma)
+        )
+    )
+    try:
+        agent = await client.beta.agents.create(
+            name="custom-tool-agent",
+            model="claude-sonnet-4-6",
+            tools=[
+                {
+                    "type": "custom",
+                    "name": "local_fn",
+                    "description": "local",
+                    "input_schema": {"type": "object"},
+                }
+            ],
+        )
+        made = await client.beta.sessions.create(agent=agent.id, environment_id="env_test")
+        await client.beta.sessions.events.send(
+            made.id, events=[{"type": "user.message", "content": [{"type": "text", "text": "hi"}]}]
+        )
+        original_session = await client.beta.sessions.retrieve(made.id)
+        original = caps.SessionToolConfig.of(original_session)
+        assert original.tools[0]["permission_policy"] == {"type": "always_allow"}
+        await gate_session_snapshot(
+            client,
+            original_session,
+            ToolSafetyPolicy(enabled=True),
+            scope=platform_scope("test"),
+            public_url=None,
+            session_factory=None,
+            tenant_id=None,
+            entry_point="wake" if path == "narrowed_by_wake" else "routine",
+            step_tools=private_tools(builtins=False) if path == "narrowed_by_private_job" else None,
+        )
+        await client.beta.sessions.events.send(
+            made.id, events=[{"type": "user.message", "content": [{"type": "text", "text": "run"}]}]
+        )
+        narrowed = await client.beta.sessions.retrieve(made.id)
+        assert all(tool.type != "custom" for tool in narrowed.agent.tools)
+        await restore_capabilities(client, original_session, original, scope=platform_scope("test"))
+        await client.beta.sessions.events.send(
+            made.id,
+            events=[{"type": "user.message", "content": [{"type": "text", "text": "next"}]}],
+        )
+        restored = await client.beta.sessions.retrieve(made.id)
+        assert caps.SessionToolConfig.of(restored) == original
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("entry_point", [None, *ENTRY_POINTS])
@@ -523,6 +684,14 @@ async def test_attended_chat_posture_is_unchanged() -> None:
                 )
             ),
             id="permission_policy_type",
+        ),
+        pytest.param(
+            lambda: _mutated(
+                lambda s: s["agent"]["tools"][1]["configs"][0].update(
+                    permission_policy={"type": "auto"}
+                )
+            ),
+            id="toolset_auto_policy_type",
         ),
         pytest.param(
             lambda: _mutated(

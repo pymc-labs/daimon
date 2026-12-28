@@ -14,9 +14,8 @@ The facts are what the API reports for the session. Whether a model can still ca
 is off is not asked: that needs a model turn, and a model that makes no call proves nothing.
 
 A second agent also has a custom tool, asked apart so that its answer leaves the others alone.
-Such an agent is refused an unattended run because the custom tool's `permission_policy` field is
-not reviewed yet; that fact changes when this is fixed. A refusal by the gate or the API is
-recorded as the fact.
+The gate reviews the custom tool's reported `permission_policy`, then removes the tool from
+the unattended session. A refusal by the gate or the API is recorded as the fact.
 
 Every expected fact is observed: seen in a live call on 2026-12-27.
 """
@@ -182,6 +181,13 @@ async def look(
         seen["a custom tool is reported with"] = [sorted(tool) for tool in custom]
         seen["with a custom tool: narrowed when new"], _ = await _narrow(
             client, made.id, builtins=False
+        )
+        widened = await status(
+            restore_capabilities(client, wide, SessionToolConfig.of(wide), scope=SCOPE)
+        )
+        restored = await retrieve_session_record(client, made.id, scope=SCOPE)
+        seen["with a custom tool: given the wider set back"] = widened == 200 and (
+            SessionToolConfig.of(restored) == SessionToolConfig.of(wide)
         )
         return seen
 

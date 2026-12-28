@@ -438,6 +438,10 @@ def _hash_model_list(items: Sequence[BaseModel]) -> str:
     which field identifies each union member.
     """
     dumped: list[JsonValue] = [item.model_dump(mode="json") for item in items]
+    return _hash_json_list(dumped)
+
+
+def _hash_json_list(dumped: list[JsonValue]) -> str:
     return _sha256_of(canonical_json(sorted(dumped, key=canonical_json)))
 
 
@@ -456,7 +460,18 @@ def skill_versions(skills: Sequence[MaSkill]) -> tuple[tuple[str, str], ...]:
 
 
 def hash_tools(tools: Sequence[MaTool]) -> str:
-    return _hash_model_list(tools)
+    dumped: list[JsonValue] = []
+    for tool in tools:
+        value = tool.model_dump(mode="json")
+        # MA echoes this documented default even when the agent omitted it.
+        # Null is also an omitted grant; other policies still read as drift.
+        if isinstance(tool, BetaManagedAgentsCustomTool) and value.get("permission_policy") in (
+            None,
+            {"type": "always_allow"},
+        ):
+            value.pop("permission_policy", None)
+        dumped.append(value)
+    return _hash_json_list(dumped)
 
 
 def hash_mcp_servers(mcp_servers: Sequence[BetaManagedAgentsMCPServerURLDefinition]) -> str:
