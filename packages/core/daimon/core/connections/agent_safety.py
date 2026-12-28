@@ -20,7 +20,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.admin_authority import resolve_authority
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
-from daimon.core.connections.access import Sessions
+from daimon.core.connections.access import Sessions, on_the_team
 from daimon.core.connections.agent_use import (
     UNCHECKED,
     AgentTurn,
@@ -230,8 +230,9 @@ async def connection_card(
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
             return Refused(ask_in_person(settings, turn))
+        team = admin or await on_the_team(sessions, turn.person)
         return await manage_card(
-            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
+            sessions, settings.mcp_identity, client, Actor(turn.person, admin, team), call
         )
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
