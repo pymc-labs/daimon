@@ -14,8 +14,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
-revision = "0303_github_asks"
-down_revision = "0302_private_routines"
+revision = "0305_github_asks"
+down_revision = "0304_workflow_step_calls"
 branch_labels = None
 depends_on = None
 
