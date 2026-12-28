@@ -28,14 +28,20 @@ RUN tar -xzf /tmp/pi.tar.gz --no-same-owner -C /opt
 
 FROM pi-${TARGETARCH} AS pi
 
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS lock
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
+WORKDIR /workspace
+# Reads the whole repository, so it runs again after every change. It has its own stage because
+# COPY compares contents: what the builder installs from an equal list stays cached.
+RUN --mount=type=bind,source=.,target=/workspace,readonly \
+    uv export --locked --no-dev --package daimon-harness --extra data \
+      --no-emit-workspace --no-header --no-annotate --output-file /requirements.txt >/dev/null
+
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 # Compiled here: a conversation's service user cannot write bytecode, so each start would.
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
-WORKDIR /workspace
-RUN --mount=type=bind,source=.,target=/workspace,readonly \
-    uv export --locked --no-dev --package daimon-harness --extra data \
-      --no-emit-workspace --no-header --no-annotate --output-file /tmp/requirements.txt >/dev/null
+COPY --from=lock /requirements.txt /tmp/requirements.txt
 # With the system's packages a tool's Python also reads what its `pip install` put in ~/.local.
 RUN uv venv --system-site-packages /opt/venv && uv pip sync --python /opt/venv/bin/python \
     --require-hashes /tmp/requirements.txt && \

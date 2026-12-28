@@ -4,17 +4,19 @@ run-name: Promote ${{ inputs.sha }}
 # Production promote/rollback path. The ONLY way code reaches production:
 # an operator dispatches this workflow with a full commit SHA that has
 # already soaked on staging. Rollback is the same operation pointed at an
-# older SHA, and works only when no migration landed in between. The
+# older SHA: migrations that landed in between stay applied (this run's summary
+# lists them before approval), so the older code must be able to run on them. The
 # `production` GitHub Environment enforces the required reviewers before any
 # deploy authority is granted. The run name carries the SHA, so tools without
 # a checkout can read what production runs from the run list.
 #
 # Promotion is ARTIFACT-level: the validate job resolves the digests staging
-# tagged with the full SHA, a tag only main CI's staging deploy writes, and only
-# after every gate passed (deploy.yml, "Mark tested staging images promotable").
+# tagged with the full SHA, a tag only main CI writes, and only after the staging
+# deploy and every test passed (ci.yml, "Mark tested staging images promotable").
 # The production deploy copies exactly those images into its own registry.
 # `rebuild` builds from source at the SHA instead, as promotes did before; docker
-# builds are not reproducible, so that path ships bytes that never soaked.
+# builds are not reproducible, so that path ships bytes that never soaked. It also
+# takes a commit whose tests failed: the reviewer has to look.
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +25,7 @@ on:
         required: true
         type: string
       rebuild:
-        description: "Build from source instead of promoting staging's soaked images"
+        description: "Build from source instead of promoting staging's soaked images (does not check the tests)"
         type: boolean
         default: false
 
@@ -38,6 +40,7 @@ jobs:
     # fails fast without paging reviewers.
     environment: staging
     permissions:
+      actions: read
       contents: read
       id-token: write
     outputs:
@@ -69,6 +72,28 @@ jobs:
         run: |
           git merge-base --is-ancestor "$SHA" origin/main \
             || { echo "SHA $SHA is not an ancestor of origin/main — refusing to promote" >&2; exit 1; }
+
+      # Production's own record needs production access, which this job must not have. The
+      # newest promote whose migrate step passed, whatever its later steps did, names the
+      # same commit. Advice for the approver: a failed lookup says so and blocks nothing.
+      - name: List the migrations that would stay applied
+        continue-on-error: true
+        env:
+          SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions" migrated=""
+          runs=$(gh api "$api/workflows/promote.yml/runs?per_page=50" \
+            --jq '.workflow_runs[] | "\(.id) \(.display_title)"')
+          while read -r run _ sha; do
+            passed=$(gh api "$api/runs/$run/jobs" --jq '[.jobs[].steps[]?
+              | select(.name == "Run migrations (blocking gate)" and .conclusion == "success")] | length')
+            if [ "$passed" != 0 ]; then
+              migrated="$sha"
+              break
+            fi
+          done <<< "$runs"
+          python3 scripts/ci/plan.py migrate --base "$migrated" --head "$SHA"
 
       - id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0

@@ -237,7 +237,7 @@ class DiscordRuntime:
     # Each production process holds this advisory key on a dedicated connection.
     owner_key: int = field(default_factory=lambda: randbits(63))
     ownership_lost: asyncio.Event = field(default_factory=asyncio.Event)
-    # Decides which Discord process may hold the gateway during a deploy overlap.
+    # Decides which Discord process may hold the gateway when two run at once.
     # None means "no lease to take" (tests, tools that never connect).
     gateway_lease: GatewayLease | None = None
     # Connections, made once so every press and card shares one; None where no encryption

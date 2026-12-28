@@ -4123,7 +4123,7 @@ async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
     settings = _make_test_settings(monkeypatch)
     settings.observability.health_interval_s = 0
     monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
-    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(scheduler, "configure_logging", lambda _level, *, process: None)
     monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
     monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
     monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
@@ -5538,7 +5538,7 @@ async def test_pending_expires_without_waiter(
     settings.observability.health_interval_s = 0
     monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
 
-    def configure_logging(_level: str) -> None:
+    def configure_logging(_level: str, *, process: str) -> None:
         pass
 
     monkeypatch.setattr(scheduler, "configure_logging", configure_logging)
@@ -5933,7 +5933,7 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
         monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", str(interval))
         monkeypatch.setenv("DAIMON_SCHEDULER__USAGE_SWEEP_ENABLED", str(usage))
         monkeypatch.setattr(scheduler_main, "load_settings", lambda: settings)
-        monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+        monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level, *, process: None)
         monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
 
         handlers = {}

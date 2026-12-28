@@ -18,13 +18,19 @@ RUN tar -xOf /tmp/codex.tar.gz codex-x86_64-unknown-linux-musl > /usr/local/bin/
     && for s in bash dash; do \
          gcc -O2 -Wall -Werror "-DREAL=\"/usr/libexec/eval/$s\"" -o /usr/local/bin/exec-$s /tmp/exec-shell.c; done
 
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS lock
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
+WORKDIR /workspace
+# Reads the whole repository, so it runs again after every change. It has its own stage because
+# COPY compares contents: what the builder installs from an equal list stays cached.
+RUN --mount=type=bind,source=.,target=/workspace,readonly \
+    uv export --locked --no-dev --package daimon-eval-sandbox \
+      --no-emit-workspace --no-header --no-annotate --output-file /requirements.txt >/dev/null
+
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy
-WORKDIR /workspace
-RUN --mount=type=bind,source=.,target=/workspace,readonly \
-    uv export --locked --no-dev --package daimon-eval-sandbox \
-      --no-emit-workspace --no-header --no-annotate --output-file /tmp/requirements.txt >/dev/null
+COPY --from=lock /requirements.txt /tmp/requirements.txt
 RUN uv venv /opt/venv && uv pip sync --python /opt/venv/bin/python --require-hashes /tmp/requirements.txt
 RUN --mount=type=bind,source=packages/mux,target=/src/mux,readonly \
     --mount=type=bind,source=apps/harness,target=/src/harness,readonly \
