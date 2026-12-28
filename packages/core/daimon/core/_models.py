@@ -8931,7 +8931,8 @@ class Connection(Base):
     are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
     more, so nobody reaches it). `preapproved` leaves out the question at a person's first use.
     `paused_by` is whoever paused it, who may resume it. `outside` lets it be used where people
-    from outside read. `approve_until` is set on one made from a server agents already had,
+    from outside read. `only_in` keeps it to these channels and their threads: null is anywhere,
+    and an empty list nowhere. `approve_until` is set on one made from a server agents already had,
     until its first good listing: its tools keep what they could do up to that time. Erasure only
     clears who added and who paused it."""
 
@@ -8959,6 +8960,7 @@ class Connection(Base):
     paused_by: Mapped[AccountSetNull]
     preapproved: Mapped[FalseFlag]
     outside: Mapped[FalseFlag]
+    only_in: Mapped[list[str] | None]
     answers_per_person: Mapped[FalseFlag]
     kept_to_spaces: Mapped[FalseFlag]
     withdrawn: Mapped[FalseFlag]

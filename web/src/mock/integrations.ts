@@ -106,6 +106,8 @@ type Rec = {
   kept?: boolean
   withdrawn?: boolean
   outside?: boolean
+  /** The channels it is kept to; absent is anywhere. */
+  only_in?: Ref[]
 }
 
 const person = (id: string): Ref => ({ id, name: PEOPLE.find((p) => p.id === id)!.name })
@@ -224,10 +226,10 @@ function detail(r: Rec): Connection {
   return {
     ...row(r), url: !r.signed_server && manage ? r.url : null, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: (manage ? r.tools : hidden ? [] : r.tools.filter((t) => levelOf(t) !== "none" && !t.instructions)).map(({ level, ...t }) => ({ ...t, level: level ?? levelOf({ ...t, level }), default: level === null })),
-    skill_list: hidden ? [] : r.skill_list, knowledge: hidden ? [] : r.knowledge, outside: !!r.outside,
+    skill_list: hidden ? [] : r.skill_list, knowledge: hidden ? [] : r.knowledge, outside: !!r.outside, only_in: rules(r) ? r.only_in ?? null : null,
     can: {
-      edit: manage, resume: !!writer() || (mine && !r.paused), admin: !!writer(),
-      stop: reaches(r, m.id) && !(asks || r.preapproved || r.sign_in === "person") && !mine, outside: !!writer() && !r.kept && !r.withdrawn,
+      edit: manage, resume: rules(r) || (mine && !r.paused), admin: rules(r),
+      stop: reaches(r, m.id) && !(asks || r.preapproved || r.sign_in === "person") && !mine, outside: rules(r) && !r.kept && !r.withdrawn,
     },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
@@ -259,8 +261,11 @@ function addShare(into: Share[], b: ShareBody): Share | Response {
 const BASE = "/api/integrations/connections"
 /** Core's own words for a refusal (`connections.model`). */
 const GONE = "This connection is gone. Ask an admin."
-const NOT_YOURS = "Only the person who added this connection, or an admin, can do this. Ask an admin."
+const NOT_YOURS = "Only the person who added it or an admin can do this. Ask them."
 const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
+/** Whoever added it has an admin's power over it. */
+const rules = (r: Rec) => !!writer() || r.added_by?.id === me()?.id
+const CHANNELS: Ref[] = [{ id: "c_general", name: "general" }, { id: "c_sales", name: "sales" }, { id: "c_client", name: "client-a" }]
 const gone = () => HttpResponse.json({ detail: GONE }, { status: 404 })
 const off = () => connectionsMode() === "off" || !entitled()
 
@@ -371,8 +376,9 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.get(`${BASE}/calls`, async ({ request }) => {
     await wait()
-    if (!writer()) return forbidden()
     const q = new URL(request.url).searchParams
+    const asked = recs.find((r) => r.id === q.get("connection"))
+    if (asked ? !rules(asked) : !writer()) return forbidden()
     const rows = recs.filter((r) => !q.get("connection") || r.id === q.get("connection")).flatMap((r) => r.calls.map((c, i) => ({ ...c, id: `${r.id}_${i}`, connection: r.name })))
     const body: ConnectionCall[] = rows.filter((c) => !q.get("person") || c.person?.id === q.get("person")).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
     return HttpResponse.json(body)
@@ -480,7 +486,7 @@ export const connectionsHandlers: HttpHandler[] = [
     await wait(250)
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
-    if (!writer()) return forbidden(ADMIN_ONLY)
+    if (!rules(r)) return forbidden(NOT_YOURS)
     r.preapproved = ((await request.json()) as { preapproved: boolean }).preapproved
     return HttpResponse.json(detail(r))
   }),
@@ -488,7 +494,7 @@ export const connectionsHandlers: HttpHandler[] = [
     await wait(300)
     const r = find(params.id)
     if (off() || !r) return off() ? forbidden() : gone()
-    if (!writer()) return forbidden(ADMIN_ONLY)
+    if (!rules(r)) return forbidden(NOT_YOURS)
     const { levels } = (await request.json()) as { levels: Record<string, Level> }
     const found = Object.keys(levels).map((n) => r.tools.find((x) => x.name === n))
     if (found.some((t) => !t)) return invalid("This connection does not list that tool. Check its tools again.")
@@ -501,11 +507,20 @@ export const connectionsHandlers: HttpHandler[] = [
     await wait(300)
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
-    if (!writer()) return forbidden(ADMIN_ONLY)
+    if (!rules(r)) return forbidden(NOT_YOURS)
     const { outside } = (await request.json()) as { outside: boolean }
     if (r.kept) return invalid("This connection can only be shared with a Space.")
-    if (outside && !row(r).everyone) return invalid("Share this connection with everyone here first.")
     r.outside = outside
+    return HttpResponse.json(detail(r))
+  }),
+  http.get(`${BASE}/channels`, async () => { await wait(120); return off() ? forbidden() : HttpResponse.json(CHANNELS) }),
+  http.put(`${BASE}/:id/channels`, async ({ params, request }) => {
+    await wait(300)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!rules(r)) return forbidden(NOT_YOURS)
+    const { channels } = (await request.json()) as { channels: string[] | null }
+    r.only_in = channels === null ? undefined : channels.map((id) => CHANNELS.find((c) => c.id === id)!)
     return HttpResponse.json(detail(r))
   }),
   // Agent shares: who else may use an agent.
