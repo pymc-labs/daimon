@@ -211,7 +211,7 @@ async def test_a_model_this_deployment_does_not_offer_is_refused(
                 runtime,
                 _auth(tenant.id, caller.id),
                 origin_context_id=str(origin.id),
-                model="gpt-6",
+                model="gpt-4o",
             )
 
     assert await _stored(committing_sessionmaker, tenant.id, "T_THREAD") is None

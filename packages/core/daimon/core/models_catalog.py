@@ -10,6 +10,7 @@ presets included) come from here too, so nothing else reads the raw id table.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Final
 
@@ -271,7 +272,8 @@ _NAMED_AT_MOST: Final = 8
 
 def named_selfhosted_model(value: str, *, offer: ModelOffer | None) -> ModelRef | None:
     """The self-hosted model `value` names: its id or its name, or the only one with all its
-    words. None for no such model; raises `AmbiguousModel` when several fit.
+    words and its version ("3.3" is not 3.5). None for no such model; raises `AmbiguousModel`
+    when several fit.
 
     There is no "latest of a family" here: a gateway lists many makers' models, and a word
     they share ("flash") means none of them.
@@ -288,7 +290,13 @@ def named_selfhosted_model(value: str, *, offer: ModelOffer | None) -> ModelRef 
         for m in models
         if key in (name_key(m.name.rpartition(": ")[2]), name_key(m.id.rpartition("/")[2]))
     ]
-    fits = exact or [m for m in models if words <= set(name_key(f"{m.name} {m.id}").split())]
+    versions = re.findall(r"\d+(?: \d+)*", key)
+    keys = [(m, name_key(f"{m.name} {m.id}")) for m in models]
+    fits = exact or [
+        m
+        for m, listed in keys
+        if words <= set(listed.split()) and all(f" {v} " in f" {listed} " for v in versions)
+    ]
     if len(fits) > 1:
         rest = len(fits) - _NAMED_AT_MOST
         raise AmbiguousModel(

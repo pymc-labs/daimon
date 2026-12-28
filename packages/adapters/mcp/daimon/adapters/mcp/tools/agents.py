@@ -71,7 +71,6 @@ from daimon.core.agent_ownership import (
     lock_member_copies,
 )
 from daimon.core.agent_servers import definition_servers
-from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.confirmation import agent_loss_word
@@ -637,7 +636,7 @@ def _reject_unknown_model(model: ModelSelection) -> None:
     """Raise unless ``model`` is one this deployment meters and allows."""
     refusal = agent_editing.unknown_model_refusal(model)
     if refusal is not None:
-        raise ToolError(refusal)
+        raise ToolError(f"{refusal} Other providers' models are in list_models.")
 
 
 async def _move_this_thread(
@@ -931,10 +930,7 @@ async def _create_agent_impl(
     owner = may_own(auth)
 
     start: Callable[[str], Awaitable[None]] | None = None
-    if backend is not None and not anthropic_configured(runtime.client):
-        # No Anthropic key: the agent is born a Daimon record on that model.
-        spec = spec.model_copy(update={"model": backend[1]})
-    elif backend is not None:
+    if backend is not None:
         target, target_model = backend
 
         async def start_there(ma_agent_id: str) -> None:

@@ -16,6 +16,7 @@ from daimon.adapters.mcp.tools.thread_model import register_thread_model_tools
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import agent_backends
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
@@ -41,6 +42,8 @@ OFFERED = {
     "openrouter/aion-labs/aion-3.5": "AionLabs: Aion 3.5",
     FLASH: "DeepSeek: DeepSeek V4.1 Flash 1214",
     "openrouter/deepseek/deepseek-v4.1": "DeepSeek: DeepSeek V4.1",
+    # Its id is also a built-in model's.
+    "gpt-6-luna": "GPT-6 Luna, ours",
 }
 #: The ways a person or `list_models` names it.
 NAMES = (FLASH, OFFERED[FLASH], "deepseek v4.1 flash")
@@ -144,30 +147,64 @@ async def test_an_agent_created_on_a_self_hosted_model_by_name_runs_on_it(chat) 
     assert setting is not None and (setting.backend, setting.model) == ("selfhosted", FLASH)
 
 
-async def test_without_a_claude_key_it_is_made_on_the_model_named_not_the_default(chat) -> None:
+@pytest.fixture
+async def keyless(chat):
+    """The same chat on an install with no Claude key: agents are Daimon's own records."""
     tenant_id = chat.auth.tenant_id
     async with chat.runtime.session_factory.begin() as session:
-        # The workspace's own account, as provisioning makes it: it holds the record.
+        # The workspace's own account, as provisioning makes it: it holds the records.
         tenant = await get_tenant(session, tenant_id)
         await make_account(session, tenant=tenant, id=derive_guild_account_uuid(tenant_id))
     refuse = httpx.MockTransport(lambda request: pytest.fail(f"reached {request.url}"))
     async with AsyncAnthropic(
         api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
         http_client=httpx.AsyncClient(transport=refuse),
-    ) as keyless:
-        chat = replace(chat, runtime=replace(chat.runtime, client=keyless))
-        answer = await _call(chat, "create_agent", model="deepseek v4.1 flash")
-
-    setting = await _setting(chat, json.loads(answer)["id"])
-    assert setting is not None and (setting.backend, setting.model) == ("selfhosted", FLASH)
+    ) as client:
+        yield replace(chat, runtime=replace(chat.runtime, client=client))
 
 
-async def test_a_name_several_self_hosted_models_share_asks_which(chat) -> None:
-    answer = await _call(chat, "create_agent", model="deepseek")
+@pytest.mark.parametrize(
+    ("said", "made_on"),
+    [
+        ("deepseek v4.1 flash", ("selfhosted", FLASH)),
+        ("GPT-6 Luna, ours", ("selfhosted", "gpt-6-luna")),
+        ("luna", ("openai", "gpt-6-luna")),
+    ],
+)
+async def test_without_a_claude_key_it_is_made_on_the_model_named(keyless, said, made_on) -> None:
+    made = json.loads(await _call(keyless, "create_agent", model=said))
+
+    assert (made["provider"], made["active_model"]) == made_on
+
+
+async def test_without_a_claude_key_a_provider_that_is_off_is_refused(keyless, monkeypatch) -> None:
+    monkeypatch.delenv(DEFAULT_KEY_ENV["openai"])
+    answer = await _call(keyless, "create_agent", model="astra")
+
+    assert answer == "OpenAI isn't turned on here. Nothing was created."
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+async def test_a_name_several_self_hosted_models_share_asks_which(chat, tool) -> None:
+    answer = await _call(chat, tool, model="deepseek")
 
     assert "could mean" in answer, answer
     assert OFFERED[FLASH] in answer and "Aion" not in answer, "only those it could mean"
     assert chat.ma.created == [], "nothing is created on a guess"
+
+
+async def test_an_unknown_name_points_at_the_list(chat) -> None:
+    answer = await _call(chat, "create_agent", model="aion 3.3")
+
+    assert "list_models" in answer and "runs on" not in answer, answer
+
+
+async def test_a_copy_of_a_self_hosted_agent_may_name_its_model(chat) -> None:
+    await _call(chat, "set_agent_backend", model="deepseek v4.1 flash", preview_only=False)
+    answer = await _call(chat, "fork_agent", model="deepseek v4.1 flash")
+
+    copy = await _setting(chat, "agent_copy_1")
+    assert copy is not None and (copy.backend, copy.model) == ("selfhosted", FLASH), answer
 
 
 async def test_a_short_name_a_built_in_model_has_stays_its(chat) -> None:

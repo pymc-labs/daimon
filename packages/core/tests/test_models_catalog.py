@@ -336,6 +336,12 @@ def test_a_self_hosted_model_is_found_by_its_id_its_name_or_its_words(said, mean
     assert catalog_model(said, offer=offer) == ModelRef(provider="selfhosted", id=meant[0])
 
 
+@pytest.mark.parametrize("said", ["deepseek v4.4", "deepseek v1.4 flash"])
+def test_a_version_that_is_not_offered_is_not_another_one(said) -> None:
+    with pytest.raises(AgentBackendRefused):
+        catalog_model(said, offer=_gateway(FLASH))
+
+
 def test_every_listed_name_means_the_model_it_is_listed_with() -> None:
     offer = _gateway(FLASH, FREE, PLAIN, LUNA)
     for choice in list_model_choices(offer=offer, default=None):
