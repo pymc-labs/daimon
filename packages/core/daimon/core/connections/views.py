@@ -272,7 +272,7 @@ async def detail(
         knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
         can_edit=manage,
         can_resume=conn.paused and may_resume(actor, conn),
-        can_set_tools=rules_over(actor, conn) and not in_room,
+        can_set_tools=actor.admin or (rules_over(actor, conn) and not in_room),
         can_stop=reach is not None
         and not (reach.needs_yes or conn.preapproved or conn.sign_in == "person")
         and conn.added_by != person.account_id,

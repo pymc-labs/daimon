@@ -502,6 +502,7 @@ class AgentUse:
     elsewhere: tuple[Reach, ...] = field(default=(), repr=False)
     app: str = ""
     kept: tuple[Reach, ...] = field(default=(), repr=False)
+    kept_named: tuple[Reach, ...] = field(default=(), repr=False)
 
     def named(self, wanted: str, *, missing: str | None = None) -> Reach | Refused:
         """The connection `wanted` names here, also one that waits for a yes. One that may not be
@@ -513,7 +514,7 @@ class AgentUse:
         hidden = pick(self.by_name, wanted, missing=missing)
         if isinstance(hidden, Reach):
             return hidden
-        if isinstance(away := pick(self.kept, wanted, missing=missing), Reach):
+        if isinstance(away := pick((*self.kept, *self.kept_named), wanted, missing=missing), Reach):
             return Refused(KEPT_TO_OTHERS.format(names=away.handle))
         return Refused(missing)
 
@@ -663,7 +664,8 @@ async def _read(
     waiting: list[Reach] = []
     by_name: list[Reach] = []
     elsewhere: list[Reach] = []
-    limited: list[Reach] = []
+    limited: list[Reach] = []  # kept to other channels, and everyone here has it
+    limited_named: list[Reach] = []  # the same, but only some here have it: never told of
     for reach in _called(have.reaches, rows, own):
         conn = reach.connection
         answer = _answer(reach, room, channel=conn.id in kept)
@@ -673,7 +675,7 @@ async def _read(
             continue
         elif not works_in(conn, turn.place, room):
             if room.kind in ("open", "space"):
-                limited.append(reach)
+                (limited if answer == "listed" else limited_named).append(reach)
         elif answer == "named":
             by_name.append(reach)
         elif reach.needs_yes:
@@ -693,6 +695,7 @@ async def _read(
         elsewhere=tuple(elsewhere),
         app=_app(platform),
         kept=tuple(limited),
+        kept_named=tuple(limited_named),
     )
 
 

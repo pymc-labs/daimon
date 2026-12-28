@@ -952,6 +952,22 @@ async def test_what_is_kept_to_one_clients_channel_works_in_no_other(
         assert _keys(await world.ready(here)) == ["all", "mine"], "its own channel has it"
 
 
+async def test_a_channel_names_only_what_everyone_there_has_that_is_kept_elsewhere(
+    world: World,
+) -> None:
+    """In a team channel the closing line may tell of a kept one only if everyone there has it. A
+    personal one and one shared with a named person are told of only when named."""
+    await world.allow()
+    await _keep(world, "all", "mine", "named", channels=[B_CHANNEL])
+    use = await world.ready(world.turn(ROOM))
+    assert not {"all", "mine", "named"} & set(_keys(use))
+    said = use.closing or ""
+    assert "all works only in other channels." in said
+    assert "mine" not in said and "named" not in said
+    for key in ("all", "mine", "named"):
+        assert _says(use, key) == rule.KEPT_TO_OTHERS.format(names=key)
+
+
 async def test_what_is_kept_to_one_clients_channel_is_for_none_from_outside_in_another(
     world: World,
 ) -> None:
