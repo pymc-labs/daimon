@@ -27,12 +27,22 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._notified: set[Key] = set()
         self._generations: dict[Key, object] = {}
         self._replies: dict[Key, steering.Reply] = {}
+        self._responders: dict[Key, str] = {}
 
     def start_turn(self, key: Key) -> None:
         self._started[key] = self._clock()
         self._generations[key] = object()
         self._notified.discard(key)
         self._replies[key] = steering.begin()
+        self._responders.pop(key, None)
+
+    def set_responder(self, key: Key, agent_id: str) -> None:
+        """Record the agent admitted for the running reply before steering is possible."""
+        if key in self:
+            self._responders[key] = agent_id
+
+    def same_responder(self, key: Key, agent_id: str | None) -> bool:
+        return agent_id is not None and self._responders.get(key) == agent_id
 
     def add(self, element: Key) -> None:
         if element not in self:
@@ -45,6 +55,7 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._generations.pop(element, None)
         self._notified.discard(element)
         self._replies.pop(element, None)
+        self._responders.pop(element, None)
 
     async def offer(
         self,

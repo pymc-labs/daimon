@@ -4234,7 +4234,19 @@ class DaimonBot(commands.Bot):
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
         # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
-        steered = not isinstance(message, ButtonMessage) and await self._processing.offer(
+        tenant_id = (
+            derive_tenant_uuid(platform="discord", workspace_id=str(message.guild.id))
+            if message.guild is not None
+            else None
+        )
+        responder = (
+            await self._message_agent(message, tenant_id)
+            if tenant_id is not None and not isinstance(message, ButtonMessage)
+            else None
+        )
+        steered = self._processing.same_responder(
+            thread_id, responder
+        ) and await self._processing.offer(
             thread_id,
             str(message.author.id),
             message.content,
@@ -6800,6 +6812,7 @@ class DaimonBot(commands.Bot):
             )
 
         surface.thread = thread
+        self._processing.set_responder(thread.id, agent.id)
 
         # --- Wire lifecycle with send/edit callables ---
         # kwargs are forwarded verbatim to discord.py's overloaded send()/edit().
