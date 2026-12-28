@@ -23,7 +23,6 @@ from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.channel_budget_notice import BudgetNotice, drain_budget_notices
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.direct_messages import start_dm
-from daimon.core.errors import DaimonError
 from daimon.core.features.registry import DEFAULT
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import CACHE
@@ -1403,15 +1402,12 @@ async def test_setup_admission_uses_bound_identity_and_leaves_missing_target_unc
     assert admission.environment.id == "env_science", "environment retains its existing resolution"
 
 
-async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
+async def test_old_handoff_binding_uses_the_room_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    """A handed-over task answers as its new agent, not as Daimon and not as the
-    channel default. The responder is resolved by concrete id, with no
-    built-in-Daimon assertion — that assertion belongs to setup conversations,
-    and applying it here would refuse every handoff."""
+    """An old room handoff binding cannot override the current answer rule."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -1432,6 +1428,9 @@ async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
     env = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
     router = MARouter()
     router.add_agent(stats)
+    daimon = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
+    router.add_agent(daimon)
+    router.add_agent_list(stats, daimon)
     router.add_environment_list(env)
     router.add_environment(env)
 
@@ -1444,20 +1443,17 @@ async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
         now=_NOW,
     )
 
-    assert admission.agent.id == "ag_stats", "the agent the task was handed to answers here"
-    assert admission.config.thread_binding_kind == "handoff", (
-        "adapters need the kind to tell a handoff thread from a setup conversation"
-    )
-    assert admission.config.agent_name == "stats-bot", "the thread tier wins over the workspace"
+    assert admission.agent.id == "ag_1"
+    assert admission.config.thread_binding_kind is None
+    assert admission.config.agent_name == "daimon"
 
 
-async def test_handoff_thread_refuses_an_agent_from_another_workspace(
+async def test_old_foreign_handoff_binding_cannot_change_the_room_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    """The concrete lookup is still tenant-checked: a handoff cannot reach across
-    workspaces just because a thread row names an id."""
+    """A foreign agent named by an old handoff binding is never selected."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -1478,18 +1474,22 @@ async def test_handoff_thread_refuses_an_agent_from_another_workspace(
     env = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
     router = MARouter()
     router.add_agent(foreign)
+    daimon = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
+    router.add_agent(daimon)
+    router.add_agent_list(foreign, daimon)
     router.add_environment_list(env)
     router.add_environment(env)
 
-    with pytest.raises(DaimonError, match="no longer available here"):
-        await admit_chat(
-            _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
-            tenant,
-            external_user_id="MEMBER",
-            channel_id="C_PARENT",
-            thread_id="HANDED_OVER",
-            now=_NOW,
-        )
+    admission = await admit_chat(
+        _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
+        tenant,
+        external_user_id="MEMBER",
+        channel_id="C_PARENT",
+        thread_id="HANDED_OVER",
+        now=_NOW,
+    )
+    assert admission.agent.id == "ag_1"
+    assert admission.config.thread_binding_kind is None
 
 
 async def _seed_admittable_tenant(
@@ -2217,7 +2217,7 @@ async def test_admit_refuses_an_outside_agent_in_an_isolated_teams_thread(
     assert exc_info.value.reason == "own_agents_only", "the workspace default stays outside"
 
 
-async def test_admit_refuses_a_handoff_under_an_isolated_channel_to_an_outside_agent(
+async def test_old_handoff_cannot_override_an_isolated_rooms_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
@@ -2239,20 +2239,20 @@ async def test_admit_refuses_a_handoff_under_an_isolated_channel_to_an_outside_a
     )
     await db_session.commit()
     router = resolved_agent_env_router(
-        ma_agent(id="ag_stats", name="stats-bot", tenant_id=tenant.id),
+        ma_agent(id="ag_own", name="own", tenant_id=tenant.id),
         ma_environment(id="env_1", name="default", tenant_id=tenant.id),
     )
 
-    with pytest.raises(AdmissionDenied) as exc_info:
-        await admit_chat(
-            _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
-            tenant,
-            external_user_id="MEMBER",
-            thread_id="HANDED_OVER",
-            now=_NOW,
-        )
-
-    assert exc_info.value.reason == "own_agents_only"
+    admission = await admit_chat(
+        _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
+        tenant,
+        external_user_id="MEMBER",
+        channel_id="chan-1",
+        thread_id="HANDED_OVER",
+        now=_NOW,
+    )
+    assert admission.agent.id == "ag_own"
+    assert admission.config.thread_binding_kind is None
 
 
 async def test_admit_answers_a_setup_thread_under_an_isolated_channel_read_only(

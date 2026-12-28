@@ -175,14 +175,13 @@ async def _agent(
         ("anthropic", "foreign"),
     ],
 )
-async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
+async def test_switch_request_keeps_a_selfhosted_conversation_with_its_agent(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     retained: str,
     destination: str,
 ) -> None:
-    """A Daimon agent with no Anthropic call, a Claude agent read where it lives, never
-    another tenant's agent."""
+    """A retired switch request leaves a self-hosted or Claude conversation in place."""
     tenant_id, account_id = await _selfhosted_thread(db_session, retained=retained)
     foreign = await make_account(db_session, tenant=await make_tenant(db_session, platform="slack"))
     await db_session.commit()
@@ -213,7 +212,8 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
         channel="this channel",
         now=datetime.now(UTC),
     )
-    assert outcome.switched == (destination != "foreign"), outcome.text
+    assert not outcome.switched
+    assert outcome.text == "Daimon picks the agent now."
     async with db_session_factory() as session:
         responder = await get_binding(
             session,
@@ -223,8 +223,7 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
             thread_id="thread",
         )
     assert responder is not None
-    expected = agent_id if outcome.switched else "sh_agent_original"
-    assert responder.responder_ma_agent_id == expected
+    assert responder.responder_ma_agent_id == "sh_agent_original"
     assert not anthropic_disabled()
 
 

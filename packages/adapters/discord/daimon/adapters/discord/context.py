@@ -491,6 +491,8 @@ async def _context_xml(
     single ``reply_to``: ``query_sources`` maps each request to its target, and
     ``<reply_targets>`` supplies the targets' content.
     """
+    if post_agent is not None and (prepare := getattr(post_agent, "prepare", None)) is not None:
+        await prepare(messages)
     tail = await _reply_target_lines(
         thread_or_channel,
         queries,

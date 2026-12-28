@@ -44,7 +44,7 @@ TARGET = "agent_destination"
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 @pytest.mark.parametrize("execution", ["routine", "timer", "human"])
 @pytest.mark.parametrize("selection", ["empty", "borrowed", "own"])
-async def test_registered_handoff_cannot_borrow_human_attendance(
+async def test_retired_handoff_cannot_borrow_human_attendance(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     platform: ChatPlatform,
     execution: str,
@@ -135,9 +135,8 @@ async def test_registered_handoff_cannot_borrow_human_attendance(
             },
         },
     )
-    own_origin = selection == "own" and own is not None
-    # Only a person's own message queues the destination's first turn.
-    allowed = own_origin and execution == "human"
+    # A retired handoff tool cannot queue a turn, regardless of which origin
+    # the caller supplies or whether another person is currently active.
     async with db() as session:
         human_rows = await list_pending_continuations(
             session, tenant_id=tenant.id, platform=platform, thread_id=human.thread_id
@@ -146,13 +145,9 @@ async def test_registered_handoff_cannot_borrow_human_attendance(
             session, tenant_id=tenant.id, platform=platform, thread_id="4242"
         )
     assert human_rows == [], reply
-    assert len(rows) == int(allowed), reply
-    if not own_origin:
-        assert "isError" in str(reply) or "origin" in str(reply), reply
-    else:
-        assert own is not None
-        assert all(row.attended for row in rows)
-        # The producing turn has ended before the real dispatcher runs.
+    assert rows == [], reply
+    assert "Unknown tool" in str(reply), reply
+    if own is not None:
         async with db.begin() as session:
             await delete_origin(session, origin_id=own.id)
     delivered: list[tuple[bool, str]] = []
@@ -208,6 +203,4 @@ async def test_registered_handoff_cannot_borrow_human_attendance(
 
         teams._run_continuation = AsyncMock(side_effect=run_teams)
         await TeamsApp._dispatch_continuations(teams, "4242", tenant.id, None)
-    assert len(delivered) == int(allowed)
-    if allowed:
-        assert delivered[0][0] is (execution == "human")
+    assert delivered == []

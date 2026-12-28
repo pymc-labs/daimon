@@ -158,7 +158,9 @@ def _with_selection(monkeypatch: pytest.MonkeyPatch) -> None:
         return True
 
     monkeypatch.setattr(channel_backend, "backend_selection_enabled", enabled)
-    monkeypatch.setattr(model_command, "thread_pick_of", AsyncMock(return_value=MagicMock()))
+    picked = MagicMock()
+    picked.agent.agent_id = uuid.UUID("00000000-0000-0000-0000-000000000042")
+    monkeypatch.setattr(model_command, "thread_pick_of", AsyncMock(return_value=picked))
 
 
 async def test_a_cross_provider_pick_applies_at_once_and_says_what_is_off(

@@ -55,6 +55,7 @@ async def current_answer_name(
     thread_id: str | None,
     user_id: str,
     default: DeploymentDefault,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> str | None:
     """The queued writer's answer, for steering into a reply already running."""
     from daimon.core.stores.scoped_config_read import resolve
@@ -66,6 +67,7 @@ async def current_answer_name(
             platform=platform,
             channel_id=channel_id,
             user_id=user_id,
+            event_role_ids=event_role_ids,
         )
         config = await resolve(
             session,
