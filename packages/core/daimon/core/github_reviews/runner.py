@@ -230,6 +230,7 @@ class ReviewRunner:
     settings: Settings
     http: httpx.AsyncClient
     worker: Worker
+    worker_factory: Callable[[], Worker] | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     heartbeat_s: float = 5.0
     waits_s: Sequence[float] = (1, 4, 15, 40, 120, 300)
@@ -272,11 +273,16 @@ class ReviewRunner:
             key: task for key, task in self._cleanup_tasks.items() if not task.done()
         }
         async with self.sm.begin() as db:
+            if not self.settings.github_reviews.on and not await store.has_unfinished(db):
+                return
             lost = await store.take_lost(db, now=self.clock())
             waiting = await store.queued(db, limit=50)
             archived = await store.archived_queued(db, limit=50)
             delivering = await store.deliveries(db, limit=50)
             cleanup = await store.pending_cleanup(db, limit=50)
+        if self.worker_factory is not None:
+            self.worker = self.worker_factory()
+            self.worker_factory = None
         for ask in delivering:
             if ask.id not in self.tasks:
                 self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._deliver(ask)))
@@ -446,20 +452,19 @@ class ReviewRunner:
 
         keeper = asyncio.create_task(keep_delivery())
         try:
-            url = await self._resolve(saved.id, asyncio.Event(), resume=False, saved_delivery=saved)
-        finally:
-            keeper.cancel()
-            await asyncio.gather(keeper, return_exceptions=True)
-            if ask.id not in self._running:
-                self._clients.pop(ask.id, None)
-        if url is None:
-            return
-        try:
-            if saved.delivery_kind == "review":
+            try:
+                url = await self._resolve(
+                    saved.id, asyncio.Event(), resume=False, saved_delivery=saved
+                )
+            finally:
+                keeper.cancel()
+                await asyncio.gather(keeper, return_exceptions=True)
+            if url is not None and saved.delivery_kind == "review":
                 sha = saved.head_sha[:8] if saved.head_sha else ""
                 await self._quietly(ask, self._say(saved, f"Done: [the review of `{sha}`]({url})."))
         finally:
-            self._clients.pop(ask.id, None)
+            if ask.id not in self._running:
+                self._clients.pop(ask.id, None)
 
     async def _post_saved(self, saved: GithubAskRow) -> str:
         """One external delivery attempt, using only the payload saved before posting."""
@@ -1372,11 +1377,18 @@ class ReviewRunner:
                 last_usage = cast(dict[str, JsonValue], snapshot)
 
         async def usage_seen(run_id: str, at: datetime, usage: Mapping[str, JsonValue]) -> None:
-            async with self.sm.begin() as db:
-                if not await store.usage_seen(
-                    db, order.ask_id, owner=self.owner, run_id=run_id, at=at, usage=usage
-                ):
-                    raise _LostLease
+            try:
+                async with self.sm.begin() as db:
+                    if not await store.usage_seen(
+                        db, order.ask_id, owner=self.owner, run_id=run_id, at=at, usage=usage
+                    ):
+                        raise _LostLease
+            except (SQLAlchemyError, OSError) as error:
+                log.warning(
+                    "github_reviews.usage_save_failed",
+                    ask_id=str(order.ask_id),
+                    error=type(error).__name__,
+                )
 
         prepared = replace(
             order,

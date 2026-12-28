@@ -1,4 +1,4 @@
-"""Build the runner a process uses, or none while GitHub reviews are off."""
+"""Build the runner a process uses, including recovery when reviews are off."""
 
 from __future__ import annotations
 
@@ -23,15 +23,20 @@ def build_runner(
     app = settings.github_app
     if app.app_id is None or app.private_key is None:
         return None
-    transport = None
-    completions = None
     # The key chat turns on Gemini use; the scheduler has no other.
-    if key := environ.get(DEFAULT_KEY_ENV[INLINE_REUSE.provider], "").strip():
-        # The provider's SDK is loaded only where it is used.
+    key = environ.get(DEFAULT_KEY_ENV[INLINE_REUSE.provider], "").strip()
+
+    def worker() -> NeonWorker:
+        if not key:
+            return NeonWorker(None, None)
+        # An idle deployment does not load the provider SDK.
         from mux.drivers.gemini import configured_completions, configured_transport
 
-        transport = configured_transport(api_key=key)
-        completions = configured_completions(
-            api_key=key, timeout_s=settings.github_reviews.max_minutes * 60
+        return NeonWorker(
+            configured_transport(api_key=key),
+            configured_completions(api_key=key, timeout_s=settings.github_reviews.max_minutes * 60),
         )
-    return ReviewRunner(sm, settings, http, NeonWorker(transport, completions))
+
+    if not settings.github_reviews.on:
+        return ReviewRunner(sm, settings, http, NeonWorker(None, None), worker_factory=worker)
+    return ReviewRunner(sm, settings, http, worker())

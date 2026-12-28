@@ -174,6 +174,24 @@ async def get(session: AsyncSession, ask_id: uuid.UUID) -> GithubAskRow | None:
     return GithubAskRow.model_validate(row) if row is not None else None
 
 
+async def has_unfinished(session: AsyncSession) -> bool:
+    """Whether an off deployment still has review work to recover or clean up."""
+    return bool(
+        await session.scalar(
+            select(
+                select(GithubAsk.id)
+                .where(
+                    or_(
+                        GithubAsk.state.in_(("queued", "running", "delivering")),
+                        GithubAsk.cleanup_pending.is_(True),
+                    )
+                )
+                .exists()
+            )
+        )
+    )
+
+
 async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
     """Waiting asks, oldest first; a stop goes before everything else."""
     rows = await session.scalars(
@@ -749,15 +767,36 @@ async def note(
     """Save facts learned while an ask runs: its commit, its status comment, its findings."""
     if values.get("run_id") is not None:
         # A saved provider id resolves the uncertain-create mark atomically.
+        run_id = cast(str, values["run_id"])
         context = values.get("run_context")
-        values["run_context"] = (
-            {
+        existing = func.coalesce(GithubAsk.run_context, cast_sql(literal("{}"), JSONB)).op("-")(
+            "create_sent"
+        )
+        same_run = GithubAsk.run_context["usage_run_id"].astext == run_id
+        base = case(
+            (same_run, existing),
+            else_=existing.op("-")("usage_run_id")
+            .op("-")("usage_observed_at")
+            .op("-")("usage_snapshot"),
+        )
+        if isinstance(context, dict):
+            supplied = {
                 key: value
                 for key, value in cast(Mapping[str, object], context).items()
                 if key != "create_sent"
             }
-            if isinstance(context, dict)
-            else GithubAsk.run_context.op("-")("create_sent")
+            base = base.op("||")(cast_sql(literal(json.dumps(without_nul(supplied))), JSONB))
+        prior_observation = case(
+            (same_run, GithubAsk.run_context["usage_observed_at"].astext),
+            else_=None,
+        )
+        values["run_context"] = base.op("||")(
+            func.jsonb_build_object(
+                "usage_run_id",
+                run_id,
+                "usage_observed_at",
+                func.coalesce(prior_observation, datetime.now(UTC).isoformat()),
+            )
         )
     result = await session.execute(
         update(GithubAsk)
@@ -799,7 +838,7 @@ async def usage_seen(
                             {
                                 "usage_run_id": run_id,
                                 "usage_observed_at": at.isoformat(),
-                                "usage_snapshot": usage,
+                                "usage_snapshot": without_nul(usage),
                             }
                         )
                     ),

@@ -792,12 +792,107 @@ async def test_usage_observation_is_kept_with_the_saved_run(world: World) -> Non
         assert await store.usage_seen(
             db, ask_id, owner=owner, run_id="run", at=at, usage={"total_input_tokens": 100}
         )
+        assert await store.note(db, ask_id, owner=owner, run_id="run", run_context={"sha": SHA})
         assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
     context = (await world.row(ask_id)).run_context
     assert context is not None and context["sha"] == SHA
     assert context["usage_run_id"] == "run"
     assert datetime.fromisoformat(context["usage_observed_at"]) == at
     assert context["usage_snapshot"] == {"total_input_tokens": 100}
+
+
+async def test_run_id_save_anchors_unreadable_cost_without_any_usage(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert await store.note(db, ask_id, owner=owner, environment_id="env", run_id="run-1")
+    context = (await world.row(ask_id)).run_context
+    assert context is not None and context["usage_run_id"] == "run-1"
+    assert datetime.fromisoformat(context["usage_observed_at"]) <= datetime.now(UTC)
+    assert "usage_snapshot" not in context
+
+
+async def test_usage_observation_strips_nul_before_jsonb_write(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert await store.note(db, ask_id, owner=owner, run_id="run-1")
+        assert await store.usage_seen(
+            db,
+            ask_id,
+            owner=owner,
+            run_id="run-1",
+            at=datetime.now(UTC),
+            usage={"provider_note": "cost\x00seen"},
+        )
+    context = (await world.row(ask_id)).run_context
+    assert context is not None and context["usage_snapshot"] == {"provider_note": "costseen"}
+
+
+async def test_transient_usage_save_error_keeps_paid_run_alive(world: World) -> None:
+    ask_id = await world.ask()
+
+    class ReadingModel(Model):
+        finished = False
+
+        async def run(self, order: Order) -> Answer:
+            answer = await super().run(order)
+            await order.usage_seen(
+                answer.cost.native_id, datetime.now(UTC), {"total_input_tokens": 100}
+            )
+            self.finished = True
+            return answer
+
+    model = ReadingModel([review_text()])
+    runner = world.runner(model)
+    engine = world.sm.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    failed = 0
+
+    def fail_one_save(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        nonlocal failed
+        if (
+            failed == 0
+            and "SET run_context=" in statement
+            and "coalesce(github_asks.run_context" in statement
+            and "usage_snapshot" in str(_parameters)
+        ):
+            failed += 1
+            raise OSError("temporary database connection failure")
+
+    event.listen(engine.sync_engine, "before_cursor_execute", fail_one_save)
+    try:
+        await world.drain(runner)
+        await world.delivered(runner, ask_id)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", fail_one_save)
+    assert failed == 1
+    assert model.finished and (await world.row(ask_id)).state == "done"
 
 
 @pytest.mark.parametrize("prior_cost", [Decimal(0), Decimal("0.005")])
@@ -1097,7 +1192,11 @@ async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(wo
         )
         assert await store.mark_create_sent(db, ask_id, owner=owner)
     await runner._holds(await world.row(ask_id), "environment", "run")
-    assert (await world.row(ask_id)).run_context == {"sha": SHA, "changed": []}
+    context = (await world.row(ask_id)).run_context
+    assert context is not None
+    assert context["sha"] == SHA and context["changed"] == []
+    assert context["usage_run_id"] == "run"
+    assert datetime.fromisoformat(context["usage_observed_at"]) <= datetime.now(UTC)
 
 
 async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
@@ -1461,17 +1560,27 @@ async def test_uncertain_create_holds_budget_and_review_slot(world: World) -> No
             monthly_usd=Decimal(5),
             max_running=1,
         )
-        blocked = await store.claim(
+        blocked_slot = await store.claim(
+            db,
+            other,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(10),
+            max_running=1,
+        )
+        blocked_budget = await store.claim(
             db,
             other,
             owner=owner,
             now=world.now,
             max_usd=Decimal(5),
             monthly_usd=Decimal(5),
-            max_running=1,
+            max_running=2,
         )
     assert duplicate is not None and duplicate.note == "already_running"
-    assert blocked is None
+    assert blocked_slot is None
+    assert blocked_budget is None
 
 
 @pytest.mark.parametrize("with_status", [False, True])
@@ -1936,7 +2045,14 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
     await runner.close()
     row = await world.row(ask_id)
     assert row.run_context is not None
-    assert set(row.run_context) == {"sha", "changed", "unavailable", "anchors"}
+    assert set(row.run_context) == {
+        "sha",
+        "changed",
+        "unavailable",
+        "anchors",
+        "usage_run_id",
+        "usage_observed_at",
+    }
     assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, Decimal(5)), (
         "the existing run waits to be reattached"
     )
@@ -2146,6 +2262,32 @@ async def test_removed_review_setup_settles_existing_work(world: World, missing:
     assert not row.cleanup_pending and row.environment_id is None
     assert len(worker.resumed) == 1
     assert not world.github.reviews
+
+
+async def test_off_reviews_idle_sweep_checks_for_work_once(world: World) -> None:
+    runner = world.runner(Model([]))
+    runner.settings = runner.settings.model_copy(update={"github_reviews": GithubReviewsSettings()})
+    engine = world.sm.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    queries: list[str] = []
+
+    def count_queries(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if "github_asks" in statement and statement.lstrip().lower().startswith("select"):
+            queries.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count_queries)
+    try:
+        await runner.sweep()
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count_queries)
+    assert len(queries) == 1
 
 
 async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
@@ -3342,7 +3484,7 @@ async def test_a_queued_review_obeys_the_workspace_feature_when_it_runs(world: W
     assert not model.orders and not world.github.reviews
 
 
-async def test_a_stop_passes_the_off_switch(world: World) -> None:
+async def test_a_stop_is_settled_when_reviews_are_off(world: World) -> None:
     waiting = await world.ask()
     stop_id = await world.ask("stop")
     async with world.sm.begin() as db:
@@ -4113,6 +4255,39 @@ async def test_finished_ask_releases_its_github_client(world: World) -> None:
     assert not runner._clients  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_retried_review_delivery_reuses_client_through_status_edit(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    marker = f"<!-- daimon-ask:{ask_id} -->"
+    review = {"commit_id": SHA, "event": "COMMENT", "body": f"Saved.\n\n{marker}", "comments": []}
+    world.github.comments[100] = "Working"
+    async with world.sm.begin() as db:
+        assert await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert await store.note(db, ask_id, owner=runner.owner, status_comment_id=100)
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="review",
+            payload={"primary": review, "fallback": review},
+            result_state="done",
+            now=world.now,
+        )
+    await world.drain(runner)
+    assert (await world.row(ask_id)).state == "done"
+    assert "Done:" in world.github.comments[100]
+    assert len(world.github.token_bodies) == 1
+    assert not runner._clients  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_stopped_notice_expires_after_repeated_post_refusals(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
@@ -4242,7 +4417,7 @@ async def test_paid_result_window_starts_when_the_result_is_saved(world: World) 
     assert (await world.row(ask_id)).delivery_expires_at == saved.delivery_expires_at
 
 
-async def test_stop_waits_for_an_unknown_provider_read_before_settlement(world: World) -> None:
+async def test_stop_settles_after_a_retryable_provider_read(world: World) -> None:
     ask_id = await world.ask()
     owner = uuid.uuid4()
     google = FakeTransport()

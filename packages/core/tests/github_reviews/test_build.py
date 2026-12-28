@@ -74,6 +74,21 @@ async def test_removed_review_setup_still_builds_recovery(reviews: GithubReviews
         assert build_runner(async_sessionmaker[AsyncSession](), settings, http, {}) is not None
 
 
+async def test_off_reviews_defer_gemini_setup_until_recovery() -> None:
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("unused")),
+        github_app=GithubAppSettings(app_id="1", private_key=SecretStr("pem")),
+        github_reviews=GithubReviewsSettings(),
+    )
+    async with httpx.AsyncClient() as http:
+        runner = build_runner(
+            async_sessionmaker[AsyncSession](), settings, http, {"DAIMON_CHANNEL_GEMINI_KEY": "k"}
+        )
+    assert runner is not None and isinstance(runner.worker, NeonWorker)
+    assert runner.worker.transport is None and runner.worker.completions is None
+
+
 def test_review_owner_and_exclusion_lists_are_normalized() -> None:
     reviews = GithubReviewsSettings.model_validate(
         {"workspace_id": uuid.uuid4(), "owners": (" Acme ",), "excluded_repos": ["Acme/Secret"]}

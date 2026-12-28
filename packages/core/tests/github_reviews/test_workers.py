@@ -305,7 +305,7 @@ async def test_a_timed_out_first_resume_read_keeps_the_live_run(
     assert not google.cancelled
 
 
-async def test_a_retryable_followup_read_reports_unknown_without_cleanup(
+async def test_a_retryable_followup_read_recovers_the_completed_run(
     committing_sessionmaker: Sessions,
 ) -> None:
     google = FakeTransport()
@@ -338,6 +338,46 @@ async def test_unreadable_cost_deadline_survives_failed_resume_status(
         "test_unreadable_cost_deadline_survives_failed_resume_status",
     )
     assert answer.outcome == "over_budget" and "run-1" in google.cancelled
+
+
+async def test_saved_cost_stops_a_resumed_run_without_a_new_read(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.saved["run-1"] = run("in_progress")
+    google.reads["run-1"] = [
+        run("in_progress"),
+        run("completed", usage=USAGE, steps=SAID),
+    ]
+    terminal_cancel(google)
+    given = replace(await order(committing_sessionmaker, max_usd="0.01"), last_usage=dict(USAGE))
+    answer = await _hang(
+        NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.1).resume(
+            given, "environment-1", "run-1"
+        ),
+        "saved cost stops resumed run",
+    )
+    assert answer.outcome == "over_budget" and "run-1" in google.cancelled
+    assert answer.cost.cost_usd > given.max_usd and not answer.cost.cost_estimated
+
+
+async def test_unreadable_stop_delivers_a_completed_run_under_limit(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+    google.saved["run-1"] = run("completed", usage=USAGE, steps=SAID)
+    given = replace(
+        await order(committing_sessionmaker),
+        last_usage_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    answer = await _hang(
+        NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.02).resume(
+            given, "environment-1", "run-1"
+        ),
+        "unreadable stop completed run",
+    )
+    assert answer.outcome == "done" and answer.text == "Because."
 
 
 async def test_unchanged_usage_on_resume_keeps_the_existing_cost_deadline(

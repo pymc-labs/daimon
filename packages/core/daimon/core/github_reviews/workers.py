@@ -519,7 +519,7 @@ class NeonWorker:
         initial: dict[str, JsonValue] | None = None,
         missing: bool = False,
     ) -> Answer:
-        live: dict[str, JsonValue] = {}
+        live: dict[str, JsonValue] = dict(order.last_usage or {})
         last_usage_at = (
             time.monotonic() - max(0.0, (datetime.now(UTC) - order.last_usage_at).total_seconds())
             if order.last_usage_at is not None
@@ -530,6 +530,7 @@ class NeonWorker:
         saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
         observed_at: datetime | None = None
         persisted_at: datetime | None = None
+        unreadable_stop = False
 
         async def saw_usage(usage: dict[str, JsonValue]) -> None:
             nonlocal last_usage_at, observed_at, persisted_at, last_observed_usage
@@ -651,6 +652,7 @@ class NeonWorker:
                     else None
                 )
                 if why is not None:
+                    unreadable_stop = why == "over_budget" and unreadable and spent < order.max_usd
                     if reading is not None:
                         reading.cancel()
                         await asyncio.gather(reading, return_exceptions=True)
@@ -733,7 +735,8 @@ class NeonWorker:
         )
         outcome = (
             "done"
-            if status == "completed" and why == "timed_out"
+            if status == "completed"
+            and (why == "timed_out" or (unreadable_stop and 0 < _spent(usage) < order.max_usd))
             else why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
         )
         cost = RunCost(

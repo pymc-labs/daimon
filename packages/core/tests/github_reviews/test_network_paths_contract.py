@@ -65,4 +65,6 @@ def test_every_network_edge_uses_the_guarded_clients() -> None:
     assert "_GuardedTransport(self.transport, before)" in worker
     assert "_GuardedCompletions(self.completions, before)" in worker
     assert runner.count("self.worker.guarded(") == 2, "run and cleanup both bind the guard"
-    assert "NeonWorker(transport, completions)" in builder
+    assert "configured_transport(api_key=key)" in builder
+    assert "configured_completions(api_key=key" in builder
+    assert "return ReviewRunner(sm, settings, http, worker())" in builder
