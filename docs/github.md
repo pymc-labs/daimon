@@ -28,7 +28,7 @@ URL on to the web app.
    [configuration](configuration.md#daimon_github_app__app_id).
 2. Set [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys), which
    encrypts the short-lived user tokens.
-3. To resync skills on push, set the App's webhook URL to
+3. To resync skills on push, tick **Active** under Webhook, set its URL to
    `<root>/webhooks/github`, the content type to `application/json`, and
    subscribe to **Push**. Put the webhook secret in
    [`DAIMON_GITHUB_APP__WEBHOOK_SECRET`](configuration.md#daimon_github_app__webhook_secret).
@@ -135,6 +135,72 @@ sessions restart, because the migration does not revoke vault-side
 credentials. GitHub Copilot MCP credentials for `https://api.githubcopilot.com/mcp`
 are left alone. During the rollout, an old-image process may briefly reuse a
 marked session until it refreshes.
+
+## Review pull requests
+
+Daimon can review a pull request, and answer questions about it, inside GitHub.
+Start a comment on the pull request with the App's tag:
+
+| Comment | What happens |
+| --- | --- |
+| `@your-app review` | Daimon posts a review, with each finding on its line |
+| `@your-app` and a question | Daimon answers in the same thread |
+| `@your-app stop` | Daimon stops the work running on this pull request |
+
+Only people who can push to the repository can ask. Daimon ignores everyone else
+and posts nothing. A review is always a comment: it never approves or blocks a
+merge. A later review says which earlier findings are fixed and which are
+still open.
+
+Inline code may contain an invisible character after `@`, `#`, or `:`, and
+after `GH` or `www` only before a linked form. It can also follow `<`, `&`, or `]`
+before a tag, entity, or link. Inside code blocks, Daimon removes hidden characters
+and HTML comments. It wraps line-start slash commands and named bot commands as text.
+This includes @-mentioned bots without a verb because bots read raw comments.
+
+Daimon works from the repository's code and the pull request alone. It has no
+access to your chat, your agents or your company data there. It runs code in a
+sandbox that reaches only Python package sites. A pusher's own fork may be checked out.
+A change from someone who cannot push, or from a fork that is not the pusher's own,
+is read as text by a model that cannot run code.
+
+### Turn on reviews
+
+1. In the App's settings, give it **Contents** read, and **Issues** and
+   **Pull requests** read and write. Subscribe to **Issue comment** and **Pull
+   request review comment**. The webhook from [Connect GitHub](#connect-github) receives them.
+2. Set `DAIMON_CHANNEL_GEMINI_KEY` on the scheduler. Gemini reads the pull
+   requests, with the key that conversations on Gemini use.
+3. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)
+   to the workspace that pays, and
+   [`DAIMON_GITHUB_REVIEWS__OWNERS`](configuration.md#daimon_github_reviews__owners)
+   to the GitHub organizations or accounts whose repositories may ask.
+4. Restart all Daimon services.
+
+Reviews are on for the named owners after setup. An admin can turn off **Pull request
+reviews** for the deployment or paying workspace. Queued asks stop when it is off.
+If an ask has not started within 24 hours, Daimon drops it; ask again.
+
+### Limit and track the cost
+
+Each request has a cost limit set by
+[`DAIMON_GITHUB_REVIEWS__MAX_USD`](configuration.md#daimon_github_reviews__max_usd),
+and a monthly limit set by
+[`DAIMON_GITHUB_REVIEWS__MONTHLY_USD`](configuration.md#daimon_github_reviews__monthly_usd).
+A request starts only if its whole limit still fits in the month. Otherwise
+Daimon says so on the pull request. A run stops as soon as its measured cost reaches
+the limit, or when its cost cannot be read. The provider's token ceiling is a
+backstop for unreadable cost, sized from the input price. Usage can pass the limit
+between measurements.
+
+Every request is recorded with its repository, pull request, person, model,
+tokens and cost. Add the costs up with:
+
+```bash
+daimon github spend --by person --days 31
+```
+
+`--by` takes `repo`, `person`, `model`, `month` or `ask`.
 
 ## The agent's GitHub MCP tool
 

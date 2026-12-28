@@ -45,6 +45,7 @@ Requirement = Literal[
     "support_credits",
     "web_public_url",
     "artifact_workspace",
+    "github_reviews_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
 ``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
@@ -52,6 +53,7 @@ Requirement = Literal[
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
 ``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
 it the feature does not exist (`in_workspace`).
+``github_reviews_workspace``: the deployment's paying workspace, with reviews configured on.
 The rest name one integration's setup: its operator switch or host address, credentials and keys."""
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
@@ -1577,6 +1579,18 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "The agent can ask for access to GitHub repositories, connect an account and pick "
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
+    ),
+    _capability(
+        "github_reviews",
+        "Pull request reviews",
+        "People who can push may ask for a review or answer on a pull request. Off stops new asks "
+        "and queued asks. Whoever runs Daimon must set the paying team and allowed GitHub "
+        "accounts first.",
+        page="github.md#review-pull-requests",
+        tiers=("deployment", "workspace"),
+        binds="turn",
+        authority=_SERVER_ADMIN,
+        requires=("github_reviews_workspace",),
     ),
     _staged(
         "github_user_access",

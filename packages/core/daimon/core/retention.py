@@ -364,6 +364,7 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
             keep.access_requests_days,
             retention.delete_github_access_requests,
         ),
+        ("github_asks", 365, retention.delete_github_asks),
         ("web_threads", keep.deleted_threads_days, retention.delete_deleted_web_threads),
         ("message_feedback", keep.feedback_days, retention.delete_feedback),
         ("support_notes", keep.feedback_days, retention.clear_support_notes),

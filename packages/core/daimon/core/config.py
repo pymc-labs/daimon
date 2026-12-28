@@ -1629,6 +1629,68 @@ class GithubAppSettings(BaseModel):
         return validate_github_app_slug(value)
 
 
+class GithubReviewsSettings(BaseModel):
+    """Reviews and questions asked on GitHub with the App's tag (`core.github_reviews`)."""
+
+    workspace_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Daimon workspace that pays for reviews and questions asked on GitHub. Reviews are "
+            "off while this or `owners` is empty. The GitHub App must send comment events."
+        ),
+    )
+    owners: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "GitHub organizations or users, comma-separated, whose repositories may ask Daimon "
+            "for a review. Anyone who can push to the repository may ask."
+        ),
+    )
+    excluded_repos: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description="Repositories (owner/name, comma-separated) where Daimon ignores its tag.",
+    )
+    max_usd: Decimal = Field(
+        default=Decimal("5"),
+        gt=0,
+        allow_inf_nan=False,
+        description="Most one review or question may spend in USD.",
+    )
+    monthly_usd: Decimal = Field(
+        default=Decimal("150"),
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Most all GitHub reviews and questions together may spend in one UTC calendar "
+            "month, in USD. A new one is refused when it could pass this."
+        ),
+    )
+    max_running: int = Field(
+        default=6, gt=0, description="Most GitHub reviews and questions running at once."
+    )
+    max_minutes: int = Field(
+        default=90, gt=0, description="Longest one GitHub review or question may run, in minutes."
+    )
+
+    @field_validator("owners", "excluded_repos", mode="before")
+    @classmethod
+    def _split(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        names = json.loads(text) if text.startswith("[") else text.split(",")
+        return tuple(name.strip().lower() for name in names if name.strip())
+
+    @property
+    def on(self) -> bool:
+        return self.workspace_id is not None and bool(self.owners)
+
+    def takes(self, repo_full_name: str) -> bool:
+        """Whether a repository may ask, by its owner."""
+        name = repo_full_name.lower()
+        return self.on and name.partition("/")[0] in self.owners and name not in self.excluded_repos
+
+
 class CryptoSettings(BaseModel):
     """MultiFernet keys for at-rest token encryption.
 
@@ -4501,6 +4563,7 @@ class Settings(BaseSettings):
     web: WebSettings | None = None
     github: GithubSettings = Field(default_factory=GithubSettings)
     github_app: GithubAppSettings = Field(default_factory=GithubAppSettings)
+    github_reviews: GithubReviewsSettings = Field(default_factory=GithubReviewsSettings)
     repo_memory: RepoMemorySettings = Field(default_factory=RepoMemorySettings)
     self_knowledge: SelfKnowledgeSettings = Field(default_factory=SelfKnowledgeSettings)
     microsoft_accounts: MicrosoftAccountsSettings = Field(default_factory=MicrosoftAccountsSettings)
@@ -4763,6 +4826,20 @@ class ArtifactPagesEnvSettings(BaseSettings):
     """Only `DAIMON_ARTIFACT_PAGES__*`, for a reader handed no `Settings`."""
 
     artifact_pages: ArtifactPagesSettings = Field(default_factory=ArtifactPagesSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+class GithubReviewsEnvSettings(BaseSettings):
+    """Only `DAIMON_GITHUB_REVIEWS__*`, for a reader handed no `Settings`."""
+
+    github_reviews: GithubReviewsSettings = Field(default_factory=GithubReviewsSettings)
 
     model_config = SettingsConfigDict(
         env_prefix="DAIMON_",

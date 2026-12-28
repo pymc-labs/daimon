@@ -13,6 +13,7 @@ resources and hosted artifacts the deleted rows named are queued in
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from daimon.core._models import (
     Base,
     CliPrincipal,
     GitHubAppSessionVault,
+    GithubAsk,
     NeutralSkillVersion,
     PlatformPrincipal,
     SeededSkill,
@@ -154,6 +156,7 @@ PENDING_KINDS = (
     "sessions",
     "agents",
     "environments",
+    "github_review_resources",
     "memory_stores",
     "vaults",
     "named_vaults",
@@ -233,6 +236,17 @@ async def collect_upstream(session: AsyncSession, *, tenant_id: uuid.UUID) -> di
     owners = await bound_shared_owners(session, tenant_id=tenant_id)
     found["named_vaults"] = sorted(set(found["named_vaults"]) | owners)
     found["agents"] = found["environments"] = [TAGGED]
+    review_rows = await session.execute(
+        select(GithubAsk.environment_id, GithubAsk.run_id).where(
+            GithubAsk.tenant_id == tenant_id, GithubAsk.environment_id.is_not(None)
+        )
+    )
+    found["github_review_resources"] = sorted(
+        {
+            json.dumps({"environment": environment, "run": run_id}, sort_keys=True)
+            for environment, run_id in review_rows
+        }
+    )
     found["hosts"] = list(HOSTS)
     return found
 
