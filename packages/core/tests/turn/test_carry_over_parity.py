@@ -94,6 +94,7 @@ async def _request(
     runtimes: dict[str, object] | None = None,
     backend: object | None = None,
     space_binding: str | None = None,
+    answering_agent: str = "agent-a",
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
     backend = backend if backend is not None else _Backend()
@@ -129,9 +130,10 @@ async def _request(
             anthropic=None,
         ),
         admission=SimpleNamespace(
+            agent=SimpleNamespace(id=answering_agent),
             backend_revision=None
             if target == MA
-            else await store.put_config_revision(_revision(target, 2))
+            else await store.put_config_revision(_revision(target, 2)),
         ),
         scope=SCOPE,
         tenant_id=uuid.uuid4(),
@@ -150,6 +152,7 @@ def _row(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         ma_session_id=session_id,
+        ma_agent_id="agent-a",
         created_at=at,
         effective_config=SimpleNamespace(space_binding=space_binding),
     )
@@ -165,6 +168,7 @@ async def _move(
     runtimes: dict[str, object] | None = None,
     space_binding: str | None = None,
     predecessor_space: str | None = None,
+    answering_agent: str = "agent-a",
 ) -> CarriedOver | None:
     rows = [_row(ma_row_at, space_binding=predecessor_space)] if ma_row_at is not None else []
     request = await _request(
@@ -174,6 +178,7 @@ async def _move(
         rows=rows,
         runtimes=runtimes,
         space_binding=space_binding,
+        answering_agent=answering_agent,
     )
     return await carry_on_adoption(
         request,
@@ -194,6 +199,7 @@ async def _released(
         {
             "session": "old-session",
             "account_scope": "scope-1",
+            "answers": "agent-a",
             **({"space_binding": space_binding} if space_binding is not None else {}),
         },
     )
@@ -219,6 +225,27 @@ async def test_provider_move_when_confirmed_then_carries_the_excerpt(
     continuity = carried.continuity
     assert continuity.state == "replaced", f"{source} -> {target}: {continuity.state}"
     assert "What is the answer?" in continuity.user_prefix, "excerpt missing"
+
+
+@pytest.mark.parametrize("source", ["openai.persistent_workspace", "gemini.inline_reuse", MA])
+async def test_provider_move_to_another_agent_carries_no_transcript(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    store = MemoryStateStore()
+    if source != MA:
+        await _released(store, source)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target="selfhosted.loop",
+        ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
+        answering_agent="agent-b",
+    )
+    assert carried is not None
+    assert carried.continuity.crossed_space
+    assert not carried.continuity.user_prefix
+    assert not carried.mounts
 
 
 @pytest.mark.parametrize("source", ["openai.persistent_workspace", MA])

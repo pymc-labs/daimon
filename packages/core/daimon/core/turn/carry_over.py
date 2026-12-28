@@ -43,6 +43,7 @@ from daimon.core.turn.replace_binding import (
     read_turns,
 )
 from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
+from daimon.core.who_answers import starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -115,7 +116,9 @@ async def thread_predecessor(
                 "profile": refs["profile"],
                 "config_revision": int(refs["config_revision"]),
                 "native_refs": {
-                    k: refs[k] for k in (SESSION_REF, "account_scope", "space_binding") if k in refs
+                    k: refs[k]
+                    for k in (SESSION_REF, "account_scope", "space_binding", "answers")
+                    if k in refs
                 },
             }
         )
@@ -132,6 +135,7 @@ async def thread_predecessor(
             profile=MANAGED_AGENTS.profile_id,
             native_refs={
                 SESSION_REF: row.ma_session_id,
+                **({"answers": row.ma_agent_id} if row.ma_agent_id is not None else {}),
                 **(
                     {"space_binding": row.effective_config.space_binding}
                     if row.effective_config is not None
@@ -365,7 +369,12 @@ async def carry_on_adoption(
     predecessor = await thread_predecessor(request, store, slot) if request.reuse_existing else None
     if predecessor is None:
         return None
-    if space_binding_changed(predecessor.native_refs.get("space_binding"), request.space_binding):
+    if space_binding_changed(
+        predecessor.native_refs.get("space_binding"), request.space_binding
+    ) or (
+        SESSION_REF in predecessor.native_refs
+        and starts_over(predecessor.native_refs.get("answers"), request.admission.agent.id)
+    ):
         return CarriedOver(
             continuity=ContinuityOutcome(
                 state="replaced",

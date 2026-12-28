@@ -71,6 +71,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
+from daimon.core.who_answers import starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -634,6 +635,7 @@ async def _prepare_with_runtime(
             native_refs={
                 **native.binding.native_refs,
                 "agent": spec.agent.id,
+                "answers": current.agent.id,
                 "account_scope": runtime.account_scope_id,
                 "model": revision.model or "",
                 "plan_digest": plan_digest,
@@ -756,7 +758,11 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            crossed_space=space_label.changed,
+            crossed_space=space_label.changed
+            or starts_over(
+                old.native_refs.get("answers", old.native_refs.get("agent")),
+                current.agent.id if "answers" in old.native_refs else spec.agent.id,
+            ),
             create=successor,
             now=request.now(),
             model_id=revision.model or "",

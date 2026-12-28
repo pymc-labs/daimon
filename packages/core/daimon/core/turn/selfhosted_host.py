@@ -82,6 +82,7 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
+from daimon.core.who_answers import starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -862,7 +863,10 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            crossed_space=space_label.changed,
+            crossed_space=space_label.changed
+            or starts_over(
+                old.native_refs.get(ANSWERS_REF, old.native_refs.get("agent")), current.agent.id
+            ),
             create=successor,
             now=request.now(),
             model_id=runtime.model,

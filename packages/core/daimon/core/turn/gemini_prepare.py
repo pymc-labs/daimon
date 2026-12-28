@@ -58,6 +58,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
+from daimon.core.who_answers import starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -342,6 +343,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 "legacy_account_id": None if shared is not None else scope.account_id,
                 "native_refs": {
                     **session.binding.native_refs,
+                    "answers": admission.agent.id,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
@@ -364,7 +366,17 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            crossed_space=space_label.changed,
+            crossed_space=space_label.changed
+            or starts_over(
+                old.binding.native_refs.get("answers", old.binding.native_refs.get("agent")),
+                admission.agent.id
+                if "answers" in old.binding.native_refs
+                else (
+                    deployment.native_agent.ref.id
+                    if deployment.native_agent is not None
+                    else old.binding.native_refs.get("agent")
+                ),
+            ),
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
