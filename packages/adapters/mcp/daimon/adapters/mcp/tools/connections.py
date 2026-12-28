@@ -35,7 +35,9 @@ from daimon.core.connections import calls, manage, review, views, words
 from daimon.core.connections.access import on_the_team_in
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
+    ROOM_LIST_THEIRS,
     UNKNOWN,
+    AgentUse,
     agent_use,
     ask_in_person,
     shown_in,
@@ -51,6 +53,7 @@ from daimon.core.connections.model import (
     Level,
     Outcome,
     Person,
+    Reach,
     Refused,
     manages,
     power_refusal,
@@ -124,6 +127,7 @@ class ConnectionLine(BaseModel):
     added_by_you: bool
     shared_by: str | None = None
     waits_for_your_yes: bool = False
+    not_everyone_here: bool = False
 
 
 class CodingTool(BaseModel):
@@ -447,12 +451,35 @@ async def _agent_to_edit(
     return agent
 
 
+async def _theirs(
+    deps: CallDeps, asking: Asking | None
+) -> tuple[tuple[Reach, ...], tuple[Reach, ...]]:
+    """What only the asker has, that a team room's list also holds, marked, and what of it waits
+    for their yes (`AgentUse.theirs`): nothing for a turn that is not an agent's. A private job
+    and a workflow step never get here: `_asker` refuses a turn nobody is asking in."""
+    if asking is None:
+        return (), ()
+    use = await agent_use(
+        deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
+    )
+    return (use.theirs, use.theirs_waiting) if isinstance(use, AgentUse) else ((), ())
+
+
 async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> ConnectionList:
     deps, actor, asking = await _asker(runtime, auth)
     only, note = await _shown(deps, actor, asking)
+    ready: tuple[Reach, ...] = ()
+    waits: tuple[Reach, ...] = ()
+    if only is not None:
+        ready, waits = await _theirs(deps, asking)
+        if ready or waits:
+            only |= {r.connection.id for r in (*ready, *waits)}
+            note = ROOM_LIST_THEIRS
     entries = await views.listing(
         deps.upstream.sessions, actor, now=deps.upstream.clock(), only=only
     )
+    held = {r.connection.id for r in waits}
+    theirs = held | {r.connection.id for r in ready}
     lines = [
         ConnectionLine(
             name=e.connection.name,
@@ -462,7 +489,8 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
             sign_in=words.SIGN_IN[e.connection.sign_in],
             added_by_you=e.mine,
             shared_by=e.shared_by or None,
-            waits_for_your_yes=e.needs_yes,
+            waits_for_your_yes=e.needs_yes or e.connection.id in held,
+            not_everyone_here=e.connection.id in theirs,
         )
         for e in entries
     ]

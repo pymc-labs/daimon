@@ -191,6 +191,28 @@ async def test_no_card_names_what_the_agent_cannot_use(asking: World) -> None:
     assert guess == Refused(agent_use.PRIVATE_ONLY)
 
 
+async def test_a_card_is_for_the_handle_a_list_showed_and_not_for_a_namesake(
+    asking: World,
+) -> None:
+    """Claim 6: another connection that everyone here has is also called Tracker; the card for the
+    one only this person has still names its own server and its own access."""
+    async with asking.sessions.begin() as session:
+        twin = await store.create_connection(
+            session, tenant_id=asking.tenant.id, key="tracker-2", name="Tracker", sign_in="none",
+            url="https://tracker-2.example.com/mcp", signed_server=None, added_by=None,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=asking.tenant.id, connection_id=twin.id, requested_by=None,
+            audience="everyone", person_id=None,
+        )  # fmt: skip
+    asking.ids["tracker-2"] = twin.id
+    card = await _card(asking, _call(FIRST, connection="tracker"), room=True)
+    assert isinstance(card, ConnectionCard) and "Server: tracker.example.com" in card.note, card
+    await asking.allow()
+    card = await _card(asking, _change(), room=True)
+    assert isinstance(card, ConnectionCard) and card.note == "Uses the shared key.", card
+
+
 async def test_a_card_is_refused_before_the_yes_after_it_and_when_blocked(asking: World) -> None:
     first = _call(FIRST, connection="Tracker")
     waits = f"{agent_use.WAITING.format(names='tracker')} {agent_use.ASK_THEM}"
