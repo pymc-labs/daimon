@@ -138,6 +138,7 @@ async def test_a_pick_off_the_agents_provider_needs_the_owner_once_the_agent_tur
     await feature("on")
     change = await _keep(pick)
     assert change.model_id == "gpt-6-luna", "the pick applies"
+    assert f"{agent.name}'s replies here run on GPT-6 Luna" in change.note
     assert "Earlier messages carry over." in change.note, change.note
 
 
