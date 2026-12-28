@@ -13,6 +13,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core._models import ThreadModelSetting
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import OPUS_FAST, ModelSelection
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_models import (
@@ -212,6 +213,32 @@ def test_every_offered_model_is_one_this_deployment_prices() -> None:
     from daimon.core.constants import ALLOWED_MODEL_IDS
 
     assert set(THREAD_MODEL_CHOICES.values()) <= set(ALLOWED_MODEL_IDS)
+
+
+async def test_another_agent_gets_no_notice_for_a_model_it_cannot_run(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    owner = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT.id)
+    await set_thread_model(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="T1",
+        model="gpt-6-luna",
+        provider="openai",
+        agent_id=owner,
+    )
+    other = ma_agent(id="ag_2", name="agent-b", model="claude-sonnet-5-5")
+    result = await apply_thread_model(
+        db_session,
+        agent=other,
+        tenant_id=tenant.id,
+        platform="discord",
+        conversation_id="T1",
+        anthropic_backend=True,
+    )
+    assert not result.fell_back
 
 
 @pytest.mark.parametrize(

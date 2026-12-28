@@ -434,6 +434,7 @@ class ModelCog(commands.Cog):
         )
         if legacy:
             provider = agent_model = None
+            pick = None
             if effort is not None and channel_backend.backend_selection_enabled(
                 runtime.settings.turn
             ):
@@ -452,6 +453,7 @@ class ModelCog(commands.Cog):
                 effort=effort,
                 agent_provider=provider,
                 agent_model=agent_model,
+                agent_id=pick.agent.agent_id if effort is not None and pick is not None else None,
             )
             return change.note
         assert choice is not None

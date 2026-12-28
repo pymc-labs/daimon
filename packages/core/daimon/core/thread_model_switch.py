@@ -286,6 +286,7 @@ async def _keep(
             thread_id=thread_id,
             model=shown.model.id,
             provider=shown.model.provider,
+            agent_id=pick.agent.agent_id,
         )
         if run is not None:
             await put_thread_consent(

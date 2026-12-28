@@ -44,7 +44,6 @@ import anthropic as anthropic_pkg
 import structlog
 from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import BetaManagedAgentsSession
-from daimon.core.authz import build_agent_ref
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import fit_attached
 from daimon.core.config import get_repo_memory_settings
@@ -93,7 +92,7 @@ from daimon.core.session_preparation_stages import (
     retry_after,
     turn_is_active,
 )
-from daimon.core.session_seal import inherited_seal_ids, session_facts
+from daimon.core.session_seal import inherited_seal_ids
 from daimon.core.session_snapshot import (
     SessionSnapshot,
     fingerprint_identity,
@@ -109,7 +108,7 @@ from daimon.core.session_update_ops import (
 )
 from daimon.core.skill_loading import session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
-from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
 from daimon.core.stores.github_issued_tokens import (
     session_installations_needing_rotation,
@@ -120,7 +119,6 @@ from daimon.core.stores.session_preparations import (
     fail_preparation,
     upsert_preparation,
 )
-from daimon.core.stores.thread_agent_bindings import get_binding_by_id
 from daimon.core.stores.thread_session_lineage import (
     clear_fresh_start,
     mark_retired,
@@ -133,7 +131,6 @@ from daimon.core.stores.thread_sessions import (
     set_budget_channel_stamp,
     update_mutable_fingerprint,
 )
-from daimon.core.thread_handoff import destination_may_read
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
@@ -324,77 +321,6 @@ class _Replaced:
 
     fresh: FreshSession
     continuity: ContinuityOutcome
-
-
-async def _handoff_authorizes(deps: TurnDeps, admission: Admission) -> bool:
-    """Did someone hand this thread's task to the agent now answering?
-
-    Without a handoff binding a responder change is `SessionAgentMismatch`: one
-    agent's workspace is not another's to take over. With one, the switch was
-    asked for, and replacing the session is the point.
-    """
-    binding_id = admission.config.thread_binding_id
-    if binding_id is None:
-        return False
-    async with deps.sessionmaker() as session:
-        binding = await get_binding_by_id(session, id=binding_id)
-    return (
-        binding is not None
-        and binding.kind in ("handoff", "owner")
-        and binding.responder_ma_agent_id == admission.agent.id
-    )
-
-
-async def _destination_may_carry(
-    deps: TurnDeps, admission: Admission, row: ThreadSessionRow
-) -> bool:
-    """Whether the agent taking this thread over may be given the old session's work.
-
-    Decided like a transcript read (`thread_handoff.destination_may_read`), on
-    the policy as it is now and the seal the old session recorded. A session
-    that can't be read is never carried.
-    """
-    try:
-        previous = await retrieve_session_record(
-            deps.anthropic,
-            row.ma_session_id,
-            scope=session_scope(
-                tenant_id=row.tenant_id,
-                account_id=row.account_id,
-                call_site="session_preparation:retrieve",
-            ),
-        )
-    except anthropic_pkg.APIError as error:
-        log.warning(
-            "session_preparation.handoff_source_unreadable",
-            session_id=row.ma_session_id,
-            error=type(error).__name__,
-            causes=backend_refusal_causes(error),
-        )
-        return False
-    async with deps.sessionmaker() as session:
-        policy = await load_access_policy(session, tenant_id=row.tenant_id)
-    agent = (
-        admission.grant.agent
-        if admission.grant is not None
-        else build_agent_ref(
-            admission.agent.name, admission.agent.metadata, admission.config.agent_name
-        )
-    )
-    allowed = destination_may_read(
-        policy,
-        agent=agent,
-        channel_id=admission.origin_channel_id,
-        thread_id=admission.origin_thread_id,
-        previous=session_facts(previous.metadata, owned=True),
-    )
-    if not allowed:
-        log.info(
-            "session_preparation.handoff_carries_nothing",
-            session_id=row.ma_session_id,
-            reason="outside_source_seal",
-        )
-    return allowed
 
 
 async def _persist_refresh(
@@ -1012,7 +938,7 @@ async def _prepare_session_for_turn_locked(
 
         await _heal_lineage(deps, db, row=row)
 
-        handed_over = False
+        changed_agent = False
         source_exists = True
         recorded: SessionSnapshot | None = None
         try:
@@ -1023,9 +949,7 @@ async def _prepare_session_for_turn_locked(
                 responder_ma_agent_id=admission.agent.id,
             )
         except SessionAgentMismatch:
-            if not await _handoff_authorizes(deps, admission):
-                raise
-            handed_over = True
+            changed_agent = True
             recorded = row.effective_config
         else:
             source_exists = identity.session_exists
@@ -1072,7 +996,7 @@ async def _prepare_session_for_turn_locked(
         # New rows carry authoritative seals; legacy rows are read only on a
         # handoff, while ordinary legacy reuse keeps its existing MA call budget.
         inherited = frozenset(row.seal_ids or ())
-        if handed_over and row.seal_ids is None:
+        if changed_agent and row.seal_ids is None:
             inherited = await inherited_seal_ids(
                 deps.anthropic,
                 predecessor_session_id=row.ma_session_id,
@@ -1089,7 +1013,7 @@ async def _prepare_session_for_turn_locked(
         if (
             admission.relay_scoped
             and not fresh_start
-            and not handed_over
+            and not changed_agent
             and recorded is not None
             and relay_memory_is_on(SessionIdentity.frozen(recorded.identity_features))
         ):
@@ -1097,7 +1021,7 @@ async def _prepare_session_for_turn_locked(
             fresh_start = True
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
-        keeps = not fresh_start and not handed_over
+        keeps = not fresh_start and not changed_agent
         values = (
             SessionIdentity.frozen(recorded.identity_features)
             if recorded is not None and keeps
@@ -1153,7 +1077,10 @@ async def _prepare_session_for_turn_locked(
         ).value
         found = (
             await find_carry_over(observed_space)
-            if fresh_start and not admission.relay_scoped and find_carry_over is not None
+            if fresh_start
+            and not changed_agent
+            and not admission.relay_scoped
+            and find_carry_over is not None
             else None
         )
         if found is not None and observed_space is None and found[1] is not None:
@@ -1162,7 +1089,7 @@ async def _prepare_session_for_turn_locked(
         desired = desired.model_copy(update={"space_binding": space_binding})
         if fresh_start:
             decision = ReplaceSession(reasons=())
-        elif handed_over:
+        elif changed_agent:
             decision = ReplaceSession(reasons=("agent_identity",))
         elif row.budget_channel_id not in ("", admission.budget_channel_id):
             # The sweep attributes missed events from the immutable MA session
@@ -1256,13 +1183,10 @@ async def _prepare_session_for_turn_locked(
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
         # it never runs again once the place has moved on.
-        # A handoff to another agent moves to that agent's store by design and
-        # keeps its own carry rule (`_destination_may_carry`), but only while it
-        # stays on one side of the isolation boundary: entering or leaving a
-        # held place, or moving to another one, carries nothing even then.
+        # A different agent starts without the predecessor's workspace.
         leaving_memory = isinstance(decision, ReplaceSession) and (
             _crosses_memory_isolation(recorded, desired)
-            if handed_over
+            if changed_agent
             else _leaves_memory_store(recorded, desired)
         )
         if (
@@ -1311,21 +1235,13 @@ async def _prepare_session_for_turn_locked(
             )
 
         if isinstance(decision, ReplaceSession):
-            # A handoff carries the old work only to an agent that could read
-            # it itself from here; otherwise the new agent starts with nothing.
-            # A relay turn's work never moves to another session or agent, and a
-            # relay agent takes none in: the old session ran held with `:relay`
-            # in its hold key (`mcp_hold.hold_key`).
-            relay_source = recorded is not None and (recorded.mcp_hold or "").endswith(":relay")
-            carry = not (
-                recorded is not None
-                and space_binding_changed(recorded.space_binding, desired.space_binding)
-            ) and (
-                not handed_over
-                or (
-                    not admission.relay_scoped
-                    and not relay_source
-                    and await _destination_may_carry(deps, admission, row)
+            # A different agent starts without the predecessor's work. A move
+            # between Spaces also carries nothing from the earlier place.
+            carry = (
+                not changed_agent
+                and not (
+                    recorded is not None
+                    and space_binding_changed(recorded.space_binding, desired.space_binding)
                 )
             )
             await lock_session_mutation(db, row.ma_session_id)

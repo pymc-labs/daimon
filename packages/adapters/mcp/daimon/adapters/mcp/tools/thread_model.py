@@ -200,6 +200,9 @@ async def _choose_claude(
             effort=effort,
             agent_provider=provider,
             agent_model=agent_model,
+            agent_id=derive_agent_uuid(
+                tenant_id=auth.tenant_id, ma_agent_id=origin.responder_ma_agent_id
+            ),
         )
     except ThreadModelRefused as exc:
         raise ToolError(str(exc)) from exc

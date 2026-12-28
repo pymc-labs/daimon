@@ -2659,7 +2659,7 @@ async def test_retired_github_key_session_starts_fresh_without_its_env_mount(
     assert old is not None and old.status == "retired"
 
 
-async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace_alone(
+async def test_a_responder_change_without_a_handoff_binding_starts_a_fresh_workspace(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -2674,17 +2674,18 @@ async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace
     other = _agent(agent_id="ag_other")
     _register(transport.state, other)
 
-    with pytest.raises(SessionAgentMismatch):
-        await _prepare(
-            deps, _admission(account=account, agent=other), tenant=tenant, account=account
-        )
-
-    row = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert row is not None and row.ma_session_id == first.ma_session_id, (
-        "one agent's workspace is not another's to take over"
+    second = await _prepare(
+        deps, _admission(account=account, agent=other), tenant=tenant, account=account
     )
+
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id
+    assert second.continuity.state == "replaced"
+    assert second.continuity.transfer_kind is None
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None and row.ma_session_id == second.ma_session_id
     assert row.status == "live"
-    assert transport.creates == 1
+    assert transport.creates == 2
 
 
 @pytest.mark.parametrize("space_change", [False, True])
@@ -3578,18 +3579,16 @@ async def _admit_next(admission_deps: TurnDeps, tenant: TenantRow) -> Admission:
 
 
 @pytest.mark.parametrize(
-    ("old_seal", "carried"),
-    [("vault", True), ("vault-elsewhere", False)],
+    "old_seal",
+    ["vault", "vault-elsewhere"],
     ids=["inside-the-seal", "outside-the-seal"],
 )
 async def test_a_handoff_carries_the_old_work_only_to_an_agent_inside_its_seal(
     old_seal: str,
-    carried: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The old session ran under `old_seal`; the new agent runs in thread-1 under vault.
-    Its transcript reaches the new agent only when the new agent could read it there."""
+    """A new agent gets no predecessor transcript, even inside the same seal."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -3626,13 +3625,9 @@ async def test_a_handoff_carries_the_old_work_only_to_an_agent_inside_its_seal(
 
     assert isinstance(handed, PreparedTurn)
     assert handed.continuity.state == "replaced"
-    if carried:
-        assert calls == [first.ma_session_id]
-        assert handed.continuity.transfer_kind == "transcript"
-    else:
-        assert calls == [], "nothing from outside the new agent's seal is built or carried"
-        assert handed.continuity.transfer_kind is None
-        assert handed.continuity.user_prefix == ""
+    assert calls == [], "the old agent's transcript is never carried"
+    assert handed.continuity.transfer_kind is None
+    assert handed.continuity.user_prefix == ""
 
 
 async def _handoff_policy(factory, tenant_id, value):
@@ -5368,25 +5363,23 @@ _OTHER_HELD = TurnHold(platform="slack", channel_id="C-SYN-2", client=False)
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "carried"),
+    ("before", "after"),
     [
-        (None, _HELD, False),
-        (_HELD, None, False),
-        (_HELD, _OTHER_HELD, False),
-        (_HELD, _HELD, True),
-        (None, None, True),
+        (None, _HELD),
+        (_HELD, None),
+        (_HELD, _OTHER_HELD),
+        (_HELD, _HELD),
+        (None, None),
     ],
     ids=["entering", "leaving", "other-held-channel", "same-held-channel", "unheld"],
 )
 async def test_a_handoff_carries_nothing_across_the_isolation_boundary(
     before: TurnHold | None,
     after: TurnHold | None,
-    carried: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A permitted handoff still carries the old work to a new agent on the same
-    side of memory isolation, and nothing into, out of or between held places."""
+    """Changing agents never carries old work across any memory boundary."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -5419,7 +5412,7 @@ async def test_a_handoff_carries_nothing_across_the_isolation_boundary(
 
     assert isinstance(handed, PreparedTurn)
     assert handed.continuity.state == "replaced"
-    assert calls == ([first.ma_session_id] if carried else [])
+    assert calls == []
 
 
 async def test_a_held_place_whose_store_never_provisioned_still_has_its_scope(
@@ -5640,11 +5633,8 @@ async def test_a_handoff_carries_nothing_out_of_or_into_a_relay_agents_turn(
     handed = await _prepare(deps, new, tenant=tenant, account=account, transfer=_transfer)
 
     assert isinstance(handed, PreparedTurn) and handed.continuity.state == "replaced"
-    if direction == "neither":
-        assert calls == [first.ma_session_id]
-    else:
-        assert calls == []
-        assert handed.continuity.transfer_kind is None and handed.continuity.user_prefix == ""
+    assert calls == []
+    assert handed.continuity.transfer_kind is None and handed.continuity.user_prefix == ""
 
 
 @pytest.mark.parametrize("change", ["servers", "hold"])

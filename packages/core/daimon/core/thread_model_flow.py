@@ -176,6 +176,7 @@ async def pick_thread_model(
             platform=platform,
             thread_id=conversation_id,
             choice=choice,
+            agent_id=pick.agent.agent_id if pick is not None else None,
         )
         return change.note
     if pick is None:

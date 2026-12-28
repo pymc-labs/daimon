@@ -3305,6 +3305,8 @@ class ThreadModelSetting(Base):
     updated_at: Mapped[TsNow]
     # The model's provider; null is a Claude model chosen before providers could be (0197).
     provider: Mapped[str | None]
+    # The agent for whom the explicit choice was made; old rows have no owner.
+    agent_id: Mapped[uuid.UUID | None]
     # The chosen effort; null keeps the agent's own (0209).
     effort: Mapped[str | None]
 

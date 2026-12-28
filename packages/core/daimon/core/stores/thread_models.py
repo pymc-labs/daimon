@@ -15,7 +15,7 @@ from daimon.core.stores.domain import AgentBackendRevision
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from pydantic import TypeAdapter
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +92,19 @@ async def get_thread_effort(
     )
 
 
+async def get_thread_model_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> uuid.UUID | None:
+    """The agent for whom the explicit choice was made; old rows have none."""
+    return await session.scalar(
+        select(ThreadModelSetting.agent_id).where(
+            ThreadModelSetting.tenant_id == tenant_id,
+            ThreadModelSetting.platform == platform,
+            ThreadModelSetting.thread_id == thread_id,
+        )
+    )
+
+
 async def set_thread_model(
     session: AsyncSession,
     *,
@@ -100,6 +113,7 @@ async def set_thread_model(
     thread_id: str,
     model: str | None = None,
     provider: Provider | None = None,
+    agent_id: uuid.UUID | None = None,
     effort: str | None = None,
     reset_effort: bool = False,
 ) -> None:
@@ -113,6 +127,8 @@ async def set_thread_model(
     changes: dict[str, object] = {"updated_at": func.now()}
     if model is not None:
         changes |= {"model": model, "provider": stored}
+    if agent_id is not None:
+        changes["agent_id"] = agent_id
     if reset_effort or effort is not None:
         changes["effort"] = chosen_effort
     stmt = (
@@ -123,6 +139,7 @@ async def set_thread_model(
             thread_id=thread_id,
             model=model,
             provider=stored if model is not None else None,
+            agent_id=agent_id,
             effort=chosen_effort,
             updated_at=func.now(),
         )
@@ -228,3 +245,8 @@ async def clear_thread_model(
 async def delete_consents_for_agent(session: AsyncSession, *, agent_id: uuid.UUID) -> None:
     """A deleted agent's thread consents: no agents table cascades them."""
     await session.execute(delete(ThreadModelConsent).where(ThreadModelConsent.agent_id == agent_id))
+    await session.execute(
+        update(ThreadModelSetting)
+        .where(ThreadModelSetting.agent_id == agent_id)
+        .values(agent_id=None)
+    )
