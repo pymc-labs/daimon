@@ -3436,19 +3436,25 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
                 world.now += timedelta(seconds=1)
                 await clock.advance(1)
 
-            async def lease_renewed() -> bool:
-                async with world.sm() as db:
-                    raw = await db.get(GithubAsk, ask_id)
-                    assert raw is not None and original_lease is not None
-                    return (
-                        raw.lease_expires_at is not None and raw.lease_expires_at > original_lease
-                    )
+                async def lease_renewed() -> None:
+                    while True:
+                        async with world.sm() as db:
+                            raw = await db.get(GithubAsk, ask_id)
+                            assert raw is not None and original_lease is not None
+                            if (
+                                raw.lease_expires_at is not None
+                                and raw.lease_expires_at > original_lease
+                            ):
+                                return
+                        await asyncio.sleep(
+                            0
+                        )  # sleep-ok: yield for the heartbeat under stopped_clock
 
-            try:
-                assert await eventually(lease_renewed, seconds=0.5)
-            finally:
-                release.set()
-                await runner.wait()
+                try:
+                    await clock.finish(lease_renewed())
+                finally:
+                    release.set()
+                    await clock.finish(runner.wait())
         else:
             await world.drain(runner)
     finally:
