@@ -26,7 +26,7 @@ _MESSAGE = (
     "Use daimon.testing.hang_limit (the shared 60-second hang limit), "
     "an event, stopped_clock for event-loop time, or eventually instead. "
     "stopped_clock does not stop time.sleep. "
-    "A wait reached through a helper or fixture needs an opt-out. "
+    "A wait that runs under stopped_clock through a helper or fixture needs an opt-out. "
     "For a necessary exception, add `# sleep-ok: <reason>` in the call."
 )
 _SLEEPS = {"time.sleep", "asyncio.sleep", "anyio.sleep"}
@@ -275,6 +275,8 @@ def priority(previous: Call, item: Call) -> int | None:
     if previous.kind != item.kind:
         return None
     same_place = previous.path == item.path and previous.scope == item.scope
+    if previous.opted_out:
+        return 0 if item.opted_out and same_place and previous.exact == item.exact else None
     if same_place and previous.exact == item.exact:
         return 0
     if item.opted_out:
@@ -307,11 +309,14 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
     )
     owner = [-1] * len(old)
     matched_old = [-1] * len(new)
+    locked_old = [False] * len(old)
 
     def augment(start: int, stage: int) -> bool:
         for rank, old_index in edges[start]:
             if rank > stage:
                 break
+            if locked_old[old_index]:
+                continue
             if owner[old_index] < 0:
                 owner[old_index] = start
                 matched_old[start] = old_index
@@ -326,6 +331,8 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
             for rank, old_index in edges[new_index]:
                 if rank > stage:
                     break
+                if locked_old[old_index]:
+                    continue
                 if seen_old[old_index]:
                     continue
                 seen_old[old_index] = True
@@ -346,6 +353,8 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
         for index in order:
             if matched_old[index] < 0:
                 augment(index, stage)
+        if stage == 0:
+            locked_old = [new_index >= 0 for new_index in owner]
     return [index for index in range(len(new)) if matched_old[index] < 0]
 
 
@@ -362,7 +371,7 @@ def added(root: Path, base: str, head: str) -> list[Call]:
         item
         for path in paths
         for item in scan(path, read(root, base, path))
-        if not item.opted_out and touched_line(item, removed.get(path, [])) is not None
+        if touched_line(item, removed.get(path, [])) is not None
     ]
     new = [
         replace(item, line=touch[0], gap_only=touch[1])

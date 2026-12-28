@@ -211,6 +211,63 @@ def test_opted_out_duplicate_cannot_relay_credit_to_new_wait(repo: Path) -> None
     assert f"{TEST}:4:" in result.stdout
 
 
+def test_existing_opted_out_wait_keeps_its_own_credit_when_reindented(repo: Path) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    old = HEADER + "    time.sleep(1)  # sleep-ok: deliberate\n    time.sleep(1)\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = HEADER + "    if True:\n        time.sleep(1)  # sleep-ok: deliberate\n"
+    commit(repo, {TEST: new, other: HEADER + "    time.sleep(1)\n"})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_existing_opted_out_wait_does_not_take_plain_edit_credit(repo: Path) -> None:
+    old = (
+        HEADER
+        + "    await asyncio.wait_for(a(), 5)  # sleep-ok: deliberate\n"
+        + "    await asyncio.wait_for(a(), 5)\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        HEADER
+        + "    if True:\n        await asyncio.wait_for(a(), 5)  # sleep-ok: deliberate\n"
+        + "    if True:\n        await asyncio.wait_for(b(), 5)\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("reindent", [False, True])
+def test_rank_zero_pair_stays_with_multiline_wait(repo: Path, reindent: bool) -> None:
+    old_wait = (
+        "    await asyncio.wait_for(\n        a(),\n        # old comment\n        5,\n    )\n"
+    )
+    old = (
+        "import asyncio\nasync def test_a():\n"
+        + old_wait
+        + "async def test_b():\n    await asyncio.wait_for(a(), 5)\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    kept = old_wait.replace("        # old comment\n", "")
+    if reindent:
+        kept = "    if True:\n" + "".join("    " + line for line in kept.splitlines(keepends=True))
+    new = (
+        "import asyncio\nasync def test_a():\n"
+        + kept
+        + "    await asyncio.wait_for(brand_new(), 5)\n"
+        + "async def test_b():\n    pass\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:{8 if reindent else 7}:" in result.stdout
+
+
 @pytest.mark.parametrize("inside", ["        # old comment\n", "\n"])
 def test_deleted_line_inside_wait_names_duplicate_added_above(repo: Path, inside: str) -> None:
     wait = "    await asyncio.wait_for(\n        work(),\n        5,\n    )\n"
@@ -671,11 +728,44 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
         old = [call(index) for index in range(rng.randrange(6))]
         new = [call(index) for index in range(rng.randrange(6))]
 
+        # Rank-zero pairs are final, so maximize only on the calls left after them.
+        locked_old: set[int] = set()
+        locked_new: set[int] = set()
+        for new_index in sorted(
+            range(len(new)), key=lambda index: (new[index].path, new[index].line, index)
+        ):
+            item = new[new_index]
+            match = next(
+                (
+                    old_index
+                    for old_index, previous in enumerate(old)
+                    if old_index not in locked_old
+                    and previous.path == item.path
+                    and previous.scope == item.scope
+                    and previous.kind == item.kind
+                    and previous.exact == item.exact
+                ),
+                None,
+            )
+            if match is not None:
+                locked_old.add(match)
+                locked_new.add(new_index)
+        remaining_old = [item for index, item in enumerate(old) if index not in locked_old]
+        remaining_new = [item for index, item in enumerate(new) if index not in locked_new]
         missing = unpaid(old, new)
         assert len(missing) == len(set(missing))
-        kept = [item for index, item in enumerate(new) if index not in missing]
-        assert all_payable(old, kept), (old, new, missing)
-        assert len(missing) == len(new) - brute_force(old, new), (old, new, missing)
+        assert not locked_new.intersection(missing)
+        kept = [
+            item
+            for index, item in enumerate(new)
+            if index not in locked_new and index not in missing
+        ]
+        assert all_payable(remaining_old, kept), (old, new, missing)
+        assert len(missing) == len(remaining_new) - brute_force(remaining_old, remaining_new), (
+            old,
+            new,
+            missing,
+        )
 
 
 def test_thousand_identical_waits_match_without_recursion() -> None:
@@ -856,7 +946,10 @@ def test_clock_indirection_is_reported(repo: Path, body: str) -> None:
     result = check(repo, base, blocking=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "1 finding(s)" in result.stdout
-    assert "helper or fixture" in result.stdout
+    assert (
+        "A wait that runs under stopped_clock through a helper or fixture needs an opt-out"
+        in result.stdout
+    )
     assert "# sleep-ok: <reason>" in result.stdout
 
 
@@ -934,7 +1027,10 @@ def test_github_warning_and_advisory_exit(repo: Path) -> None:
     result = check(repo, base, github=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"::warning file={TEST},line=5," in result.stdout
-    assert "A wait reached through a helper or fixture needs an opt-out" in result.stdout
+    assert (
+        "A wait that runs under stopped_clock through a helper or fixture needs an opt-out"
+        in result.stdout
+    )
     assert "# sleep-ok: <reason>" in result.stdout
     blocking = check(repo, base, blocking=True, github=True)
     assert blocking.returncode == 1, blocking.stdout + blocking.stderr
