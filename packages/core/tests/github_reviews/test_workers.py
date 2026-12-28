@@ -16,6 +16,7 @@ from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.github_reviews import workers
 from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.workers import PACKAGE_SITES, NeonWorker, NotStarted, Order
+from daimon.core.pricing import provider_price_on
 from daimon.core.stores.github_asks import Step
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
@@ -344,6 +345,35 @@ async def test_each_plain_call_has_its_own_cost_identity(committing_sessionmaker
     first = await worker.run(given)
     second = await worker.run(given)
     assert first.cost.native_id != second.cost.native_id
+
+
+async def test_plain_prompt_over_its_limit_is_not_dispatched(
+    committing_sessionmaker: Sessions,
+) -> None:
+    plain = FakeCompletions([])
+    given = replace(
+        await order(committing_sessionmaker, files=None, max_usd="0.10"),
+        prompt="x" * 100_000,
+    )
+    answer = await NeonWorker(FakeTransport(), plain).run(given)
+    assert answer.outcome == "over_budget" and answer.cost.cost_usd == 0
+    assert plain.calls == []
+
+
+async def test_plain_output_cap_uses_only_the_budget_left_after_input(
+    committing_sessionmaker: Sessions,
+) -> None:
+    plain = FakeCompletions(
+        [CompletionResult(text="okay", usage=CompletionUsage(input_tokens=10, output_tokens=1))]
+    )
+    given = await order(committing_sessionmaker, files=None, max_usd="0.10")
+    answer = await NeonWorker(FakeTransport(), plain).run(given)
+    price = provider_price_on(workers.MODEL, datetime.now(UTC).date())
+    assert price is not None and given.prompt is not None
+    input_cost = Decimal(len(given.prompt.encode("utf-8"))) * price.input / 1_000_000
+    expected = int((given.max_usd - input_cost) * 1_000_000 / price.output)
+    assert plain.calls[0][4] == expected
+    assert answer.outcome == "done"
 
 
 @pytest.mark.parametrize("reason", ["stop", "deadline"])

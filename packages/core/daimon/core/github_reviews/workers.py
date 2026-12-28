@@ -227,7 +227,19 @@ class NeonWorker:
             raise NotStarted("the deployment has no Gemini key")
         price = provider_price_on(MODEL, datetime.now(UTC).date())
         assert price is not None, "the model has a price"
-        max_tokens = max(1, min(65_536, int(order.max_usd * 1_000_000 / price.output)))
+        assert order.prompt is not None
+        # A UTF-8 byte is a conservative input-token allowance before the call.
+        input_cost = Decimal(len(order.prompt.encode("utf-8"))) * price.input / 1_000_000
+        output_room = order.max_usd - input_cost
+        if output_room < price.output / 1_000_000:
+            return Answer(
+                "over_budget",
+                "",
+                RunCost(
+                    step=order.step, provider="", model="", native_id="", outcome="over_budget"
+                ),
+            )
+        max_tokens = min(65_536, int(output_room * 1_000_000 / price.output))
         scope = Scope(
             tenant_id=str(order.tenant_id),
             account_id="github-reviews",
@@ -237,7 +249,6 @@ class NeonWorker:
         )
         call_id = f"plain:{uuid.uuid4()}"
         await order.creating()
-        assert order.prompt is not None
         call = asyncio.create_task(completions.complete(scope, MODEL, "", order.prompt, max_tokens))
         stopped = asyncio.create_task(order.stop.wait())
         result: CompletionResult | None = None
