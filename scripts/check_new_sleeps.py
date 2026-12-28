@@ -128,13 +128,10 @@ def scan(path: str, source: str) -> list[Call]:
             self.visit(node.args)
             if node.returns:
                 self.visit(node.returns)
-            before = self.clock_stopped
-            self.clock_stopped = False
             self.scope.append(node.name)
             for statement in node.body:
                 self.visit(statement)
             self.scope.pop()
-            self.clock_stopped = before
 
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
             self.visit_FunctionDef(node)
@@ -153,16 +150,10 @@ def scan(path: str, source: str) -> list[Call]:
 
         def visit_Lambda(self, node: ast.Lambda) -> None:
             self.visit(node.args)
-            before = self.clock_stopped
-            self.clock_stopped = False
             self.visit(node.body)
-            self.clock_stopped = before
 
         def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-            before = self.clock_stopped
-            self.clock_stopped = False
             self.generic_visit(node)
-            self.clock_stopped = before
 
         def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
             for item in node.items:
@@ -265,18 +256,38 @@ def added_line(item: Call, ranges: list[range]) -> int | None:
     return None
 
 
-def unpaid(old: list[Call], new: list[Call]) -> list[int]:
-    """Find changed calls left after maximizing old-call matches, preserving untouched calls."""
+def priority(previous: Call, item: Call) -> int | None:
+    if previous.kind != item.kind:
+        return None
+    same_place = previous.path == item.path and previous.scope == item.scope
+    if same_place and previous.exact == item.exact:
+        return 0
+    if same_place and previous.timing == item.timing:
+        return 1
+    return 2 if previous.exact == item.exact else None
 
-    def priority(previous: Call, item: Call) -> int | None:
-        if previous.kind != item.kind:
-            return None
-        same_place = previous.path == item.path and previous.scope == item.scope
-        if same_place and previous.exact == item.exact:
-            return 0
-        if same_place and previous.timing == item.timing:
-            return 1
-        return 2 if previous.exact == item.exact else None
+
+def pin_untouched(old: list[Call], new: list[Call]) -> list[int]:
+    """Pair untouched calls once; return the old indexes available to changed calls."""
+    free = [True] * len(old)
+    order = sorted(range(len(new)), key=lambda index: (new[index].path, new[index].line, index))
+    for index in order:
+        if new[index].changed_line is not None:
+            continue
+        choices = sorted(
+            (rank, old_index)
+            for old_index, previous in enumerate(old)
+            if free[old_index] and (rank := priority(previous, new[index])) is not None
+        )
+        if choices:
+            free[choices[0][1]] = False
+    return [index for index, available in enumerate(free) if available]
+
+
+def unpaid(old: list[Call], new: list[Call]) -> list[int]:
+    """Maximize old-call matches for changed calls after pinning untouched calls."""
+    available = pin_untouched(old, new)
+    old = [old[index] for index in available]
 
     edges: list[list[tuple[int, int]]] = []
     for item in new:
@@ -324,11 +335,10 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
                     queue.append(previous)
         return False
 
-    for changed in (False, True):
-        for stage in (0, 1, 2):
-            for index in order:
-                if (new[index].changed_line is not None) == changed and matched_old[index] < 0:
-                    augment(index, stage)
+    for stage in (0, 1, 2):
+        for index in order:
+            if new[index].changed_line is not None and matched_old[index] < 0:
+                augment(index, stage)
     return [
         index
         for index, item in enumerate(new)

@@ -320,7 +320,7 @@ def test_moved_exact_call_can_release_local_timing_credit(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_identical_moved_call_can_release_local_timing_credit(repo: Path) -> None:
+def test_identical_moved_call_does_not_release_local_timing_credit(repo: Path) -> None:
     old = (
         "import asyncio\nasync def test_f():\n    await asyncio.wait_for(work(a=1), 5)\n"
         "async def test_h():\n    await asyncio.wait_for(work(a=1), 5)\n"
@@ -334,7 +334,20 @@ def test_identical_moved_call_can_release_local_timing_credit(repo: Path) -> Non
     )
     commit(repo, {TEST: new})
     result = check(repo, base, blocking=True)
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:4:" in result.stdout
+
+
+def test_deleted_wait_cannot_pay_new_wait_through_untouched_calls(repo: Path) -> None:
+    other = "packages/core/tests/test_other.py"
+    existing = "    await asyncio.wait_for(entered.wait(), timeout=5)\n"
+    body = "import asyncio\nasync def test_f():\n" + existing * 2
+    commit(repo, {TEST: body, other: "import asyncio\nasync def test_g():\n" + existing})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: body + "    await asyncio.wait_for(task, 5)\n", other: None})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{TEST}:5:" in result.stdout
 
 
 def test_duplicate_is_named_before_a_same_function_edit(repo: Path) -> None:
@@ -358,7 +371,7 @@ def test_duplicate_is_named_before_a_same_function_edit(repo: Path) -> None:
 
 def test_unpaid_maximizes_matches_against_brute_force() -> None:
     sys.path.insert(0, str(SCRIPT.parent))
-    from check_new_sleeps import Call, unpaid
+    from check_new_sleeps import Call, pin_untouched, unpaid
 
     def edge(left: Call, right: Call) -> bool:
         return left.kind == right.kind and (
@@ -370,20 +383,15 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
             )
         )
 
-    def brute_force(old: list[Call], new: list[Call]) -> tuple[int, int]:
+    def brute_force(old: list[Call], new: list[Call]) -> int:
         @cache
-        def optimum(index: int, used: int) -> tuple[int, int]:
+        def optimum(index: int, used: int) -> int:
             if index == len(new):
-                return 0, 0
+                return 0
             answer = optimum(index + 1, used)
             for old_index, previous in enumerate(old):
                 if not used & (1 << old_index) and edge(previous, new[index]):
-                    rest = optimum(index + 1, used | (1 << old_index))
-                    candidate = (
-                        rest[0] + (new[index].changed_line is None),
-                        rest[1] + (new[index].changed_line is not None),
-                    )
-                    answer = max(answer, candidate)
+                    answer = max(answer, 1 + optimum(index + 1, used | (1 << old_index)))
             return answer
 
         return optimum(0, 0)
@@ -430,10 +438,15 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
         missing = unpaid(old, new)
         assert len(missing) == len(set(missing))
         assert all(new[index].changed_line is not None for index in missing)
-        kept = [item for index, item in enumerate(new) if index not in missing]
-        assert all_payable(old, kept), (old, new, missing)
-        paid_changed = sum(item.changed_line is not None for item in new) - len(missing)
-        assert paid_changed == brute_force(old, new)[1], (old, new, missing)
+        remaining_old = [old[index] for index in pin_untouched(old, new)]
+        changed = [item for item in new if item.changed_line is not None]
+        kept = [
+            item
+            for index, item in enumerate(new)
+            if item.changed_line is not None and index not in missing
+        ]
+        assert all_payable(remaining_old, kept), (old, new, missing)
+        assert len(kept) == brute_force(remaining_old, changed), (old, new, missing)
 
 
 def test_thousand_identical_waits_match_without_recursion() -> None:
@@ -601,11 +614,6 @@ def test_stopped_clock_body_is_exempt(repo: Path) -> None:
             "async def test_clock():\n"
             "    with stopped_clock():\n        asyncio.create_task(slow())\n"
         ),
-        (
-            "async def test_clock():\n"
-            "    with stopped_clock():\n"
-            "        delays = (asyncio.sleep(5) for _ in range(1))\n"
-        ),
     ],
 )
 def test_clock_indirection_is_reported(repo: Path, body: str) -> None:
@@ -622,6 +630,27 @@ def test_clock_indirection_is_reported(repo: Path, body: str) -> None:
     assert "1 finding(s)" in result.stdout
     assert "helper or fixture" in result.stdout
     assert "# sleep-ok: <reason>" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    with stopped_clock():\n        async def slow():\n            await asyncio.sleep(5)\n",
+        "    with stopped_clock():\n        slow = lambda: asyncio.sleep(5)\n",
+        "    with stopped_clock():\n        delays = (asyncio.sleep(5) for _ in range(1))\n",
+    ],
+)
+def test_nested_wait_inside_stopped_clock_is_exempt(repo: Path, body: str) -> None:
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(
+        repo,
+        {
+            TEST: "import asyncio\nfrom daimon.testing.stopped_clock import stopped_clock\nasync def test_clock():\n"
+            + body
+        },
+    )
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("signature", ["value=time.sleep(1), /", "*, value=time.sleep(1)"])
