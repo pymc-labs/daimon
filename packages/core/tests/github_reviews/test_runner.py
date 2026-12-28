@@ -55,8 +55,8 @@ from mux.contracts.completions import CompletionResult, CompletionUsage
 from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -1017,7 +1017,33 @@ async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     ask_id = await world.ask()
     editing = asyncio.Event()
     release = asyncio.Event()
+    heartbeat_seen = asyncio.Event()
+    state_read = asyncio.Event()
     cancelled = False
+    watch_heartbeat = False
+
+    def observed_heartbeat(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if (
+            watch_heartbeat
+            and statement.lstrip().lower().startswith("update github_asks")
+            and "lease_expires_at" in statement
+            and "RETURNING" in statement
+        ):
+            heartbeat_seen.set()
+        if (
+            watch_heartbeat
+            and heartbeat_seen.is_set()
+            and statement.lstrip().lower().startswith("select")
+            and "github_asks" in statement
+        ):
+            state_read.set()
 
     async def github(request: httpx.Request) -> httpx.Response:
         nonlocal cancelled
@@ -1033,16 +1059,26 @@ async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
         world.http = http
         runner = world.runner(Model([review_text(FINDING)]))
+        runner.heartbeat_s = 0.5
+        engine = world.sm.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        event.listen(engine.sync_engine, "after_cursor_execute", observed_heartbeat)
         sweep = asyncio.create_task(world.drain(runner))
         try:
             await _hang(editing.wait(), "test_heartbeat_waits_for_done_status_edit")
             assert (await world.row(ask_id)).state == "done"
+            watch_heartbeat = True
             with stopped_clock() as clock:
-                await clock.advance(0.06)  # three heartbeat intervals after settlement
+                await clock.advance(0.6)
+                await clock.finish(heartbeat_seen.wait())
+                await clock.finish(state_read.wait())
+                await clock.advance(0)
+            assert not sweep.done(), "the heartbeat keeps the held edit running"
             assert not cancelled, "a finished ask still owns its final status edit"
         finally:
             release.set()
             await sweep
+            event.remove(engine.sync_engine, "after_cursor_execute", observed_heartbeat)
     assert "Done:" in world.github.comments[100]
 
 
@@ -2597,11 +2633,13 @@ async def test_two_sweeps_start_one_cleanup_per_ask(world: World) -> None:
     runner = world.runner(model)
     await runner.sweep()
     await _hang(entered.wait(), "test_two_sweeps_start_one_cleanup_per_ask")
+    first_task = runner._cleanup_tasks[ask_id]
     await runner.sweep()
-    assert set(runner._cleanup_tasks) == {ask_id}
+    assert runner._cleanup_tasks == {ask_id: first_task}
     assert model.cleared == [("e", None)]
     release.set()
     await runner.wait()
+    assert model.cleared == [("e", None)]
 
 
 @pytest.mark.parametrize("later_environment", ["e1", "e2"])
