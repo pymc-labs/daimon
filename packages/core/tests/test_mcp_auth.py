@@ -1120,7 +1120,7 @@ def test_every_production_routine_grant_binds_its_starting_kind() -> None:
     """Both credential minters read the fire context; every production binder must set it."""
     root = Path(__file__).resolve().parents[2]
     found: list[str] = []
-    for path in root.glob("*/daimon/**/*.py"):
+    for path in root.glob("**/daimon/**/*.py"):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
