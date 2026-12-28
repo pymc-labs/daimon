@@ -349,7 +349,7 @@ async def save_delivery(
     row.delivery_kind = "notice" if erased else kind
     row.delivery_payload = {"body": "Stopped."} if erased else without_nul(payload)
     row.delivery_result_state = "stopped" if erased else result_state
-    row.delivery_expires_at = now + timedelta(hours=24)
+    row.delivery_expires_at = row.delivery_expires_at or now + timedelta(hours=24)
     row.reserved_usd = Decimal(0)
     row.run_context = None
     row.cleanup_pending = row.environment_id is not None
@@ -591,6 +591,7 @@ async def record_run(
     run: RunCost,
     plain_result: dict[str, str] | None = None,
     markup: Decimal = Decimal(1),
+    now: datetime | None = None,
 ) -> bool:
     """Settle a run on the ask and workspace in the runner's transaction, once."""
     ask = await session.scalar(
@@ -606,6 +607,9 @@ async def record_run(
         return False
     if plain_result is not None:
         ask.plain_result = without_nul(plain_result)
+        ask.delivery_expires_at = ask.delivery_expires_at or (now or datetime.now(UTC)) + timedelta(
+            hours=24
+        )
     if ask.run_context and "create_sent" in ask.run_context:
         ask.run_context = {
             key: value for key, value in ask.run_context.items() if key != "create_sent"
@@ -811,7 +815,7 @@ async def finish(
             result_url=result_url,
             question="",
             run_context=None,
-            plain_result=GithubAsk.plain_result if delivering and state == "failed" else None,
+            plain_result=GithubAsk.plain_result if state == "failed" else None,
             delivery_payload=None
             if drop_delivery or state == "stopped"
             else GithubAsk.delivery_payload,

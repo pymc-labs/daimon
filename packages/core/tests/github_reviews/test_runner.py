@@ -3195,6 +3195,7 @@ class ResolutionCase:
     past: bool = False
     after_settlement: str = "none"
     post: str = "result"
+    saved_age_hours: int = 0
 
 
 # These are the reachable cells of saved result × block × first read × deadline ×
@@ -3204,6 +3205,14 @@ class ResolutionCase:
 RESOLUTION_CASES = [
     ResolutionCase("a_rate_limit_after_settlement", "plain", "none", after_settlement="rate"),
     ResolutionCase("a_database_error_after_settlement", "plain", "none", after_settlement="db"),
+    ResolutionCase(
+        "paid_preparation_window_expired",
+        "plain",
+        "none",
+        after_settlement="db",
+        post="failed_saved",
+        saved_age_hours=25,
+    ),
     ResolutionCase("b_retryable_first_read_past_deadline", "provider", "none", "retry", True),
     ResolutionCase("c_person_stop_completed", "provider", "person", past=True, post="stop"),
     ResolutionCase("c_reviews_off_completed", "provider", "off", post="nothing"),
@@ -3329,6 +3338,7 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
                     cost_usd=Decimal("0.30"),
                 ),
                 plain_result={"outcome": "done", "text": review_text()},
+                now=world.now - timedelta(hours=case.saved_age_hours),
             )
             assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
         else:
@@ -3471,7 +3481,11 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
         await limited.aclose()
     row = await world.row(ask_id)
     expected_state = (
-        "done" if case.post == "result" else "failed" if case.post == "failure" else "stopped"
+        "done"
+        if case.post == "result"
+        else "failed"
+        if case.post in ("failure", "failed_saved")
+        else "stopped"
     )
     assert row.state == expected_state
     assert row.reserved_usd == 0
@@ -3485,6 +3499,9 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
     if case.post == "result":
         assert len(world.github.reviews) == 1 and row.plain_result is None
         assert row.delivery_payload is not None, "the posted payload records what was sent"
+    elif case.post == "failed_saved":
+        assert not world.github.reviews and row.plain_result is not None
+        assert row.delivery_payload is None
     elif case.post == "nothing":
         assert not world.github.reviews and not world.github.comments
         assert not world.github.token_bodies and not world.github.archives_read
@@ -3680,6 +3697,52 @@ async def test_permanent_post_refusal_ends_with_the_paid_result_kept(world: Worl
     assert not world.github.reviews and len(model.orders) == 1
     await world.drain(runner)
     assert len(model.orders) == 1 and not world.github.reviews
+
+
+async def test_paid_result_window_starts_when_the_result_is_saved(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="plain:window",
+                outcome="done",
+                cost_usd=Decimal("0.30"),
+            ),
+            plain_result={"outcome": "done", "text": review_text()},
+            now=world.now,
+        )
+    saved = await world.row(ask_id)
+    assert saved.delivery_expires_at == world.now + timedelta(hours=24)
+    world.now += timedelta(hours=1)
+    async with world.sm.begin() as db:
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=owner,
+            kind="notice",
+            payload={"body": "Done."},
+            result_state="done",
+            now=world.now,
+        )
+    assert (await world.row(ask_id)).delivery_expires_at == saved.delivery_expires_at
 
 
 async def test_stop_waits_for_an_unknown_provider_read_before_settlement(world: World) -> None:

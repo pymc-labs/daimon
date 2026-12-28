@@ -798,6 +798,15 @@ class ReviewRunner:
                 current = await store.get(db, ask.id)
             if current is None or current.state != "running":
                 return
+            if current.plain_result is not None and (
+                (
+                    current.delivery_expires_at is not None
+                    and self.clock() >= current.delivery_expires_at
+                )
+                or not (passing(error) or isinstance(error, SQLAlchemyError))
+            ):
+                await self._finish(current, "failed", note="saved result could not be published")
+                return
             paid = current.run_id is not None or current.plain_result is not None
             retry = (
                 paid
@@ -1133,6 +1142,7 @@ class ReviewRunner:
                     else None
                 ),
                 markup=self.settings.billing.markup,
+                now=self.clock(),
             )
         self._spending.discard(order.ask_id)
         if not owned:
