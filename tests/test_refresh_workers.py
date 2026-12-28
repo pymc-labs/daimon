@@ -22,7 +22,7 @@ OLD_FILE, NEW_FILE = "compose.worker.yml", "compose.workers.yml"
 TOOL = (
     f"#!{sys.executable}"
     + r"""
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys, time
 
 here = pathlib.Path(os.environ["FAKE_VM"])
 tool, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
@@ -67,6 +67,7 @@ elif args[0] == "login":
     assert sys.stdin.read() == token
     (pathlib.Path(os.environ["DOCKER_CONFIG"]) / "config.json").write_text(token)
 elif args[0] == "pull":
+    time.sleep(0.05)  # it runs beside the script and may read its sign-in late
     assert (pathlib.Path(os.environ["DOCKER_CONFIG"]) / "config.json").read_text() == token
     sys.exit(1 if args[-1] in state["missing_images"] else 0)
 elif args[:2] == ["image", "inspect"]:

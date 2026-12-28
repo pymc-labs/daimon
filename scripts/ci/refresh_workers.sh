@@ -16,7 +16,7 @@ cd /etc/daimon
 # reads: neither the log nor a command line shows it. Never add `-v` to these curl calls: it
 # prints the token, and the deploy log is public.
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'wait; rm -rf "$tmp"' EXIT # the pull below reads its sign-in there
 unread() {
   echo "could not read $1" >&2
   return 1
