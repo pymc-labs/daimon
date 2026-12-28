@@ -225,8 +225,6 @@ checks apply as in chat, and each change is recorded.
 - **Web chat agent**: the agent a new web chat opens with. It is not the
   workspace's default agent in chat.
 
-If the answering agent changes, a saved chat closes on the next message. Start a new chat.
-
 **Admin** > **Overview** shows the workspace's health: what needs attention, people,
 agents and recent activity. **Admin** > **Issues** lists failed answers, direct
 messages, routines, deliveries and watches, one row per kind of failure. Open one to see
