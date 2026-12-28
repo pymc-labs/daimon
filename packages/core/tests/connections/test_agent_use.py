@@ -898,3 +898,113 @@ async def test_only_the_watch_of_the_turn_s_person_and_agent_gives_a_task(world:
     ):
         turn, _ = await _report_turn(world, **kwargs)
         assert turn.task is None, kwargs
+
+
+A_CHANNEL, B_CHANNEL = "100", "200"
+OTHER = replace(ROOM, room_id=B_CHANNEL)
+
+
+async def _keep(world: World, *keys: str, channels: list[str] | None) -> None:
+    async with world.sessions.begin() as session:
+        for key in keys:
+            await store.set_only_in(
+                session, tenant_id=world.tenant.id, connection_id=world.ids[key], channels=channels
+            )
+
+
+async def test_a_connection_works_everywhere_with_nothing_opened(world: World) -> None:
+    """The default: no switch, no channel, no entry. Every team channel, private chat, the
+    asker's own app and every kind of run have it."""
+    await world.allow()
+    for place in (ROOM, OTHER):
+        use = await world.ready(world.turn(place))
+        assert _keys(use) == ["all", "mail"], "what everyone has is listed"
+        assert isinstance(use.find("mine"), Reach) and isinstance(use.find("named"), Reach)
+    every = ["all", "mail", "mine", "named"]
+    for turn in (world.turn(DM), world.in_an_app(), world.run(OTHER, task=("watch", "w1"))):
+        use = await world.ready(turn)
+        assert all(isinstance(use.find(key), Reach) for key in every), turn
+
+
+@pytest.mark.parametrize("task", [None, ("watch", "w1"), ("routine", "r1"), ("workflow", "f1")])
+@pytest.mark.parametrize("outsiders", [False, True])
+async def test_what_is_kept_to_one_clients_channel_works_in_no_other(
+    world: World, task: Any, outsiders: bool
+) -> None:
+    """A's connection, kept to A's channel with the switch on, never runs, is listed, is found by
+    name or key, or is told of in B's channel: not for the team, nor in a run there."""
+    await world.allow()
+    await world.outside("all", "mine")
+    await _keep(world, "all", "mine", channels=[A_CHANNEL])
+    if outsiders:
+        await world.outsiders_read(A_CHANNEL)
+        await world.outsiders_read(B_CHANNEL)
+    elsewhere = world.turn(OTHER) if task is None else world.run(OTHER, task=task)
+    use = await world.ready(elsewhere)
+    assert not {"all", "mine"} & set(_keys(use) + _waiting(use))
+    nothing = _says(use, "nothing")
+    for key in ("all", "mine"):
+        said = _says(use, key)
+        assert said == nothing if outsiders else said == rule.KEPT_TO_OTHERS.format(names=key)
+    assert use.kept == () or not outsiders, "where people from outside read, no word of it"
+    here = world.turn(ROOM) if task is None else world.run(ROOM, task=task)
+    if outsiders and task is None:
+        assert _keys(await world.ready(here)) == ["all", "mine"], "its own channel has it"
+
+
+async def test_what_is_kept_to_one_clients_channel_is_for_none_from_outside_in_another(
+    world: World,
+) -> None:
+    """People from outside, who have only what an entry for them or a share to everyone gives,
+    get the connection in its channel and not in another one."""
+    await world.outside("all")
+    await world.outsiders_read(A_CHANNEL)
+    await world.outsiders_read(B_CHANNEL)
+    await _keep(world, "all", channels=[A_CHANNEL])
+    asker = AgentTurn(replace(world.turn(ROOM).place, person=None), AGENT, person=None, asked=True)
+    assert _keys(await world.ready(asker)) == ["all"]
+    elsewhere = replace(asker, place=replace(asker.place, room_id=B_CHANNEL))
+    use = await world.ready(elsewhere)
+    assert _keys(use) == [] and _says(use, "all") == _says(use, "nothing")
+
+
+async def test_a_page_people_from_outside_open_is_no_listed_channel(world: World) -> None:
+    await world.allow()
+    await world.outside("all")
+    await _keep(world, "all", channels=[A_CHANNEL])
+    team = world.turn(own=False, common=True, page="open")
+    assert "all" in _keys(await world.ready(team)), "a page for the team only is no channel"
+    outsiders = world.turn(own=False, common=True, page="outsiders")
+    assert _keys(await world.ready(outsiders)) == []
+
+
+async def test_the_last_channel_taken_off_leaves_it_in_none_not_everywhere(world: World) -> None:
+    await world.allow()
+    await world.outside("all", "mine")
+    await world.outsiders_read(A_CHANNEL)
+    await _keep(world, "all", "mine", channels=[A_CHANNEL])
+    assert _keys(await world.ready(world.turn(ROOM))) == ["all", "mine"]
+    await _keep(world, "all", "mine", channels=[])
+    for place in (ROOM, OTHER, replace(ROOM, room_id="300")):
+        use = await world.ready(world.turn(place))
+        assert not {"all", "mine"} & set(_keys(use)), place
+    for turn in (world.turn(DM), world.in_an_app()):
+        assert "all" in _keys(await world.ready(turn)), "a private chat is no channel"
+    await _keep(world, "all", "mine", channels=None)
+    assert _keys(await world.ready(world.turn(ROOM))) == ["all", "mine"]
+
+
+@pytest.mark.parametrize(
+    ("platform", "channel"),
+    [("discord", "100"), ("slack", "C0123"), ("teams", "19:abc@thread.tacv2")],
+)
+def test_the_limit_names_a_channel_by_the_id_the_place_has(platform: str, channel: str) -> None:
+    place = replace(ROOM, platform=platform, room_id=channel, thread_id="9")
+    kept = connection(only_in=(channel,))
+    assert rule.works_in(kept, place, Room("open"))
+    assert not rule.works_in(connection(only_in=("999",)), place, Room("open"))
+    assert not rule.works_in(connection(only_in=()), place, Room("open"))
+    assert rule.works_in(connection(), place, Room("outsiders")), "no limit, anywhere"
+    own = replace(DM, platform=platform)
+    assert rule.works_in(kept, own, Room("private"))
+    assert not rule.works_in(kept, own, Room("outsiders"))

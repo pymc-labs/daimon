@@ -1115,6 +1115,27 @@ async def test_whoever_rules_it_opens_it_to_rooms_people_from_outside_read(
     assert (await scene.connection()).outside
 
 
+async def test_a_card_says_where_a_connection_will_work_and_a_member_is_refused(
+    scene: Scene,
+) -> None:
+    await scene.share()
+    await scene.turns.turn()
+    anywhere = {"connection": "Tracker", "anywhere": True}
+    assert "It works in every channel again." in await _card(scene, "change_connection", anywhere)
+    nowhere = {"connection": "Tracker", "channels": []}
+    assert "It works in no channel." in await _card(scene, "change_connection", nowhere)
+    with pytest.raises(ToolError, match="or an admin can do this"):
+        await _approved(scene, "hosted", "change_connection", nowhere)
+    assert (await scene.connection()).only_in is None
+    await _approved(scene, "hosted", "change_connection", nowhere, **ADMIN)
+    assert (await scene.connection()).only_in == (), "no channel, not anywhere"
+    await _approved(scene, "hosted", "change_connection", anywhere, **ADMIN)
+    assert (await scene.connection()).only_in is None
+    both = {"connection": "Tracker", "anywhere": True, "channels": []}
+    with pytest.raises(ToolError, match="not both"):
+        await _card(scene, "change_connection", both)
+
+
 async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene) -> None:
     calls = await _managing(scene)
     await scene.turns.turn()
