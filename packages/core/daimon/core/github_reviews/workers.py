@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, Literal, Protocol, cast
@@ -130,6 +130,75 @@ class CancellationUnconfirmed(Exception):
     """The provider did not confirm stopping; keep the sandbox for cleanup."""
 
 
+class RunAbsent(Exception):
+    """The provider confirmed that a saved run id has no run to settle."""
+
+
+@dataclass
+class _GuardedTransport:
+    source: Transport
+    before: Callable[[str], Awaitable[None]]
+
+    async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
+        assert isinstance(self.source, EnvironmentTransport)
+        await self.before("create_environment")
+        return await self.source.create_environment(config)
+
+    async def upload_archive(
+        self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
+    ) -> None:
+        assert isinstance(self.source, EnvironmentTransport)
+        await self.before("upload_archive")
+        await self.source.upload_archive(environment_id, path, archive, overwrite=overwrite)
+
+    async def delete_environment(self, environment_id: str) -> None:
+        assert isinstance(self.source, EnvironmentTransport)
+        await self.before("delete_environment")
+        await self.source.delete_environment(environment_id)
+
+    async def create(self, request: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        await self.before("create")
+        return await self.source.create(request)
+
+    async def get(self, interaction_id: str) -> dict[str, JsonValue]:
+        await self.before("get")
+        return await self.source.get(interaction_id)
+
+    async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+        await self.before("cancel")
+        return await self.source.cancel(interaction_id)
+
+    async def list_files(self, environment_id: str, path: str):
+        await self.before("list_files")
+        return await self.source.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str):
+        await self.before("open_file")
+        return await self.source.open_file(environment_id, path)
+
+    async def open_stream(self, interaction_id: str, *, after: str | None = None):
+        await self.before("open_stream")
+        return await self.source.open_stream(interaction_id, after=after)
+
+
+@dataclass
+class _GuardedCompletions:
+    source: Completions
+    before: Callable[[str], Awaitable[None]]
+
+    async def complete(
+        self,
+        scope: Scope,
+        model: str,
+        system: str,
+        prompt: str,
+        max_tokens: int,
+        effort: Literal["none", "low", "medium", "high"] | None = None,
+    ) -> CompletionResult:
+        await self.before("complete")
+        return await self.source.complete(scope, model, system, prompt, max_tokens, effort)
+
+
 async def _bounded[T](call: Awaitable[T]) -> T:
     return await asyncio.wait_for(call, timeout=PROVIDER_CALL_TIMEOUT_S)
 
@@ -149,6 +218,14 @@ class NeonWorker:
     poll_s: float = 5.0
     usage_gap_s: float = USAGE_EVENT_GAP_S
     unreadable_s: float = USAGE_UNREADABLE_S
+
+    def guarded(self, before: Callable[[str], Awaitable[None]]) -> NeonWorker:
+        """Bind every provider request of this ask to its current lease and block."""
+        return replace(
+            self,
+            transport=_GuardedTransport(self.transport, before) if self.transport else None,
+            completions=_GuardedCompletions(self.completions, before) if self.completions else None,
+        )
 
     async def run(self, order: Order) -> Answer:
         started = time.monotonic()
@@ -201,14 +278,31 @@ class NeonWorker:
                 ],
             }
             try:
-                await order.creating()
+                if not isinstance(transport, _GuardedTransport):
+                    await order.creating()
                 create_started = True
                 made = await _bounded(transport.create(request))
             except ProviderError as error:
                 if create_may_have_started(error):
+                    keep_environment = True
                     raise
                 raise _unpaid(error) from error
-            answer = await self._follow(transport, order, environment, str(made["id"]), started)
+            except TimeoutError:
+                keep_environment = True
+                raise
+            keep_environment = True
+            run_id = str(made["id"])
+            try:
+                answer = await self._follow(transport, order, environment, run_id, started)
+            except CancellationUnconfirmed:
+                raise
+            except Exception:
+                # The id is known: clear only when the provider confirms the run ended.
+                with suppress(Exception):
+                    await clear_provider_resources(
+                        transport, environment, run_id, poll_s=self.poll_s
+                    )
+                raise
             keep_environment = answer.confirmed == "unknown"
             return answer
         except asyncio.CancelledError:
@@ -256,7 +350,8 @@ class NeonWorker:
             platform_reason="github pull request review",
         )
         call_id = f"plain:{uuid.uuid4()}"
-        await order.creating()
+        if not isinstance(completions, _GuardedCompletions):
+            await order.creating()
         call = asyncio.create_task(completions.complete(scope, MODEL, "", order.prompt, max_tokens))
         stopped = asyncio.create_task(order.stop.wait())
         result: CompletionResult | None = None
@@ -396,7 +491,11 @@ class NeonWorker:
             return None
         try:
             run = await _bounded(transport.get(run_id))
-        except (TimeoutError, ProviderError):
+        except ProviderError as error:
+            if error.category == "not_found":
+                raise RunAbsent from error
+            return None
+        except TimeoutError:
             return None
         usage = run.get("usage")
         if run.get("status") not in OUTCOMES or not isinstance(usage, dict):

@@ -12,7 +12,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from urllib.parse import quote
 
 import httpx
@@ -105,6 +105,12 @@ class PullRequest:
     """The commits are on a branch here or in the author's own fork, not in someone else's."""
 
 
+class RequestGuard(Protocol):
+    async def before_github(
+        self, method: str, path: str, body: Mapping[str, object] | None = None
+    ) -> None: ...
+
+
 class RepoClient:
     """GitHub's REST API for one repository, as the App."""
 
@@ -115,11 +121,13 @@ class RepoClient:
         *,
         installation_id: int,
         repo_full_name: str,
+        guard: RequestGuard,
         waits_s: Sequence[float] = (1, 4, 15, 40, 120, 300),
     ) -> None:
         self._waits = waits_s
         self._http, self._app, self._installation = http, app, installation_id
         self.repo = repo_full_name
+        self._guard = guard
         self._token, self._until = "", 0.0
 
     @property
@@ -157,13 +165,12 @@ class RepoClient:
         params: Mapping[str, str | int] | None = None,
         accept: str = "application/vnd.github+json",
         retry: bool = True,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> httpx.Response:
         async def once() -> httpx.Response:
             async def send() -> httpx.Response:
-                if before_send is not None:
-                    await before_send()
+                await self._guard.before_github(method, path, json)
                 headers = await self._headers(accept)
+                await self._guard.before_github(method, path, json)
                 return await self._http.request(
                     method,
                     f"{_API}/repos/{self.repo}/{path}",
@@ -204,7 +211,6 @@ class RepoClient:
         path: str,
         *,
         retry: bool = True,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         page = 1
@@ -214,7 +220,6 @@ class RepoClient:
                 path,
                 params={"per_page": 100, "page": page},
                 retry=retry,
-                before_send=before_send,
             )
             raw: object = response.json()
             if not isinstance(raw, list) or not all(
@@ -313,10 +318,14 @@ class RepoClient:
 
         async def once() -> bytes:
             raw = bytearray()
+            path = f"tarball/{quote(sha, safe='')}"
+            await self._guard.before_github("GET", path)
+            headers = await self._headers("application/vnd.github+json")
+            await self._guard.before_github("GET", path)
             async with self._http.stream(
                 "GET",
-                f"{_API}/repos/{self.repo}/tarball/{quote(sha, safe='')}",
-                headers=await self._headers("application/vnd.github+json"),
+                f"{_API}/repos/{self.repo}/{path}",
+                headers=headers,
                 follow_redirects=True,
                 timeout=120,
             ) as response:
@@ -336,12 +345,8 @@ class RepoClient:
         self,
         number: int,
         body: str,
-        *,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> int:
-        made = await self._call(
-            "POST", f"issues/{number}/comments", json={"body": body}, before_send=before_send
-        )
+        made = await self._call("POST", f"issues/{number}/comments", json={"body": body})
         return int(made.json()["id"])
 
     async def edit_comment(
@@ -350,14 +355,12 @@ class RepoClient:
         body: str,
         *,
         retry: bool = True,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         edited = await self._call(
             "PATCH",
             f"issues/comments/{comment_id}",
             json={"body": body},
             retry=retry,
-            before_send=before_send,
         )
         return str(edited.json()["html_url"])
 
@@ -368,9 +371,8 @@ class RepoClient:
         self,
         path: str,
         mark: str,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
-        for item in await self._pages(path, retry=False, before_send=before_send):
+        for item in await self._pages(path, retry=False):
             if _author(item).login == self.bot_login and mark in (item.get("body") or ""):
                 return str(item["html_url"])
         return None
@@ -381,15 +383,12 @@ class RepoClient:
         path: str,
         body: Mapping[str, object],
         mark: str,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Post, unless a post with this mark is already there: an answer may have been lost."""
 
-        if url := await self._ours(listed, mark, before_send):
+        if url := await self._ours(listed, mark):
             return url
-        return str(
-            (await self._call("POST", path, json=body, before_send=before_send)).json()["html_url"]
-        )
+        return str((await self._call("POST", path, json=body)).json()["html_url"])
 
     async def post_review(
         self,
@@ -397,12 +396,11 @@ class RepoClient:
         payload: Mapping[str, object],
         *,
         mark: str,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Post a review once."""
         path = f"pulls/{number}/reviews"
         try:
-            return await self._post_once(path, path, payload, mark, before_send)
+            return await self._post_once(path, path, payload, mark)
         except httpx.HTTPStatusError as error:
             if error.response.status_code == 422 and payload.get("comments"):
                 raise LineRefused from error
@@ -414,10 +412,9 @@ class RepoClient:
         body: str,
         *,
         mark: str,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         path = f"issues/{number}/comments"
-        return await self._post_once(path, path, {"body": body}, mark, before_send)
+        return await self._post_once(path, path, {"body": body}, mark)
 
     async def reply(
         self,
@@ -426,13 +423,10 @@ class RepoClient:
         body: str,
         *,
         mark: str,
-        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """Answer in a line thread, once."""
         path = f"pulls/{number}/comments"
-        return await self._post_once(
-            path, f"{path}/{comment_id}/replies", {"body": body}, mark, before_send
-        )
+        return await self._post_once(path, f"{path}/{comment_id}/replies", {"body": body}, mark)
 
 
 def unpack(archive: bytes) -> list[RepoFile]:

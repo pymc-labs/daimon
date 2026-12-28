@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -83,6 +83,19 @@ def terminal_cancel(google: FakeTransport) -> None:
 def test_worker_keeps_only_inputs_it_reads() -> None:
     assert "sm" not in NeonWorker.__dataclass_fields__
     assert "settings" not in NeonWorker.__dataclass_fields__
+
+
+async def test_unknown_create_keeps_sandbox_for_grace(committing_sessionmaker: Sessions) -> None:
+    class LostAnswer(FakeTransport):
+        async def create(self, request: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+            self.requests.append(request)
+            raise TimeoutError("create answer lost")
+
+    google = LostAnswer()
+    with pytest.raises(TimeoutError):
+        await NeonWorker(google, poll_s=0.001).run(await order(committing_sessionmaker))
+    assert "environment-1" in google.environment_files
+    assert not google.deleted_environments
 
 
 # The counts are synthetic; their names and places are observed (probes/manual).
@@ -556,7 +569,7 @@ async def test_a_start_google_may_have_taken_is_not_free(
     google.responses = [ProviderError("transient_network", retryable=True)]
     with pytest.raises(ProviderError):
         await NeonWorker(google).run(await order(sm))
-    assert google.deleted_environments == ["environment-1"], "the sandbox is deleted all the same"
+    assert google.deleted_environments == [], "the unknown run may still be using the sandbox"
 
 
 @pytest.mark.parametrize(
@@ -748,9 +761,7 @@ async def test_provider_create_calls_have_a_short_bound(
             )
     finally:
         release.set()
-    assert google.deleted_environments == (
-        [] if stage == "create_environment" else ["environment-1"]
-    )
+    assert google.deleted_environments == (["environment-1"] if stage == "upload_archive" else [])
 
 
 async def test_stalled_stream_open_is_bounded_while_plain_reads_finish(

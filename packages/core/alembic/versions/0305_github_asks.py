@@ -65,6 +65,8 @@ def upgrade() -> None:
         sa.Column("run_context", JSONB(), nullable=True),
         sa.Column("plain_result", JSONB(), nullable=True),
         sa.Column("cleanup_pending", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("cleanup_owner", UUID(as_uuid=True), nullable=True),
+        sa.Column("cleanup_expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("status_comment_id", sa.BigInteger(), nullable=True),
         sa.Column("result_url", sa.Text(), nullable=True),
         sa.Column("delivery_payload", JSONB(), nullable=True),

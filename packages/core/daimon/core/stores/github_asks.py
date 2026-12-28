@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from daimon.core._models import GithubAsk, GithubAskRun
+from daimon.core._models import GithubAsk, GithubAskRun, TenantLedger
 from daimon.core.pricing import UsageTokens
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.tenants import live_tenant_ids
@@ -38,6 +38,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 LEASE = timedelta(minutes=3)
 """How long an ask stays its runner's without a heartbeat."""
+
+
+class LostLease(RuntimeError):
+    """The caller no longer owns the ask it tried to change."""
+
+
+def _owned_change(result: CursorResult[Any]) -> bool:
+    if not result.rowcount:
+        raise LostLease("github ask lease lost")
+    return True
+
 
 type State = Literal[
     "queued",
@@ -100,6 +111,8 @@ class GithubAskRow(BaseModel):
     run_context: dict[str, Any] | None
     plain_result: dict[str, Any] | None
     cleanup_pending: bool
+    cleanup_owner: uuid.UUID | None
+    cleanup_expires_at: datetime | None
     status_comment_id: int | None
     result_url: str | None
     delivery_payload: dict[str, Any] | None
@@ -170,19 +183,6 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
                 GithubAsk.cleanup_pending.is_(False),
                 GithubAsk.note == "the process running it went away",
             ),
-            or_(
-                GithubAsk.tenant_id.in_(live_tenant_ids()),
-                GithubAsk.run_id.is_not(None),
-                GithubAsk.plain_result.is_not(None),
-                GithubAsk.note.in_(
-                    (
-                        "the process running it went away",
-                        "stopped",
-                        "already_running",
-                        "month_spent",
-                    )
-                ),
-            ),
         )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
         .limit(limit)
@@ -205,26 +205,152 @@ async def pending_cleanup(session: AsyncSession, *, limit: int) -> list[GithubAs
     """Resources a previous sweep could not confirm deleted."""
     rows = await session.scalars(
         select(GithubAsk)
-        .where(GithubAsk.cleanup_pending.is_(True))
+        .where(
+            GithubAsk.cleanup_pending.is_(True),
+            or_(
+                GithubAsk.run_id.is_not(None),
+                GithubAsk.run_context.is_(None),
+                ~GithubAsk.run_context.has_key("create_sent"),
+                GithubAsk.state.in_(
+                    ("delivering", "done", "failed", "stopped", "over_budget", "timed_out")
+                ),
+            ),
+        )
         .order_by(GithubAsk.created_at)
         .limit(limit)
     )
     return [GithubAskRow.model_validate(row) for row in rows]
 
 
-async def cleaned(
-    session: AsyncSession, ask_id: uuid.UUID, *, environment_id: str, run_id: str | None
-) -> None:
-    await session.execute(
+async def claim_cleanup(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow | None:
+    """Lease cleanup independently of publication, so either can make progress."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.cleanup_pending.is_(True),
+            or_(GithubAsk.cleanup_owner.is_(None), GithubAsk.cleanup_expires_at <= now),
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return None
+    row.cleanup_owner = owner
+    row.cleanup_expires_at = now + LEASE
+    await session.flush()
+    return GithubAskRow.model_validate(row)
+
+
+async def release_cleanup(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> None:
+    result = await session.execute(
+        update(GithubAsk)
+        .where(GithubAsk.id == ask_id, GithubAsk.cleanup_owner == owner)
+        .values(cleanup_owner=None, cleanup_expires_at=None)
+    )
+    _owned_change(cast(CursorResult[Any], result))
+
+
+async def lease_cleanup_row(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow | None:
+    row = await session.scalar(
         update(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
             GithubAsk.cleanup_pending.is_(True),
+            GithubAsk.cleanup_owner == owner,
+            GithubAsk.cleanup_expires_at > now,
+        )
+        .values(cleanup_expires_at=now + LEASE)
+        .returning(GithubAsk)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise LostLease("github ask cleanup lease lost")
+    return GithubAskRow.model_validate(row)
+
+
+async def cleaned(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    now: datetime,
+    environment_id: str,
+    run_id: str | None,
+    confirmed_absent: bool = False,
+) -> bool:
+    """Never discard a provider identifier while its run could still be uncharged."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.cleanup_pending.is_(True),
+            GithubAsk.cleanup_owner == owner,
+            GithubAsk.cleanup_expires_at > now,
             GithubAsk.environment_id == environment_id,
             GithubAsk.run_id == run_id,
         )
-        .values(cleanup_pending=False, environment_id=None, run_id=None)
+        .with_for_update()
     )
+    if row is None:
+        raise LostLease("github ask cleanup lease lost")
+    if not await _cleanup_settled(session, row, confirmed_absent=confirmed_absent):
+        return False
+    row.cleanup_pending = False
+    row.environment_id = None
+    row.run_id = None
+    row.run_context = None
+    row.cleanup_owner = None
+    row.cleanup_expires_at = None
+    await session.flush()
+    return True
+
+
+async def cleanup_settled(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    confirmed_absent: bool = False,
+) -> bool:
+    row = await session.scalar(
+        select(GithubAsk).where(
+            GithubAsk.id == ask_id,
+            GithubAsk.cleanup_pending.is_(True),
+            GithubAsk.cleanup_owner == owner,
+        )
+    )
+    if row is None:
+        raise LostLease("github ask cleanup lease lost")
+    return await _cleanup_settled(session, row, confirmed_absent=confirmed_absent)
+
+
+async def _cleanup_settled(
+    session: AsyncSession, row: GithubAsk, *, confirmed_absent: bool = False
+) -> bool:
+    if row.run_id is not None:
+        if confirmed_absent:
+            return True
+        measured = await session.scalar(
+            select(GithubAskRun.id).where(
+                GithubAskRun.ask_id == row.id,
+                GithubAskRun.native_id == row.run_id,
+                GithubAskRun.cost_estimated.is_(False),
+            )
+        )
+        if measured is not None:
+            return True
+    elif not (row.run_context and row.run_context.get("create_sent")):
+        return True
+    estimated = await session.scalar(
+        select(TenantLedger.id).where(
+            TenantLedger.idempotency_key == f"github-ask:{row.id}:reserve:{row.run_id or 'create'}"
+        )
+    )
+    return bool(row.cost_estimated and estimated)
 
 
 async def claim_delivery(
@@ -238,7 +364,7 @@ async def claim_delivery(
             GithubAsk.state == "delivering",
             (GithubAsk.lease_expires_at.is_(None)) | (GithubAsk.lease_expires_at <= now),
         )
-        .with_for_update(skip_locked=True)
+        .with_for_update()
     )
     if row is None:
         return None
@@ -259,7 +385,7 @@ async def release_delivery(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
         )
         .values(lease_owner=None, lease_expires_at=None)
     )
-    return bool(cast(CursorResult[Any], released).rowcount)
+    return _owned_change(cast(CursorResult[Any], released))
 
 
 async def stop_delivery(
@@ -298,11 +424,10 @@ async def renew_delivery(
             GithubAsk.state == "delivering",
             GithubAsk.lease_owner == owner,
             GithubAsk.lease_expires_at > now,
-            GithubAsk.tenant_id.in_(live_tenant_ids()),
         )
         .values(lease_expires_at=now + LEASE)
     )
-    return bool(cast(CursorResult[Any], updated).rowcount)
+    return _owned_change(cast(CursorResult[Any], updated))
 
 
 async def owns_delivery(
@@ -343,7 +468,7 @@ async def save_delivery(
         .with_for_update()
     )
     if row is None:
-        return False
+        raise LostLease("github ask lease lost")
     erased = row.asker_id == 0
     row.state = "delivering"
     row.delivery_kind = "notice" if erased else kind
@@ -351,7 +476,14 @@ async def save_delivery(
     row.delivery_result_state = "stopped" if erased else result_state
     row.delivery_expires_at = row.delivery_expires_at or now + timedelta(hours=24)
     row.reserved_usd = Decimal(0)
-    row.run_context = None
+    row.run_context = (
+        {"create_sent": True}
+        if row.run_context
+        and row.run_context.get("create_sent")
+        and row.run_id is None
+        and row.environment_id is not None
+        else None
+    )
     row.cleanup_pending = row.environment_id is not None
     row.lease_owner = None
     row.lease_expires_at = None
@@ -407,7 +539,12 @@ async def claim(
             GithubAsk.tenant_id.in_(live_tenant_ids()),
         )
     )
-    if ask is None or ask.state != "queued" or ask.cleanup_pending:
+    if (
+        ask is None
+        or ask.state != "queued"
+        or ask.cleanup_pending
+        or (ask.lease_owner is not None and ask.lease_owner != owner)
+    ):
         return None
     if ask.stop_requested:
         return await _refuse(session, ask, "stopped", owner=owner, now=now)
@@ -479,7 +616,7 @@ async def claim_resume(
                 ),
             ),
         )
-        .with_for_update(skip_locked=True)
+        .with_for_update()
     )
     if row is None:
         return None
@@ -494,35 +631,93 @@ async def claim_resume(
     return GithubAskRow.model_validate(row)
 
 
+async def claim_preparation(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow | None:
+    """Lease an untouched queued ask before checking GitHub or preparing work."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "queued",
+            or_(GithubAsk.lease_owner.is_(None), GithubAsk.lease_expires_at <= now),
+            GithubAsk.run_id.is_(None),
+            GithubAsk.plain_result.is_(None),
+            or_(GithubAsk.run_context.is_(None), ~GithubAsk.run_context.has_key("create_sent")),
+            GithubAsk.note.is_(None),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if row is None:
+        return None
+    row.lease_owner = owner
+    row.lease_expires_at = now + LEASE
+    await session.flush()
+    return GithubAskRow.model_validate(row)
+
+
+async def lease_row(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow:
+    """Renew this owner's live lease and return the current row in one write."""
+    row = await session.scalar(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state.in_(("queued", "running", "delivering")),
+            GithubAsk.lease_owner == owner,
+            GithubAsk.lease_expires_at > now,
+        )
+        .values(lease_expires_at=now + LEASE)
+        .returning(GithubAsk)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise LostLease("github ask lease lost")
+    return GithubAskRow.model_validate(row)
+
+
+async def release_preparation(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID
+) -> bool:
+    released = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "queued",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.run_id.is_(None),
+        )
+        .values(lease_owner=None, lease_expires_at=None)
+    )
+    return _owned_change(cast(CursorResult[Any], released))
+
+
 async def heartbeat(
     session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
-) -> bool | None:
-    """Keep the lease. Whether a stop was asked, or None when the ask is no longer ours."""
-    return (
+) -> bool:
+    """Keep the lease and report whether the ask must stop."""
+    stopped = (
         await session.execute(
             update(GithubAsk)
             .where(
                 GithubAsk.id == ask_id,
-                GithubAsk.state == "running",
+                GithubAsk.state.in_(("queued", "running")),
                 GithubAsk.lease_owner == owner,
             )
             .values(lease_expires_at=now + LEASE)
             .returning(GithubAsk.stop_requested | ~GithubAsk.tenant_id.in_(live_tenant_ids()))
         )
     ).scalar_one_or_none()
+    if stopped is None:
+        raise LostLease("github ask lease lost")
+    return bool(stopped)
 
 
 async def note(
-    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID | None = None, **values: object
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, **values: object
 ) -> bool:
     """Save facts learned while an ask runs: its commit, its status comment, its findings."""
-    state = (
-        (GithubAsk.state == "running") & (GithubAsk.lease_owner == owner)
-        if owner is not None
-        else (GithubAsk.state == "queued")
-        & GithubAsk.lease_owner.is_(None)
-        & GithubAsk.run_id.is_(None)
-    )
     if values.get("run_id") is not None:
         # A saved provider id resolves the uncertain-create mark atomically.
         context = values.get("run_context")
@@ -536,9 +731,15 @@ async def note(
             else GithubAsk.run_context.op("-")("create_sent")
         )
     result = await session.execute(
-        update(GithubAsk).where(GithubAsk.id == ask_id, state).values(**without_nul(values))
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state.in_(("running", "delivering")),
+            GithubAsk.lease_owner == owner,
+        )
+        .values(**without_nul(values))
     )
-    return bool(cast(CursorResult[Any], result).rowcount)
+    return _owned_change(cast(CursorResult[Any], result))
 
 
 async def mark_create_sent(
@@ -570,7 +771,7 @@ async def mark_create_sent(
 
 async def clear_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> None:
     """An explicit refusal proved no provider run exists."""
-    await session.execute(
+    cleared = await session.execute(
         update(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
@@ -580,6 +781,7 @@ async def clear_create_sent(session: AsyncSession, ask_id: uuid.UUID, *, owner: 
         )
         .values(run_context=GithubAsk.run_context.op("-")("create_sent"))
     )
+    _owned_change(cast(CursorResult[Any], cleared))
 
 
 async def record_run(
@@ -609,13 +811,16 @@ async def record_run(
                 )
                 & (GithubAsk.environment_id == cleanup_environment_id)
                 & (GithubAsk.run_id == run.native_id)
-                & (cleanup_environment_id is not None),
+                & (cleanup_environment_id is not None)
+                & (GithubAsk.cleanup_owner == owner)
+                & (GithubAsk.cleanup_expires_at > (now or datetime.now(UTC)))
+                & (owner is not None),
             ),
         )
         .with_for_update()
     )
     if ask is None:
-        return False
+        raise LostLease("github ask lease lost")
     if plain_result is not None:
         ask.plain_result = without_nul(plain_result)
         ask.delivery_expires_at = ask.delivery_expires_at or (now or datetime.now(UTC)) + timedelta(
@@ -741,7 +946,7 @@ async def charge_reserve(
         .with_for_update()
     )
     if ask is None:
-        return
+        raise LostLease("github ask lease lost")
     before = ask.cost_usd
     ask.cost_usd = max(ask.cost_usd, ask.reserved_usd)
     ask.cost_estimated = True
@@ -764,7 +969,21 @@ async def put_back(
         .where(GithubAsk.id == ask_id, GithubAsk.state == "running", GithubAsk.lease_owner == owner)
         .values(
             state="queued",
-            reserved_usd=case((GithubAsk.run_id.is_not(None), GithubAsk.reserved_usd), else_=0),
+            note=case(
+                (
+                    GithubAsk.run_context["create_sent"].as_boolean().is_(True),
+                    "the process running it went away",
+                ),
+                else_=GithubAsk.note,
+            ),
+            reserved_usd=case(
+                (
+                    GithubAsk.run_id.is_not(None)
+                    | GithubAsk.run_context["create_sent"].as_boolean().is_(True),
+                    GithubAsk.reserved_usd,
+                ),
+                else_=0,
+            ),
             lease_owner=None,
             lease_expires_at=None,
             cleanup_pending=GithubAsk.cleanup_pending
@@ -782,7 +1001,7 @@ async def put_back(
             ),
         )
     )
-    return bool(cast(CursorResult[Any], back).rowcount)
+    return _owned_change(cast(CursorResult[Any], back))
 
 
 async def finish(
@@ -806,7 +1025,19 @@ async def finish(
                 (GithubAsk.state == "queued")
                 & GithubAsk.lease_owner.is_(None)
                 & GithubAsk.run_id.is_(None)
+                & or_(
+                    GithubAsk.run_context.is_(None), ~GithubAsk.run_context.has_key("create_sent")
+                )
                 & (owner is None)
+            )
+            | (
+                (GithubAsk.state == "queued")
+                & (GithubAsk.lease_owner == owner)
+                & (owner is not None)
+                & GithubAsk.run_id.is_(None)
+                & or_(
+                    GithubAsk.run_context.is_(None), ~GithubAsk.run_context.has_key("create_sent")
+                )
             )
             | (
                 (GithubAsk.state == "running")
@@ -825,7 +1056,15 @@ async def finish(
             note=note[:500] if note else GithubAsk.note,
             result_url=result_url,
             question="",
-            run_context=None,
+            run_context=case(
+                (
+                    GithubAsk.run_id.is_(None)
+                    & GithubAsk.environment_id.is_not(None)
+                    & GithubAsk.run_context["create_sent"].as_boolean().is_(True),
+                    cast_sql(literal('{"create_sent":true}'), JSONB),
+                ),
+                else_=None,
+            ),
             plain_result=GithubAsk.plain_result if state == "failed" else None,
             delivery_payload=None
             if drop_delivery or state == "stopped"
@@ -837,7 +1076,7 @@ async def finish(
             cleanup_pending=GithubAsk.cleanup_pending | GithubAsk.environment_id.is_not(None),
         )
     )
-    return bool(cast(CursorResult[Any], done).rowcount)
+    return _owned_change(cast(CursorResult[Any], done))
 
 
 async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRow]:
