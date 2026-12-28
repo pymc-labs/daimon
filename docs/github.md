@@ -137,8 +137,8 @@ and posts nothing. A review is always a comment: it never approves or blocks a
 merge. If you ask for another review later, it says which earlier findings are
 fixed and which are still open.
 Inline code may contain an invisible character after some punctuation. Inside code blocks,
-Daimon removes hidden characters and HTML comments, and breaks bot commands because
-bots read the raw comment.
+Daimon removes hidden characters and HTML comments. It wraps line-start slash commands and named bot commands as text.
+This includes @-mentioned bots without a verb because bots read raw comments.
 
 Daimon works from the repository's code and the pull request alone. It has no
 access to your chat, your agents or your company data there. It runs code in a
@@ -171,8 +171,8 @@ and a monthly limit set by
 A request starts only if its whole limit still fits in the month. Otherwise
 Daimon says so on the pull request. A run stops as soon as its measured cost reaches
 the limit, or when its cost cannot be read. The provider's token ceiling is a
-backstop for unreadable cost, sized from the input price. Which tokens count
-toward that ceiling has not been verified. Usage can pass the limit between measurements.
+backstop for unreadable cost, sized from the input price. Usage can pass the limit
+between measurements.
 
 Every request is recorded with its repository, pull request, person, model,
 tokens and cost. Add the costs up with:

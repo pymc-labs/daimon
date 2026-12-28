@@ -58,7 +58,9 @@ def test_storage_normalization_is_never_live() -> None:
 def test_docs_name_changes_inside_code_blocks() -> None:
     docs = (Path(__file__).resolve().parents[4] / "docs/github.md").read_text()
     assert "code blocks keep their characters" not in docs
-    assert "bot commands" in docs and "code blocks" in docs
+    assert "line-start slash commands and named bot commands" in docs
+    assert "@-mentioned bots without a verb" in docs
+    assert "Which tokens count toward that ceiling has not been verified." not in docs
 
 
 def test_docs_distinguish_the_pushers_own_fork_from_other_forks() -> None:
