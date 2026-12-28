@@ -174,8 +174,30 @@ def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> Non
             )
     for family, reason in STORED.items():
         assert reason and family in calls
+    assert {
+        arg.arg
+        for arg in calls[("core/daimon/core/agent_chat_turns.py", "_admit_as", "admit")].keywords
+    } >= {"own_agent_name", "own_agent_id"}
+    assert "own_agent_name" in {
+        arg.arg
+        for arg in calls[
+            ("core/daimon/core/provider_routine.py", "admit_provider_routine", "admit")
+        ].keywords
+    }
+    assert "dm_agent_name" in {
+        arg.arg
+        for arg in calls[("core/daimon/core/direct_messages.py", "_run_dm_fire", "admit")].keywords
+    }
     for relative, (marker, reason) in OTHER_STORED.items():
         assert reason and marker in (ROOT / "packages" / relative).read_text(), relative
+    reviews = ast.parse(
+        (ROOT / "packages" / "core/daimon/core/github_reviews/runner.py").read_text()
+    )
+    assert not {
+        node.func.id
+        for node in ast.walk(reviews)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    } & {"admit", "admit_helper", "pick_agent"}
 
 
 @pytest.mark.parametrize(
@@ -278,3 +300,17 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     )
     assert result.agent.name == "space-agent"
     assert result.config.agent_name == "space-agent"
+    stored = await admit(
+        deps,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="outside-user",
+        channel_id=room,
+        now=datetime.now(UTC),
+        role_ids=(role,),
+        requester_org=RequesterOrg.OUTSIDER,
+        origin="agent_chat",
+        attended=False,
+        own_agent_name="room-agent",
+    )
+    assert stored.agent.name == "room-agent", "row 0 runs the explicitly stored agent"

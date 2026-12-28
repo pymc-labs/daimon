@@ -97,6 +97,7 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
+from daimon.core.stores.thread_models import get_thread_choice
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
     get_live_thread_session,
@@ -111,6 +112,7 @@ from daimon.core.turn.admission import (
     restrict_inherited_memory,
 )
 from daimon.core.turn.agent_notices import (
+    MODEL_RESTART_NOTICE,
     RESPONDER_CHANGED_NOTICE,
     loadable_skills_notice,
     missing_skills_notice,
@@ -1044,13 +1046,23 @@ async def insert_mapping(
             and predecessor.ma_agent_id is not None
             and predecessor.ma_agent_id != admission.agent.id
         ):
+            notices = [RESPONDER_CHANGED_NOTICE]
+            if (
+                admission.model_override is None
+                and admission.backend_thread_id is None
+                and await get_thread_choice(
+                    db, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+                )
+                is not None
+            ):
+                notices.append(MODEL_RESTART_NOTICE)
             await record_agent_notices(
                 db,
                 tenant_id=tenant_id,
                 platform=platform,
                 thread_id=thread_id,
                 agent_id=admission.agent.id,
-                texts=[RESPONDER_CHANGED_NOTICE],
+                texts=notices,
             )
     return FreshSession(
         ma_session_id=created.ma_session_id,

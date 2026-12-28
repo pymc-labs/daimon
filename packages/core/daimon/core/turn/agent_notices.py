@@ -20,6 +20,7 @@ __all__ = [
     "GITHUB_KEY_RESTART_NOTICE",
     "HANDED_OVER_NOTICE",
     "LOST_WORKSPACE_NOTICE",
+    "MODEL_RESTART_NOTICE",
     "RESPONDER_CHANGED_NOTICE",
     "connections_over_limit_notice",
     "dm_report_notice",
@@ -60,6 +61,11 @@ RESPONDER_CHANGED_NOTICE = (
     "You are answering a request in a conversation another agent started. "
     "Use your own keys, connections and memory. The visible chat is available, "
     "but the other agent's working files and private transcript are not."
+)
+
+MODEL_RESTART_NOTICE = (
+    "The model picked for this conversation cannot run on your agent. "
+    "This reply uses your own model. Tell the requester once before answering."
 )
 
 

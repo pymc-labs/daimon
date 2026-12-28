@@ -4656,6 +4656,71 @@ async def test_changed_room_agent_starts_a_fresh_conversation_in_place(
     assert again.ma_session_id == handed.ma_session_id, "later messages stay with research-bot"
 
 
+async def test_changed_answer_reports_an_unavailable_model_pick_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.stores.thread_models import set_thread_model
+    from daimon.core.turn.agent_notices import (
+        MODEL_RESTART_NOTICE,
+        RESPONDER_CHANGED_NOTICE,
+    )
+
+    tenant, _, deps, admission_deps, first = await _changed_channel_agent(
+        db_session, db_session_factory
+    )
+    async with db_session_factory.begin() as session:
+        await set_thread_model(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            model="gpt-6-luna",
+            provider="openai",
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=first.admission.agent.id),
+        )
+    account = await _account_of(db_session_factory, first.admission.account_id)
+    next_turn = await _admit_next(admission_deps, tenant)
+    assert next_turn.agent.id == "ag_research" and not next_turn.model_fell_back
+
+    async def _transfer(**_kwargs: Any) -> PreparedReplacement:
+        return _prepared_replacement(user_prefix="<previous_session>...</previous_session>")
+
+    changed = await _prepare(deps, next_turn, tenant=tenant, account=account, transfer=_transfer)
+    assert isinstance(changed, PreparedTurn) and changed.ma_session_id != first.ma_session_id
+    async with db_session_factory.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            agent_id="ag_research",
+            since=_NOW,
+        )
+    assert len(notices) == 2 and set(notices) == {
+        RESPONDER_CHANGED_NOTICE,
+        MODEL_RESTART_NOTICE,
+    }
+    again = await _prepare(
+        deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
+    )
+    assert isinstance(again, PreparedTurn) and again.ma_session_id == changed.ma_session_id
+    async with db_session_factory.begin() as session:
+        assert (
+            await take_agent_notices(
+                session,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                agent_id="ag_research",
+                since=_NOW,
+            )
+            == []
+        )
+
+
 async def test_a_sealed_thread_handed_over_keeps_its_seal_and_read_only_memory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
