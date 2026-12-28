@@ -386,14 +386,15 @@ asyncio.run(main())
 
 
 def outcomes(threads: list[str]) -> list[dict[str, object]]:
-    """The outcome rows of exactly these canary threads, read in the Discord worker.
+    """The outcome rows of exactly these canary threads, read in a worker container.
     Thread ids are Discord snowflakes, checked before they leave."""
     assert threads and all(t.isdigit() for t in threads)
     code = base64.b64encode(
         QUERY.format(wanted=json.dumps(threads), sql=OUTCOME_SQL).encode()
     ).decode()
     remote = (
-        "sudo docker exec -i $(sudo docker ps -q --filter name=daimon-discord | head -1) "
+        "sudo docker exec -i $(sudo docker ps -q --filter name=daimon-workers"
+        " --filter name=daimon-discord | head -1) "
         f"python -c \"import base64;exec(base64.b64decode('{code}'))\""
     )
     out = gcloud(

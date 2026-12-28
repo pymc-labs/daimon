@@ -49,6 +49,12 @@ def _text(page: str) -> str:
 PAGES = sorted({p.name for p in DOCS.glob("*.md")} | set(GENERATED))
 
 
+@pytest.mark.parametrize("page", sorted(GENERATED))
+def test_a_generated_page_is_the_same_on_every_run(page: str) -> None:
+    """The image's page layer is cached by content; a memory address in it changes every build."""
+    assert not re.search(r"\bat 0x[0-9a-f]+", _text(page))
+
+
 def _anchors(page: str) -> set[str]:
     return set(sections(_text(page)))
 

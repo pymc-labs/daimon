@@ -92,6 +92,34 @@ def test_tools_round_trip_preserves_omission_and_explicit_empty(tools):
     assert parsed.model_dump(mode="json", exclude_unset=True) == payload
 
 
+@pytest.mark.parametrize("policy", ["always_allow", "always_ask", "auto", None])
+def test_custom_tool_permission_policy_round_trips(policy):
+    tool = {
+        "type": "custom",
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": {"type": "object"},
+        "permission_policy": ({"type": policy} if policy is not None else None),
+    }
+    payload = {"tools": [tool]}
+    assert (
+        AgentToolsConfig.model_validate(payload).model_dump(mode="json", exclude_unset=True)
+        == payload
+    )
+
+
+def test_custom_tool_rejects_unknown_permission_policy():
+    tool = {
+        "type": "custom",
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": {"type": "object"},
+        "permission_policy": {"type": "future"},
+    }
+    with pytest.raises(ValidationError):
+        AgentToolsConfig.model_validate({"tools": [tool]})
+
+
 @pytest.mark.parametrize(
     "payload",
     [
