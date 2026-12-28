@@ -218,7 +218,6 @@ def test_long_homogeneous_model_text_finishes_promptly(name: str, raw: str) -> N
     began = time.perf_counter()
     posted = finish_text(clean(raw))
     elapsed = time.perf_counter() - began
-    print(f"{name}={elapsed:.3f}s")
     assert safe_rendered(posted)
     assert elapsed < 5, f"{name} must not stall the scheduler"
 
@@ -854,9 +853,6 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
             answer = build_answer(raw, ASK_ID)
             assert safe_rendered(answer, expected_raw=1), (index, "answer", repr(raw))
     elapsed = time.perf_counter() - began
-    print(
-        f"seeded={count} code={real_code} fallback={fallback} share={fallback / real_code if real_code else 0:.4%} steps={steps} seconds={elapsed:.3f}"
-    )
     assert sum(steps.values()) == count
     assert steps["d"] == 0
     if count == 2000:
