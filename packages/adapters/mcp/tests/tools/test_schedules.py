@@ -18,6 +18,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.channels import Place
+from daimon.adapters.mcp.tools.own_tool_texts import SCHEDULES_TEXT
 from daimon.adapters.mcp.tools.routine_run import RoutineRunQueued
 from daimon.adapters.mcp.tools.routines import (
     _create_routine_impl,  # pyright: ignore[reportPrivateUsage]
@@ -80,6 +81,7 @@ from mux.contracts.ids import ChannelRef
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity, discord_turn_origin
@@ -475,6 +477,34 @@ async def test_change_takes_set_flat_by_name_as_update_routine_does(world: _Worl
             )
     stored = await world.stored(routine.id)
     assert stored is not None and stored.cron_expr == "0 10 * * 1", "a refused change saves nothing"
+
+
+@pytest.mark.parametrize("surface", ["update_routine", "schedules"])
+async def test_tool_writers_make_a_newer_private_job_shared_on_owner_transfer(
+    world: _World, surface: str
+) -> None:
+    row = await world.routine(owner="43")
+    async with world.sm.begin() as db:
+        await db.execute(text("UPDATE routines SET private = true WHERE id = :id"), {"id": row.id})
+    admin = replace(world.auth, is_admin=True)
+
+    if surface == "update_routine":
+        view = await _update_routine_impl(
+            world.runtime, admin, routine_id=row.id, trigger_message="new words"
+        )
+    else:
+        changed = await _schedules_impl(
+            world.runtime, admin, action="change", id=str(row.id), changes={"do": "new words"}
+        )
+        assert isinstance(changed, Changed)
+        view = changed.routine
+    assert view.became_shared_because_owner_changed is True
+    assert view.model_dump(mode="json")["became_shared_because_owner_changed"] is True
+    stored = await world.stored(row.id)
+    assert stored is not None
+    assert stored.created_by_user_id == "42"
+    assert stored.private is False
+    assert "This job became shared because its owner changed." in SCHEDULES_TEXT
 
 
 async def test_a_paused_routine_never_runs_and_one_run_now_claims_one_slot(

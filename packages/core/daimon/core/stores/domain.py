@@ -370,6 +370,8 @@ class RoutineRow(BaseModel):
     destination_kind: RoutineDestinationKind | None = None
     destination_id: str | None = None
     private: bool = False
+    #: This save transferred a private job to another owner and made it shared.
+    became_shared_because_owner_changed: bool = False
     delivery_status: RoutineDeliveryStatus | None = None
     delivery_note: str | None = None
     delivery_payload: str | None = None

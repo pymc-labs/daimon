@@ -6,7 +6,9 @@ SIGINT/SIGTERM run the lifespan shutdown: a bounded turn drain, then the SDK app
 from __future__ import annotations
 
 import asyncio
+import signal
 import sys
+from types import FrameType
 
 import structlog
 import uvicorn
@@ -20,6 +22,16 @@ from daimon.core.turn.runtimes import preload_channel_runtimes
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
 
 log = structlog.get_logger()
+
+
+class _Server(uvicorn.Server):
+    """`serve` returns after a signal: uvicorn's own handler would raise it again and end
+    the process before the runtime is closed."""
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        if self.should_exit and sig == signal.SIGINT:  # a second Ctrl+C
+            self.force_exit = True
+        self.should_exit = True
 
 
 async def main() -> None:
@@ -42,7 +54,7 @@ async def main() -> None:
     )
     async with build_runtime(settings) as runtime:
         service = create_teams_http_service(settings=settings.teams, runtime=runtime)
-        server = uvicorn.Server(
+        server = _Server(
             uvicorn.Config(
                 service.app,
                 host="0.0.0.0",

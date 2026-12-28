@@ -106,26 +106,31 @@ jobs:
           echo "$SHA" | grep -Eq '^[0-9a-f]{40}$' \
             || { echo "Input '$SHA' is not a full 40-char lowercase hex SHA" >&2; exit 1; }
 
-      # Main has moved past this commit: a newer run deploys a superset, and this one would
-      # roll staging back. Asked once this job holds its turn. Only a commit that main
-      # provably contains is skipped; its head, any other commit and any error deploy.
-      - name: Skip a deploy main has already superseded
-        id: fresh
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || head="$SHA"
-          [ "$head" != "$SHA" ] || exit 0
-          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...$head" \
-            --jq '.status == "ahead" and .behind_by == 0') || ahead=false
-          if [ "$ahead" = true ]; then
-            echo "superseded=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Deploy of $SHA skipped: superseded by $head (main's newer run deploys it)."
-          fi
-
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        if: steps.fresh.outputs.superseded != 'true'
+      - parallel:
+          # Main has moved past this commit: a newer run deploys a superset, and this one would
+          # roll staging back. Asked once this job holds its turn. Only a commit that main
+          # provably contains is skipped; its head, any other commit and any error deploy.
+          - name: Skip a deploy main has already superseded
+            id: fresh
+            timeout-minutes: 3
+            if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+            env:
+              GH_TOKEN: ${{ github.token }}
+            run: |
+              head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) || head="$SHA"
+              [ "$head" != "$SHA" ] || exit 0
+              ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...$head" \
+                --jq '.status == "ahead" and .behind_by == 0') || ahead=false
+              if [ "$ahead" = true ]; then
+                echo "superseded=true" >> "$GITHUB_OUTPUT"
+                echo "::notice::Deploy of $SHA skipped: superseded by $head (main's newer run deploys it)."
+              fi
+          - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+            timeout-minutes: 3
+          # The first start of gcloud waits for a cold disk; the sign-in below then finds it warm.
+          - name: Start gcloud once
+            timeout-minutes: 3
+            run: gcloud version
 
       - name: Fetch the commit to deploy
         if: steps.fresh.outputs.superseded != 'true'
@@ -151,17 +156,6 @@ jobs:
         timeout-minutes: 4
         run: scripts/ci/iap-ssh-key.sh "$REPO" "$ZONE"
 
-      - name: Configure Docker for Artifact Registry
-        if: steps.fresh.outputs.superseded != 'true'
-        run: |
-          gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
-          [ -n "$SOURCE_REGISTRY" ] || exit 0
-          [ "$ENVIRONMENT" = production ] \
-            || { echo "Soaked digests are promoted only to production" >&2; exit 1; }
-          [[ "$SOURCE_REGISTRY" =~ ^[a-z0-9.-]+/[a-z0-9-]+/[a-z0-9_-]+$ ]] \
-            || { echo "Malformed source registry" >&2; exit 1; }
-          gcloud auth configure-docker "${SOURCE_REGISTRY%%/*}" --quiet
-
       - uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
         if: inputs.source_registry != '' && steps.fresh.outputs.superseded != 'true'
         with:
@@ -186,6 +180,16 @@ jobs:
           python3 scripts/ci/plan.py deploy --base "$base" --head "$SHA"
 
       - parallel:
+          - name: Configure Docker for Artifact Registry
+            if: steps.fresh.outputs.superseded != 'true'
+            run: |
+              gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
+              [ -n "$SOURCE_REGISTRY" ] || exit 0
+              [ "$ENVIRONMENT" = production ] \
+                || { echo "Soaked digests are promoted only to production" >&2; exit 1; }
+              [[ "$SOURCE_REGISTRY" =~ ^[a-z0-9.-]+/[a-z0-9-]+/[a-z0-9_-]+$ ]] \
+                || { echo "Malformed source registry" >&2; exit 1; }
+              gcloud auth configure-docker "${SOURCE_REGISTRY%%/*}" --quiet
           - name: Choose the daimon image
             id: daimon
             if: steps.fresh.outputs.superseded != 'true'

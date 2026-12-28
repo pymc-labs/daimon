@@ -146,7 +146,9 @@ SCHEDULES_TEXT: Final = (
     "is changed. Name a watch by its `id`.\n- change (a routine): give `set` with only "
     "the fields to change, flat and by name: `do`, `every`, `timezone`, `deliver`. "
     'Example: {"every": "0 10 * * 1", "timezone": "Europe/Berlin"}. Fields you leave '
-    "out stay as they are. The answer shows old and new.\n- pause and resume (a "
+    "out stay as they are. The answer shows old and new. If an edit gives a private "
+    'job a new owner, tell the person: "This job became shared because its owner changed."'
+    "\n- pause and resume (a "
     "routine) keep everything else as it is. A paused one never runs. A watch can be "
     "paused here; changing or resuming a watch asks the person, so use update_watch or "
     "resume_watch for those.\n- remove (a routine or a reminder): it stops now. The "

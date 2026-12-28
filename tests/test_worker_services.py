@@ -23,9 +23,18 @@ FAKES = """
 import os, signal, sys, threading, time
 from pathlib import Path
 import structlog
+from sqlalchemy import event
+from sqlalchemy.orm import Mapper
 
 log = structlog.get_logger()
 HERE = Path(__file__).parent
+event.listen(Mapper, "after_configured", lambda: log.info("mappers.configured"))
+
+class Loaded:
+    def __del__(self, write=os.write):
+        write(1, b'{"event": "torn down", "process": "any"}\\n')
+
+loaded = Loaded()
 
 def serve(drained=HERE):
     def stop(*_):
@@ -148,6 +157,7 @@ async def test_each_service_moves_to_the_new_container_when_the_old_one_lets_go(
             ("stopped", "old"),
             ("serving", "new"),
         ], f"{service}: one copy at a time, and none from the container that was dropped"
+    assert "torn down" not in [line["event"] for line in containers.lines()]
 
 
 async def test_a_crashed_service_starts_again_and_the_others_keep_running(
@@ -177,6 +187,8 @@ async def test_a_crashed_service_starts_again_and_the_others_keep_running(
     ], "only the service it names gets a setting"
     starts = [line["service"] for line in lines if line["event"] == "service.start"]
     assert sorted(starts) == ["shaky", "shaky", "steady"]
+    mapped = [line["process"] for line in lines if line["event"] == "mappers.configured"]
+    assert mapped == ["services"], "the services share the work instead of repeating it"
 
 
 def test_code_that_starts_a_thread_when_it_loads_is_refused(containers: Containers) -> None:
@@ -194,3 +206,43 @@ def test_code_that_starts_a_thread_when_it_loads_is_refused(containers: Containe
     (line,) = containers.lines()
     assert "2 threads run after loading" in line["exception"][0]["exc_value"]
     assert not loaded.exists(), "a restarted container does not look loaded from last time"
+
+
+ENDING = """
+import atexit, sys, threading
+sys.path.insert(0, sys.argv[1])
+from services import no_teardown
+
+class Loaded:
+    def __del__(self):
+        print("torn down")
+
+def outlive():
+    threading.main_thread().join()
+    print("thread ended")
+
+def run():
+    atexit.register(print, "handler ran")
+    threading.Thread(target=outlive).start()
+    print("not flushed yet")
+    exec(sys.argv[2])
+
+loaded = Loaded()
+no_teardown()(run)() if sys.argv[3] == "fast" else run()
+"""
+
+
+@pytest.mark.parametrize(
+    "ending", ["sys.exit()", "sys.exit(3)", "sys.exit(-1)", "sys.exit('why')", "1 / 0"]
+)
+def test_skipping_the_teardown_changes_nothing_else(ending: str) -> None:
+    def end(how: str) -> tuple[int, list[str], str]:
+        done = subprocess.run(
+            [sys.executable, "-c", ENDING, str(DOCKER), ending, how],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        return done.returncode, done.stdout.splitlines(), "".join(done.stderr.splitlines()[-1:])
+
+    code, output, error = end("as Python does")
+    assert output.pop() == "torn down"
+    assert end("fast") == (code, output, error)
