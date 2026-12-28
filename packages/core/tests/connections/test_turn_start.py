@@ -27,14 +27,14 @@ from daimon.core.connections.turn_line import (
 )
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import Role
-from daimon.core.stores.routines import create_routine
+from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.state import ToolUseBlock
 from daimon.core.turn.status_lines import tool_label
 from daimon.core.turn_origin import turn_origin
-from daimon.testing.builders import admit_chat, plain_turn_deps
+from daimon.testing.builders import admit_chat, plain_turn_deps, set_routine_private
 from daimon.testing.factories import (
     make_account,
     make_ledger_entry,
@@ -55,7 +55,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
 )
 from mux.testing.isolated_sdk import build_async_anthropic
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -311,6 +311,20 @@ async def test_a_routines_run_is_told_what_it_may_use(chat: Chat) -> None:
     )
     held = await routine_line(chat.sessions, chat.settings, row, **where, held="100")
     assert held == "", "people from outside read its result"
+    async with chat.sessions.begin() as session:
+        await set_routine_private(session, row.id)
+        await session.execute(
+            text(
+                "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
+            ),
+            {"id": row.id},
+        )
+    async with chat.sessions() as session:
+        private_row = await get_routine(session, row.id, tenant_id=chat.tenant.id)
+    assert private_row is not None and private_row.private
+    assert await routine_line(chat.sessions, chat.settings, private_row, **where) == "", (
+        "a direct caller cannot name an unattached connection in a private job"
+    )
 
 
 @pytest.mark.parametrize("room", [None, "channel"])

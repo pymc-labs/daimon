@@ -547,7 +547,7 @@ def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
     assert key(SMALL) in ask(held, "alice", reach=True).chat_rooms
     by_hand = {**held, "policy": inside}
     assert key(SMALL) not in ask(by_hand, "alice", reach=True).chat_rooms, "a job"
-    assert key(SMALL) in ask(by_hand, "alice", reach=True, attended=True).chat_rooms
+    assert key(SMALL) in ask(by_hand, "alice", reach=True, whole=True).chat_rooms
     # A room kept to its own agents reads only its own chat and opens no Space.
     own = {
         **TEAM,
@@ -563,19 +563,19 @@ def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
 def test_a_persons_own_chat_reads_pinned_and_hand_limited_rooms_it_can_open_and_no_other() -> None:
     inside = {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "inside"}}}
     facts = {**TEAM, "policy": inside}
-    chat = ask(facts, "dual", reach=True, attended=True).chat_rooms
+    chat = ask(facts, "dual", reach=True, whole=True).chat_rooms
     assert {key(ACME_ROOM), key(GLOBEX_ROOM)} <= set(chat), "pinned, and the person can open both"
-    assert key(SMALL) not in ask(facts, "ben", reach=True, attended=True).chat_rooms, "cannot open"
-    assert key(SMALL) in ask(facts, "alice", reach=True, attended=True).chat_rooms
+    assert key(SMALL) not in ask(facts, "ben", reach=True, whole=True).chat_rooms, "cannot open"
+    assert key(SMALL) in ask(facts, "alice", reach=True, whole=True).chat_rooms
     # Alice is a guest of both pinned Spaces, not a member: she can open the rooms, so she
     # reads them, and the Space her chat gets is still the team's.
-    guest_of_pinned = ask(facts, "alice", reach=True, attended=True)
+    guest_of_pinned = ask(facts, "alice", reach=True, whole=True)
     assert {key(ACME_ROOM), key(GLOBEX_ROOM)} <= set(guest_of_pinned.chat_rooms)
     assert guest_of_pinned.spaces == ("team",)
     # Nothing new: a job, a call without reach, the comparison a room makes, an excluded room.
     for call in (
         Call(DM, "dual", reach=True),
-        Call(DM, "dual", attended=True),
+        Call(DM, "dual", whole=True),
         Call(("routine", "discord", "dm"), "dual", reach=True),
     ):
         assert not {key(ACME_ROOM), key(GLOBEX_ROOM)} & set(decide(facts, call).chat_rooms), call
@@ -585,7 +585,7 @@ def test_a_persons_own_chat_reads_pinned_and_hand_limited_rooms_it_can_open_and_
         **facts,
         "policy": {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "own", "writers": "own"}}},
     }
-    kept = ask(own, "alice", reach=True, attended=True)
+    kept = ask(own, "alice", reach=True, whole=True)
     assert kept.place == "private" and key(GENERAL) in kept.chat_rooms
     assert key(SMALL) not in kept.chat_rooms
 
@@ -595,7 +595,7 @@ def test_a_persons_own_chat_reads_the_public_threads_of_a_limited_room_and_never
 ):
     inside = {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "inside"}}}
     facts = world(PEOPLE, ROOMS, inside, threads=THREADS)
-    got = ask(facts, "alice", reach=True, attended=True)
+    got = ask(facts, "alice", reach=True, whole=True)
     assert key(SMALL) in got.chat_rooms
     assert _threads_read(got) == {PUB, ANNOUNCED, PUB_ACME}, "PRIV, in the same room, stays shut"
     assert key(PRIV) in got.closed_threads

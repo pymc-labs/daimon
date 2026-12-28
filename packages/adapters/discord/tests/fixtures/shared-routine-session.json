@@ -1,0 +1,500 @@
+{
+  "mcp_servers": [
+    {
+      "name": "slack",
+      "type": "url",
+      "url": "https://slack.example/mcp"
+    },
+    {
+      "name": "private_a",
+      "type": "url",
+      "url": "https://a.example/mcp"
+    },
+    {
+      "name": "daimon-mcp",
+      "type": "url",
+      "url": "https://mcp.example/mcp"
+    }
+  ],
+  "tools": [
+    {
+      "configs": [],
+      "default_config": {
+        "enabled": true,
+        "permission_policy": {
+          "type": "always_ask"
+        }
+      },
+      "mcp_server_name": "slack",
+      "type": "mcp_toolset"
+    },
+    {
+      "configs": [],
+      "default_config": {
+        "enabled": true,
+        "permission_policy": {
+          "type": "always_ask"
+        }
+      },
+      "mcp_server_name": "private_a",
+      "type": "mcp_toolset"
+    },
+    {
+      "configs": [
+        {
+          "enabled": true,
+          "name": "add_server_skill",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "add_skill",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "approve_reach",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "approve_server_skill_update",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "change_connection",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "change_setting",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "change_workspace_settings",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "create_watch",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "delete_allowance",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "delete_post",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "make_change",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "pick_message_admins",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "remove_connection",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "remove_my_data",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "restore_library_skill_version",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "resume_watch",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "resync_agent_skills",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "revert_agent",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "revoke_web_link",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "rotate_watch_key",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "save_agent_skill_files",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "save_library_skill_files",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "set_agent_owners",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "set_agent_web_access",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "share_agent",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "share_connection",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "sync_skills",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "update_watch",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "update_web_person",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "use_my_connections",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "request_agent_backend_switch",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "request_channel_pin",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "request_channel_pin_clear",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "request_provider_allowlist",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "set_thread_model",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_db_query",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_db_write",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_delete",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_list",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_publish",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_source",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_transfer",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "artifact_upload_url",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "cancel_long_job",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_extend_session",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_get_session_status",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_launch_session",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_list_files",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_list_templates",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_read_file",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_run_bash",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_task_result",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_task_status",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "compute_write_file",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "get_long_job",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "list_long_jobs",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "share_secret_with",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": false,
+          "name": "start_long_job",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "lead_intake_resolve",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "microsoft_send",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        },
+        {
+          "enabled": true,
+          "name": "microsoft_write",
+          "permission_policy": {
+            "type": "always_ask"
+          }
+        }
+      ],
+      "default_config": {
+        "enabled": true,
+        "permission_policy": {
+          "type": "always_ask"
+        }
+      },
+      "mcp_server_name": "daimon-mcp",
+      "type": "mcp_toolset"
+    },
+    {
+      "configs": [
+        {
+          "enabled": false,
+          "name": "bash",
+          "permission_policy": {
+            "type": "always_allow"
+          }
+        }
+      ],
+      "default_config": {
+        "enabled": false,
+        "permission_policy": {
+          "type": "always_allow"
+        }
+      },
+      "type": "agent_toolset_20260401"
+    }
+  ]
+}

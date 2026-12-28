@@ -39,6 +39,7 @@ from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.shared_helpers import settings as core_settings
 from daimon_door import LiveCaller, Person, Space, UnattendedCaller, document_text, read_document
 
 from .test_door_routine import _guild
@@ -205,6 +206,7 @@ async def test_active_routine_room_document(
                 )
         routine_evidence = await gather_routine_evidence(
             reader,
+            settings=core_settings(),
             credential=credential,
             routine_execution=claim,
             routine=current,

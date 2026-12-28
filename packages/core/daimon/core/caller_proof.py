@@ -54,6 +54,8 @@ class RoutineEvidence:
     unedited: bool | None
     thread_parent: str | None
     held: str | None
+    #: A private job's run with its proof (`routine_approval.private_run`).
+    private_run: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +268,7 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         platform=evidence.platform,
         owner=evidence.owner if private else None,
         held=evidence.held,
+        private_run=evidence.private_run,
     )
     if kind == "thread":
         place = replace(place, public_thread=True)

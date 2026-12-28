@@ -23,6 +23,7 @@ from daimon.core.connections.agent_use import (
     owner_turn,
 )
 from daimon.core.fire.subject import RoutineFacts
+from daimon.core.private_job import attached_reads, private_use
 from daimon.core.stores import connections as store
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.outcomes import current_outcome
@@ -78,15 +79,22 @@ async def _titles(
 
 
 async def connections_line(
-    sessions: Sessions, settings: Settings, turn: AgentTurn, *, only: Collection[str] | None = None
+    sessions: Sessions,
+    settings: Settings,
+    turn: AgentTurn,
+    *,
+    only: Collection[str] | None = None,
+    private: bool = False,
 ) -> str:
     """`line_of` for `turn`, read now, to put in front of the message. A failed read costs the
-    turn the line, never its reply."""
+    turn the line, never its reply. A `private` job's names only what it may use."""
     try:
         async with sessions() as session:
             if not await store.list_connections(session, tenant_id=turn.place.tenant_id):
                 return ""
         use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
+        if private and isinstance(use, AgentUse):
+            use = private_use(use, attached_reads(settings))
         if isinstance(use, AgentUse) and (observed := current_outcome.get()) is not None:
             observed.tool_titles = {
                 **observed.tool_titles,
@@ -123,7 +131,7 @@ async def routine_line(
         )
         place = of_routine(row, platform=platform, owner=owner and owner.account_id, held=held)
         turn = await owner_turn(session, place, agent_id)
-    return await connections_line(sessions, settings, turn)
+    return await connections_line(sessions, settings, turn, private=row.private)
 
 
 async def agent_chat_line(

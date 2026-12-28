@@ -746,10 +746,12 @@ def routine_revision(row: RoutineFacts, *, workspace: str | None) -> str:
     `ws`, the routine's id and owner, and what an admin approves (`stores.routines.
     _SANDBOX_MATERIAL`) with the agent's name in place of its id, so healing a stale
     agent id keeps it. A pause, a resume, a new schedule or name keep it too; a new
-    prompt, agent, owner or destination change it.
+    prompt, agent, owner or destination change it, and so does making it private or shared.
+    A shared routine's text says nothing of that, so its revision and approvals stay.
     """
     text = json.dumps(
         {
+            **({"private": True} if row.private else {}),
             "v": ROUTINE_REVISION_VERSION,
             "tenant": str(row.tenant_id),
             "ws": workspace or "",

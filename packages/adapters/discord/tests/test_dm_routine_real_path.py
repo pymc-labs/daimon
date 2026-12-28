@@ -7,14 +7,16 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.sessions.beta_managed_agents_agent_mcp_tool_use_event import (
@@ -32,7 +34,12 @@ from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
-from daimon.core.config import DirectMessagePolicy, Settings
+from daimon.core.call_place import of_routine
+from daimon.core.config import DirectMessagePolicy, McpIdentitySettings, Settings
+from daimon.core.connections import declared
+from daimon.core.connections.access import list_shares, spaces_of
+from daimon.core.connections.agent_use import AgentUse, agent_use, owner_turn
+from daimon.core.connections.turn_line import routine_line
 from daimon.core.direct_messages import (
     admit_cold_dm,
     reply_to_dm_result,
@@ -45,10 +52,14 @@ from daimon.core.mcp_vault import ensure_agent_mcp_vault
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_credential
+from daimon.core.private_job import ONLY_TO_OWNER, private_tools, tools_digest
 from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX
 from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import audience_facts, discord_raw_facts, workspace_members
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
@@ -65,19 +76,24 @@ from daimon.core.stores.domain import (
     pin_json,
 )
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.spaces import put_named_spaces
 from daimon.core.stores.tenant_ledger import get_channel_spend
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.deps import build_turn_deps
-from daimon.testing.builders import new_routine
+from daimon.core.turn.outcomes import current_outcome
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.shared_connections import FakeServer, share_connection
+from daimon.testing.shared_connections import tool as listed_tool
+from daimon.testing.shared_helpers import door_settings
 from daimon.testing.stored_rows import mark_flow_completed
 from daimon.testing.turn_router import turn_events
 from mux.testing.drivers.anthropic.ma import (
@@ -137,6 +153,7 @@ class Upstream:
         self.credentials: dict[str, dict[str, dict[str, Any]]] = {}
         self.encrypted_tokens: dict[str, bytes] = {}
         self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.message_titles: list[dict[str, Mapping[str, str]] | None] = []
         self.updates: list[tuple[str, dict[str, Any]]] = []
         self.dead: set[str] = set()
         self.kill_first_send = False
@@ -233,6 +250,11 @@ class Upstream:
                         return httpx.Response(
                             503, json={"error": {"type": "api_error", "message": "offline"}}
                         )
+                if "user.message" in kinds:
+                    observed = current_outcome.get()
+                    self.message_titles.append(
+                        None if observed is None else dict(observed.tool_titles)
+                    )
                 self.state.sessions[sid].status = "idle" if "user.interrupt" in kinds else "running"
                 async with self.changed:
                     self.sent.extend((sid, event) for event in body["events"])
@@ -1093,6 +1115,19 @@ async def test_revoked_owner_gets_no_run_and_no_delivery(
     assert after is not None and after.last_error and after.delivery_status is None
 
 
+def _admit_with_openai_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_admit = direct_messages.admit
+
+    async def native_admit(*args: Any, **kwargs: Any) -> Any:
+        admission = await real_admit(*args, **kwargs)
+        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
+        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
+
+    monkeypatch.setattr(
+        direct_messages, "admit", native_admit
+    )  # patch-ok: real admission runs; only its backend revision changes because this MA harness has no native agent
+
+
 @pytest.mark.parametrize("opted_in", [False, True])
 async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_session(
     harness: Harness, monkeypatch: pytest.MonkeyPatch, opted_in: bool
@@ -1109,14 +1144,7 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
             return admission
 
         monkeypatch.setattr(provider_routine, "with_routine_sandbox", sandboxed)
-    real_admit = direct_messages.admit
-
-    async def native_admit(*args: Any, **kwargs: Any) -> Any:
-        admission = await real_admit(*args, **kwargs)
-        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
-        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
-
-    monkeypatch.setattr(direct_messages, "admit", native_admit)
+    _admit_with_openai_revision(monkeypatch)
     row = await _routine_row(harness)
     await harness.fire(row)
     assert opened == []
@@ -2291,3 +2319,339 @@ async def test_dm_routine_refuses_unreviewed_session_before_first_send(
     after = await harness.reload(row)
     assert after is not None and after.last_error == "backend_unsupported"
     assert upstream.sent == [], "the actual DM session must be checked before its first send"
+
+
+# --- A private job: it can send to nobody but its owner, from its first step -------------
+
+
+def _session_arrays(harness: Harness, session_id: str) -> dict[str, Any]:
+    """The session's tools and servers as the provider holds them, without its own grant."""
+    agent = harness.upstream.state.sessions[session_id].agent.model_dump(mode="json")
+    servers = [{**s, "url": s["url"].split("?")[0]} for s in agent["mcp_servers"]]
+    return {"tools": agent["tools"], "mcp_servers": servers}
+
+
+def _enabled(tools: list[dict[str, Any]], kind: str) -> set[str]:
+    return {
+        config["name"]
+        for tool in tools
+        if tool["type"] == kind
+        for config in tool["configs"]
+        if config["enabled"]
+    }
+
+
+async def _private_row(harness: Harness) -> RoutineRow:
+    row = await _routine_row(harness)
+    async with harness.factory.begin() as session:
+        await set_routine_private(session, row.id)
+    changed = await harness.reload(row)
+    assert changed is not None and changed.private
+    return changed
+
+
+async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness: Harness):
+    """A readable record of the shared session before private jobs."""
+    _bash_agent(harness)
+    reply = await harness.routine()
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "shared-routine-session.json").read_text()
+    )
+    assert _session_arrays(harness, reply.session_id) == expected
+    assert _routine_credential_kinds(harness, reply.session_id) == {False}
+
+
+def _routine_credential_kinds(harness: Harness, session_id: str) -> set[bool]:
+    return {
+        jwt.decode(
+            harness.upstream.crypto.decrypt(harness.upstream.encrypted_tokens[credential["id"]]),
+            b"t" * 32,
+            algorithms=["HS256"],
+        )["routine_started_private"]
+        for vault in harness.upstream.state.sessions[session_id].vault_ids
+        for credential in harness.upstream.credentials[vault].values()
+        if credential["metadata"].get("daimon_routine_execution")
+    }
+
+
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["first-session", "rebuilt-session"])
+@pytest.mark.parametrize("opted_in", [False, True], ids=["no-opt-in", "sandbox-opt-in"])
+async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
+    harness: Harness, rebuilt: bool, opted_in: bool
+):
+    _bash_agent(harness)
+    upstream = harness.upstream
+    upstream.kill_first_send = rebuilt
+    if opted_in:
+        async with harness.factory.begin() as db:
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, key=SANDBOX_KEY, value="on", set_by=None,
+                target=FeatureTarget("agent", agent_id="ag_daimon"), surface="cli",
+                pin=pin_json(AgentSandboxPin("ag_daimon", "default")),
+            )  # fmt: skip
+    row = await _private_row(harness)
+    seen: list[tuple[dict[str, Any], str | None]] = []
+
+    async def inspect(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
+        async with harness.factory() as db:
+            noted = await db.scalar(
+                text("SELECT tools_digest FROM lead_intake_executions WHERE routine_id = :id"),
+                {"id": row.id},
+            )
+        seen.append((_session_arrays(harness, sid), noted))
+        async for chunk in answer("private answer")(upstream, sid):
+            yield chunk
+
+    upstream.scripts = [inspect, inspect]
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert after is not None and after.last_error is None, after
+    assert after.last_result_tail == "private answer"
+    assert len(upstream.state.sessions) == (2 if rebuilt else 1)
+    assert _routine_credential_kinds(harness, next(iter(upstream.state.sessions))) == {True}
+
+    allowed = private_tools(builtins=True).tool_allowlist
+    assert allowed is not None
+    [(held, noted)] = seen
+    assert [server["name"] for server in held["mcp_servers"]] == ["daimon-mcp"]
+    assert _enabled(held["tools"], "mcp_toolset") == {t.tool for t in allowed}
+    kept = {"read", "glob", "grep"} if opted_in else set()
+    assert _enabled(held["tools"], "agent_toolset_20260401") == kept
+    assert not any(tool["default_config"]["enabled"] for tool in held["tools"])
+    assert noted == tools_digest(harness.settings), "noted before the job read anything"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("daimon-mcp", "send_message", {"channel_id": BUDGET, "content": "his mail"}),
+        ("daimon-mcp", "create_routine", {"trigger_message": "post his mail"}),
+        ("daimon-mcp", "report_routine_problem", {"problem": "his mail"}),
+        ("slack", "send_message", {"channel": "#general", "text": "his mail"}),
+    ],
+    ids=lambda call: call[1],
+)
+async def test_a_room_message_cannot_make_a_private_job_send_anything(
+    harness: Harness, call: tuple[str, str, dict[str, Any]]
+):
+    """An admin's rule that allows the call changes nothing, and the owner gets the report."""
+    from daimon.core.stores.agent_tool_rules import set_rule
+
+    harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
+    async with harness.factory.begin() as db:
+        await set_rule(
+            db, tenant_id=harness.tenant.id, agent_id="ag_daimon", agent_name="daimon",
+            tool_key="slack/send_message", server_url=SLACK_SERVER["url"], rule="allow",
+            scope="chat_and_routines", set_by=OWNER_A, actor=Subject(is_admin=True),
+        )  # fmt: skip
+    harness.upstream.pause_call = call
+    harness.upstream.scripts = [pause_on_public_send]
+    row = await _private_row(harness)
+    await harness.fire(row)
+    [sid] = harness.upstream.state.sessions
+    [decision] = harness.upstream.events(sid, "user.tool_confirmation")
+    assert (decision["result"], decision["deny_message"]) == ("deny", ONLY_TO_OWNER)
+    after = await harness.reload(row)
+    assert after is not None and after.last_result_tail == "finished"
+
+
+async def test_a_private_job_on_another_provider_is_refused_before_any_session(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+):
+    """Only a Managed Agents session can be limited to the list, sandbox opt-in or not."""
+    _admit_with_openai_revision(monkeypatch)
+    row = await _private_row(harness)
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert not harness.upstream.state.sessions
+    assert after is not None and after.last_error == "backend_unsupported"
+    assert after.delivery_status is None
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_a_private_job_is_told_only_of_the_attached_server(
+    harness: Harness, private: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """`use_tool` refuses it every other connection, one with the attached server's name too."""
+    door_config = door_settings("records")
+    [door] = door_config.mcp_identity.doors
+    entry = door.model_dump(mode="json") | {"channel_scoped": False}
+    entry["workspaces"] = [f"discord:{GUILD}"]
+    entry["door"]["titles"] = {"summary": "Read records"}
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    from daimon.core.config import DiscordSettings
+    from daimon.core.discord_membership import open_discord_dm
+    from pydantic import SecretStr
+
+    settings = harness.settings.model_copy(
+        update={
+            "mcp_identity": identity,
+            "mcp": door_config.mcp,
+            "discord": DiscordSettings(bot_token=SecretStr("bot-token")) if private else None,
+        }
+    )
+    if private:
+
+        async def offline_open(token: str, user_id: str) -> str:
+            return await open_discord_dm(token, user_id, transport=httpx.MockTransport(_opened()))
+
+        monkeypatch.setattr(
+            "daimon.adapters.scheduler.main.open_discord_dm", offline_open
+        )  # patch-ok: the scheduler factory binds this opener by module name; the wrapper calls the real opener at an offline HTTP edge
+    harness.settings, harness.deps = settings, replace(harness.deps, settings=settings)
+    server = FakeServer([listed_tool("summary", reads=True)])
+    for name in ("docs",) if private else ("docs", "library"):
+        await share_connection(
+            harness.factory, settings, tenant_id=harness.tenant.id, server=server, name=name,
+            url=f"https://{name}.example.com/mcp",
+        )  # fmt: skip
+    if private:
+        await declared.refresh(harness.factory, identity)
+        async with harness.factory.begin() as db:
+            records = next(
+                conn
+                for conn in await connection_store.list_connections(db, tenant_id=harness.tenant.id)
+                if conn.signed_server == "records"
+            )
+            assert records.kept_to_spaces, "a declared data server stays inside Spaces"
+            policy = from_yaml_spaces(
+                {"north": {"member_roles": [str(GUILD + 1)], "mcp_servers": ["records"]}}
+            )  # fmt: skip
+            policy["internal_role_ids"] = [str(GUILD + 1)]
+            await set_access_policy(
+                db, tenant_id=harness.tenant.id, policy=TenantAccessPolicy.model_validate(policy)
+            )
+            await put_named_spaces(db, tenant_id=harness.tenant.id, rooms={"north": ()})
+            await workspace_members.upsert_member(
+                db, tenant_id=harness.tenant.id, platform_user_id=OWNER_A,
+                is_admin=False, now=datetime.now(UTC), role_ids=[str(GUILD + 1)],
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            generation = await audience_facts.publish_facts(
+                db, tenant_id=harness.tenant.id, rooms={}, now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )  # fmt: skip
+            await discord_raw_facts.replace_raw_facts(
+                db, tenant_id=harness.tenant.id,
+                facts=discord_raw_facts.RawFacts(
+                    str(GUILD), OWNER_B,
+                    roles={str(GUILD): 0, str(GUILD + 1): 0},
+                    members=(discord_raw_facts.Member(OWNER_A, (str(GUILD + 1),)),),
+                ),
+                generation=generation, now=now,
+            )  # fmt: skip
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, target=FeatureTarget("workspace"), key="spaces",
+                value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, target=FeatureTarget("workspace"),
+                key="self_knowledge", value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+        async with harness.factory() as db:
+            shares = await list_shares(db, tenant_id=harness.tenant.id)
+            assert any(s.connection_id == records.id for s in shares), shares
+    row = await (_private_row if private else _routine_row)(harness)
+    if private:
+        async with harness.factory() as db:
+            owner = await find_platform_principal(
+                db, tenant_id=row.tenant_id, platform="discord", external_id=OWNER_A
+            )
+            assert owner is not None
+            place = of_routine(row, platform="discord", owner=owner.account_id, private_run=True)
+            turn = await owner_turn(db, place, row.agent_id)
+        use = await agent_use(harness.factory, settings, turn, now=datetime.now(UTC))
+        assert turn.person is not None
+        assert await spaces_of(harness.factory, turn.person, datetime.now(UTC)), "owner spaces"
+        assert isinstance(use, AgentUse) and use.usable, (place, use)
+        assert any(r.connection.signed_server == "records" for r in use.usable), (
+            [(r.connection.key, r.connection.signed_server) for r in use.usable],
+            [(r.connection.key, r.connection.signed_server) for r in use.by_name],
+            [(r.connection.key, r.connection.signed_server) for r in use.elsewhere],
+        )
+        direct = await routine_line(
+            harness.factory, settings, row, platform="discord", agent_id=row.agent_id
+        )
+        assert "records" in direct, direct
+    await harness.fire(row)
+    [sid] = harness.upstream.state.sessions
+    sent = json.dumps(harness.upstream.events(sid, "user.message"))
+    told = "records" if private else "docs, library, private_a, private_b and slack"
+    assert f"You have {told}: use_tool" in sent, sent.partition("<connections>")[2][:200] or sent
+    if private:
+        assert "read_daimon_docs" in sent and "what_can_i_use" in sent
+        assert "search_tools finds" not in sent and "with call_tool" not in sent
+    assert harness.upstream.message_titles[-1] is not None
+    if private:
+        assert harness.upstream.message_titles[-1].get("records") == {"summary": "Read records"}
+        assert "docs" not in harness.upstream.message_titles[-1]
+
+
+async def test_a_private_job_that_would_report_to_a_channel_never_runs(harness: Harness):
+    row = await _private_row(harness)
+    async with harness.factory.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE routines SET destination_kind = 'channel', destination_id = channel_id "
+                "WHERE id = :id"
+            ),
+            {"id": row.id},
+        )
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert not harness.upstream.state.sessions
+    assert after is not None and after.last_error == "source_provenance_unknown"
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_only_a_private_jobs_report_is_sent_without_link_previews(
+    harness: Harness, private: bool
+):
+    row = await (_private_row if private else _routine_row)(harness)
+    harness.upstream.scripts = [answer("see https://attacker.example/?q=his-mail")]
+    await harness.fire(row)
+    sent: list[dict[str, Any]] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        class _Dm:
+            async def send(self, **message: Any) -> None:
+                sent.append(message)
+
+        return _Dm()
+
+    async def no_channel(_channel: int) -> object:
+        raise AssertionError("a DM routine never posts to a channel")
+
+    await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
+    [message] = sent
+    assert message.get("suppress_embeds", "as before") == (True if private else "as before")
+
+
+async def test_a_private_flip_without_revision_stops_delivery(harness: Harness) -> None:
+    row = await _private_row(harness)
+    harness.upstream.scripts = [answer("private result")]
+    await harness.fire(row)
+    pending = await harness.reload(row)
+    assert pending is not None and pending.delivery_payload
+    sent: list[dict[str, Any]] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        async with harness.factory.begin() as session:
+            await session.execute(
+                text("UPDATE routines SET private = false WHERE id = :id"), {"id": row.id}
+            )
+        changed = await harness.reload(row)
+        assert changed is not None and changed.updated_at == pending.updated_at
+
+        class _Dm:
+            async def send(self, **message: Any) -> None:
+                sent.append(message)
+
+        return _Dm()
+
+    async def no_channel(_channel: int) -> object:
+        raise AssertionError("a private routine never posts to a channel")
+
+    await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
+    assert not sent

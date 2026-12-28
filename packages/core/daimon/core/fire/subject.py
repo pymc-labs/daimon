@@ -35,6 +35,8 @@ class RoutineFacts(Protocol):
     @property
     def destination_id(self) -> str | None: ...
     @property
+    def private(self) -> bool: ...
+    @property
     def channel_id(self) -> str | None: ...
     @property
     def source_provenance_known(self) -> bool: ...
@@ -64,6 +66,8 @@ class Subject:
     name: str | None = None
     destination_kind: RoutineDestinationKind | None = None
     destination_id: str | None = None
+    #: Reads as its owner and can send to nobody else (`daimon.core.private_job`).
+    private: bool = False
     channel_id: str | None = None
     source_provenance_known: bool = False
     source_channel_id: str | None = None
@@ -90,6 +94,7 @@ def routine_subject(row: RoutineRow) -> Subject:
         trigger_message=row.trigger_message,
         destination_kind=row.destination_kind,
         destination_id=row.destination_id,
+        private=row.private,
         channel_id=row.channel_id,
         source_provenance_known=row.source_provenance_known,
         source_channel_id=row.source_channel_id,

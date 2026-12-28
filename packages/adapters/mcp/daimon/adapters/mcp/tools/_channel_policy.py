@@ -668,6 +668,8 @@ class ChannelReadPolicy:
     hold: TurnHold | None = None
     #: The caller's chat platform, for the words of a refusal; empty when unknown.
     platform: str = ""
+    #: Whether the turn is a private job's run with its proof (`routine_approval.private_run`).
+    private_run: bool = False
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -714,9 +716,8 @@ class ChannelReadPolicy:
             or not self.origin.own_dm_reach
         ):
             return decision
-        reached = decide(
-            OwnDmRead(self.origin.platform, frozenset({channel_id}), self.origin.attended)
-        )
+        whole = self.origin.attended or self.private_run
+        reached = decide(OwnDmRead(self.origin.platform, frozenset({channel_id}), whole))
         if reached:
             self.reached.add(channel_id)
         return reached
@@ -899,7 +900,18 @@ async def load_read_policy(
         origin_place=turn_origin_place(origin),
         subject=mcp_subject(auth),
         platform=auth.platform or "",
+        private_run=await _in_private_run(runtime, auth),
     )
+
+
+async def _in_private_run(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the credential is a private job's run with its proof."""
+    if auth.routine_id is None or auth.execution_id is None:
+        return False
+    from daimon.adapters.mcp.tools._call_place import call_place
+
+    place = await call_place(runtime, auth)
+    return place.known and place.private_run
 
 
 async def require_within_hold(
