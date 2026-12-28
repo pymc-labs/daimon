@@ -20,6 +20,7 @@ from daimon.core.web_identity import principal_of
 from daimon.testing.turn_router import AGENT_TEXT, build_turn_router
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .chat_support import (
     STREAM,
@@ -30,7 +31,7 @@ from .chat_support import (
     own_transactions,  # noqa: F401
 )
 
-pytestmark = pytest.mark.usefixtures("provider_keys")
+pytestmark = [pytest.mark.usefixtures("provider_keys"), pytest.mark.timeout(30)]
 
 ENDED = "the signal reached the process, which ends it before the cleanup after `serve`"
 
@@ -92,10 +93,12 @@ async def test_the_app_stops_when_the_drain_fails(raised: list[int]) -> None:
     async def drain(_timeout_s: float) -> None:
         raise ConnectionRefusedError("database gone")
 
-    server, serving = await _serving(cast(WebTurns, SimpleNamespace(drain=drain)))
-    signal.raise_signal(signal.SIGTERM)
-    await serving
+    _server, serving = await _serving(cast(WebTurns, SimpleNamespace(drain=drain)))
+    with capture_logs() as logs:
+        signal.raise_signal(signal.SIGTERM)
+        await serving
 
     assert raised == [], ENDED
-    assert server.stopping is not None, "the signal starts the drain"
-    assert isinstance(server.stopping.exception(), ConnectionRefusedError), "it did not fail"
+    assert "web.drain_failed" in [entry["event"] for entry in logs], (
+        "nobody hears why answers ended"
+    )

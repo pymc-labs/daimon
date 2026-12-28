@@ -29,6 +29,7 @@ from daimon.core.observability import init_sentry
 from daimon.core.runtime_health import log_runtime_started
 from daimon.core.turn.runtimes import preload_channel_runtimes
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
+from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
 
@@ -58,6 +59,8 @@ class _Server(uvicorn.Server):
         try:
             if self.turns is not None:
                 await self.turns.drain(DRAIN_S)
+        except (SQLAlchemyError, OSError):  # `_serve` stops the answers that still run
+            log.exception("web.drain_failed")
         finally:
             self.should_exit = True
 

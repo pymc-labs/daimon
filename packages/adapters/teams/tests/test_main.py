@@ -34,6 +34,7 @@ async def test_main_requires_crypto_keys_for_token_decryption() -> None:
     assert exc.value.code == 1
 
 
+@pytest.mark.timeout(30)
 async def test_serve_returns_after_a_stop_signal() -> None:
     """The cleanup after `serve` runs only then: uvicorn raises its own signals again."""
     raised: list[int] = []
