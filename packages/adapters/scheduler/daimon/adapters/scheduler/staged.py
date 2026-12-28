@@ -1,32 +1,35 @@
-"""The scheduler loops of the staged switches, each a pass over the workspaces where it is On.
-
-A staged switch's build adds its loop by giving its own module's step (`_DECLARED`); `main`
-runs each registered loop on its own loop, so a new one needs no change there. A step that
-is not built yet (None) registers nothing, so the scheduler does no work for it at all.
-
-A registered loop's tick is one indexed read that finds the workspaces whose switch may be On
-(`_maybe_on`); while it is Off everywhere that read finds none, and nothing else runs. Each
-workspace found gets its own transaction, where `switch_on` decides; Report only and Off run
-nothing.
-"""
+"""Scheduler passes for staged switches, without a transaction around GitHub calls."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Final
 
+import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
-from daimon.core import github_user_access
+from daimon.core import github_person_answers
+from daimon.core._models import (
+    AgentGitHubGrant,
+    GitHubAccessRequest,
+    GitHubAccountAccess,
+    GitHubRouterSession,
+    ThreadSession,
+)
 from daimon.core.config import Settings
+from daimon.core.features import staged as feature_staged
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import StagedSwitch, switch_on
-from daimon.core.stores import staged_switches
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import github_access, staged_switches
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-Step = Callable[[AsyncSession, Settings, uuid.UUID], Awaitable[None]]
+_log = structlog.get_logger(__name__)
+Step = Callable[[async_sessionmaker[AsyncSession], Settings, uuid.UUID], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -34,36 +37,167 @@ class StagedLoop:
     switch: StagedSwitch
     name: str
     step: Step
-    """One workspace's pass, in the transaction it is given."""
 
 
 def registered(declared: Iterable[tuple[StagedSwitch, str, Step | None]]) -> tuple[StagedLoop, ...]:
-    """The declared loops whose step is built."""
     return tuple(StagedLoop(s, name, step) for s, name, step in declared if step is not None)
 
 
+async def keep_warm(
+    sessions: async_sessionmaker[AsyncSession], settings: Settings, tenant_id: uuid.UUID
+) -> None:
+    """Fill active people's answers; each HTTP response lands in its own transaction."""
+    since = datetime.now(UTC) - timedelta(hours=24)
+    async with sessions.begin() as session:
+        agent_ids = set(
+            await session.scalars(
+                select(AgentGitHubGrant.agent_id)
+                .where(
+                    AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True)
+                )
+                .distinct()
+            )
+        )
+        recent = list(
+            await session.execute(
+                select(
+                    ThreadSession.ma_agent_id, ThreadSession.account_id, ThreadSession.last_turn_at
+                ).where(
+                    ThreadSession.tenant_id == tenant_id,
+                    ThreadSession.status == "live",
+                    ThreadSession.last_turn_at >= since,
+                    ThreadSession.ma_agent_id.is_not(None),
+                )
+            )
+        )
+        routers = list(
+            await session.execute(
+                select(GitHubRouterSession.agent_id, GitHubRouterSession.account_id).where(
+                    GitHubRouterSession.tenant_id == tenant_id,
+                    GitHubRouterSession.closed_at.is_(None),
+                    GitHubRouterSession.expires_at > datetime.now(UTC),
+                )
+            )
+        )
+        requests = list(
+            await session.execute(
+                select(
+                    GitHubAccessRequest.agent_id, GitHubAccessRequest.requester_account_id
+                ).where(
+                    GitHubAccessRequest.tenant_id == tenant_id,
+                    GitHubAccessRequest.status.in_(("open", "waiting_github")),
+                )
+            )
+        )
+        oldest = {
+            (agent_id, account_id): fresh_until
+            for agent_id, account_id, fresh_until in await session.execute(
+                select(
+                    AgentGitHubGrant.agent_id,
+                    GitHubAccountAccess.account_id,
+                    func.min(GitHubAccountAccess.fresh_until),
+                )
+                .join(
+                    GitHubAccountAccess,
+                    and_(
+                        GitHubAccountAccess.tenant_id == AgentGitHubGrant.tenant_id,
+                        GitHubAccountAccess.repo_id == AgentGitHubGrant.repo_id,
+                    ),
+                )
+                .where(AgentGitHubGrant.tenant_id == tenant_id)
+                .group_by(AgentGitHubGrant.agent_id, GitHubAccountAccess.account_id)
+            )
+        }
+        mode_for = getattr(feature_staged, "github_person_mode", None)
+        if mode_for is None:  # The switch and reader land in the preceding change.
+            return
+        modes = {agent_id: await mode_for(session, tenant_id, agent_id) for agent_id in agent_ids}
+    people: dict[tuple[uuid.UUID, uuid.UUID | None], bool] = {}
+    for ma_agent_id, account_id, _ in recent:
+        agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
+        if agent_id in agent_ids:
+            people[(agent_id, account_id)] = True
+    for agent_id, account_id in routers:
+        if agent_id in agent_ids:
+            people[(agent_id, account_id)] = True
+    for agent_id, account_id in requests:
+        if agent_id in agent_ids:
+            people.setdefault((agent_id, account_id), False)
+    for (agent_id, account_id), _ in sorted(
+        people.items(),
+        key=lambda item: (
+            not item[1],
+            oldest.get(item[0], datetime.min.replace(tzinfo=UTC)),
+        ),
+    ):
+        mode = modes[agent_id]
+        if mode in ("shadow", "on"):
+            await github_person_answers.ensure(
+                sessions,
+                settings,
+                None,
+                tenant_id,
+                agent_id,
+                account_id,
+                mode=mode,
+                wait=None,
+                background=True,
+            )
+            if mode == "shadow":
+                async with sessions.begin() as session:
+                    reach = await github_access.request_repositories(
+                        session,
+                        tenant_id=tenant_id,
+                        agent_id=agent_id,
+                        asker=github_access.asker_or_unknown(
+                            account_id,
+                            getattr(
+                                github_access.AskerNotKnown,
+                                "NO_ACCOUNT",
+                                github_access.AskerNotKnown.AGENT_DETAILS,
+                            ),
+                        ),
+                    )
+                would = getattr(reach, "would", None)
+                if would is not None:
+                    _log.info(
+                        "github_user_access.would",
+                        tenant_id=str(tenant_id),
+                        agent_id=str(agent_id),
+                        withheld=getattr(reach, "withheld", 0),
+                    )
+            _log.info(
+                "github_user_access.keep_warm", tenant_id=str(tenant_id), agent_id=str(agent_id)
+            )
+
+
 _DECLARED: Final[tuple[tuple[StagedSwitch, str, Step | None], ...]] = (
-    ("github_user_access", "github_access_refresh", github_user_access.refresh_workspace),
+    ("github_user_access", "github_access_keep_warm", keep_warm),
 )
 LOOPS: Final[tuple[StagedLoop, ...]] = registered(_DECLARED)
 
 
 async def _maybe_on(session: AsyncSession, switch: StagedSwitch) -> list[uuid.UUID]:
-    """The live workspaces whose switch may be On, in one read: every one when the server
-    sets it On, else those with a workspace row set On. `switch_on` has the last word."""
     server = deployment_value(None, FEATURES[switch])
-    on_for_all = server is not None and server.value not in ("off", "shadow")
-    return await staged_switches.live_tenants_maybe_on(session, key=switch, on_for_all=on_for_all)
+    include_shadow = switch == "github_user_access"
+    on_for_all = server is not None and (
+        server.value in ("on", "shadow") if include_shadow else server.value == "on"
+    )
+    return await staged_switches.live_tenants_maybe_on(
+        session, key=switch, on_for_all=on_for_all, include_shadow=include_shadow
+    )
 
 
 @scheduler_step
 async def run_staged_loop(
     loop: StagedLoop, sessionmaker: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
-    """One pass of `loop` over the workspaces where its switch is On."""
+    """One pass over eligible workspaces; the step opens only short transactions."""
     async with sessionmaker() as session:
         tenants = await _maybe_on(session, loop.switch)
     for tenant in tenants:
-        async with sessionmaker() as session, session.begin():
-            if await switch_on(session, tenant, loop.switch):
-                await loop.step(session, settings, tenant)
+        if loop.switch != "github_user_access":
+            async with sessionmaker() as session:
+                if not await switch_on(session, tenant, loop.switch):
+                    continue
+        await loop.step(sessionmaker, settings, tenant)

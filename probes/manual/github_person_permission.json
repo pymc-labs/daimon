@@ -1,0 +1,15 @@
+{
+  "source": "observed",
+  "permission_200": {
+    "permission": "none",
+    "role_name": "",
+    "user_id_is_number": true,
+    "weak_etag": true,
+    "rate_headers": true
+  },
+  "unknown_login_status": 404,
+  "outside_installation_status": 403,
+  "unchanged_status": 304,
+  "listing_fields": ["total_count", "repositories", "visibility", "private"],
+  "revoke_status": 204
+}

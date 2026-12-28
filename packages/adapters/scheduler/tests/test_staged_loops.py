@@ -1,5 +1,4 @@
-"""A staged switch's scheduler loop runs on its own loop, one pass per workspace whose switch
-is On; Off, Report only and a retired workspace run nothing."""
+"""Staged scheduler passes visit eligible workspaces outside one long transaction."""
 
 from __future__ import annotations
 
@@ -48,21 +47,24 @@ async def test_a_pass_runs_only_where_the_switch_is_on(
     await db_session.commit()
     seen: list[uuid.UUID] = []
 
-    async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None:
-        assert session.in_transaction()
+    async def step(
+        sessions: async_sessionmaker[AsyncSession], settings: Settings, tenant_id: uuid.UUID
+    ) -> None:
         seen.append(tenant_id)
 
     loop = staged.StagedLoop("github_user_access", "test", step)
     settings = cast(Settings, object())  # handed through to the step untouched
     await staged.run_staged_loop(loop, db_session_factory, settings)
-    assert seen == [tenants["on"]]
+    assert seen == [tenants["shadow"], tenants["on"]]
 
 
 def test_a_switch_whose_step_is_not_built_registers_no_loop() -> None:
     """No loop, no task: `main` starts one per registered loop."""
     assert staged.registered([("github_user_access", "refresh", None)]) == ()
 
-    async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None: ...
+    async def step(
+        sessions: async_sessionmaker[AsyncSession], settings: Settings, tenant_id: uuid.UUID
+    ) -> None: ...
 
     [loop] = staged.registered([("github_user_access", "refresh", step)])
     assert (loop.switch, loop.step) == ("github_user_access", step)
@@ -80,7 +82,9 @@ async def test_a_tick_while_the_switch_is_off_everywhere_is_one_read(
     def count(conn: object, cursor: object, statement: str, *_: object) -> None:
         statements.append(statement)
 
-    async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None:
+    async def step(
+        sessions: async_sessionmaker[AsyncSession], settings: Settings, tenant_id: uuid.UUID
+    ) -> None:
         raise AssertionError("ran while Off")
 
     connection = (await db_session.connection()).sync_connection

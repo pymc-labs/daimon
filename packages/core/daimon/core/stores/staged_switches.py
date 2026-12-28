@@ -1,7 +1,7 @@
 """The reads the staged switches' scheduler loops make across workspaces.
 
-`daimon.core.features.staged.switch_on` decides for one workspace; this narrows a pass to
-the workspaces where it may say On, in one read.
+The feature resolver decides for each agent; this narrows a pass to workspaces with
+an On or Report only row at either workspace or agent tier.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def live_tenants_maybe_on(
-    session: AsyncSession, *, key: str, on_for_all: bool
+    session: AsyncSession, *, key: str, on_for_all: bool, include_shadow: bool = False
 ) -> list[uuid.UUID]:
     """The workspaces not retired whose `key` may be On: every one when the server sets it On
     (`on_for_all`), else those with a workspace row set On."""
@@ -23,9 +23,9 @@ async def live_tenants_maybe_on(
         query = query.where(
             exists().where(
                 FeatureValue.tenant_id == Tenant.id,
-                FeatureValue.tier == "workspace",
+                FeatureValue.tier.in_(("workspace", "agent") if include_shadow else ("workspace",)),
                 FeatureValue.key == key,
-                FeatureValue.value == "on",
+                FeatureValue.value.in_(("on", "shadow") if include_shadow else ("on",)),
             )
         )
     return list(await session.scalars(query))

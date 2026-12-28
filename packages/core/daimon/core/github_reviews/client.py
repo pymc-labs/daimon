@@ -22,7 +22,7 @@ from daimon.core.github_rate_limit import (
     is_rate_limit_response,
     rate_limit_retry_after,
 )
-from daimon.core.github_user_access import access_level
+from daimon.core.github_person_answers import access_level
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
