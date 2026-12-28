@@ -4017,6 +4017,48 @@ async def test_stop_waits_for_an_unknown_provider_read_before_settlement(world: 
     assert "Stopped" in world.github.comments[100]
 
 
+async def test_stopping_a_settled_run_never_reads_it_again(world: World) -> None:
+    ask_id = await world.ask()
+    old_owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert await store.claim(
+            db,
+            ask_id,
+            owner=old_owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert await store.note(
+            db, ask_id, owner=old_owner, environment_id="environment-1", run_id="run-1"
+        )
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=old_owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="run-1",
+                outcome="stopped",
+                cost_usd=Decimal("0.30"),
+            ),
+        )
+        assert await store.put_back(db, ask_id, owner=old_owner, keep_run=True)
+        assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+    model = Model([], error=RuntimeError("a settled run must not be read"))
+    runner = world.runner(model)
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.cost_usd == Decimal("0.30")
+    assert row.reserved_usd == 0 and not model.resumed
+    assert "Stopped" in world.github.comments[100]
+
+
 async def test_switching_reviews_off_during_a_run_stops_it_without_another_github_read(
     world: World,
 ) -> None:
