@@ -79,7 +79,7 @@ on:
 # workflow does not get its caller's `env`.
 env:
   GIT_HTTP_LOW_SPEED_LIMIT: 1000  # bytes a second
-  GIT_HTTP_LOW_SPEED_TIME: 30  # seconds: its three tries fit a 3-minute step
+  GIT_HTTP_LOW_SPEED_TIME: 30  # seconds: its three tries take about two minutes
 
 jobs:
   deploy:
@@ -143,11 +143,12 @@ jobs:
         run: git cat-file -e "$SHA^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$SHA"
 
       - name: Check out the source to build
-        if: steps.fresh.outputs.superseded != 'true'
+        if: inputs.source_registry == '' && steps.fresh.outputs.superseded != 'true'
         run: git worktree add --quiet --detach "$RUNNER_TEMP/source" "$SHA"
 
       # Most deploys need this image, so its build starts before the plan knows; the real build
-      # below joins it. A head start only: it pushes nothing, and may fail or go unused.
+      # below joins it and shows the steps done here as CACHED. A head start only: it pushes
+      # nothing, and may fail or go unused.
       - name: Start the daimon image build early
         id: early_build
         if: inputs.source_registry == '' && steps.fresh.outputs.superseded != 'true'
