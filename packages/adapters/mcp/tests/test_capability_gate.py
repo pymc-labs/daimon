@@ -1319,7 +1319,7 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
         account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
         workflow_run_id=run, execution_id=grant, **surface,
     )  # fmt: skip
-    runtime = SimpleNamespace(session_factory=None, settings=None)
+    runtime = SimpleNamespace(session_factory=None, settings=None, connections=None)
     refused = await capability_gate.step_refusal(runtime, auth, "remember", {})  # type: ignore[arg-type]
     assert (refused is not None, asked) == ((True, [(run, grant)]) if decided else (False, []))
 
