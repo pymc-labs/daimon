@@ -30,6 +30,8 @@ from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_
 from daimon.core.errors import RoutineMoved, StoreError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import any_agent_rules, any_own_readers, home_of, limiting_ids_at
+from daimon.core.private_job import private_destination_refusal
+from daimon.core.private_job_words import private_platform_refusal
 from daimon.core.routine_delivery import destination_shape_error
 from daimon.core.routines import routine_for_reader
 from daimon.core.rule_views import RuleViewer, routine_destination_channel
@@ -157,6 +159,8 @@ class RoutineCaller:
     fresh_subject: Callable[[], Awaitable[Subject]] | None = None
     """Reads the caller's roles from the platform right now; called only when the agent
     being saved is limited to roles, once the earlier checks have passed."""
+    attended_owner: bool = False
+    """The signed chat origin says this person started the current turn."""
 
     @property
     def user_id(self) -> str | None:
@@ -206,6 +210,7 @@ class NewRoutine:
     made_in_channel_id: str | None = None
     """The channel it was made from; the caller's place when unset."""
     name: str | None = None
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +228,7 @@ class RoutineChange:
     clear_destination: bool = False
     name: str | None = None
     """A new title; empty clears it."""
+    private: bool | None = None
 
 
 def destination_channel_of(
@@ -548,11 +554,39 @@ def _store_refusal(err: StoreError) -> RoutineRefused:
     return RoutineRefused(str(err))
 
 
+def _private_owner(caller: RoutineCaller, owner: str | None) -> None:
+    if not caller.attended_owner or owner is None or caller.user_id != owner:
+        raise RoutineRefused(
+            "Only the owner can make or switch a private job, and only in a chat they started."
+        )
+
+
+def _private_save(
+    *,
+    owner: str | None,
+    kind: RoutineDestinationKind | None,
+    destination_id: str | None,
+) -> None:
+    if kind != "dm" or destination_id != owner:
+        raise RoutineRefused(private_destination_refusal(destination_id))
+
+
 async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine) -> RoutineRow:
     """Save a routine for the caller, after every check."""
     _require_allowed(caller)
     if caller.user_id is None:
         raise RoutineRefused("creating a routine requires a platform user identity")
+    if new.private:
+        _private_owner(caller, caller.user_id)
+        if refusal := private_platform_refusal(caller.platform):
+            raise RoutineRefused(refusal)
+        _private_save(
+            owner=caller.user_id,
+            kind=new.destination_kind,
+            destination_id=new.destination_id or caller.user_id
+            if new.destination_kind == "dm"
+            else new.destination_id,
+        )
     next_fire_at = next_fire(env, new.cron_expr, new.timezone)
     destination_id = new.destination_id
     if new.destination_kind == "dm":
@@ -634,6 +668,7 @@ async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine
                 source_channel_id=source.channel_id if source is not None else None,
                 source_thread_id=source.thread_id if source is not None else None,
                 source_provenance_known=True if source is not None else None,
+                private=new.private,
             )
         except StoreError as err:
             raise _store_refusal(err) from err
@@ -679,6 +714,8 @@ async def update_routine(
 ) -> RoutineRow:
     """Change the fields given on a routine the caller owns (any, for an admin)."""
     _require_allowed(caller)
+    if change.private is True and (refusal := private_platform_refusal(caller.platform)):
+        raise RoutineRefused(refusal)
     tenant_id = caller.tenant_id
     if change.clear_destination and (
         change.destination_kind is not None or change.destination_id is not None
@@ -704,6 +741,8 @@ async def update_routine(
         if not sees_routine(viewer, row):
             raise RoutineNotFound()
         _require_owner(caller, row)
+        if change.private is not None:
+            _private_owner(caller, row.created_by_user_id)
         destination_id = change.destination_id
         if (
             row.destination_kind == "dm"
@@ -730,6 +769,16 @@ async def update_routine(
             effective_kind, effective_id = change.destination_kind, destination_id
         else:
             effective_kind, effective_id = row.destination_kind, row.destination_id
+        # The store makes an older writer's transfer shared; this save path still requires
+        # the owner to choose shared before moving a private job out of their DM.
+        if (
+            row.private
+            and change.private is not False
+            and change != RoutineChange(enabled=False)
+            and row.created_by_user_id == caller.user_id
+            and (effective_kind != "dm" or effective_id != row.created_by_user_id)
+        ):
+            raise RoutineRefused(private_destination_refusal(effective_id))
         policy = await _load_policy(session, tenant_id)
 
         # Recompute next_fire_at only when cron or timezone is being changed.
@@ -816,6 +865,7 @@ async def update_routine(
                 clear_destination=change.clear_destination,
                 channel_id=new_destination_channel_id,
                 edited_by=caller.user_id or "unknown",
+                private=change.private,
             )
         except StoreError as err:
             raise _store_refusal(err) from err

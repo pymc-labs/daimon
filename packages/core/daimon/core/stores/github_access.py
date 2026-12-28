@@ -13,8 +13,12 @@ from daimon.core._models import (
     AgentGitHubGrant,
     AgentGitHubGrantDraft,
     AgentGitHubGrantRemoval,
+    GitHubAccessRequest,
+    GitHubAccountAccess,
     GitHubAppInstallation,
+    GitHubRouterSession,
     TenantGitHubRepo,
+    ThreadSession,
 )
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import PermissionProfile
@@ -28,7 +32,7 @@ from daimon.core.stores.github_person_identity import resolve as resolve_identit
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, delete, or_, select, text, true
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -351,6 +355,89 @@ class RequestReach:
     identity: GitHubIdentity | None
     withheld: int
     would: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] | None = None
+
+
+async def warm_answer_candidates(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[set[uuid.UUID], dict[tuple[uuid.UUID, uuid.UUID | None], datetime]]:
+    """Agents with live grants and the oldest held answer for each person."""
+    agents = set(
+        await session.scalars(
+            select(AgentGitHubGrant.agent_id)
+            .where(AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True))
+            .distinct()
+        )
+    )
+    oldest: dict[tuple[uuid.UUID, uuid.UUID | None], datetime] = {
+        (agent_id, account_id): fresh_until
+        for agent_id, account_id, fresh_until in await session.execute(
+            select(
+                AgentGitHubGrant.agent_id,
+                GitHubAccountAccess.account_id,
+                func.min(GitHubAccountAccess.fresh_until),
+            )
+            .join(
+                GitHubAccountAccess,
+                and_(
+                    GitHubAccountAccess.tenant_id == AgentGitHubGrant.tenant_id,
+                    GitHubAccountAccess.repo_id == AgentGitHubGrant.repo_id,
+                ),
+            )
+            .where(AgentGitHubGrant.tenant_id == tenant_id, AgentGitHubGrant.app_visible.is_(True))
+            .group_by(AgentGitHubGrant.agent_id, GitHubAccountAccess.account_id)
+        )
+    }
+    return agents, oldest
+
+
+async def warm_session_candidates(
+    session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime, now: datetime
+) -> tuple[
+    list[tuple[str, uuid.UUID | None, str]],
+    list[tuple[uuid.UUID, uuid.UUID | None, uuid.UUID]],
+    list[tuple[uuid.UUID, uuid.UUID | None]],
+]:
+    """Live threads, router sessions and open requests for a warm fill."""
+    recent = [
+        (agent_id, account_id, session_id)
+        for agent_id, account_id, session_id in await session.execute(
+            select(
+                ThreadSession.ma_agent_id,
+                ThreadSession.account_id,
+                ThreadSession.ma_session_id,
+            ).where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.status == "live",
+                ThreadSession.last_turn_at >= since,
+                ThreadSession.ma_agent_id.is_not(None),
+            )
+        )
+        if agent_id is not None
+    ]
+    routers = [
+        (agent_id, account_id, router_id)
+        for agent_id, account_id, router_id in await session.execute(
+            select(
+                GitHubRouterSession.agent_id,
+                GitHubRouterSession.account_id,
+                GitHubRouterSession.id,
+            ).where(
+                GitHubRouterSession.tenant_id == tenant_id,
+                GitHubRouterSession.closed_at.is_(None),
+                GitHubRouterSession.expires_at > now,
+            )
+        )
+    ]
+    requests = [
+        (agent_id, account_id)
+        for agent_id, account_id in await session.execute(
+            select(GitHubAccessRequest.agent_id, GitHubAccessRequest.requester_account_id).where(
+                GitHubAccessRequest.tenant_id == tenant_id,
+                GitHubAccessRequest.status.in_(("open", "waiting_github")),
+            )
+        )
+    ]
+    return recent, routers, requests
 
 
 @overload

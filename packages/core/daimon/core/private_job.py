@@ -17,6 +17,14 @@ from typing import TYPE_CHECKING, Final
 
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import declared_door_choice, routine_read_receivers
+from daimon.core.private_job_words import (
+    ONLY_TO_OWNER,
+    PRIVATE_DESTINATION_REFUSAL,
+    PRIVATE_JOB_CONFIRMATION,
+    PRIVATE_PROVIDER_REFUSAL,
+    SHARED_JOB_HINT,
+    private_destination_refusal,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
 
@@ -39,10 +47,6 @@ PRIVATE_DAIMON_TOOLS: Final = frozenset(
 #: The built-ins it keeps where its agent has the sandbox opt-in: they read its own files.
 _BUILTINS: Final = frozenset({"read", "glob", "grep"})
 
-ONLY_TO_OWNER: Final = (
-    "This is a private job: it reports only to its owner. To send to other people, its owner "
-    "can say 'make it a shared job'; it then stops reading their mail and closed rooms."
-)
 NEEDS_OWNER_YES: Final = (
     "This connection needs the owner's yes before this private job can use it. "
     "Ask the owner to open it in a private chat with Daimon and say yes once, "
@@ -105,6 +109,11 @@ __all__ = [
     "ONLY_TO_OWNER",
     "NEEDS_OWNER_YES",
     "PRIVATE_DAIMON_TOOLS",
+    "SHARED_JOB_HINT",
+    "PRIVATE_DESTINATION_REFUSAL",
+    "PRIVATE_JOB_CONFIRMATION",
+    "PRIVATE_PROVIDER_REFUSAL",
+    "private_destination_refusal",
     "attached_reads",
     "private_tools",
     "private_use",

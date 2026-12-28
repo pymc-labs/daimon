@@ -17,9 +17,11 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DiscordSettings, Settings
 from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.private_job_words import PRIVATE_PROVIDER_REFUSAL
 from daimon.core.routine_sandbox import change_sandbox
 from daimon.core.stores import accounts as accounts_store
-from daimon.core.stores import platform_names
+from daimon.core.stores import agent_backends, platform_names
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store_alias
@@ -233,6 +235,98 @@ async def test_a_routine_is_titled_by_its_name_else_by_the_start_of_its_prompt(r
         spaced = (await client.post("/api/routines", json=_NEW | {"name": " Weekly "})).json()
         blank = (await client.post("/api/routines", json=_NEW | {"name": "   "})).json()
         assert (spaced["name"], blank["name"]) == ("Weekly", None), "create trims like update"
+
+
+async def test_web_resume_refuses_a_private_job_whose_agent_moved(rig: Rig) -> None:
+    owner_id = "123456789012345678"
+    async with rig.open(discord_id=owner_id) as (client, ws, _member):
+        async with rig.factory.begin() as db:
+            row = await new_routine(
+                db, ws.tenant_id, created_by_user_id=owner_id,
+                agent_id=AGENT_ID, agent_name=DEFAULT_AGENT_NAME,
+                destination_kind="dm", destination_id=owner_id, private=True, enabled=False,
+            )  # fmt: skip
+            await agent_backends.put_revision(
+                db, tenant_id=ws.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID),
+                local=1, backend="openai", model="gpt-5.5",
+                profile="openai.persistent_workspace", digest="openai",
+                previous_local=None, agent_name=DEFAULT_AGENT_NAME, preview_digest="openai",
+            )  # fmt: skip
+        refused = await client.post(f"/api/routines/{row.id}/resume")
+        assert (refused.status_code, refused.json()["detail"]) == (422, PRIVATE_PROVIDER_REFUSAL)
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_web_resume_refuses_a_later_restricted_dm_source(rig: Rig, private: bool) -> None:
+    owner_id = "123456789012345678"
+    async with rig.open(discord_id=owner_id) as (client, ws, _member):
+        async with rig.factory.begin() as db:
+            row = await new_routine(
+                db, ws.tenant_id, created_by_user_id=owner_id,
+                agent_id=AGENT_ID, agent_name=DEFAULT_AGENT_NAME,
+                destination_kind="dm", destination_id=owner_id, private=private,
+                source_channel_id=_CHANNEL, enabled=False,
+            )  # fmt: skip
+            await set_access_policy(
+                db,
+                tenant_id=ws.tenant_id,
+                policy=TenantAccessPolicy(channel_rules={_CHANNEL: ChannelRule(readers="inside")}),
+            )
+        refused = await client.post(f"/api/routines/{row.id}/resume")
+        assert (refused.status_code, refused.json()["detail"]) == (
+            422,
+            "a routine from a restricted source cannot deliver by DM",
+        )
+
+
+@pytest.mark.parametrize("destination", ["clear", "room"])
+async def test_web_edit_can_leave_dm_after_source_is_restricted(rig: Rig, destination: str) -> None:
+    owner_id = "123456789012345678"
+
+    def discord_reach(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/members/{owner_id}"):
+            return httpx.Response(200, json={"roles": []})
+        if path.endswith("/channels"):
+            return httpx.Response(
+                200, json=[{"id": _CHANNEL, "type": 0, "permission_overwrites": []}]
+            )
+        if path.endswith("/guild") or "/guilds/" in path:
+            guild_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200, json={"owner_id": "other", "roles": [{"id": guild_id, "permissions": "3072"}]}
+            )
+        return httpx.Response(404)
+
+    async with rig.open(
+        discord_id=owner_id,
+        provider=FakeUpstream(discord_reach),
+        settings=discord_settings(discord={"bot_token": SecretStr("bot")}),
+    ) as (client, ws, _member):
+        async with rig.factory.begin() as db:
+            row = await new_routine(
+                db, ws.tenant_id, created_by_user_id=owner_id,
+                agent_id=AGENT_ID, agent_name=DEFAULT_AGENT_NAME,
+                destination_kind="dm", destination_id=owner_id,
+                source_channel_id=_CHANNEL,
+            )  # fmt: skip
+            await platform_names.upsert_channel_names(
+                db, tenant_id=ws.tenant_id, platform="discord", names={_CHANNEL: "general"}
+            )
+            await set_access_policy(
+                db,
+                tenant_id=ws.tenant_id,
+                policy=TenantAccessPolicy(channel_rules={_CHANNEL: ChannelRule(readers="inside")}),
+            )
+        body = {"clear_destination": True} if destination == "clear" else {"destination": _CHANNEL}
+        saved = await client.patch(f"/api/routines/{row.id}", json=body)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["destination"] == (
+            None
+            if destination == "clear"
+            else {"id": _CHANNEL, "name": "general", "kind": "channel"}
+        )
 
 
 def test_the_title_falls_back_to_the_first_line_cut_at_sixty_characters() -> None:

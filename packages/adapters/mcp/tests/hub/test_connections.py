@@ -70,6 +70,7 @@ class Server:
     def __init__(self, names: list[str]) -> None:
         self.names = names
         self.hints: dict[str, dict[str, object]] = {}
+        self.schemas: dict[str, dict[str, object]] = {}
         self.skills: list[str] = []
         self.lists_tools = True
         self.instructions: str | None = None
@@ -108,7 +109,7 @@ class Server:
                     {
                         "name": name,
                         "description": f"Find {name} pages",
-                        "inputSchema": {"type": "object"},
+                        "inputSchema": self.schemas.get(name, {"type": "object"}),
                         "annotations": self.hints.get(name, {"readOnlyHint": True}),
                     }
                     for name in self.names
@@ -116,6 +117,9 @@ class Server:
             }
         elif method == "tools/call":
             self.called.append(message["params"]["name"])
+            schema = self.schemas.get(message["params"]["name"], {})
+            for required in schema.get("required", []):
+                assert required in message["params"].get("arguments", {})
             text = f"ran {message['params']['name']}"
             result = {"content": [{"type": "text", "text": text}], "isError": False}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})

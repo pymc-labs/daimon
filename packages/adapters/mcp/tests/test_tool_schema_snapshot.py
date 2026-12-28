@@ -76,6 +76,10 @@ _MUST_CONTAIN = {
 
 # Tools that say "web" without meaning the web app, and why.
 _WEB_WORDS = {
+    "create_routine": "a private job cannot use the public web",
+    "update_routine": "a private job cannot use the public web",
+    "schedule": "a private job cannot use the public web",
+    "schedules": "a private job cannot use the public web",
     "set_agent_builtin_tool": "the agent's web search built-in",
     "web_fetch": "a public web page",
     "web_search": "the public web, for eval runs only",

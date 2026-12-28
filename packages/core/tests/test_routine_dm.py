@@ -98,6 +98,65 @@ async def test_dm_update_preserves_origin_and_refuses_new_source_seal(db_session
         )
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_later_restricted_dm_source_allows_only_a_pause(
+    db_session: AsyncSession, private: bool
+) -> None:
+    row = await _create(db_session, channel_id="456", private=private)
+    await set_access_policy(
+        db_session,
+        tenant_id=row.tenant_id,
+        policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
+    )
+    for fields in (
+        {"cron_expr": "0 10 * * *"},
+        {"name": "Renamed"},
+        {"enabled": False, "cron_expr": "0 10 * * *"},
+    ):
+        with pytest.raises(StoreError, match="restricted source"):
+            await update_routine(
+                db_session, row.id, tenant_id=row.tenant_id,
+                edited_by=row.created_by_user_id, **fields,
+            )  # fmt: skip
+    paused = await update_routine(
+        db_session, row.id, tenant_id=row.tenant_id,
+        edited_by=row.created_by_user_id, enabled=False,
+    )  # fmt: skip
+    assert paused is not None and not paused.enabled
+    with pytest.raises(StoreError, match="restricted source"):
+        await update_routine(
+            db_session, row.id, tenant_id=row.tenant_id,
+            edited_by=row.created_by_user_id, enabled=True,
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private-to-shared"])
+@pytest.mark.parametrize("destination", ["clear", "room"])
+async def test_later_restricted_source_allows_leaving_dm(
+    db_session: AsyncSession, private: bool, destination: str
+) -> None:
+    row = await _create(db_session, channel_id="456", private=private)
+    await set_access_policy(
+        db_session,
+        tenant_id=row.tenant_id,
+        policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
+    )
+    fields = (
+        {"clear_destination": True}
+        if destination == "clear"
+        else {"destination_kind": "channel", "destination_id": "456", "channel_id": "456"}
+    )
+    if private:
+        fields["private"] = False
+    updated = await update_routine(
+        db_session, row.id, tenant_id=row.tenant_id,
+        edited_by=row.created_by_user_id, **fields,
+    )  # fmt: skip
+    assert updated is not None
+    assert updated.destination_kind == (None if destination == "clear" else "channel")
+    assert not updated.private
+
+
 @pytest.mark.parametrize("platform", ["slack", "teams"])
 def test_unsupported_platform_has_explicit_dm_error(platform: str) -> None:
     assert (
@@ -225,6 +284,21 @@ async def test_unknown_legacy_source_cannot_be_converted_to_dm(db_session):
             edited_by=row.created_by_user_id,
             tenant_id=row.tenant_id,
             destination_kind="dm",
+        )
+
+
+async def test_unknown_legacy_dm_source_cannot_be_switched_to_private(db_session):
+    row = await _create(db_session, destination_kind="dm")
+    await db_session.execute(
+        text("UPDATE routines SET source_provenance_known = false WHERE id = :id"), {"id": row.id}
+    )
+    with pytest.raises(StoreError, match="Recreate the routine"):
+        await update_routine(
+            db_session,
+            row.id,
+            edited_by=row.created_by_user_id,
+            tenant_id=row.tenant_id,
+            private=True,
         )
 
 

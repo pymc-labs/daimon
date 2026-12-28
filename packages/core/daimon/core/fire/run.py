@@ -62,6 +62,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.pricing import MODEL_PRICING
+from daimon.core.private_job import PRIVATE_PROVIDER_REFUSAL, private_destination_refusal
 from daimon.core.provider_routine import (
     ProviderRoutineRun,
     admit_provider_routine,
@@ -457,6 +458,17 @@ async def _fire_dm(
     membership, the cold-DM agent rules and the creation source's seal.
     """
     sm, settings = deps.sm, deps.settings
+    if subject.private and (
+        subject.destination_kind != "dm" or subject.destination_id != owner_user_id
+    ):
+        async with sm.begin() as session:
+            await store.refuse(
+                session,
+                "private_job_reports_elsewhere",
+                error=private_destination_refusal(subject.destination_id),
+                fence="claim",
+            )
+        return
     if (
         not subject.source_provenance_known
         or subject.destination_kind != "dm"
@@ -528,7 +540,16 @@ async def _fire_dm(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        await _refuse_turn(sm, store, error, fence="destination")
+        if subject.private and error.reason == "backend_unsupported":
+            async with sm.begin() as session:
+                await store.refuse(
+                    session,
+                    "private_job_agent_elsewhere",
+                    error=PRIVATE_PROVIDER_REFUSAL,
+                    fence="destination",
+                )
+        else:
+            await _refuse_turn(sm, store, error, fence="destination")
         return
     run_text = split_run_text(reply.text)
     payload = (

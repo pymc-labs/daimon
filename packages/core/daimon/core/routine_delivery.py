@@ -371,10 +371,9 @@ def render_routine_controls(
     ):
         controls["connections"] = hint
     if row.destination_kind == "dm":
-        delivery = (
-            "Daimon delivers your final reply privately to the routine owner. "
-            "Do not call messaging tools to deliver this result yourself."
-        )
+        delivery = "Daimon delivers your final reply privately to the routine owner."
+        if not row.private:
+            delivery += " Do not call messaging tools to deliver this result yourself."
     elif direct_post == "allowed" and row.destination_kind == "channel":
         delivery = (
             "If you post to the destination or to a thread under it yourself, daimon posts "

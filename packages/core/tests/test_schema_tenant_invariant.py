@@ -50,6 +50,9 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     # the binding side (repo-access proven at bind). Unfiltered get_for_repo
     # is issue #1 — this exemption documents the structural gap, not safety.
     "github_app_installations": "no Daimon tenant at GitHub-install time; see #1",
+    "github_installation_budget": (
+        "deployment-wide GitHub installation quota; keyed by installation id and contains no tenant data"
+    ),
     # A GitHub user can link accounts in several tenants; the user row is
     # deployment-wide. Account links inherit tenant isolation from accounts.id.
     "github_user_links": "deployment-wide GitHub user identity; tenant links live in account_github_links",

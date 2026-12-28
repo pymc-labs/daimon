@@ -6,7 +6,11 @@ import ast
 from pathlib import Path
 
 import daimon.adapters.mcp
-from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, persons_own_call
+from daimon.adapters.mcp.confirmed_call import (
+    CONDITIONAL_PERSON_CALL_TOOLS,
+    PERSON_CALL_TOOLS,
+    persons_own_call,
+)
 
 _PACKAGE = "daimon.adapters.mcp"
 #: A name where it is defined: its module and what it is called there.
@@ -58,6 +62,15 @@ def _uses(module: str, tree: ast.Module) -> tuple[dict[Defined, set[Defined]], d
                     if named and isinstance(named[0], ast.Constant)
                     else function.name
                 )
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "tool"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+            ):
+                tools[(module, node.args[0].id)] = node.args[0].id
     return uses, tools
 
 
@@ -79,4 +92,4 @@ def test_the_gate_lists_every_tool_that_asks_whether_a_person_calls() -> None:
     asking = {tools[name] for name in asks & tools.keys()}
 
     assert len(tools) > 100, "the tools were found in the code"
-    assert asking == PERSON_CALL_TOOLS, sorted(by_file)
+    assert asking == PERSON_CALL_TOOLS | CONDITIONAL_PERSON_CALL_TOOLS.keys(), sorted(by_file)

@@ -75,3 +75,13 @@ def test_routine_framing_limits_messaging_posts_to_requested_ones():
 def test_origin_fragments_off_sends_no_origin_note() -> None:
     system = encode_fragments("Base", {"routine": ContextFragment(text="Mine", mode="extend")})
     assert context_prompt("routine", fragments=False, system=system) == ""
+
+
+def test_private_routine_prompt_names_only_its_available_problem_path() -> None:
+    shared = context_prompt("routine")
+    private = context_prompt("routine", private=True)
+    assert "report_routine_problem" in shared
+    assert "report_routine_problem" not in private
+    assert "messaging tools" not in private
+    assert "final reply to the owner" in private
+    assert context_prompt("routine", private=False) == shared

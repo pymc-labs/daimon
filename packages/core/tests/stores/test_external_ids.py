@@ -15,6 +15,7 @@ from daimon.core._models import (
     Account,
     AccountExternalId,
     AccountGitHubLink,
+    GitHubAccessQueue,
     GitHubUserLink,
     Tenant,
 )
@@ -24,7 +25,6 @@ from daimon.core.stores import external_ids as store
 from daimon.core.stores import (
     github_links,
     github_person_identity,
-    github_user_access,
     workspace_members,
 )
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
@@ -35,7 +35,7 @@ from daimon.testing.factories import (
     make_tenant,
     mark_principal_foreign,
 )
-from daimon.testing.github_users import GitHubUsers
+from daimon.testing.github_api import GitHubUsers
 from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
@@ -1018,7 +1018,11 @@ async def test_pair_target_requires_home_member_and_live_workspace(
 
 
 async def test_username_lookup_keeps_the_number_when_the_login_changes() -> None:
-    users = GitHubUsers({"new-name": 111, "new-owner-of-old-name": 222})
+    users = GitHubUsers(
+        logins={111: "new-name", 222: "new-owner-of-old-name"},
+        installations={},
+        permissions={},
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(users)) as http:
         assert await github_person_identity.lookup_username(
             http, username="@NEW-NAME", app_token="app-token"
@@ -1043,7 +1047,11 @@ async def test_a_taken_username_does_not_move_a_pairing(db_session: AsyncSession
         login="old-name",
         made_by=admin.id,
     )
-    users = GitHubUsers({"new-name": 111, "old-name": 222})
+    users = GitHubUsers(
+        logins={111: "new-name", 222: "old-name"},
+        installations={},
+        permissions={},
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(users)) as http:
         assert await github_person_identity.lookup_username(
             http, username="old-name", app_token="app-token"
@@ -1205,12 +1213,8 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
         login="account-15",
         made_by=account.id,
     )
-    await github_user_access.want(
-        db_session,
-        tenant_id=tenant.id,
-        pairs=((account.id, 100),),
-        repos=(),
-        now=NOW,
+    db_session.add(
+        GitHubAccessQueue(tenant_id=tenant.id, account_id=account.id, repo_id=100, wanted_at=NOW)
     )
     held = {"tenant_id": tenant.id, "platform": "discord"}
     await store.hold(

@@ -9,7 +9,13 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
-from daimon.core._models import ConnectionConsent, ConnectionRunAsk, ThreadLease, WriteProof
+from daimon.core._models import (
+    ConnectionConsent,
+    ConnectionRunAsk,
+    GitHubPersonSwitch,
+    ThreadLease,
+    WriteProof,
+)
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import record_agent_creator
@@ -113,6 +119,19 @@ def test_every_agent_id_column_is_moved_or_kept_on_purpose() -> None:
     assert columns - REKEYED - KEPT.keys() == set(), "new agent-id columns need a decision"
     assert (REKEYED | KEPT.keys()) - columns == set(), "listed columns must exist"
     assert all(KEPT.values()), "every kept column says why"
+
+
+async def test_person_access_epoch_follows_the_rekeyed_agent(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-old")
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-new")
+    started = datetime.now(UTC)
+    db_session.add(GitHubPersonSwitch(tenant_id=tenant.id, agent_id=old, on_since=started))
+    await db_session.flush()
+    await rekey_agent(db_session, tenant_id=tenant.id, old_id="agent-old", new_id="agent-new")
+    assert await db_session.get(GitHubPersonSwitch, (tenant.id, old)) is None
+    moved = await db_session.get(GitHubPersonSwitch, (tenant.id, new))
+    assert moved is not None and moved.on_since == started
 
 
 async def test_rekey_moves_only_this_agent_and_is_repeatable(

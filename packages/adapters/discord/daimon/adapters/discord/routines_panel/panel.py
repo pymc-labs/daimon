@@ -26,10 +26,11 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, AgentRef, Place, Surface, authorize, build_agent_ref
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
-from daimon.core.errors import DaimonError, RoutineMoved, UserFacingError
+from daimon.core.errors import DaimonError, RoutineMoved, StoreError, UserFacingError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.permissions import any_agent_rules
 from daimon.core.posted_controls.routines import RoutineAction, apply_routine_action
+from daimon.core.private_job import private_destination_refusal
 from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL
 from daimon.core.routines import MOVE_TO_WORKFLOW, MOVED_TO_WORKFLOWS, can_read_routine_output
 from daimon.core.stores.access_policy import load_access_policy
@@ -182,6 +183,9 @@ class _DestinationPicker(discord.ui.Select["RoutinesPanelView"]):
                         "Only the routine owner can change private delivery.", ephemeral=True
                     )
                     return
+            # Older writers demote on transfer; this panel must not switch kinds silently.
+            if row.private and self.values[0] == "none":
+                raise StoreError(private_destination_refusal(None))
             if self.values[0] == "dm":
                 refusal = await _chat_refusal(
                     runtime,
@@ -203,6 +207,12 @@ class _DestinationPicker(discord.ui.Select["RoutinesPanelView"]):
                     edited_by=str(interaction.user.id),
                 )
             await _rerender(interaction, self.view)
+        except StoreError as exc:
+            card = notice_card(str(exc))
+            if interaction.response.is_done():
+                await interaction.followup.send(view=card, ephemeral=True)
+            else:
+                await interaction.response.send_message(view=card, ephemeral=True)
         except DaimonError as exc:
             if interaction.response.is_done():
                 await interaction.followup.send(str(exc), ephemeral=True)
@@ -296,6 +306,12 @@ class _PauseButton(discord.ui.Button["RoutinesPanelView"]):
                     return
 
             await _rerender(interaction, self.view)
+        except StoreError as exc:
+            notice = notice_card(str(exc))
+            if interaction.response.is_done():
+                await interaction.followup.send(view=notice, ephemeral=True)
+            else:
+                await interaction.response.send_message(view=notice, ephemeral=True)
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
             await _send_callback_error(interaction, exc)
         except Exception as exc:  # routines-panel button-callback boundary

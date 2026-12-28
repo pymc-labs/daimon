@@ -15,7 +15,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import (
+    CONDITIONAL_PERSON_CALL_TOOLS,
+    host_confirmed_call,
+    needs_person_for_call,
+)
 from daimon.core import host_calls
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
@@ -198,6 +202,7 @@ class HostCallGate:
         from daimon.core.connections.model import Refused
         from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
+            admitted_person_change,
             origin_rule_lookup,
             read_error_verdict,
             refusal_message,
@@ -297,11 +302,21 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        person_call = needs_person_for_call(name, args)
         no_person = (
             person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
-            if name in PERSON_CALL_TOOLS
+            if person_call
             else None
         )
+        if name in CONDITIONAL_PERSON_CALL_TOOLS and (
+            private_refusal := admitted_person_change(
+                call,
+                platform=origin.platform,
+                human_invocation=origin.human_invocation,
+                helper=origin.helper_of is not None,
+            )
+        ):
+            raise _refuse("no_person" if no_person is not None else "private_web", private_refusal)
         page_decision = None
         if name == "artifact_publish":
             # Before the page is read, so such a turn learns nothing of a closed one.

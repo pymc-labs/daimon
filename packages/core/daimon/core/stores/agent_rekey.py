@@ -78,6 +78,8 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("github_connect_requests", "agent_id"),
         ("github_grant_proposals", "agent_id"),
         ("github_issued_tokens", "agent_id"),
+        # The switch-on epoch follows the agent's grants and conversations.
+        ("github_person_switch", "agent_id"),
         ("github_router_sessions", "agent_id"),
         ("held_timers", "agent_id"),
         ("helper_asks", "helper_agent_id"),

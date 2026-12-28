@@ -4302,6 +4302,34 @@ class GitHubRepoFacts(Base):
     wanted_at: Mapped[TsNow]
 
 
+class GitHubInstallationBudget(Base):
+    """Shared GitHub request count and the latest observed installation rate limit."""
+
+    __tablename__ = "github_installation_budget"
+
+    installation_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    minute_start: Mapped[datetime]
+    minute_sent: Mapped[int]
+    hour_limit: Mapped[int | None]
+    hour_remaining: Mapped[int | None]
+    hour_reset_at: Mapped[datetime | None]
+    blocked_until: Mapped[datetime | None]
+    refusals: Mapped[int]
+
+
+class GitHubPersonSwitch(Base):
+    """The switch-on under which an agent's current conversations were made."""
+
+    __tablename__ = "github_person_switch"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "agent_id", name="pk_github_person_switch"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[uuid.UUID]
+    on_since: Mapped[datetime]
+
+
 class GitHubPersonalLinkIntent(Base):
     __tablename__ = "github_personal_link_intents"
     __table_args__ = (

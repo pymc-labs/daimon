@@ -37,10 +37,16 @@ from daimon.core.connections.agent_use import (
 )
 from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
 from daimon.core.connections.decide import Rule, Via
+from daimon.core.connections.declared import fit
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
+from daimon.core.connections.upstream import NeedsSignIn
 from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.private_job import NEEDS_OWNER_YES, ONLY_TO_OWNER, attached_reads, private_use
+from daimon.core.private_job_words import (
+    PRIVATE_CONNECTION_PROOF_REFUSAL,
+    PRIVATE_CONNECTION_TOOL_REFUSAL,
+)
 from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
@@ -67,6 +73,18 @@ class _Approved(Connection):
     auth: AuthIdentity
     asking: Asking
     policy: ToolSafetyPolicy
+    proof_missing: bool = False
+
+    async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
+        listed = await Connection._listed(self)
+        if not self.proof_missing or not isinstance(listed, list):
+            return listed
+        return [
+            tool
+            for tool in listed
+            if fit(self.runtime.settings.mcp_identity, self.reach.connection, tool.name, "run")
+            == "runs"
+        ]
 
     def _shown(self, tool: Offered) -> Offered:
         """What runs here without a press does not say it asks first: no run has `make_change`."""
@@ -79,6 +97,15 @@ class _Approved(Connection):
             live = await routine_privacy(self.runtime, self.auth)
             if live is None or (self.asking.turn.place.private_job and not live):
                 raise ToolError(RUN_UNAVAILABLE)
+        if (
+            self.proof_missing
+            and tool
+            in attached_reads(self.runtime.settings).get(
+                self.reach.connection.signed_server or "", frozenset()
+            )
+            and fit(self.runtime.settings.mcp_identity, self.reach.connection, tool, "run") == "no"
+        ):
+            raise ToolError(PRIVATE_CONNECTION_PROOF_REFUSAL)
         if via == "make_change" and self.asking.turn.asks:
             card = (self.runtime, self.auth, self.asking.origin)
             await require_card_in(*card, tool_name="make_change")
@@ -129,6 +156,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     policy, listed = runtime.settings.tool_safety, None
     # The same verified place decided the run's private fact and its revision.
     private = asking.turn.place.private_job
+    proven = asking.turn.place.private_run
     attached: Mapping[str, frozenset[str]] = {}
     if private:
         attached = attached_reads(
@@ -153,7 +181,8 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return _Approved(
             deps, caller, reach, reach.handle,
             only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
-            **({"refusal": ONLY_TO_OWNER} if private else {}),
+            proof_missing=private and not proven,
+            **({"refusal": PRIVATE_CONNECTION_TOOL_REFUSAL} if private else {}),
         )  # fmt: skip
 
     async def by_name(wanted: str) -> Connection | Refused:
@@ -167,6 +196,13 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
                 and attached.get(waiting.connection.signed_server or "")
             ):
                 return Refused(NEEDS_OWNER_YES)
+            if (
+                not proven
+                and isinstance(waiting, Reach)
+                and not attached.get(waiting.connection.signed_server or "")
+                and attached_reads(runtime.settings).get(waiting.connection.signed_server or "")
+            ):
+                return Refused(PRIVATE_CONNECTION_PROOF_REFUSAL)
         found = (
             use.find(wanted)
             if private
@@ -176,7 +212,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
             return Refused(missing) if private else found
         return using(found) or Refused(missing)
 
-    missing = ONLY_TO_OWNER if private else use.missing
+    missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
     # A team room's list also holds what only the asker has, marked. A private job or a workflow
     # step lists nothing more than before.
     shown = replace(use, by_name=()) if private or asking.step is not None else use
@@ -187,7 +223,8 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     return Found(
         sources,
         missing=missing,
-        empty="",  # the closing line says it
+        describe_listed=private,
+        empty=PRIVATE_CONNECTION_PROOF_REFUSAL if private and not proven else "",
         notes=tuple(filter(None, (shown.closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
     )
