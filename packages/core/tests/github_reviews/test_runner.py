@@ -2879,7 +2879,7 @@ async def test_stale_runner_cannot_claim_ask_requeued_for_cleanup(world: World) 
     assert (await world.row(ask_id)).environment_id == "environment-1"
 
 
-async def test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery(world: World) -> None:
+async def test_unconfirmed_cancel_requeues_saved_run_with_its_reserve(world: World) -> None:
     world.now = datetime.now(UTC)
     ask_id = await world.ask()
     google = FakeTransport()
@@ -2896,9 +2896,10 @@ async def test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery(world
     assert await eventually(lambda: _run_id_saved(world, ask_id))
     async with world.sm.begin() as db:
         await store.request_stop(db, repo_id=3, pr_number=12)
-    await _hang(runner.wait(), "test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery")
+    await _hang(runner.wait(), "test_unconfirmed_cancel_requeues_saved_run_with_its_reserve")
     row = await world.row(ask_id)
-    assert row.state == "stopped" and row.reserved_usd == 0
+    assert row.state == "queued" and row.reserved_usd == Decimal(5)
+    assert row.cost_usd == 0 and "Stopped" not in world.github.comments[100]
     assert row.run_id == "run-1" and row.environment_id == "environment-1"
     assert google.deleted_environments == []
 
@@ -3679,3 +3680,48 @@ async def test_permanent_post_refusal_ends_with_the_paid_result_kept(world: Worl
     assert not world.github.reviews and len(model.orders) == 1
     await world.drain(runner)
     assert len(model.orders) == 1 and not world.github.reviews
+
+
+async def test_stop_waits_for_an_unknown_provider_read_before_settlement(world: World) -> None:
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    google = FakeTransport()
+    google.environment_files["environment-1"] = {}
+    google.saved["run-1"] = {
+        "id": "run-1",
+        "status": "completed",
+        "usage": {"total_input_tokens": 1000, "total_output_tokens": 100},
+        "steps": [{"type": "model_output", "content": [{"type": "text", "text": review_text()}]}],
+    }
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            environment_id="environment-1",
+            run_id="run-1",
+            run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+        )
+        assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
+        assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    await world.drain(runner)
+    unknown = await world.row(ask_id)
+    assert unknown.state == "queued" and unknown.reserved_usd == Decimal(5)
+    assert unknown.cost_usd == 0 and not world.github.comments
+    await world.drain(runner)
+    settled = await world.row(ask_id)
+    assert settled.state == "stopped" and settled.reserved_usd == 0
+    assert "Stopped" in world.github.comments[100]

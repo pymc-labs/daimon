@@ -39,7 +39,14 @@ from daimon.core.github_reviews.findings import (
     read_review,
     unread,
 )
-from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome, Worker
+from daimon.core.github_reviews.workers import (
+    Answer,
+    CancellationUnconfirmed,
+    NotStarted,
+    Order,
+    Outcome,
+    Worker,
+)
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost, State
 from sqlalchemy.exc import SQLAlchemyError
@@ -700,7 +707,13 @@ class ReviewRunner:
                             stop,
                         )
                     )
-                except (Exception, asyncio.CancelledError):
+                except (_UnknownProviderRead, CancellationUnconfirmed):
+                    async with self.sm.begin() as db:
+                        await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                    return
+                except _LostLease:
+                    raise
+                except Exception:
                     async with self.sm.begin() as db:
                         if not await store.has_recorded_run(db, ask.id, current.run_id):
                             await store.charge_reserve(
