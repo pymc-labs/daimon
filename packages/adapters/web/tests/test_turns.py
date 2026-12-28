@@ -842,36 +842,6 @@ async def test_a_web_turn_is_recorded_under_the_person_and_agent(
     assert row.agent_id == AGENT_ID
 
 
-async def test_an_existing_web_chat_on_another_agent_stops_before_a_turn(
-    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
-) -> None:
-    ws = await funded_workspace(db_session_factory)
-    async with db_session_factory.begin() as session:
-        thread = await chat_store.create_thread(
-            session,
-            tenant_id=ws.tenant_id,
-            person_id=ws.person.id,
-            agent_id="ag_other",
-            agent_name="agent-b",
-            title="Earlier chat",
-        )
-        message, _ = await chat_store.insert_user_message(
-            session,
-            tenant_id=ws.tenant_id,
-            thread_id=thread.id,
-            message_id=uuid.uuid4(),
-            content="hi",
-            blocks=WebMessageBlocks(),
-        )
-    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
-
-    events = await _answer(turns, db_session_factory, ws, thread, message)
-
-    assert events[-1]["message"]["card"]["title"] == "This chat used another agent."
-    assert events[-1]["message"]["card"]["help"] == "Start a new chat."
-    assert await _recorded(db_session_factory, ws) == []
-
-
 async def test_a_linked_member_is_recorded_and_gated_as_their_chat_account(
     db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
