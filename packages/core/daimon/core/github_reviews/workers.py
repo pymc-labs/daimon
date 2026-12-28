@@ -317,7 +317,18 @@ class NeonWorker:
         assert isinstance(transport, EnvironmentTransport)
         unconfirmed = False
         try:
-            return await self._follow(transport, order, environment, run_id, time.monotonic())
+            try:
+                initial = await _bounded(transport.get(run_id))
+            except ProviderError as error:
+                if error.category == "not_found":
+                    initial = {"status": "failed"}
+                elif error.retryable:
+                    initial = None
+                else:
+                    raise
+            return await self._follow(
+                transport, order, environment, run_id, time.monotonic(), initial=initial
+            )
         except CancellationUnconfirmed:
             unconfirmed = True
             raise
@@ -336,7 +347,14 @@ class NeonWorker:
         return await _delete_environment(transport, environment, poll_s=self.poll_s)
 
     async def _follow(
-        self, transport: Transport, order: Order, environment: str, run_id: str, started: float
+        self,
+        transport: Transport,
+        order: Order,
+        environment: str,
+        run_id: str,
+        started: float,
+        *,
+        initial: dict[str, JsonValue] | None = None,
     ) -> Answer:
         live: dict[str, JsonValue] = {}
         last_usage_at = time.monotonic()
@@ -373,7 +391,9 @@ class NeonWorker:
             cancelled = False
             save_deadline: float | None = None
             cancel_error: CancellationUnconfirmed | None = None
-            run: dict[str, JsonValue] = {"status": "in_progress"}
+            run: dict[str, JsonValue] = (
+                initial if initial is not None else {"status": "in_progress"}
+            )
             while not saved.done():
                 try:
                     if save_deadline is None:
@@ -391,7 +411,12 @@ class NeonWorker:
                         saved.cancel()
                         save_timed_out = True
                         raise asyncio.CancelledError from None
-                if not cancelled and why is None and not saved.done():
+                if (
+                    not cancelled
+                    and why is None
+                    and not saved.done()
+                    and run.get("status") in _GOING
+                ):
                     why = (
                         "stopped"
                         if order.stop.is_set()
@@ -413,9 +438,9 @@ class NeonWorker:
                 raise asyncio.CancelledError
             if cancel_error is not None:
                 raise cancel_error
-            if why is None:
+            if why is None and run.get("status") in _GOING:
                 status_update = asyncio.ensure_future(order.started())
-            while why is None:
+            while why is None and run.get("status") in _GOING:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(order.stop.wait(), self.poll_s)
                 now = time.monotonic()

@@ -234,6 +234,31 @@ async def test_a_neon_worker_reattaches_without_creating_a_second_run(
     assert not google.requests, "the existing provider run supplied the answer"
 
 
+@pytest.mark.parametrize("past_deadline", [False, True])
+async def test_resumed_completed_run_keeps_its_result_across_deadline(
+    committing_sessionmaker: Sessions, past_deadline: bool
+) -> None:
+    google = FakeTransport()
+    google.saved["run-1"] = run("completed", usage=USAGE, steps=SAID)
+    google.environment_files["environment-1"] = {}
+    given = await order(committing_sessionmaker)
+    given = replace(
+        given,
+        deadline=datetime.now(UTC) + timedelta(seconds=-1 if past_deadline else 60),
+    )
+    with stopped_clock() as clock:
+        task = asyncio.create_task(
+            NeonWorker(google, poll_s=0.005).resume(given, "environment-1", "run-1")
+        )
+        for _ in range(10):
+            await clock.advance(0.01)
+            if task.done():
+                break
+        answer = await clock.finish(task)
+    assert (answer.outcome, answer.text) == ("done", "Because.")
+    assert not google.cancelled and not google.requests
+
+
 async def test_a_retryable_first_resume_read_keeps_the_live_run(
     committing_sessionmaker: Sessions,
 ) -> None:
