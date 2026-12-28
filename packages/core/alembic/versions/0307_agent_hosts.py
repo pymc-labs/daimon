@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0306_agent_hosts"
-down_revision = "0305_selfhosted_harness_models"
+revision = "0307_agent_hosts"
+down_revision = "0306_selfhosted_harness_models"
 branch_labels = None
 depends_on = None
 

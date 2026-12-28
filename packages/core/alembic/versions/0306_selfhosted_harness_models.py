@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0305_selfhosted_harness_models"
-down_revision: str | None = "0304_workflow_step_calls"
+revision: str = "0306_selfhosted_harness_models"
+down_revision: str | None = "0305_connection_only_in"
 branch_labels: str | None = None
 depends_on: str | None = None
 
