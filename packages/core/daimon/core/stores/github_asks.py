@@ -25,6 +25,7 @@ from sqlalchemy import (
     case,
     func,
     literal,
+    or_,
     select,
     text,
     union_all,
@@ -165,7 +166,7 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
         .where(
             GithubAsk.state == "queued",
             GithubAsk.cleanup_pending.is_(False),
-            GithubAsk.tenant_id.in_(live_tenant_ids()),
+            or_(GithubAsk.tenant_id.in_(live_tenant_ids()), GithubAsk.run_id.is_not(None)),
         )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
         .limit(limit)
@@ -219,6 +220,7 @@ async def claim_delivery(
         .where(
             GithubAsk.id == ask_id,
             GithubAsk.state == "delivering",
+            GithubAsk.tenant_id.in_(live_tenant_ids()),
             (GithubAsk.lease_expires_at.is_(None)) | (GithubAsk.lease_expires_at <= now),
         )
         .with_for_update(skip_locked=True)
@@ -256,6 +258,7 @@ async def renew_delivery(
             GithubAsk.state == "delivering",
             GithubAsk.lease_owner == owner,
             GithubAsk.lease_expires_at > now,
+            GithubAsk.tenant_id.in_(live_tenant_ids()),
         )
         .values(lease_expires_at=now + LEASE)
     )
@@ -272,6 +275,7 @@ async def owns_delivery(
                 GithubAsk.state == "delivering",
                 GithubAsk.lease_owner == owner,
                 GithubAsk.lease_expires_at > now,
+                GithubAsk.tenant_id.in_(live_tenant_ids()),
             )
         )
     )
@@ -443,7 +447,7 @@ async def heartbeat(
                 GithubAsk.lease_owner == owner,
             )
             .values(lease_expires_at=now + LEASE)
-            .returning(GithubAsk.stop_requested)
+            .returning(GithubAsk.stop_requested | ~GithubAsk.tenant_id.in_(live_tenant_ids()))
         )
     ).scalar_one_or_none()
 

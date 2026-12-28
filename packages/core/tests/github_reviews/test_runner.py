@@ -45,6 +45,7 @@ from daimon.core.stores import retention as retention_store
 from daimon.core.stores import tenant_retirement as retirement_store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub, comment_event
@@ -1568,6 +1569,75 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
     assert not second.orders and len(second.resumed) == 1, "no second model pass starts"
     assert row.head_sha == SHA and SHA[:8] in world.github.reviews[0]["body"]
     assert world.github.archives_read == [SHA], "resume reads no newer repository snapshot"
+
+
+async def test_archive_stops_and_settles_an_active_run_without_posting(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(model)
+    await world.started(runner, model)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
+    await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
+    async with world.sm.begin() as db:
+        assert await store.heartbeat(db, ask_id, owner=runner.owner, now=world.now) is True
+    await _hang(runner.wait(), "archived active run to stop")
+    row = await world.row(ask_id)
+    assert row.cost_usd == Decimal("0.30") and row.reserved_usd == 0
+    assert not world.github.reviews
+
+
+async def test_archived_saved_run_is_resumed_to_release_its_reserve(world: World) -> None:
+    ask_id = await world.ask()
+    first = Model([], hangs=True)
+    runner = world.runner(first)
+    await world.started(runner, first)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
+    await runner.close()
+    await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
+    async with world.sm() as db:
+        assert ask_id in {row.id for row in await store.queued(db, limit=50)}
+    resumed = Model([], outcome="stopped", cost=Decimal("0.30"))
+    next_runner = world.runner(resumed)
+    await world.drain(next_runner)
+    row = await world.row(ask_id)
+    assert resumed.resumed == [row.run_id]
+    assert row.cost_usd == Decimal("0.30") and row.reserved_usd == 0
+    assert not world.github.reviews
+
+
+async def test_archive_blocks_saved_delivery_claim_and_presend_ownership(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=runner.owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        assert await store.save_delivery(
+            db,
+            ask_id,
+            owner=runner.owner,
+            kind="notice",
+            payload={"body": "Done."},
+            result_state="done",
+            now=world.now,
+        )
+        assert await store.claim_delivery(db, ask_id, owner=runner.owner, now=world.now)
+    await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
+    async with world.sm.begin() as db:
+        assert not await store.owns_delivery(db, ask_id, owner=runner.owner, now=world.now)
+        assert await store.release_delivery(db, ask_id, owner=runner.owner)
+        assert await store.claim_delivery(db, ask_id, owner=runner.owner, now=world.now) is None
+    await world.drain(runner)
+    assert not world.github.reviews and not world.github.comments
 
 
 async def test_a_waiting_provider_run_holds_its_month_slot_and_review_place(world: World) -> None:
