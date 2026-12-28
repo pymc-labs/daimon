@@ -74,7 +74,7 @@ def _reach(*shares: ShareRow, sign_in: SignIn = "key", **fields: object) -> Reac
 
 EVERYONE, THIS_SPACE = share("everyone"), share("space", HERE)
 ROOMS: tuple[RoomKind, ...] = ("private", "space", "open", "outsiders", "unreadable")
-SOME = ("run", "named", "named", "channel", "never")
+SOME = ("run", "named", "named", "switch", "never")
 EVERYBODY = ("run", "run", "run", "switch", "switch")
 OF_THE_SPACE = ("run", "run", "named", "never", "never")
 
@@ -98,8 +98,8 @@ OF_THE_SPACE = ("run", "run", "named", "never", "never")
 )  # fmt: skip
 def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) -> None:
     """The widest share decides, and whose account it uses does not. A Space's connection is
-    `some` in a room that is not that Space's: it works there once it is named, which a room
-    outsiders read never lets it."""
+    `some` in a room that is not that Space's: it works there once it is named, and in a room
+    outsiders read only while its switch is on."""
     rooms = [Room(kind, HERE if kind != "private" else None) for kind in ROOMS]
     assert tuple(rule.ROOM_RULE[rule.who_has(reach, room)][room.kind] for room in rooms) == answers
 
@@ -538,8 +538,8 @@ async def test_a_room_uses_what_only_the_person_has_once_it_is_named(any_world: 
     assert (_keys(use), use.closed) == ([], rule.OUTSIDERS), "people from outside read it"
     await world.outside("all", "mine")
     use = await world.ready(world.turn(ROOM))
-    assert _keys(use) == ["all"], "the switch opens what everyone has, and only that"
-    assert _says(use, "mine") == _says(use, "nothing") == rule.OUTSIDERS
+    assert _keys(use) == ["all", "mine"], "the switch opens what the person has, nothing else"
+    assert _says(use, "named") == _says(use, "nothing") == rule.OUTSIDERS
     use = await world.ready(world.turn(DM))
     assert "named" in _keys(use), "a direct message is private"
 
@@ -742,7 +742,7 @@ async def test_a_yes_with_no_person_serves_only_who_asks_there_from_outside(worl
     await world.outsiders_read("200")
     asker = AgentTurn(replace(world.turn(ROOM).place, person=None), AGENT, person=None, asked=True)
     assert _keys(await world.ready(asker)) == ["mine"], "never one that uses an own account"
-    assert _keys(await world.ready(world.turn(ROOM))) == [], "a team member needs their own entry"
+    assert _keys(await world.ready(world.turn(ROOM))) == ["mine"], "who has it, with the switch on"
     for change in (
         {"asked": False},
         {"agent_id": "agent_other"},

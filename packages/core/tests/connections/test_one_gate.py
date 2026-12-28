@@ -268,7 +268,7 @@ ROOM_TABLE: dict[str, dict[Where, str]] = {
     "space": {"private": "run", "space": "run", "open": "named",
               "outsiders": "never", "unreadable": "never"},
     "some": {"private": "run", "space": "named", "open": "named",
-             "outsiders": "channel", "unreadable": "never"},
+             "outsiders": "switch", "unreadable": "never"},
 }  # fmt: skip
 
 
@@ -280,7 +280,7 @@ def _expected(key: str, where: Where, yes: bool, kept: bool, switch: bool) -> Sh
     rule = ROOM_TABLE[who][where]
     if rule == "named" and not kept:
         return "by name"
-    here = {"run": True, "named": kept, "switch": switch, "channel": switch and kept}
+    here = {"run": True, "named": kept, "switch": switch}
     if not here.get(rule, False):
         return None
     return "waiting" if asks and not yes else "usable"
@@ -464,10 +464,10 @@ SPACE_ROOMS: dict[Where, tuple[str, str]] = {
     "private": ("run", "run"),
     "space": ("run", "run"),
     "guests": ("run", "reads"),
-    "guests, held": ("channel", "never"),
-    "contained": ("channel", "never"),
+    "guests, held": ("switch", "never"),
+    "contained": ("switch", "never"),
     "open": ("run", "never"),
-    "outsiders": ("channel", "never"),
+    "outsiders": ("switch", "never"),
     "unreadable": ("never", "never"),
 }
 
@@ -497,7 +497,7 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
             )
             assert isinstance(use, AgentUse), use
             opened = yes and {
-                "run": True, "reads": True, "never": False, "channel": switch and kept,
+                "run": True, "reads": True, "never": False, "switch": switch,
             }[runs]  # fmt: skip
             found = use.find("ledger")
             assert isinstance(found, model.Reach) is opened, (to_spaces, yes, kept, use.room)

@@ -214,22 +214,29 @@ async def test_a_share_applies_at_once_and_each_person_says_yes_once(
     assert (stopped.status_code, back["needs_yes"]) == (200, True)
 
 
-async def test_an_admin_lets_everyone_use_a_connection_without_being_asked(
+async def test_whoever_added_it_or_an_admin_lets_everyone_use_a_connection_unasked(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        theirs = await _add(admin)
+        await admin.post(
+            f"{BASE}/{theirs['id']}/shares", json={"audience": "everyone"}, headers=OWN
+        )
+        refused = await member.put(
+            f"{BASE}/{theirs['id']}/preapproved", json={"preapproved": True}, headers=OWN
+        )
         conn = await _add(member)
         path = f"{BASE}/{conn['id']}"
-        await member.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
-        refused = await member.put(f"{path}/preapproved", json={"preapproved": True}, headers=OWN)
-        set_on = await admin.put(f"{path}/preapproved", json={"preapproved": True}, headers=OWN)
-        shown = (await admin.get(path)).json()
-    assert refused.status_code == 403, "only an admin pre-approves"
-    assert set_on.status_code == 200 and set_on.json()["preapproved"] is True
-    assert (shown["needs_yes"], shown["can"]["admin"]) == (False, True)
+        by_owner = await member.put(f"{path}/preapproved", json={"preapproved": True}, headers=OWN)
+        by_admin = await admin.put(f"{path}/preapproved", json={"preapproved": False}, headers=OWN)
+        shown = (await member.get(path)).json()
+    assert refused.status_code == 403, "another member may not"
+    assert by_owner.status_code == 200 and by_owner.json()["can"]["admin"] is True
+    assert by_admin.status_code == 200 and by_admin.json()["preapproved"] is False
+    assert shown["can"]["admin"] is True
 
 
-async def test_only_an_admin_sets_a_tool_s_level(
+async def test_whoever_added_it_or_an_admin_sets_a_tool_s_level(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
@@ -249,14 +256,22 @@ async def test_only_an_admin_sets_a_tool_s_level(
             return {t["name"]: (t["kind"], t["level"], t["default"]) for t in shown}
 
         by_default = await tools()
+        theirs = await _add(admin, name="Wiki")
+        await admin.post(
+            f"{BASE}/{theirs['id']}/shares", json={"audience": "everyone"}, headers=OWN
+        )
         for level in ("none", "ask", "full"):
             refused = await member.put(
-                f"{path}/tools", json={"levels": {"get_page": level}}, headers=OWN
+                f"{BASE}/{theirs['id']}/tools", json={"levels": {"get_page": level}}, headers=OWN
             )
-            assert refused.status_code == 403, f"{level}: who added it is no admin"
+            assert refused.status_code == 403, f"{level}: another member's is not theirs"
         assert await tools() == by_default
-        for name, level in (("get_page", "ask"), ("delete_page", "full"), ("get_page", "none")):
-            saved = await admin.put(f"{path}/tools", json={"levels": {name: level}}, headers=OWN)
+        for who, name, level in (
+            (admin, "get_page", "ask"),
+            (member, "delete_page", "full"),
+            (admin, "get_page", "none"),
+        ):
+            saved = await who.put(f"{path}/tools", json={"levels": {name: level}}, headers=OWN)
             assert saved.status_code == 200, saved.text
         odd = await admin.put(
             f"{path}/tools", json={"levels": {"get_page": "allowed"}}, headers=OWN
@@ -734,29 +749,46 @@ async def test_a_group_of_tools_is_set_all_together_or_not_at_all(
     assert levels["summary"] is True, "the tool that was listed did not change either"
 
 
-async def test_only_an_admin_opens_a_connection_to_people_from_outside_and_only_after_everyone_has_it(
+async def test_whoever_added_it_or_an_admin_opens_a_connection_to_outside_and_keeps_it_to_channels(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        theirs = await _add(admin, name="Wiki")
+        await admin.post(
+            f"{BASE}/{theirs['id']}/shares", json={"audience": "everyone"}, headers=OWN
+        )
         conn = await _add(member)
         path = f"{BASE}/{conn['id']}"
-        early = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
-        await admin.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
-        by_member = await member.put(f"{path}/outside", json={"outside": True}, headers=OWN)
-        on = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
-        seen = {
-            who: (await c.get(path)).json() for who, c in (("admin", admin), ("member", member))
-        }
+        by_other = await member.put(
+            f"{BASE}/{theirs['id']}/outside", json={"outside": True}, headers=OWN
+        )
+        by_owner = await member.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        kept = await member.put(
+            f"{path}/channels", json={"channels": ["100000000000000001"]}, headers=OWN
+        )
+        empty = await admin.put(f"{path}/channels", json={"channels": []}, headers=OWN)
+        by_other_channels = await member.put(
+            f"{BASE}/{theirs['id']}/channels", json={"channels": []}, headers=OWN
+        )
+        seen = (await member.get(path)).json(), (await admin.get(f"{BASE}/{theirs['id']}")).json()
+        calls = await member.get(f"{BASE}/calls", params={"connection": conn["id"]})
+        all_calls = await member.get(f"{BASE}/calls")
+        back = await member.put(f"{path}/channels", json={"channels": None}, headers=OWN)
         ledger = await _ledger(db_session_factory, owner.tenant_id)
-        kept = await admin.put(f"{BASE}/{ledger}/outside", json={"outside": True}, headers=OWN)
-        kept_doc = (await admin.get(f"{BASE}/{ledger}")).json()
-        listed = (await admin.get(BASE)).json()["connections"]
-    assert early.status_code == 422, "it needs everyone here first"
-    assert by_member.status_code == 403, "the person who added it is no admin"
-    assert on.status_code == 200 and on.json()["outside"] is True, on.text
-    assert seen["admin"]["can"]["outside"] and not seen["member"]["can"]["outside"]
-    assert kept.status_code == 422 and not kept_doc["can"]["outside"], "a Space-only one has none"
-    assert {c["name"]: c["everyone"] for c in listed} == {"Docs": True, "ledger": False}, listed
+        spaces = await admin.put(f"{BASE}/{ledger}/outside", json={"outside": True}, headers=OWN)
+        listed = await admin.get(f"{BASE}/channels")
+    assert by_other.status_code == 403 and by_other_channels.status_code == 403
+    assert by_owner.status_code == 200 and by_owner.json()["outside"] is True, by_owner.text
+    assert by_owner.json()["can"]["outside"] and seen[1]["only_in"] is None
+    assert kept.status_code == 200 and kept.json()["only_in"] == [
+        {"id": "100000000000000001", "name": "100000000000000001"}
+    ], kept.text
+    assert empty.status_code == 200 and empty.json()["only_in"] == [], "no channel, not anywhere"
+    assert seen[0]["only_in"] == [], seen
+    assert calls.status_code == 200 and all_calls.status_code == 403, "an admin reads all of them"
+    assert back.json()["only_in"] is None
+    assert spaces.status_code == 422, "a Space-only one has none"
+    assert listed.status_code == 200
 
 
 async def test_a_member_never_learns_that_a_space_they_are_not_in_has_a_connection(

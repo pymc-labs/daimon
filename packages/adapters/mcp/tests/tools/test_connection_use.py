@@ -1095,16 +1095,20 @@ async def test_one_press_makes_a_whole_change(scene: Scene, provider: Provider) 
     }, "every tool on the card, with one press"
 
 
-async def test_an_admin_opens_what_everyone_has_to_rooms_people_from_outside_read(
+async def test_whoever_rules_it_opens_it_to_rooms_people_from_outside_read(
     scene: Scene,
 ) -> None:
-    """`change_connection` with `outside`: its card says so, and a member's press is refused."""
+    """`change_connection` with `outside`: its card says so, and a press by a member who did not
+    add it is refused."""
     await scene.share()
     await scene.turns.turn()
     opened = {"connection": "Tracker", "outside": True}
-    told = "It also works in rooms that people from outside read, and anyone there can use it."
+    told = (
+        "It also works in rooms that people from outside read, for the people who have it. "
+        "Everyone here has it, so people from outside can use it there too."
+    )
     assert told in await _card(scene, "change_connection", opened)
-    with pytest.raises(ToolError, match="or an admin, can do this"):
+    with pytest.raises(ToolError, match="or an admin can do this"):
         await _approved(scene, "hosted", "change_connection", opened)
     assert not (await scene.connection()).outside
     await _approved(scene, "hosted", "change_connection", opened, **ADMIN)
